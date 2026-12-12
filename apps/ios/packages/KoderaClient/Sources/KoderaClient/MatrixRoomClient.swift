@@ -671,6 +671,10 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// Records a `403` for `key`: `removed` says whether its stored session is gone.
     public func record(_ key: String, removed: Bool) {
         locked {
+            // A `403` ends every session of the account, whichever slot: no slot's record and no recovery is
+            // relied on any more (as `endRecordingGeneration`).
+            recoveredDeviceIds.removeValue(forKey: key)
+            establishedSlots.removeValue(forKey: key)
             if removed {
                 states[key] = .ended
                 clearPending(key)
@@ -816,36 +820,43 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
             return admission
         case let .retry(generation, owed):
             if let owed {
-                var allRemoved = true
+                enum Step { case stale, more, ended(MatrixAccountAdmission?) }
                 for slot in owed {
-                    guard remove(generation, slot) else { allRemoved = false; continue }
-                    let current: Bool = locked {
+                    // A row the Keychain kept stays owed; the next slot is still tried.
+                    guard remove(generation, slot) else { continue }
+                    // The slot's removal and, when it was the last one owed, the account's end are one step under
+                    // the lock: a slot-scoped pending removal is never left with no slot owed, where a
+                    // concurrent retry would read it as the whole account's and remove every sibling's row.
+                    let step: Step = locked {
                         // A newer `403`, a recovery, a newly owed slot or a sign-out happened meanwhile: this
                         // retry's result is stale and changes nothing.
-                        guard generations[key, default: 0] == generation, states[key] == .removalPending else { return false }
+                        guard generations[key, default: 0] == generation, states[key] == .removalPending,
+                              !pendingAccountRemovals.contains(key) else { return .stale }
                         pendingSlotRemovals[key]?.remove(slot)
+                        if pendingSlotRemovals[key]?.isEmpty == true { pendingSlotRemovals.removeValue(forKey: key) }
                         establishedSlots[key]?.removeValue(forKey: slot)
                         if establishedSlots[key]?.isEmpty == true { establishedSlots.removeValue(forKey: key) }
-                        return true
+                        guard pendingSlotRemovals[key]?.isEmpty ?? true else {
+                            // Other slots are still owed: only those stay kept.
+                            persistPending()
+                            return .more
+                        }
+                        states[key] = .ended
+                        clearPending(key)
+                        // Only the owed slots' rows went: every sibling slot's record stays (its row is still in
+                        // the vault, so its device is still never logged out over it).
+                        guard persistPending(), memberTapped else { return .ended(nil) }
+                        return .ended(MatrixAccountAdmission(generation: generation, memberTapped: true, wasEnded: true,
+                                                             deviceLogoutSeq: deviceLogoutSeq[key, default: 0]))
                     }
-                    guard current else { return nil }
-                }
-                return locked {
-                    guard generations[key, default: 0] == generation, states[key] == .removalPending,
-                          !pendingAccountRemovals.contains(key) else { return nil }
-                    guard allRemoved, pendingSlotRemovals[key]?.isEmpty ?? true else {
-                        // Some owed rows went: only the slots still owed stay kept.
-                        persistPending()
-                        return nil
+                    switch step {
+                    case .stale: return nil
+                    case .more: continue
+                    case let .ended(admission): return admission
                     }
-                    states[key] = .ended
-                    clearPending(key)
-                    // Only the owed slots' rows went: every sibling slot's record stays (its row is still in the
-                    // vault, so its device is still never logged out over it).
-                    guard persistPending(), memberTapped else { return nil }
-                    return MatrixAccountAdmission(generation: generation, memberTapped: true, wasEnded: true,
-                                                  deviceLogoutSeq: deviceLogoutSeq[key, default: 0])
                 }
+                // Some owed row is still in the vault (or another writer moved the account on): held back.
+                return nil
             }
             guard remove(generation, nil) else { return nil }
             return locked {
@@ -991,11 +1002,12 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// malformed answer whose token is readable but whose device is not). That one is conservatively taken as
     /// superseded once a recovery committed past its admission, or once any slot holds a stored session with
     /// another token: its device may be that session's.
-    /// An ended account holds nothing back here (its sessions are gone). A pending removal still does, while a
-    /// sibling's slot is recorded: that row is still in the vault, and only the unkept row's removal is owed.
+    /// Every state asks the slots still recorded. A whole account's removal (a `403`, or a retry that took
+    /// every row) leaves none, so an ended account then holds nothing back. A pending removal, or an ended
+    /// account whose owed slots alone were removed, still does while a sibling's slot is recorded: that row is
+    /// still in the vault, and a logout of its device would end it.
     private func superseded(_ key: String, admission: MatrixAccountAdmission, deviceId: String?,
                             accessToken: String?) -> Bool {
-        guard states[key] != .ended else { return false }
         let generation = generations[key, default: 0]
         let movedOn = generation > admission.generation
         let recovered = states[key] == nil && movedOn ? recoveredDeviceIds[key] : nil
@@ -1179,9 +1191,10 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// slot, and only its removal is pending. That sibling's slot stays recorded, so a logout of its device is
     /// still never reserved over it.
     /// Only `slot` is owed (persisted as that slot's entry), also when another slot's removal is already
-    /// pending; without a token or a slot the whole account's removal is. A clear account that moved past
-    /// `generation` (a sibling's recovery committed after the claim) still records it while the row is
-    /// still marked unkept and last stored in `slot`.
+    /// pending; without a token or a slot the whole account's removal is, even when only slots were owed
+    /// until then. A clear account that moved past `generation` (a sibling's recovery committed after the
+    /// claim), or an ended one (a sibling's owed slot was retried and ended it after the claim), still records
+    /// it while the row is still marked unkept and last stored in `slot`.
     @discardableResult
     public func recordUnkeptRemovalFailed(_ key: String, generation: UInt64, accessToken: String? = nil,
                                           slot: String = "", shouldRecord: () -> Bool) -> Bool {
@@ -1190,11 +1203,18 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
             let current = generations[key, default: 0]
             switch states[key] {
             case .removalPending:
-                // Another slot's removal is already owed: this slot's row is owed too, unless the whole account's
-                // removal takes it anyway or a sibling stored over it.
-                guard let accessToken, !slot.isEmpty, !isAccountWidePending(key),
-                      isLatestStored(key, slot: slot, accessToken: accessToken) else { return false }
-                if pendingSlotRemovals[key]?.contains(slot) == true { return true }
+                // The whole account's removal takes the row anyway.
+                if isAccountWidePending(key) { return false }
+                // Another slot's removal is already owed: this slot's row is owed too, unless a sibling stored
+                // over it.
+                if let accessToken, !slot.isEmpty {
+                    guard isLatestStored(key, slot: slot, accessToken: accessToken) else { return false }
+                    if pendingSlotRemovals[key]?.contains(slot) == true { return true }
+                    markRemovalPendingForUnkeptRow(key, slot: slot, accessToken: accessToken)
+                    return true
+                }
+                // Which row is unkept is not known: removing only the owed slots would leave it restorable, so
+                // the removal becomes the whole account's.
                 markRemovalPendingForUnkeptRow(key, slot: slot, accessToken: accessToken)
                 return true
             case nil where current > generation:
@@ -1204,6 +1224,10 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
             case nil:
                 guard current == generation else { return false }
                 if let accessToken, !isLatestStored(key, slot: slot, accessToken: accessToken) { return false }
+            case .ended where current > generation:
+                // Another writer's owed slot was retried and ended the account after this removal was claimed:
+                // this row is still owed while it is still marked unkept and last stored in `slot`.
+                guard let accessToken, isOwnUnkeptSlot(key, slot: slot, accessToken: accessToken) else { return false }
             case .ended:
                 guard current == generation else { return false }
             }
@@ -1256,10 +1280,17 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
                 return generation
             case .removalPending:
                 // The whole account's removal takes the row. Slots' removals take only theirs: this slot's row
-                // is owed too, while it is still this write's (no sibling stored over it).
-                if !isAccountWidePending(key), !slot.isEmpty, pendingSlotRemovals[key]?.contains(slot) != true,
-                   isLatestStored(key, slot: slot, accessToken: accessToken), shouldRecord() {
-                    markRemovalPendingForUnkeptRow(key, slot: slot, accessToken: accessToken)
+                // is owed too, while it is still this write's (no sibling stored over it). A row whose slot is
+                // not known makes the removal the whole account's: the owed slots alone would leave it.
+                if !isAccountWidePending(key) {
+                    if !slot.isEmpty {
+                        if pendingSlotRemovals[key]?.contains(slot) != true,
+                           isLatestStored(key, slot: slot, accessToken: accessToken), shouldRecord() {
+                            markRemovalPendingForUnkeptRow(key, slot: slot, accessToken: accessToken)
+                        }
+                    } else if shouldRecord() {
+                        markRemovalPendingForUnkeptRow(key, slot: "", accessToken: nil)
+                    }
                 }
                 return nil
             case nil:

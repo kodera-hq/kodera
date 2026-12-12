@@ -1298,18 +1298,27 @@ final class AppSessionModel: ObservableObject {
     /// is no longer the account's current one (checked under the vault lock, right before anything is removed:
     /// a session stored after it is never deleted). The account then stays held back, and the removal is
     /// retried before anything else for it. Never `try?`: a failed removal must not read as a removed session.
+    /// `slot` is the owed slot's binding (`owedBinding`); `nil` removes every row of `binding`'s account, as a
+    /// whole account's removal owes (a `403`, or an unkept row whose slot is not known), whichever organisation
+    /// stored it: never only the row of the organisation whose transport retries it.
     private nonisolated static func removeEndedSession(_ vault: KeychainSessionVault, binding: SessionVaultBinding,
-                                                       fence: SessionFence, endedAccounts: MatrixAccessEndedAccounts,
+                                                       slot: SessionVaultBinding?, fence: SessionFence,
+                                                       endedAccounts: MatrixAccessEndedAccounts,
                                                        generation: UInt64) -> Bool {
         guard !fence.isInvalidated else { return false }
         let key = accountKey(binding)
         var refused = false
+        let isActive = {
+            let active = !fence.isInvalidated && endedAccounts.isPendingRemoval(key, generation: generation)
+            if !active { refused = true }
+            return active
+        }
         do {
-            _ = try vault.removeSession(binding, isActive: {
-                let active = !fence.isInvalidated && endedAccounts.isPendingRemoval(key, generation: generation)
-                if !active { refused = true }
-                return active
-            })
+            if let slot {
+                _ = try vault.removeSession(slot, isActive: isActive)
+            } else {
+                _ = try vault.removeAccountSession(issuer: binding.issuer, account: binding.account, isActive: isActive)
+            }
             return !refused && !fence.isInvalidated
         } catch {
             return false
@@ -1333,7 +1342,8 @@ final class AppSessionModel: ObservableObject {
     ) -> (removed: Bool, generation: UInt64?) {
         guard !fence.isInvalidated else { return (false, nil) }
         return endedAccounts.endRecordingGeneration(accountKey(binding), shouldEnd: { !fence.isInvalidated }) { generation in
-            removeEndedSession(vault, binding: binding, fence: fence, endedAccounts: endedAccounts,
+            // A `403` ends every session of the account: every row goes, whichever organisation stored it.
+            removeEndedSession(vault, binding: binding, slot: nil, fence: fence, endedAccounts: endedAccounts,
                                generation: generation)
         }
     }
@@ -1646,16 +1656,15 @@ final class AppSessionModel: ObservableObject {
                     return MatrixAccountAdmission(generation: 0, memberTapped: memberTapped)
                 }
                 // A removal owed by a slot removes that slot's row, whichever organisation's transport retries it:
-                // never this transport's own row in its place.
+                // never this transport's own row in its place. A whole account's removal (`nil`) removes every
+                // row of the account, never only this transport's.
                 return endedAccounts.admission(Self.accountKey(binding), memberTapped: memberTapped) { generation, owed in
-                    let target: SessionVaultBinding
+                    var slot: SessionVaultBinding?
                     if let owed {
                         guard let owedBinding = Self.owedBinding(binding, slot: owed) else { return false }
-                        target = owedBinding
-                    } else {
-                        target = binding
+                        slot = owedBinding
                     }
-                    return Self.removeEndedSession(vault, binding: target, fence: accountFence,
+                    return Self.removeEndedSession(vault, binding: binding, slot: slot, fence: accountFence,
                                                    endedAccounts: endedAccounts, generation: generation)
                 }
             },

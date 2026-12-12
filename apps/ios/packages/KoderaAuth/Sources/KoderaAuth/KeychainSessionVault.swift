@@ -200,13 +200,28 @@ public struct KeychainSessionVault: Sendable {
     /// never deletes a session stored after it.
     @discardableResult
     public func removeSession(_ binding: SessionVaultBinding, isActive: () -> Bool) throws -> Bool {
+        try removeRow(issuer: binding.issuer, account: binding.account, isActive: isActive)
+    }
+
+    /// Removes every stored Matrix session of `account` under `issuer`, whichever organisation's binding
+    /// stored it: the removal a whole account owes (a `403`, or a pending removal whose row is not known).
+    /// KDV2 keys a vault row by `(issuer, account)`, never by organisation, so no organisation's binding is
+    /// needed or asked for. Checks and writes exactly as `removeSession(_:isActive:)`.
+    @discardableResult
+    public func removeAccountSession(issuer: String, account: VaultAccount, isActive: () -> Bool) throws -> Bool {
+        try removeRow(issuer: issuer, account: account, isActive: isActive)
+    }
+
+    /// `removeSession` and `removeAccountSession`: under the vault lock, `isActive` on entry and again right
+    /// before the write.
+    private func removeRow(issuer: String, account: VaultAccount, isActive: () -> Bool) throws -> Bool {
         try Self.gate.withLock {
             guard isActive() else { return false }
-            let store = item(Self.accountName(binding.issuer))
+            let store = item(Self.accountName(issuer))
             guard let stored = try store.load() else { return false }
             var entry = try IssuerVaultEntry.decode(stored)
-            guard entry.issuer == binding.issuer else { throw KoderaMobileFfiError.invalidInput }
-            guard entry.remove(binding.account) else { return false }
+            guard entry.issuer == issuer else { throw KoderaMobileFfiError.invalidInput }
+            guard entry.remove(account) else { return false }
             guard isActive() else { return false }
             try store.save(entry.encoded())
             return true

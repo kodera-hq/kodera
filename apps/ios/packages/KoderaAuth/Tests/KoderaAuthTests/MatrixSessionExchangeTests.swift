@@ -658,6 +658,35 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(try grants.load(), Data("realm-grant".utf8))
     }
 
+    func testAWholeAccountRemovalTakesTheAccountsRowWhicheverOrganisationStoredItAndNothingElse() throws {
+        let issuer = "https://auth.kodera.test/realms/atelier"
+        func binding(_ server: String, organisation: String) throws -> SessionVaultBinding {
+            try SessionVaultBinding(issuer: issuer, account: VaultAccount(serverName: server, userId: "@\(Self.subject):\(server)"),
+                                    organisationId: organisation, deviceId: "fixture-device")
+        }
+        let stored = try binding("atelier.kodera.test", organisation: "00000000-0000-4000-8000-000000000001")
+        let annexe = try binding("annexe.kodera.test", organisation: "00000000-0000-4000-8000-000000000001")
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        for scope in [stored, annexe] {
+            let record = try PersistedMatrixSession(homeserverOrigin: "https://" + scope.account.serverName,
+                serverName: scope.account.serverName, userId: scope.account.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                accessToken: "mat_" + scope.account.serverName, refreshToken: "mar_1").encodeVaultData()
+            XCTAssertTrue(try vault.sealIfActive(record, binding: scope) { true })
+        }
+        // Asked as `removeSession` asks: on entry, and again right before the write.
+        var asked = 0
+        XCTAssertFalse(try vault.removeAccountSession(issuer: issuer, account: stored.account) { asked += 1; return asked == 1 })
+        XCTAssertEqual(asked, 2)
+        XCTAssertNotNil(try vault.open(stored).session)
+        // Another organisation's transport retries the account's removal: the row goes all the same.
+        XCTAssertTrue(try vault.removeAccountSession(issuer: issuer, account: stored.account) { true })
+        let other = try binding("atelier.kodera.test", organisation: "00000000-0000-4000-8000-000000000002")
+        XCTAssertNil(try vault.open(other).session)
+        XCTAssertNil(try vault.open(stored).session)
+        XCTAssertFalse(try vault.removeAccountSession(issuer: issuer, account: stored.account) { true })
+        XCTAssertEqual(try vault.open(annexe).session?.accessToken, "mat_annexe.kodera.test", "another homeserver stays")
+    }
+
     func testABodyOutsideTheContractIsLoggedOutAndIsAProtocolViolationNotTheFallback() async throws {
         ExchangeFixture.install([Self.json(200, #"{"user_id":"x","access_token":"mat_bad"}"#), Self.json(200)])
         do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .failure(.protocolViolation)) }

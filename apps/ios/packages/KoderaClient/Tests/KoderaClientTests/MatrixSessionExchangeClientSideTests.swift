@@ -401,6 +401,16 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                 return true
             }
         }
+        /// The vault removal of every row of the account, whichever slot stored it (the app's
+        /// `KeychainSessionVault.removeAccountSession`): `false` while `removeFails` (nothing removed), `true`
+        /// once every row is gone (also when there was none).
+        func removeAllAccountRows() -> Bool {
+            lock.withLock {
+                guard !_removeFails else { return false }
+                _rows.removeAll(); _forgotten += 1
+                return true
+            }
+        }
         var reasons: [MatrixExchangeReason] { lock.withLock { _requests.map(\.reason) } }
         var requests: [MatrixExchangeRequest] { lock.withLock { _requests } }
         var prompts: Int { lock.withLock { _prompts } }
@@ -529,16 +539,18 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             sessionExchanger: sessionExchanger,
             interactiveFallbackAvailable: fallback,
             homeserverSlug: resolver,
-            forgetVault: { org, vaultDevice in
-                let slot = Self.slot(organisationId: org, vaultDeviceId: vaultDevice)
-                let ended = calls.ended.endRecordingGeneration(Self.userId) { _ in calls.remove(slot: slot) }
+            forgetVault: { _, _ in
+                // As the app does: a `403` ends every session of the account, so every row goes.
+                let ended = calls.ended.endRecordingGeneration(Self.userId) { _ in calls.removeAllAccountRows() }
                 calls.takeAfterForget()?()
                 return ended.generation
             },
             admitAccount: { tapped in
-                // As the app does: a removal owed by a slot removes that slot's row, never this transport's own.
+                // As the app does: a removal owed by a slot removes that slot's row, never this transport's own;
+                // a whole account's removal removes every row of the account, never only this transport's.
                 calls.ended.admission(Self.userId, memberTapped: tapped) { _, owed in
-                    calls.remove(slot: owed ?? Self.slot(organisationId: organisationId))
+                    guard let owed else { return calls.removeAllAccountRows() }
+                    return calls.remove(slot: owed)
                 }
             },
             admissionCurrent: { admission in
@@ -2773,6 +2785,12 @@ extension MatrixSessionExchangeClientSideTests {
         XCTAssertNil(calls.saved(in: Self.defaultSlot))
         XCTAssertNotNil(calls.saved(in: Self.otherSlot))
         XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+        // Already while the account is ended, before any recovery: B's row is still in the vault, so a delayed
+        // answer from before never logs out its device D.
+        XCTAssertNil(calls.ended.beginDeviceLogout(Self.userId, deviceId: Self.deviceId, admission: before,
+                                                   accessToken: "mat_x"),
+                     "B's row on D is still in the vault while the account is ended")
+        XCTAssertFalse(calls.ended.hasActiveDeviceLogout(Self.userId, deviceId: Self.deviceId))
         // A's tapped try recovers on another device E, in A's slot.
         let onE = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test", serverName: Self.server,
                                              userId: Self.userId, deviceId: Self.otherDeviceId, accessToken: "mat_e",
@@ -2790,6 +2808,63 @@ extension MatrixSessionExchangeClientSideTests {
                      "B's row on D is still in the vault")
         XCTAssertFalse(Self.bearers().contains { $0.hasPrefix("/_matrix/client/v3/logout") },
                        "no `/logout`: \(Self.bearers())")
+    }
+
+    func testAWholeAccountRetryAfterA403OverAnOwedSlotRemovesEveryRowOfTheAccount() async throws {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        let mine = try session(access: "mat_a")
+        let siblings = try session(access: "mat_b")
+        try await keychainKeptUnkeptRowBesideASibling(calls, store, mine: mine, siblings: siblings)
+        // A `403` for the account while A's slot is owed: the Keychain keeps every row, and the removal owed is
+        // now the whole account's.
+        calls.removeFails = true
+        XCTAssertFalse(calls.ended.end(Self.userId) { _ in calls.removeAllAccountRows() })
+        calls.removeFails = false
+        XCTAssertEqual(try store.load(), [Self.userId], "the whole account is owed")
+        // Relaunch with both rows still in the vault; B's organisation is the first opened.
+        let relaunched = Calls(store: store)
+        relaunched.preload(try XCTUnwrap(calls.saved(in: Self.defaultSlot)), slot: Self.defaultSlot)
+        relaunched.preload(try XCTUnwrap(calls.saved(in: Self.otherSlot)), slot: Self.otherSlot)
+        XCTAssertEqual(relaunched.ended.state(Self.userId), .removalPending)
+        let opener = try transport(relaunched, organisationId: Self.otherOrgId) { _ in
+            XCTFail("an ended account is never exchanged for without a tap")
+            return .notOffered
+        }
+        let opened = await Self.untappedSync(opener)
+        XCTAssertNotNil(opened, "the account ended: nothing is restored without a tap")
+        XCTAssertNil(relaunched.saved(in: Self.defaultSlot), "A's unkept row is removed too, not only B's")
+        XCTAssertNil(relaunched.saved(in: Self.otherSlot), "B's row ended with the account")
+        XCTAssertEqual(relaunched.ended.state(Self.userId), .ended)
+        XCTAssertEqual(try store.load(), [], "the marker clears only once every row is gone")
+        XCTAssertTrue(Self.syncAuthorizations().allSatisfy { $0 == "Bearer mat_b" }, "nothing restored after the relaunch")
+    }
+
+    func testAnUnkeptRowWhoseSlotIsUnknownTurnsAnOwedSlotsRemovalIntoTheWholeAccounts() async throws {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        let mine = try session(access: "mat_a")
+        let siblings = try session(access: "mat_b")
+        try await keychainKeptUnkeptRowBesideASibling(calls, store, mine: mine, siblings: siblings)
+        // A row whose slot is not known is found unkept while only A's slot is owed.
+        let unknown = try session(access: "mat_u")
+        calls.preload(try unknown.encodeVaultData(), slot: "")
+        calls.ended.markUnkeptStoredSession(Self.userId, accessToken: "mat_u")
+        XCTAssertFalse(calls.removeUnkept(MatrixAccountAdmission(generation: 0, memberTapped: false),
+                                          accessToken: "mat_u", slot: ""),
+                       "its removal is left to the account's")
+        XCTAssertEqual(try store.load(), [Self.userId], "the whole account's removal is owed")
+        // B's organisation opens first: every row goes, the unidentified one with them, before the account ends.
+        let opener = try transport(calls, organisationId: Self.otherOrgId) { _ in
+            XCTFail("an ended account is never exchanged for without a tap")
+            return .notOffered
+        }
+        _ = await Self.untappedSync(opener)
+        XCTAssertNil(calls.saved(in: ""), "the unidentified row is never left restorable")
+        XCTAssertNil(calls.saved(in: Self.defaultSlot))
+        XCTAssertNil(calls.saved(in: Self.otherSlot))
+        XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+        XCTAssertEqual(try store.load(), [])
     }
 
     /// A's second recovery lost while the record was unconfirmed, so A claims its row's removal at the ended
