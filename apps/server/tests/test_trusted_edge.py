@@ -330,7 +330,12 @@ def _readers() -> tuple[list[str], list[str]]:
     found, scanned = [], []
     for name in filter(None, listed.split("\0")):
         # Behind the edge, matrix_session implements IC-7 directly: ADR-0003 bars Django imports.
-        if name in {"core/api/edge.py", "matrix_session/limits.py"} or name.startswith("tests/"):
+        # synapse_login only writes the edge-validated client IP outbound to Synapse (IC-7).
+        if name in {
+            "core/api/edge.py",
+            "matrix_session/limits.py",
+            "matrix_session/synapse_login.py",
+        } or name.startswith("tests/"):
             continue
         scanned.append(name)
         if FORWARDED_READ.search((ROOT / name).read_text(encoding="utf-8", errors="replace")):
@@ -343,6 +348,9 @@ def test_only_the_edge_module_reads_the_forwarded_header():
     # Not vacuous: the scan reads the application code, the view that consumes the address included.
     assert "apps/identity/api/discovery.py" in scanned and len(scanned) > 100
     assert "matrix_session/server.py" in scanned
+    synapse_login = (ROOT / "matrix_session/synapse_login.py").read_text(encoding="utf-8")
+    assert len(FORWARDED_READ.findall(synapse_login)) == 1
+    assert 'conn.putheader("X-Forwarded-For", client_ip)' in synapse_login
     assert found == []
 
 

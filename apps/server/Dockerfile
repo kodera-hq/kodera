@@ -23,6 +23,9 @@ COPY tenant_agent/ ./tenant_agent/
 # So does the room-access service of Espace's audio rooms (ADR-0018): `python -m room_access`.
 COPY room_access/ ./room_access/
 COPY service_http/ ./service_http/
+# The Matrix session exchange for native clients (ADR-0027), a process of its own in the same
+# image: `python -m matrix_session`. It holds no signing key and no administrator token.
+COPY matrix_session/ ./matrix_session/
 # Enterprise Edition named context (`--build-context ee_src=ee`); empty in Community builds.
 COPY --from=ee_src / /app/ee/
 USER 10001:10001
