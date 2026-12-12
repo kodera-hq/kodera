@@ -2154,7 +2154,7 @@ public actor MatrixRoomClient {
     /// Authenticates with Synapse via OIDC SSO (`/_matrix/client/v3/login/sso/redirect` -> single-use `loginToken`
     /// -> `POST /_matrix/client/v3/login` with `m.login.token` and `refresh_token: true`), validating
     /// `@<expectedSubject>:<serverName>` against the OIDC `sub` identity and revoking any issued Matrix token
-    /// via `/_matrix/client/v3/logout` immediately if validation or session fencing fails.
+    /// via `/_matrix/client/v3/logout` if validation or session fencing fails while the origin is authorized.
     public func authenticateWithSso(
         homeserverOrigin: String,
         serverName: String,
@@ -2164,7 +2164,8 @@ public actor MatrixRoomClient {
         callbackBaseURI: String = MatrixRoomClient.defaultSsoCallbackURI,
         beforePresent: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil,
         beginPresentation: (@Sendable (MatrixSsoPresentationLease) -> MatrixClientFailure?)? = nil,
-        beforeLogin: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil
+        beforeLogin: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil,
+        shouldLogout: (@Sendable () -> Bool)? = nil
     ) async throws(MatrixClientFailure) -> PersistedMatrixSession {
         try fence.checkActive()
         guard (try? MatrixServerName(serverName)) != nil,
@@ -2261,8 +2262,10 @@ public actor MatrixRoomClient {
                 }
                 let rawAccessToken = root["access_token"]?.string
                 func refuseAndLogout(_ failure: MatrixClientFailure) async throws(MatrixClientFailure) -> Never {
+                    if let shouldLogout, !shouldLogout() { throw .serviceUnavailable }
                     if let token = rawAccessToken, !token.isEmpty {
-                        await logout(homeserverOrigin: homeserverOrigin, matrixAccessToken: token)
+                        await logout(homeserverOrigin: homeserverOrigin, matrixAccessToken: token,
+                                     shouldLogout: shouldLogout)
                     }
                     throw failure
                 }
@@ -2352,13 +2355,17 @@ public actor MatrixRoomClient {
     }
 
     /// Best-effort Matrix device logout (`/logout`) on explicit sign-out.
-    public func logout(homeserverOrigin: String, matrixAccessToken: String) async {
+    public func logout(
+        homeserverOrigin: String, matrixAccessToken: String, shouldLogout: (@Sendable () -> Bool)? = nil
+    ) async {
+        if let shouldLogout, !shouldLogout() { return }
         await Self.logoutStandalone(
             homeserverOrigin: homeserverOrigin,
             matrixAccessToken: matrixAccessToken,
             loopback: loopback,
             protocolClass: protocolClass,
-            timeout: min(timeout, 3.0)
+            timeout: min(timeout, 3.0),
+            shouldLogout: shouldLogout
         )
     }
 
@@ -2368,20 +2375,24 @@ public actor MatrixRoomClient {
         matrixAccessToken: String,
         loopback: LoopbackPolicy,
         protocolClass: URLProtocol.Type? = nil,
-        timeout: TimeInterval = 3.0
+        timeout: TimeInterval = 3.0,
+        shouldLogout: (@Sendable () -> Bool)? = nil
     ) async {
         _ = await logoutConfirmed(homeserverOrigin: homeserverOrigin, matrixAccessToken: matrixAccessToken,
-                                  loopback: loopback, protocolClass: protocolClass, timeout: timeout)
+                                  loopback: loopback, protocolClass: protocolClass, timeout: timeout,
+                                  shouldLogout: shouldLogout)
     }
 
     /// The logout endpoint accepts a known expired credential. A soft logout still owns its device.
     public static func logoutConfirmed(
         homeserverOrigin: String, matrixAccessToken: String, loopback: LoopbackPolicy,
-        protocolClass: URLProtocol.Type? = nil, timeout: TimeInterval = 3, fence: SessionFence? = nil
+        protocolClass: URLProtocol.Type? = nil, timeout: TimeInterval = 3, fence: SessionFence? = nil,
+        shouldLogout: (@Sendable () -> Bool)? = nil
     ) async -> Bool {
         guard (try? IssuerAdmission.validateOrigin(homeserverOrigin, loopback: loopback)) != nil,
               MatrixSessionExchangeEndpoint.validToken(matrixAccessToken),
               let url = URL(string: "\(homeserverOrigin)/_matrix/client/v3/logout") else { return false }
+        if let shouldLogout, !shouldLogout() { return false }
         let reply = await MatrixHTTPTransport(protocolClass: protocolClass, timeout: timeout,
                                               maxResponseBytes: StrictJSON.byteLimit, fence: fence).perform(
             url: url, method: "POST", bearerToken: matrixAccessToken,
@@ -3367,9 +3378,13 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     private func dispose(_ session: PersistedMatrixSession, expectedEpoch: UInt64?) async {
         let client = roomClient
         let epochCheck = authorityEpoch
+        let stillAuthorized: (@Sendable () -> Bool)? = expectedEpoch.flatMap { expected in
+            epochCheck.map { check in { @Sendable in check() == expected } }
+        }
         await Task.detached {
-            if let expectedEpoch, let epochCheck, epochCheck() != expectedEpoch { return }
-            await client.logout(homeserverOrigin: session.homeserverOrigin, matrixAccessToken: session.accessToken)
+            if let stillAuthorized, !stillAuthorized() { return }
+            await client.logout(homeserverOrigin: session.homeserverOrigin, matrixAccessToken: session.accessToken,
+                                shouldLogout: stillAuthorized)
         }.value
     }
 
@@ -3566,6 +3581,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         try ensureAdmissionHolds(admission)
         let current = admissionCurrent
         let epochCheck = authorityEpoch
+        let originAuthorized: (@Sendable () -> Bool)? = expectedEpoch.flatMap { expected in
+            epochCheck.map { check in { @Sendable in check() == expected } }
+        }
         let holds: (@Sendable () throws(MatrixClientFailure) -> Void)? = { () throws(MatrixClientFailure) in
             if let expectedEpoch, let epochCheck, epochCheck() != expectedEpoch { throw .serviceUnavailable }
             guard let admission, let current else { return }
@@ -3583,7 +3601,8 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             // the authorizer presents) and once it returns, before `/login`.
             return try await roomClient.authenticateWithSso(
                 homeserverOrigin: homeserverOrigin, serverName: matrixServerName, deviceId: vaultDeviceId,
-                expectedSubject: expectedSubject, ssoAuthorizer: ssoAuthorizer, beforePresent: holds, beginPresentation: admit, beforeLogin: holds)
+                expectedSubject: expectedSubject, ssoAuthorizer: ssoAuthorizer, beforePresent: holds,
+                beginPresentation: admit, beforeLogin: holds, shouldLogout: originAuthorized)
         } catch {
             if error == .accessEnded || error == .serviceUnavailable { dropCachedSession() }
             throw error

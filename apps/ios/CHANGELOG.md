@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- If a workspace stops offering messaging while the app reconnects, the app stops pending sign-in and channel updates for that connection.
+- If a workspace stops offering messaging while the app reconnects, the app stops pending sign-in, sign-out requests from that attempt, and channel updates for that connection.
 
 - Signing out of a workspace also works when your other workspace has no messaging. If signing out is interrupted while another sign-in is starting, the app remembers to finish the earlier sign-out.
 
