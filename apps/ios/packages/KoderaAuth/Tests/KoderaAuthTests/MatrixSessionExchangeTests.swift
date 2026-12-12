@@ -957,11 +957,11 @@ extension MatrixSessionExchangeTests {
                 },
                 sessionExchanger: { _ throws(MatrixClientFailure) -> MatrixExchangeResult in .session(issued) },
                 interactiveFallbackAvailable: false,
-                forgetVault: { _, _ in accounts.end(key) { _ in false } },
+                forgetVault: { _, _ in accounts.endRecordingGeneration(key) { _ in false }.generation },
                 admitAccount: { tapped in accounts.admission(key, memberTapped: tapped) { _ in true } },
                 admissionCurrent: { accounts.isCurrent(key, $0) },
                 onAccountRecovered: { accounts.recovered(key, admission: $0, deviceId: $1) },
-                recoverySuperseded: { accounts.wasSupersededByRecovery(key, admission: $0, deviceId: $1) })
+                recoverySuperseded: { accounts.wasSupersededByRecovery(key, admission: $0, deviceId: $1, accessToken: $2) })
         }
         let first = try racer("mat_first"), second = try racer("mat_second")
         func tappedSync(_ transport: MatrixChannelConversationTransport) -> Task<MatrixClientFailure?, Never> {

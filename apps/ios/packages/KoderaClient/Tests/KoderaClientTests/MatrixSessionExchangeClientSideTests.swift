@@ -294,7 +294,8 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         /// `AppSessionModel.removeStoredSessionOfUnkeptWrite` does it.
         func removeUnkept(_ admission: MatrixAccountAdmission?) -> Bool {
             let key = MatrixSessionExchangeClientSideTests.userId
-            guard let generation = ended.unkeptWriteGeneration(key, admission: admission) else { return false }
+            guard let generation = ended.claimUnkeptWriteRemoval(key, admission: admission, shouldRecord: { true })
+            else { return false }
             return lock.withLock {
                 guard ended.canRemoveUnkeptWrite(key, generation: generation) else { return false }
                 _saved = nil; _endedRemovals += 1
@@ -327,7 +328,20 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         func save(_ d: Data) { lock.withLock { _saved = d } }
         /// A session already stored by an earlier run.
         func preload(_ d: Data) { lock.withLock { _saved = d } }
-        func accessEndedHeard() { lock.withLock { _accessEnded += 1 } }
+        func accessEndedHeard(_ generation: UInt64? = nil) {
+            lock.withLock { _accessEnded += 1; _endedGenerations.append(generation) }
+        }
+        private var _endedGenerations: [UInt64?] = []
+        /// The generations `onAccessEnded` was given, in order.
+        var endedGenerations: [UInt64?] { lock.withLock { _endedGenerations } }
+        private var _afterForget: (@Sendable () -> Void)?
+        /// Runs once, right after the next `403`'s record and removal returned (before `onAccessEnded`).
+        func atNextForget(_ hook: @escaping @Sendable () -> Void) { lock.withLock { _afterForget = hook } }
+        func takeAfterForget() -> (@Sendable () -> Void)? { lock.withLock { defer { _afterForget = nil }; return _afterForget } }
+        private var _admissionChecks: (@Sendable () -> Void)?
+        /// Runs before every admission check from now on.
+        func onAdmissionCheck(_ hook: @escaping @Sendable () -> Void) { lock.withLock { _admissionChecks = hook } }
+        func admissionChecked() { lock.withLock { _admissionChecks }?() }
     }
 
     private func transport(_ calls: Calls, fallback: Bool = true, organisationSlug: String = "atelier",
@@ -379,7 +393,13 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                 guard admissionHolds() else { return false }
                 calls.save(data)
                 calls.takeAfterWrite()?()
-                if calls.runsOnSaved { onSaved() }
+                if calls.runsOnSaved {
+                    onSaved()
+                    // As the app's vault does under its lock: the device and token now stored.
+                    if let stored = try? PersistedMatrixSession.decodeVaultData(data) {
+                        calls.ended.sessionStored(Self.userId, deviceId: stored.deviceId, accessToken: stored.accessToken)
+                    }
+                }
                 calls.takeAfterSaved()?()
                 return true
             },
@@ -394,13 +414,22 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             sessionExchanger: sessionExchanger,
             interactiveFallbackAvailable: fallback,
             homeserverSlug: resolver,
-            forgetVault: { _, _ in calls.ended.end(Self.userId) { _ in calls.remove() } },
+            forgetVault: { _, _ in
+                let ended = calls.ended.endRecordingGeneration(Self.userId) { _ in calls.remove() }
+                calls.takeAfterForget()?()
+                return ended.generation
+            },
             admitAccount: { tapped in calls.ended.admission(Self.userId, memberTapped: tapped) { _ in calls.remove() } },
-            admissionCurrent: { calls.ended.isCurrent(Self.userId, $0) },
-            onAccessEnded: { calls.accessEndedHeard() },
+            admissionCurrent: { admission in
+                calls.admissionChecked()
+                return calls.ended.isCurrent(Self.userId, admission)
+            },
+            onAccessEnded: { calls.accessEndedHeard($0) },
             onAccountRecovered: { calls.ended.recovered(Self.userId, admission: $0, deviceId: $1) },
             forgetEndedVault: { _, _, admission in calls.removeUnkept(admission) },
-            recoverySuperseded: { calls.ended.wasSupersededByRecovery(Self.userId, admission: $0, deviceId: $1) },
+            recoverySuperseded: {
+                calls.ended.wasSupersededByRecovery(Self.userId, admission: $0, deviceId: $1, accessToken: $2)
+            },
             sessionFence: fence)
     }
 
@@ -1571,6 +1600,137 @@ extension MatrixSessionExchangeClientSideTests {
         let own = await transport.forgetCachedSession(matchingServerName: Self.server, userId: Self.userId)
         XCTAssertTrue(own)
     }
+
+    // MARK: Round 3j
+
+    func testA403sCleanupGetsItsOwnGenerationEvenWhenASiblingRecoveredBeforeItRan() async throws {
+        let calls = Calls()
+        let recovered = try session(access: "mat_new")
+        let a = try transport(calls) { _ throws(MatrixClientFailure) -> MatrixExchangeResult in throw .accessEnded }
+        let b = try transport(calls) { _ in XCTFail("B restores its own row"); return .notOffered }
+        // A's record and removal returned and released the lock; before A's `onAccessEnded` runs, sibling B
+        // finishes the removal's aftermath and commits its tapped recovery (generation 2).
+        calls.atNextForget {
+            XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+            let ended = calls.ended.generation(Self.userId)
+            calls.save((try? recovered.encodeVaultData()) ?? Data())
+            XCTAssertNotNil(calls.ended.recovered(Self.userId, admission: MatrixAccountAdmission(
+                generation: ended, memberTapped: true, wasEnded: true), deviceId: recovered.deviceId))
+        }
+        let failure = await tappedSync(a)
+        XCTAssertEqual(failure, .accessEnded)
+        XCTAssertEqual(calls.ended.generation(Self.userId), 2)
+        XCTAssertEqual(calls.endedGenerations, [1], "the generation the `403` was recorded at, not B's")
+
+        // B uses its recovered session.
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]))
+        let synced = await tappedSync(b)
+        XCTAssertNil(synced)
+        // A's delayed cleanup fires now, scoped to its own generation: B's cache stays.
+        let endedGeneration = try XCTUnwrap(calls.endedGenerations.first ?? nil)
+        let dropped = await b.forgetCachedSession(matchingServerName: Self.server, userId: Self.userId,
+                                                  generationAtMost: endedGeneration)
+        XCTAssertFalse(dropped)
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        await b.logoutIfAuthenticated()
+        let logouts = URLProtocolFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/logout" }
+        XCTAssertEqual(logouts.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer mat_new"],
+                       "the sign-out still logs B's recovered session out")
+    }
+
+    func testAFailedSaveWithNoPrior403NeverLogsOutASiblingsSessionOnTheSameDevice() async throws {
+        for sameDevice in [true, false] {
+            let calls = Calls()
+            XCTAssertEqual(calls.ended.generation(Self.userId), 0, "no `403` at all")
+            let mine = try session(access: "mat_a")
+            let siblings = try PersistedMatrixSession(homeserverOrigin: mine.homeserverOrigin, serverName: Self.server,
+                userId: Self.userId, deviceId: sameDevice ? mine.deviceId : "KDRZYXWVUTSRQPONMLKJIHGFEDCB",
+                accessToken: "mat_b", refreshToken: "mar_b")
+            let b = try transport(calls) { _ in .session(siblings) }
+            let a = try transport(calls) { _ throws(MatrixClientFailure) -> MatrixExchangeResult in
+                // While A's exchange is in flight, B stores its own session and syncs with it.
+                do throws(MatrixClientFailure) {
+                    _ = try await b.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: true,
+                                             allowsInteractiveFallback: true)
+                } catch {
+                    XCTFail("B syncs: \(error)")
+                }
+                // Then A's own save throws.
+                calls.saveFails = true
+                return .session(mine)
+            }
+            URLProtocolFixture.install(sequence: [
+                .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
+                .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
+            ])
+            let failure = await tappedSync(a)
+            XCTAssertNotNil(failure)
+            XCTAssertEqual(calls.ended.generation(Self.userId), 0)
+            let syncs = URLProtocolFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/sync" }
+            XCTAssertEqual(syncs.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer mat_b"])
+            let logouts = URLProtocolFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/logout" }
+            if sameDevice {
+                XCTAssertTrue(logouts.isEmpty, "no `/logout`: it would end B's device too")
+            } else {
+                XCTAssertEqual(logouts.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer mat_a"],
+                               "a losing session on another device is still logged out")
+            }
+            XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)), siblings, "B's row stays")
+        }
+    }
+
+    func testASiblings403AfterDiscoveryButBeforeTheSheetOpensNoSheetAndSendsNoLogin() async throws {
+        let calls = Calls()
+        // The 403 lands on the third admission check after discovery: after the transport's own two checks
+        // passed, while the request is on its way to the sheet.
+        let checks = CheckCounter()
+        calls.onAdmissionCheck {
+            guard URLProtocolFixture.requests.contains(where: { $0.url?.path == "/.well-known/matrix/client" }) else {
+                return
+            }
+            if checks.next() == 3 { XCTAssertTrue(calls.ended.end(Self.userId) { _ in calls.remove() }) }
+        }
+        let transport = try transport(calls) { _ in .unavailable }
+        URLProtocolFixture.install(sequence: ssoAnswers)
+        let failure = await tappedSync(transport)
+        XCTAssertEqual(failure, .accessEnded)
+        XCTAssertEqual(checks.value, 3)
+        XCTAssertEqual(calls.prompts, 0, "no sign-in sheet")
+        let paths = URLProtocolFixture.requests.compactMap { $0.url?.path }
+        XCTAssertEqual(paths, ["/.well-known/matrix/client"], "no `/login` and no `/logout`")
+        XCTAssertNil(calls.saved)
+    }
+
+    func testTheCheckBeforeTheSheetTravelsWithTheTaskToWhereTheSheetIsPresented() async throws {
+        let client = MatrixRoomClient(coreRequester: try makeRequester(), loopback: .refuse, protocolClass: URLProtocolFixture.self)
+        let checks = CheckCounter()
+        let prompts = CheckCounter()
+        URLProtocolFixture.install(sequence: ssoAnswers)
+        do {
+            _ = try await client.authenticateWithSso(
+                homeserverOrigin: "https://atelier.kodera.test", serverName: Self.server, deviceId: Self.vaultDeviceId,
+                expectedSubject: Self.subject,
+                ssoAuthorizer: { request throws(MatrixClientFailure) -> MatrixSsoTokenGrant in
+                    // As the production authorizer does, on the actor that presents, right before it presents.
+                    try MatrixSsoPresentation.check()
+                    _ = prompts.next()
+                    return try MatrixRoomClient.consumeSsoCallbackURI("\(request.callbackURI)&loginToken=sso_tok",
+                                                                     expectedState: request.state)
+                },
+                beforePresent: { () throws(MatrixClientFailure) in
+                    // Holds on entry; a sibling's `403` lands before the presenter runs.
+                    if checks.next() > 1 { throw .accessEnded }
+                })
+            XCTFail("no session")
+        } catch {
+            XCTAssertEqual(error, .accessEnded)
+        }
+        XCTAssertEqual(checks.value, 2)
+        XCTAssertEqual(prompts.value, 0, "nothing presented")
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty, "no `/login`")
+        // Outside a sign-in nothing is carried: the check passes.
+        XCTAssertNoThrow(try MatrixSsoPresentation.check())
+    }
 }
 
 private final class LogoutAnswers: @unchecked Sendable {
@@ -1578,6 +1738,13 @@ private final class LogoutAnswers: @unchecked Sendable {
     private var recorded: [Bool] = []
     func record(_ value: Bool) { lock.withLock { recorded.append(value) } }
     var values: [Bool] { lock.withLock { recorded } }
+}
+
+private final class CheckCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func next() -> Int { lock.withLock { count += 1; return count } }
 }
 
 private final class EstablishedCounter: @unchecked Sendable {

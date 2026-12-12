@@ -1708,6 +1708,142 @@ extension MatrixSessionExchangeAppTests {
     }
 }
 
+// MARK: Round 3j
+
+extension MatrixSessionExchangeAppTests {
+    func testA403sCleanupIsScopedToTheGenerationItWasRecordedAtNotASiblingsLaterRecovery() async throws {
+        let (atelier, key) = try atelierKey()
+        let harness = try await signedIn(Self.on())
+        try await settled(harness)
+        XCTAssertEqual(harness.model.workspaceMessages, .synced)
+        let accounts = harness.model.endedMatrixAccounts
+        // A hears the `403`: the record and its removal hand back the generation assigned under the lock.
+        let ended = AppSessionModel.endAccessRecordingGeneration(harness.vault, binding: atelier, fence: SessionFence(),
+                                                                 endedAccounts: accounts)
+        XCTAssertTrue(ended.removed)
+        let endedGeneration = try XCTUnwrap(ended.generation)
+        XCTAssertEqual(accounts.state(key), .ended)
+        XCTAssertEqual(accounts.generation(key), endedGeneration)
+
+        // Before A's cleanup runs, sibling B's tapped try recovers the account: a newer generation.
+        let conversation = try openFirstChannel(harness)
+        do { let observed = await conversation.bootstrap(allowsInteractiveFallback: true); XCTAssertTrue(observed) }
+        XCTAssertNil(accounts.state(key))
+        XCTAssertGreaterThan(accounts.generation(key), endedGeneration, "re-reading now would give B's generation")
+        for _ in 0..<5 { await Task.yield() }
+
+        // A's cleanup, scoped to its own `403`: B's session stays cached and is logged out by the sign-out.
+        await harness.model.matrixAccessEnded(fence: SessionFence(), account: atelier.account, accountKey: key,
+                                              endedGeneration: endedGeneration)
+        harness.model.signOut()
+        try await until("signed out") { if case .signedOut = harness.model.phase { true } else { false } }
+        try await until("B's session is logged out") { harness.scenario.logoutBearers.contains("Bearer mat_exchanged") }
+        // A refused record (the sign-in ended) gives no generation, and records nothing.
+        let retired = SessionFence(); retired.invalidate()
+        let refused = AppSessionModel.endAccessRecordingGeneration(harness.vault, binding: atelier, fence: retired,
+                                                                   endedAccounts: accounts)
+        XCTAssertFalse(refused.removed)
+        XCTAssertNil(refused.generation)
+    }
+
+    func testAnUnkeptRowWhoseRecordWasRepairedBeforeItsRemovalStartedIsHeldBackUntilItIsRemoved() async throws {
+        let store = ScriptedEndedStore()
+        let (atelier, key) = try atelierKey()
+        let other = MatrixAccessEndedAccounts.accountKey(issuer: "https://auth.kodera.test/realms/b",
+                                                         serverName: atelier.account.serverName, userId: atelier.account.userId)
+        let harness = try await signedIn(Self.on(), endedStore: store)
+        try await settled(harness)
+        XCTAssertEqual(harness.model.workspaceMessages, .synced)
+        let accounts = harness.model.endedMatrixAccounts
+        let admission = try XCTUnwrap(accounts.admission(key, memberTapped: false) { _ in false })
+        // A's row is written; right after, another account's marker write fails, so A finds its write unkept.
+        store.failsSaves = true
+        XCTAssertFalse(accounts.end(other) { _ in false })
+        XCTAssertFalse(accounts.isCurrent(key, admission), "A's write is unkept")
+        // Sibling C repairs the record before A's removal even starts: the account is clear again at A's generation.
+        store.failsSaves = false
+        accounts.record(other, removed: true)
+        XCTAssertTrue(accounts.isPersisted, "C repaired the record")
+
+        let removed = AppSessionModel.removeStoredSessionOfUnkeptWrite(harness.vault, binding: atelier,
+                                                                       admission: admission, fence: SessionFence(),
+                                                                       endedAccounts: accounts)
+        XCTAssertFalse(removed)
+        XCTAssertEqual(accounts.state(key), .removalPending, "the unkept row is held back, never forgotten")
+        XCTAssertTrue(accounts.isPersisted)
+        XCTAssertTrue(try store.load().contains(key), "and kept across a relaunch")
+        XCTAssertEqual(try harness.vault.open(atelier).session?.accessToken, "mat_exchanged", "the row is still stored")
+
+        // The next untapped start is refused, and removes the row first; nothing is synced with it.
+        let syncs = harness.scenario.syncBearers.count
+        let conversation = try openFirstChannel(harness)
+        do { let observed = await conversation.bootstrap(); XCTAssertFalse(observed) }
+        XCTAssertEqual(conversation.lastFailure, .accessEnded)
+        XCTAssertEqual(accounts.state(key), .ended)
+        XCTAssertNil(try harness.vault.open(atelier).session, "the leftover row is removed")
+        XCTAssertEqual(harness.scenario.syncBearers.count, syncs, "no `/sync`")
+        harness.model.closeChannel()
+    }
+
+    /// An upgraded KDV2 entry with no installation ID, whose row for this account cannot be opened (`tampered`)
+    /// or decoded (`invalid JSON`).
+    private func upgradedEntryWithUnreadableRow(_ items: HeldVaultItems, vault: KeychainSessionVault,
+                                                tampered: Bool) throws -> SessionVaultBinding {
+        let atelier = try binding("atelier.kodera.test")
+        let valid = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
+            serverName: "atelier.kodera.test", userId: atelier.account.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVW55",
+            accessToken: "mat_stored", refreshToken: "mar_stored").encodeVaultData()
+        XCTAssertTrue(try vault.sealIfActive(valid, binding: atelier) { true })
+        let current = items.snapshot()
+        let keyName = try XCTUnwrap(current.keys.first { $0.hasPrefix("key-") })
+        let entryName = String(keyName.dropFirst("key-".count))
+        let key = try XCTUnwrap(current[keyName])
+        let stored = try IssuerVaultEntry.decode(XCTUnwrap(current[entryName]))
+        var row: Data
+        if tampered {
+            row = try XCTUnwrap(stored.sessions[atelier.account])
+            row[row.count - 1] ^= 1
+        } else {
+            row = try Kdv2SessionVaultCodec.seal(Data("invalid".utf8), issuer: issuer, account: atelier.account, key: key)
+        }
+        var entry = try IssuerVaultEntry(issuer: issuer, installationId: nil)
+        try entry.insert(row, for: atelier.account)
+        try items.item(entryName).save(entry.encoded())
+        XCTAssertNil(try IssuerVaultEntry.decode(XCTUnwrap(items.snapshot()[entryName])).installationId)
+        XCTAssertThrowsError(try vault.open(atelier, allowUnreadableSession: false))
+        return atelier
+    }
+
+    func testAnUpgradedEntryWithAnUnreadableRowIsLeftByteForByteAloneByEveryOpenBeforeTheChannelFails() async throws {
+        for exchangeOn in [false, true] {
+            for tampered in [false, true] {
+                let label = "exchange \(exchangeOn ? "on" : "off"), \(tampered ? "tampered" : "invalid JSON")"
+                let items = HeldVaultItems()
+                let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                                 items: items.item, wipe: items.wipe)
+                _ = try upgradedEntryWithUnreadableRow(items, vault: vault, tampered: tampered)
+                let before = items.snapshot()
+                // The workspace open (switched off), or the workspace start's tenant resolution (exchange on).
+                let harness = try await signedIn(exchangeOn ? Self.on() : .production, vault: vault)
+                if exchangeOn {
+                    try await settled(harness)
+                    XCTAssertEqual(harness.model.workspaceMessages, .failed(.serviceUnavailable), label)
+                }
+                XCTAssertEqual(items.snapshot(), before, "the workspace open wrote nothing: \(label)")
+                // The channel's transport set-up (`.organisation`) or its tenant resolution (`.tenant`).
+                let conversation = try openFirstChannel(harness)
+                do { let observed = await conversation.bootstrap(); XCTAssertFalse(observed, label) }
+                XCTAssertEqual(items.snapshot(), before, "the channel's opens wrote nothing: \(label)")
+                XCTAssertEqual(harness.ssoPrompts.value, 0, "no sign-in over an unreadable row: \(label)")
+                XCTAssertTrue(harness.scenario.exchangeBodies.isEmpty, "no exchange `POST`: \(label)")
+                XCTAssertFalse(harness.scenario.paths.contains("/_matrix/client/v3/sync"), label)
+                harness.model.closeChannel()
+                await harness.model.stopObservingSessionEnds()
+            }
+        }
+    }
+}
+
 private final class FlagBox: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false

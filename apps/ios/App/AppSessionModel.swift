@@ -257,7 +257,8 @@ final class AppSessionModel: ObservableObject {
                        self.matrixAccessEndedAccounts.isClear(Self.accountKey(binding)) {
                         // First workspace open migrates even if no conversation is opened.
                         // A storage failure is retried before a Matrix transport can start.
-                        _ = try? self.sessionVault.open(binding)
+                        // Strict: an unreadable row stops it before anything (an installation ID) is written.
+                        _ = try? self.sessionVault.open(binding, allowUnreadableSession: false)
                     }
                 }
             }
@@ -866,7 +867,8 @@ final class AppSessionModel: ObservableObject {
         // An account whose access ended is not restored even to log it out: its homeserver already refused it.
         if matrixSessionToLogout == nil,
            let binding = vaultBinding(), matrixAccessEndedAccounts.isClear(Self.accountKey(binding)),
-           let restored = try? Self.persistedSession(sessionVault.open(binding).session, binding: binding) {
+           let restored = try? Self.persistedSession(sessionVault.open(binding, allowUnreadableSession: false).session,
+                                                     binding: binding) {
             matrixSessionToLogout = restored
         }
         activeMatrixTransport = nil
@@ -1302,8 +1304,17 @@ final class AppSessionModel: ObservableObject {
     /// from a signed-out session never holds back, or removes, a replacement sign-in's session.
     nonisolated static func endAccess(_ vault: KeychainSessionVault, binding: SessionVaultBinding,
                                       fence: SessionFence, endedAccounts: MatrixAccessEndedAccounts) -> Bool {
-        guard !fence.isInvalidated else { return false }
-        return endedAccounts.end(accountKey(binding), shouldEnd: { !fence.isInvalidated }) { generation in
+        endAccessRecordingGeneration(vault, binding: binding, fence: fence, endedAccounts: endedAccounts).removed
+    }
+
+    /// `endAccess`, also returning the exact generation the `403` was recorded at, under the record's lock
+    /// (`nil` when nothing was recorded). The cleanup of that `403` is scoped to it and never reads it again.
+    nonisolated static func endAccessRecordingGeneration(
+        _ vault: KeychainSessionVault, binding: SessionVaultBinding, fence: SessionFence,
+        endedAccounts: MatrixAccessEndedAccounts
+    ) -> (removed: Bool, generation: UInt64?) {
+        guard !fence.isInvalidated else { return (false, nil) }
+        return endedAccounts.endRecordingGeneration(accountKey(binding), shouldEnd: { !fence.isInvalidated }) { generation in
             removeEndedSession(vault, binding: binding, fence: fence, endedAccounts: endedAccounts,
                                generation: generation)
         }
@@ -1313,14 +1324,17 @@ final class AppSessionModel: ObservableObject {
     /// ended, or still clear at that admission's generation with the persisted record unconfirmed (another
     /// account's marker write failed), at that generation only. Under the vault lock it removes nothing once
     /// the account recovered (a sibling's own session), moved to a newer `403`, or the fence retired. A pending
-    /// removal is left to that removal.
-    private nonisolated static func removeStoredSessionOfUnkeptWrite(
+    /// removal is left to that removal. A record a sibling repaired before this started (the account clear
+    /// again at that same generation) makes the removal pending instead, persisted, for the next admission.
+    nonisolated static func removeStoredSessionOfUnkeptWrite(
         _ vault: KeychainSessionVault, binding: SessionVaultBinding, admission: MatrixAccountAdmission?,
         fence: SessionFence, endedAccounts: MatrixAccessEndedAccounts
     ) -> Bool {
         let key = accountKey(binding)
         guard !fence.isInvalidated,
-              let generation = endedAccounts.unkeptWriteGeneration(key, admission: admission) else { return false }
+              let generation = endedAccounts.claimUnkeptWriteRemoval(key, admission: admission,
+                                                                     shouldRecord: { !fence.isInvalidated })
+        else { return false }
         // Set when the vault lock found the removal no longer allowed, as opposed to finding no row to remove.
         var activeRefused = false
         do {
@@ -1447,7 +1461,10 @@ final class AppSessionModel: ObservableObject {
             // Opening the slot migrates a KDV1 session. An account held back (a pending or unconfirmed removal,
             // an unreadable record) is not opened here: the transport's admission retries its removal first.
             if endedAccounts.isClear(Self.accountKey(binding)) {
-                do { _ = try Self.persistedSession(vault.open(binding).session, binding: binding) } catch { return nil }
+                // Strict: an unreadable row fails the channel here, before anything (an installation ID) is written.
+                do {
+                    _ = try Self.persistedSession(vault.open(binding, allowUnreadableSession: false).session, binding: binding)
+                } catch { return nil }
             }
         case let .tenant(slug):
             resolveSlug = { () async throws(MatrixClientFailure) -> String in
@@ -1460,7 +1477,9 @@ final class AppSessionModel: ObservableObject {
                 // moves. An account held back is not opened: the transport's admission retries its removal first.
                 guard endedAccounts.isClear(Self.accountKey(binding)) else { return resolved }
                 do {
-                    _ = try Self.persistedSession(vault.open(binding, isActive: { !fence.isInvalidated }).session,
+                    // Strict: an unreadable row stops here, before anything (an installation ID) is written.
+                    _ = try Self.persistedSession(vault.open(binding, isActive: { !fence.isInvalidated },
+                                                             allowUnreadableSession: false).session,
                                                   binding: binding)
                 } catch {
                     throw fence.isInvalidated ? .signedOut : .serviceUnavailable
@@ -1493,7 +1512,9 @@ final class AppSessionModel: ObservableObject {
                 },
                 installationId: {
                     guard let binding = box.binding else { throw MatrixClientFailure.identityUnavailable }
-                    return try vault.open(binding, isActive: { !fence.isInvalidated }).installationId
+                    // Strict: an unreadable row is never read past to mint and write an installation ID.
+                    return try vault.open(binding, isActive: { !fence.isInvalidated },
+                                          allowUnreadableSession: false).installationId
                 },
                 idTokens: idTokens,
                 fence: fence,
@@ -1541,14 +1562,22 @@ final class AppSessionModel: ObservableObject {
             saveVault: { [exchangeWired] (_, _, plaintext: Data, admissionHolds: () -> Bool,
                                           onSaved: () -> Void) throws(MatrixClientFailure) -> Bool in
                 guard let binding = box.binding else { return false }
+                let stored: PersistedMatrixSession
+                do { stored = try PersistedMatrixSession.decodeVaultData(plaintext) } catch { throw .protocolViolation }
+                let key = Self.accountKey(binding)
                 do {
                     // Checked under the vault lock, on entry and right before the write. With the exchange wired,
                     // a caller that gave up while waiting for the lock stores nothing, and neither does one whose
                     // account heard a `403` meanwhile: the transport logs the session out.
-                    // `onSaved` (a tapped try's recovery) runs under the same lock, right after the write.
+                    // `onSaved` (a tapped try's recovery) runs under the same lock, right after the write, and
+                    // so does the record of the device and token now stored: a sibling's losing session on
+                    // that device is then never logged out over it, `403` or not.
                     return try vault.sealIfActive(plaintext, binding: binding, isActive: {
                         !fence.isInvalidated && !(exchangeWired && Task.isCancelled) && admissionHolds()
-                    }, onSaved: onSaved)
+                    }, onSaved: {
+                        onSaved()
+                        endedAccounts.sessionStored(key, deviceId: stored.deviceId, accessToken: stored.accessToken)
+                    })
                 } catch {
                     throw MatrixClientFailure.protocolViolation
                 }
@@ -1564,8 +1593,10 @@ final class AppSessionModel: ObservableObject {
             interactiveFallbackAvailable: matrixSessionExchange.interactiveFallbackAvailable,
             homeserverSlug: resolveSlug,
             forgetVault: { _, _ in
-                guard let binding = box.binding else { return false }
-                return Self.endAccess(vault, binding: binding, fence: accountFence, endedAccounts: endedAccounts)
+                guard let binding = box.binding else { return nil }
+                // The generation assigned under the record's lock: never read again once that lock is released.
+                return Self.endAccessRecordingGeneration(vault, binding: binding, fence: accountFence,
+                                                         endedAccounts: endedAccounts).generation
             },
             admitAccount: { memberTapped in
                 // Not resolved yet: no account to hold back, and nothing stored is read before resolution.
@@ -1581,12 +1612,13 @@ final class AppSessionModel: ObservableObject {
                 guard let binding = box.binding else { return true }
                 return endedAccounts.isCurrent(Self.accountKey(binding), admission)
             },
-            onAccessEnded: { [weak self] in
+            onAccessEnded: { [weak self] endedGeneration in
                 // The account whose access ended, read now: the cleanup that runs later clears only its copies.
-                guard let binding = box.binding else { return }
+                // Nothing was recorded (the sign-in ended): nothing to clean up.
+                guard let binding = box.binding, let endedGeneration else { return }
                 let account = binding.account, accountKey = Self.accountKey(binding)
-                // Read now too: a recovery committed before the cleanup runs moves the account past it.
-                let endedGeneration = endedAccounts.generation(accountKey)
+                // `endedGeneration` is the one recorded under the record's lock, not read again here: a sibling's
+                // recovery committed since then is newer, and its session stays.
                 Task { @MainActor in
                     await self?.matrixAccessEnded(fence: accountFence, account: account, accountKey: accountKey,
                                                   endedGeneration: endedGeneration)
@@ -1603,11 +1635,11 @@ final class AppSessionModel: ObservableObject {
                 return Self.removeStoredSessionOfUnkeptWrite(vault, binding: binding, admission: admission,
                                                              fence: accountFence, endedAccounts: endedAccounts)
             },
-            recoverySuperseded: { admission, deviceId in
+            recoverySuperseded: { admission, deviceId, accessToken in
                 // After a sign-out the sibling's session is wiped too: the losing session is always logged out.
                 guard !accountFence.isInvalidated, let binding = box.binding else { return false }
                 return endedAccounts.wasSupersededByRecovery(Self.accountKey(binding), admission: admission,
-                                                             deviceId: deviceId)
+                                                             deviceId: deviceId, accessToken: accessToken)
             },
             sessionFence: fence
         )

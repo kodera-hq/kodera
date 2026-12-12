@@ -46,6 +46,9 @@ public final class MatrixSsoAuthorizerBackend: NSObject {
         guard presenter()?.view.window != nil else {
             throw .identityUnavailable
         }
+        // The caller's own check (a sibling's `403` since it was admitted), here on the main actor: nothing is
+        // presented once it fails.
+        try MatrixSsoPresentation.check()
 
         let watchdog = Task { @MainActor [weak self] in
             try? await Task.sleep(for: AppAuthBackend.browserLimit)
@@ -89,7 +92,13 @@ public final class MatrixSsoAuthorizerBackend: NSObject {
                 session.presentationContextProvider = self
                 session.prefersEphemeralWebBrowserSession = false
                 self.activeSession = session
-                if fence.isInvalidated || !session.start() {
+                // Again in the same main-actor turn as `start()`: nothing can land between this check and the sheet.
+                let refused: MatrixClientFailure?
+                do throws(MatrixClientFailure) { try MatrixSsoPresentation.check(); refused = nil } catch { refused = error }
+                if let refused {
+                    self.activeSession = nil
+                    continuation.resume(returning: .failure(refused))
+                } else if fence.isInvalidated || !session.start() {
                     self.activeSession = nil
                     continuation.resume(returning: .failure(fence.isInvalidated ? .signedOut : .identityUnavailable))
                 }
