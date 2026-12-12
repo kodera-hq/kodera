@@ -95,6 +95,10 @@ class MainActivity : ComponentActivity() {
                             onCheckAgain = session::checkMemberAgain,
                             onWorkspaceRetry = session::retryWorkspace,
                             onSignOut = session::signOut,
+                            onSignOutWorkspace = session::signOutWorkspace,
+                            workspaceSignOutNotice = session.workspaceSignOutNotice,
+                            signOutFinishing = session.signOutFinishing,
+                            onSignOutRetry = session::retrySignOuts,
                             telecomCoordinator = session.telecomCoordinator,
                             voluntaryProximityController = session.voluntaryProximityController,
                             proximityPreparing = session.proximityPreparing,
@@ -112,6 +116,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     else -> OrganisationEntryScreen(state = model.state, onSlugChanged = model::updateSlug,
+                        signOutFinishing = session.signOutFinishing, onSignOutRetry = session::retrySignOuts,
                         onLookup = { model.lookup(session::clearEntryNotice) }, onClear = model::clear, onCancel = model::cancelLookup,
                         onSelect = model::select,
                         signIn = SignInPanel(configured = session.signInConfigured, canSignIn = session.canSignIn,

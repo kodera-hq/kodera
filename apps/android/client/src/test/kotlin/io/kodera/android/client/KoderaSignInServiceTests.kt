@@ -14,6 +14,7 @@ import java.io.File
 import java.nio.file.Files
 import java.security.GeneralSecurityException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -1480,6 +1481,69 @@ class KoderaSignInServiceTests {
             org.junit.Assert.assertSame(replacement, service.captureAcceptedOwner())
         } finally {
             release.countDown(); worker.shutdownNow(); assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun anEndingGrantCannotBeRestoredOrRewrittenWhileDeviceRevocationFinishes() {
+        val store = InMemoryTokenStore()
+        val backend = FakeBackend { StoredGrant(issuer, "grant-old", "alice") }
+        val service = KoderaSignInService(configuration(), store, backend)
+        val owner = service.signInAccepted(issuer)
+        owner.forgetLocalGrantForSignOut()
+        assertNull(store.load())
+        backend.refreshResults += { FreshToken("access", StoredGrant(issuer, "grant-rotated", "alice"), "fresh-id") }
+        assertEquals("fresh-id", owner.refreshWithIdToken().takeIdToken())
+        assertNull("a revocation refresh must not restore the signed-out member", store.load())
+        assertNull(KoderaSignInService(configuration(), store, backend).restoreAccepted())
+        owner.signOut()
+        assertEquals("grant-rotated", backend.revoked.single().state)
+        backend.authorizeResult = { StoredGrant(issuer, "grant-new", "bob") }
+        service.signInAccepted(issuer)
+        owner.forgetLocalGrantForSignOut()
+        assertNotNull("the old owner must never erase the replacement", store.load())
+    }
+
+    @Test fun replacementSignInRevokesTheDetachedOwnersLatestGrant() {
+        val store = InMemoryTokenStore()
+        val backend = FakeBackend { StoredGrant(issuer, "old", "alice") }
+        val service = KoderaSignInService(configuration(), store, backend)
+        val old = service.signInAccepted(issuer)
+        old.forgetLocalGrantForSignOut()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        backend.refreshResults += {
+            entered.countDown()
+            assertTrue(release.await(5, TimeUnit.SECONDS))
+            FreshToken("access", StoredGrant(issuer, "rotated", "alice"), "fresh-id")
+        }
+        backend.authorizeResult = { StoredGrant(issuer, "new", "bob") }
+        val refresh = java.util.concurrent.FutureTask { old.refreshWithIdToken().takeIdToken() }
+        val replace = java.util.concurrent.FutureTask { service.signInAccepted(issuer) }
+        val refreshWorker = Thread(refresh).apply { start() }
+        val replacementWorker = Thread(replace)
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            replacementWorker.start()
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (replacementWorker.state != Thread.State.WAITING && !replace.isDone && System.nanoTime() < until) {
+                Thread.yield()
+            }
+            assertEquals(Thread.State.WAITING, replacementWorker.state)
+            assertFalse(old.isRetired)
+            assertTrue(backend.revoked.isEmpty())
+            release.countDown()
+            refresh.get(5, TimeUnit.SECONDS)
+            val replacement = replace.get(5, TimeUnit.SECONDS)
+            assertTrue(old.isRetired)
+            assertFalse(replacement.isRetired)
+            assertEquals("rotated", backend.revoked.single().state)
+            old.signOut()
+            assertEquals(1, backend.revoked.size)
+            assertNotNull(store.load())
+        } finally {
+            release.countDown()
+            refreshWorker.join(5_000)
+            replacementWorker.join(5_000)
         }
     }
 

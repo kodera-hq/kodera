@@ -2,7 +2,21 @@
 
 ## Unreleased
 
-- Prepare messages that open without a second sign-in, with plain notices when messages are not available yet, when you no longer have access to a workspace, or when to try again in a moment, and an "Open messages" action. Once access to a workspace ends, every open channel says so at once, even a confidential one, and nothing offers to sign in again. A requested wait is kept even if the app restarts. This is switched off in this version: messages open as before.
+- Return to your signed-in account when a retry finishes signing out of a different account.
+
+- Keep your sign-in and saved message access when the app restarts to finish signing out of a different account. Wait for sign-out to finish saving its progress before keeping new message access. Use Retry to check whether messages have become available.
+
+- Keep saved message access when the app restarts while another sign-out is still finishing. Pick up connection changes when messages reopen after an interruption.
+
+- Finish an interrupted sign-out without affecting another sign-in. If the service changes where messages connect, open them using the current connection details.
+
+- Explain that signing out of a shared sign-in covers all workspaces. Keep Retry visible while sign-out is finishing, and allow signing in again once this device has cleared the previous sign-in.
+
+- Keep unfinished sign-outs visible with Retry on every screen, and allow signing out of a single workspace. Preserve offline cleanup across restarts without interrupting messages on routine connection changes.
+
+- Finish offline sign-outs on reconnect and renew message access quietly while keeping the same device.
+
+- Prepare messages that open without a second sign-in, with plain notices when messages are not available yet, when you no longer have access to a workspace, or when to try again in a moment, and an "Open messages" action. Once access to a workspace ends, every open channel says so at once, even a confidential one, and nothing offers to sign in again. A requested wait is kept even if the app restarts. Messages now open through this flow in this version.
 
 - Switching workspaces now keeps you signed in to messaging in each one. After an update, opening your previous workspace moves its saved messaging sign-in into secure storage tied to this device, and it is never included in backups or device transfers.
 
@@ -94,6 +108,8 @@
 Status: Kodera for Android is in development; no store release is recorded here.
 
 ## Unreleased
+
+- Keep unfinished sign-outs visible with Retry on every screen, and allow signing out of a single workspace. Preserve offline cleanup across restarts without interrupting messages on routine connection changes.
 
 ### Fixed
 

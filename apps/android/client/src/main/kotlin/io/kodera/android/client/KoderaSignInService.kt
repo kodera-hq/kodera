@@ -41,6 +41,7 @@ class KoderaSignInService private constructor(
         admissions: RefreshAdmissionGates) : this(configuration, store, backend, SIGN_OUT_WAIT_MILLIS, admissions)
 
     private var acceptedOwner: AcceptedOwner? = null
+    private var signOutDetachedOwner: AcceptedOwner? = null
     private val lock = Any()
     @Volatile private var grant: StoredGrant? = null
     private var admitted: AdmittedIssuer? = null
@@ -67,6 +68,7 @@ class KoderaSignInService private constructor(
      * sign-out is waiting for a refresh in flight: whichever way a sign-out ends, the generation moves on.
      */
     private var signOutTarget: Long? = null
+    private var recoveryRevokedOwner: AcceptedOwner? = null
     /**
      * Open while the last revocation sent is in flight. A sign-in waits on it before the browser opens:
      * Keycloak detaches this client from every session the member has, so a revocation that landed after
@@ -203,13 +205,20 @@ class KoderaSignInService private constructor(
      * generation moves on, so the sign-out then finds nothing of its own to end. That grant ends as the
      * member's sign-out; any other ends as replaced.
      */
-    private fun wipeHeld(): Revoking? = synchronized(lock) {
+    private fun wipeHeld(): Revoking? {
+        synchronized(lock) {
+            if (signOutDetachedOwner == null) return wipeHeldLocked()
+        }
+        return refreshing.withLock { synchronized(lock) { wipeHeldLocked() } }
+    }
+
+    private fun wipeHeldLocked(): Revoking? {
         val stored = try { store.load() != null } catch (_: TokenStoreException) { true }
-        if (grant == null && !stored) return@synchronized null
-        val overtaken = if (signOutTarget == generation) grant?.let { g -> admitted?.let { Revoking(g, it) } } else null
+        if (grant == null && !stored) return null
+        val overtaken = if (signOutTarget == generation || signOutDetachedOwner === acceptedOwner && signOutDetachedOwner != null) grant?.let { g -> admitted?.let { Revoking(g, it) } } else null
         wipeLocal(if (overtaken != null) SessionEndCause.EXPLICIT_SIGN_OUT else SessionEndCause.REPLACED,
             endingStoredCopy = true)
-        overtaken
+        return overtaken
     }
 
     /** Waits, at most [REVOCATION_WAIT_MILLIS], for the last revocation sent: see [revocation]. */
@@ -223,14 +232,17 @@ class KoderaSignInService private constructor(
 
     override fun restoreAccepted(): AcceptedOwner? = synchronized(lock) { restoreLocked() }
 
+    override fun restoreAcceptedForSignOut(): AcceptedOwner? = synchronized(lock) { restoreLocked(strictRead = true) }
+
     /** Callers hold [lock]. A plain function: its early returns stay out of the inlined lock and fence. */
-    private fun restoreLocked(): AcceptedOwner? {
+    private fun restoreLocked(strictRead: Boolean = false): AcceptedOwner? {
         if (leftover) {
             wipeLocal(SessionEndCause.UNUSABLE_STORED_COPY, endingStoredCopy = true)
             return null
         }
         acceptedOwner?.let { return it }
-        val data = try { store.load() } catch (_: TokenStoreException) {
+        val data = try { store.load() } catch (error: TokenStoreException) {
+            if (strictRead) throw error
             // Sealed with a key that is gone, or tampered with: it can never be used, so it goes.
             wipeLocal(SessionEndCause.UNUSABLE_STORED_COPY, endingStoredCopy = true); return null
         } ?: return null
@@ -274,6 +286,14 @@ class KoderaSignInService private constructor(
      * The ID token a refresh brought is passed on only once the grant recording it is persisted; when
      * nothing was persisted, or the save failed, it is dropped here and never handed out.
      */
+    /** The ending grant stays in memory for revocation, but a crash must never restore it as signed in. */
+    internal fun forgetLocalGrantForSignOut(owner: AcceptedOwner) = synchronized(lock) {
+        if (owns(owner)) {
+            store.wipe()
+            signOutDetachedOwner = owner
+        }
+    }
+
     private fun refreshLocked(owner: AcceptedOwner, forceRefresh: Boolean): OwnerRefresh {
         admissions.before()
         val (current, started) = synchronized(lock) {
@@ -299,7 +319,7 @@ class KoderaSignInService private constructor(
                 fresh.takeIdToken()
                 return OwnerRefresh(AccessToken(fresh.accessToken, started), null, owner)
             }
-            try { persist(fresh.grant) } catch (_: TokenStoreException) {
+            try { if (signOutDetachedOwner !== owner) persist(fresh.grant) } catch (_: TokenStoreException) {
                 fresh.takeIdToken()
                 wipeLocal(SessionEndCause.OTHER)
                 throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
@@ -335,6 +355,22 @@ class KoderaSignInService private constructor(
         return backend.authenticatedSubject(current)
     }
 
+    /** Finish a cold sign-out while its readable grant is still available for revocation. */
+    internal fun finishRecoveredSignOutFor(owner: AcceptedOwner): Boolean = refreshing.withLock {
+        val revoking = synchronized(lock) {
+            if (!owns(owner)) return false
+            if (recoveryRevokedOwner === owner) null else Revoking(checkNotNull(grant), checkNotNull(admitted))
+        }
+        revoking?.send()
+        synchronized(lock) {
+            if (!owns(owner)) return false
+            recoveryRevokedOwner = owner
+            store.wipe()
+            wipeLocal(SessionEndCause.EXPLICIT_SIGN_OUT, storedCopyWiped = true)
+        }
+        true
+    }
+
     internal fun signOutFor(owner: AcceptedOwner) {
         val target = synchronized(lock) {
             if (!owns(owner)) return
@@ -346,6 +382,11 @@ class KoderaSignInService private constructor(
     internal fun endSessionFor(owner: AcceptedOwner, token: AccessToken) {
         synchronized(lock) { if (!owns(owner) || token.session != owner.generation) return }
         end(token.session, revoke = false)
+    }
+
+    override fun forgetStoredGrantForSignOut() = synchronized(lock) {
+        store.wipe()
+        leftover = false
     }
 
     override fun signOut() {
@@ -407,17 +448,19 @@ class KoderaSignInService private constructor(
      * leftover of a wipe that failed in this process. A wipe with nothing held ends no session, whatever
      * its [cause].
      */
-    private fun wipeLocal(cause: SessionEndCause, endingStoredCopy: Boolean = false) {
+    private fun wipeLocal(cause: SessionEndCause, endingStoredCopy: Boolean = false, storedCopyWiped: Boolean = false) {
         val ending = grant != null || (endingStoredCopy && !leftover)
         // The generation the ended session's tokens carry; bumped next, so no later session shares it.
         val owner = acceptedOwner
         val event = SessionEnded(generation, cause, owner)
         owner?.retire()
         acceptedOwner = null
+        signOutDetachedOwner = null
+        recoveryRevokedOwner = null
         generation++
         grant = null
         admitted = null
-        leftover = try { store.wipe(); false } catch (_: TokenStoreException) { true }
+        leftover = !storedCopyWiped && try { store.wipe(); false } catch (_: TokenStoreException) { true }
         if (ending) for (listener in ended) { try { listener(event) } catch (_: RuntimeException) { } }
     }
 

@@ -76,12 +76,16 @@ class AcceptedOwner internal constructor(val session: Session, internal val serv
     fun refresh() { service.accessTokenFor(this, true) }
     /**
      * A forced refresh scoped to this exact owner that also carries the ID token the provider issued
-     * with it, once, and only after the grant recording that ID token was persisted. Blocks; call off
+     * with it, once, after recording its use. A grant detached for sign-out stays in memory only. Blocks; call off
      * the main thread.
      * @throws AccessTokenException as [AccessTokenProvider.accessToken]; a grant that cannot be saved
      * ends the session with [AccessTokenFailure.SIGNED_OUT] and its ID token is never handed out.
      */
     fun refreshWithIdToken(): OwnerRefresh = service.refreshWithIdTokenFor(this)
+    /** Wipes only this owner's stored grant; its in-memory credential can still finish device revocation. */
+    fun forgetLocalGrantForSignOut() { service.forgetLocalGrantForSignOut(this) }
+    /** Revokes a recovered grant before deleting its stored copy. Blocks. */
+    fun finishRecoveredSignOut(): Boolean = service.finishRecoveredSignOutFor(this)
     /** Explicit sign-out of this owner only; a replacement is left untouched. Blocks. */
     fun signOut() { service.signOutFor(this) }
     /** Returns the authenticated OIDC `sub` identity bound to this exact owner, or null if retired/absent. */
@@ -91,7 +95,7 @@ class AcceptedOwner internal constructor(val session: Session, internal val serv
 
 /**
  * One owner's forced refresh: its [accessToken], and the ID token the provider issued with it. The
- * grant recording that ID token is already persisted. [takeIdToken] returns it once, from any thread,
+ * grant recording that ID token is persisted unless it was detached for sign-out. [takeIdToken] returns it once, from any thread,
  * and only while [owner] is still the service's live owner; every later call returns null, as does a
  * refresh that brought none or whose owner has since signed out or been replaced. Secret.
  */
@@ -138,6 +142,8 @@ interface SignInService : AccessTokenProvider {
     fun cancelSignIn(attempt: SignInAttempt): Boolean = false
     /** No network. A repeated restore of the same held grant returns the same receipt. */
     fun restoreAccepted(): AcceptedOwner?
+    /** Recovers a retiring owner without interpreting an unavailable store as a missing grant. */
+    fun restoreAcceptedForSignOut(): AcceptedOwner? = restoreAccepted()
     /** Capture once when constructing a legacy requester; absent owners must fail closed. No store I/O. */
     fun captureAcceptedOwner(): AcceptedOwner?
 
@@ -163,6 +169,8 @@ interface SignInService : AccessTokenProvider {
      * that replaced it while it waited has revoked it already).
      */
     fun signOut()
+    /** Strict disk cleanup for interrupted sign-out recovery; failures must retain the refusal marker. */
+    fun forgetStoredGrantForSignOut() { signOut() }
     /** Whether a session is held in memory right now. Never blocks, never touches the store. */
     val isSignedIn: Boolean
     /**

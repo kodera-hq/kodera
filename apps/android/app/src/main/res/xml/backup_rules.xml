@@ -6,6 +6,7 @@
      live in the Android Keystore, outside any backup. SessionStorageTests checks this list. -->
 <full-backup-content>
     <exclude domain="file" path="session" />
+    <exclude domain="file" path="session/sign-out-intents" />
     <exclude domain="file" path="session/core-session.bin" />
     <exclude domain="file" path="session/rust-vault.bin" />
     <exclude domain="file" path="session/vault-v2" />
