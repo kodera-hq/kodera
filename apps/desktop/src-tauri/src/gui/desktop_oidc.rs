@@ -46,6 +46,20 @@ impl Drop for RefreshLease<'_> {
     }
 }
 
+pub(super) struct AdmittedInteractiveSlot {
+    locks: RefreshLocks,
+    slot: Option<Arc<RefreshSlot>>,
+    clear_epoch: u64,
+}
+impl Drop for AdmittedInteractiveSlot {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.locks.lock() {
+            self.slot.take();
+            slots.retain(|_, entry| Arc::strong_count(entry) > 1);
+        }
+    }
+}
+
 pub struct NativeOidcHttpResponse {
     pub status: u16,
     pub body: Zeroizing<Vec<u8>>,
@@ -336,7 +350,7 @@ mod browser_launcher_tests {
         };
         assert_eq!(services.execute("desktop_matrix_sso_loopback",
             r#"{"homeserver_origin":"https://community.kodera.io","state":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
-            &DeepLinkAdmissionPolicy::default(), 0), Err("oidc_browser".into()));
+            &DeepLinkAdmissionPolicy::default(), 0, None), Err("oidc_browser".into()));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
@@ -392,7 +406,7 @@ mod browser_launcher_tests {
         };
         let reply = services.execute("desktop_matrix_sso_loopback",
             r#"{"homeserver_origin":"https://community.kodera.io","state":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
-            &DeepLinkAdmissionPolicy::default(), 0).unwrap();
+            &DeepLinkAdmissionPolicy::default(), 0, None).unwrap();
         launcher.0.lock().unwrap().take().unwrap().join().unwrap();
         assert_eq!(reply["ok"], true);
         assert!(reply["callback_uri"]
@@ -479,6 +493,7 @@ mod browser_launcher_tests {
             r#"{"issuer_origin":"https://auth.kodera.io","realm":"community","client_id":"kodera-desktop"}"#,
             &DeepLinkAdmissionPolicy::default(),
             0,
+            None,
         )
     }
 
@@ -614,6 +629,7 @@ pub(super) struct NativeOidcTask {
     pub document_id: String,
     pub request_id: u64,
     pub epoch: u64,
+    pub(super) interactive_slot: Option<AdmittedInteractiveSlot>,
 }
 impl NativeOidcTask {
     pub fn run(self) -> WebViewIpcOutcome {
@@ -621,9 +637,13 @@ impl NativeOidcTask {
             self.command.as_str(),
             "desktop_oidc_exchange_loopback" | "desktop_matrix_sso_loopback"
         );
-        let result = self
-            .services
-            .execute(&self.command, &self.body, &self.policy, self.epoch);
+        let result = self.services.execute(
+            &self.command,
+            &self.body,
+            &self.policy,
+            self.epoch,
+            self.interactive_slot.as_ref(),
+        );
         let ok = result.is_ok();
         let payload = result.unwrap_or_else(|error| json!({"ok":false,"error":error}));
         WebViewIpcOutcome {
@@ -886,7 +906,8 @@ impl NativeOidcServices {
     pub(super) fn prepare_clear_session(&self, body: &str) -> NativeResult<bool> {
         let args = self.clear_args(body)?;
         if let Some(Value::String(origin)) = args.issuer_origin {
-            if let Some(slot) = self.existing_refresh_slot(&origin, &args.realm)? {
+            let slots = self.refresh_locks.lock().map_err(|_| "oidc_keychain")?;
+            if let Some(slot) = slots.get(&format!("{origin}/realms/{}", args.realm)) {
                 slot.revision.fetch_add(1, Ordering::SeqCst);
                 slot.clear_epoch.fetch_add(1, Ordering::SeqCst);
             }
@@ -895,17 +916,21 @@ impl NativeOidcServices {
             Ok(true)
         }
     }
-    fn existing_refresh_slot(
-        &self,
-        origin: &str,
-        realm: &str,
-    ) -> NativeResult<Option<Arc<RefreshSlot>>> {
-        Ok(self
-            .refresh_locks
-            .lock()
-            .map_err(|_| "oidc_keychain")?
-            .get(&format!("{origin}/realms/{realm}"))
-            .cloned())
+    pub(super) fn admit_interactive_slot(&self, body: &str) -> Option<AdmittedInteractiveSlot> {
+        let args = self
+            .oidc_args("desktop_oidc_exchange_loopback", body)
+            .ok()?;
+        let mut slots = self.refresh_locks.lock().ok()?;
+        let slot = slots
+            .entry(format!("{}/realms/{}", args.issuer_origin, args.realm))
+            .or_default()
+            .clone();
+        let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
+        Some(AdmittedInteractiveSlot {
+            locks: self.refresh_locks.clone(),
+            slot: Some(slot),
+            clear_epoch,
+        })
     }
     fn refresh_slot(&self, origin: &str, realm: &str) -> NativeResult<Arc<RefreshSlot>> {
         Ok(self
@@ -1204,12 +1229,44 @@ impl NativeOidcServices {
             OneShotIdToken(if refreshing { token.id_token } else { None }),
         ))
     }
+    fn oidc_args(&self, command: &str, body: &str) -> NativeResult<OidcArgs> {
+        let args: OidcArgs =
+            serde_json::from_str(body).map_err(|_| "oidc_invalid_args".to_string())?;
+        if args.command.as_deref().is_some_and(|v| v != command)
+            || !valid_realm(&args.realm)
+            || !(2..=64).contains(&args.client_id.len())
+            || !args
+                .client_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || args.prompt.as_deref().is_some_and(|v| v != "login")
+            || args
+                .kc_action
+                .as_deref()
+                .is_some_and(|v| v != "CONFIGURE_TOTP")
+            || args
+                .ui_locales
+                .as_deref()
+                .is_some_and(|v| !matches!(v, "en" | "fr"))
+        {
+            return Err("oidc_invalid_args".into());
+        }
+        let origin = self
+            .allowlist
+            .validate_admitted_origin(&args.issuer_origin)
+            .map_err(|_| "oidc_untrusted_issuer".to_string())?;
+        if origin != args.issuer_origin {
+            return Err("oidc_untrusted_issuer".into());
+        }
+        Ok(args)
+    }
     fn execute(
         &self,
         command: &str,
         body: &str,
         policy: &DeepLinkAdmissionPolicy,
         epoch: u64,
+        interactive_slot: Option<&AdmittedInteractiveSlot>,
     ) -> NativeResult<Value> {
         if self.epoch.load(Ordering::SeqCst) != epoch {
             return Err("oidc_cancelled".into());
@@ -1258,39 +1315,15 @@ impl NativeOidcServices {
             return self.matrix(args, policy);
         }
         let revision = self.revision.load(Ordering::SeqCst);
-        let args: OidcArgs =
-            serde_json::from_str(body).map_err(|_| "oidc_invalid_args".to_string())?;
-        if args.command.as_deref().is_some_and(|v| v != command)
-            || !valid_realm(&args.realm)
-            || !(2..=64).contains(&args.client_id.len())
-            || !args
-                .client_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            || args.prompt.as_deref().is_some_and(|v| v != "login")
-            || args
-                .kc_action
-                .as_deref()
-                .is_some_and(|v| v != "CONFIGURE_TOTP")
-            || args
-                .ui_locales
-                .as_deref()
-                .is_some_and(|v| !matches!(v, "en" | "fr"))
-        {
-            return Err("oidc_invalid_args".into());
-        }
-        let origin = self
-            .allowlist
-            .validate_admitted_origin(&args.issuer_origin)
-            .map_err(|_| "oidc_untrusted_issuer".to_string())?;
-        if origin != args.issuer_origin {
-            return Err("oidc_untrusted_issuer".into());
-        }
+        let args = self.oidc_args(command, body)?;
+        let origin = &args.issuer_origin;
         if command == "desktop_oidc_refresh_session" {
             return self.refresh(&args, epoch).map(|(payload, _)| payload);
         }
-        self.with_refresh_slot(&args, false, |slot| {
-            let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
+        let sign_in = |slot: &RefreshSlot, clear_epoch| {
+            if slot.clear_epoch.load(Ordering::SeqCst) != clear_epoch {
+                return Err("oidc_cancelled".into());
+            }
             let listener =
                 OidcLoopbackListener::bind_ephemeral().map_err(|_| "oidc_loopback".to_string())?;
             let verifier = random_secret()?;
@@ -1328,6 +1361,9 @@ impl NativeOidcServices {
             } else {
                 "auth"
             };
+            if slot.clear_epoch.load(Ordering::SeqCst) != clear_epoch {
+                return Err("oidc_cancelled".into());
+            }
             let launcher_failed = self.browser.open(&format!(
                 "{issuer}/protocol/openid-connect/{endpoint}?{}",
                 form(&pairs).as_str()
@@ -1365,7 +1401,17 @@ impl NativeOidcServices {
                 epoch,
                 slot,
             )
-        })
+        };
+        if let Some(admitted) = interactive_slot {
+            sign_in(
+                admitted.slot.as_ref().expect("admitted slot"),
+                admitted.clear_epoch,
+            )
+        } else {
+            self.with_refresh_slot(&args, false, |slot| {
+                sign_in(slot, slot.clear_epoch.load(Ordering::SeqCst))
+            })
+        }
         .map(|(payload, _)| payload)
     }
 
@@ -1760,7 +1806,7 @@ fn concurrent_forced_and_ipc_refreshes_use_successive_rotated_credentials() {
     let second = std::thread::spawn(move || {
         ipc.execute("desktop_oidc_refresh_session",
         r#"{"issuer_origin":"https://auth.kodera.io","realm":"community","client_id":"kodera-desktop"}"#,
-        &DeepLinkAdmissionPolicy::default(), 0)
+        &DeepLinkAdmissionPolicy::default(), 0, None)
     });
     let early = observed.recv_timeout(Duration::from_millis(100));
     *release.0.lock().unwrap() = true;
@@ -1917,6 +1963,77 @@ fn scoped_clear_dispatch_does_not_allocate_idle_slots() {
 }
 
 #[test]
+fn dropping_unstarted_interactive_task_prunes_its_admitted_slot() {
+    let services = one_shot_test_services(None);
+    let body = json!({"issuer_origin":"https://auth.kodera.io","realm":"community","client_id":"kodera-desktop"}).to_string();
+    let task = NativeOidcTask {
+        services: services.clone(),
+        policy: DeepLinkAdmissionPolicy::default(),
+        command: "desktop_oidc_exchange_loopback".into(),
+        interactive_slot: services.admit_interactive_slot(&body),
+        body,
+        document_id: "a".repeat(32),
+        request_id: 1,
+        epoch: 0,
+    };
+    assert!(task.interactive_slot.is_some());
+    assert_eq!(services.refresh_locks.lock().unwrap().len(), 1);
+    drop(task);
+    assert_eq!(services.refresh_locks.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn invalid_interactive_admission_never_allocates_slots() {
+    let services = one_shot_test_services(None);
+    let valid = json!({"issuer_origin":"https://auth.kodera.io","realm":"community","client_id":"kodera-desktop"});
+    assert!(services.admit_interactive_slot("{").is_none());
+    for (field, value) in [
+        ("command", "desktop_oidc_refresh_session"),
+        ("realm", "../community"),
+        ("client_id", "bad client"),
+        ("client_id", "x"),
+        ("issuer_origin", "https://untrusted.example.org"),
+        ("issuer_origin", "https://auth.kodera.io/"),
+        ("prompt", "invalid"),
+        ("kc_action", "invalid"),
+        ("ui_locales", "invalid"),
+    ] {
+        let mut body = valid.clone();
+        body[field] = json!(value);
+        assert!(services.admit_interactive_slot(&body.to_string()).is_none());
+        assert_eq!(services.refresh_locks.lock().unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn concurrent_clear_dispatch_and_refresh_lease_drop_prune_active_slots() {
+    let services = one_shot_test_services(None);
+    let body = json!({"realm":"community","issuer_origin":"https://auth.kodera.io"}).to_string();
+    for _ in 0..256 {
+        let lease = RefreshLease {
+            slots: &services.refresh_locks,
+            slot: Some(
+                services
+                    .refresh_slot("https://auth.kodera.io", "community")
+                    .unwrap(),
+            ),
+        };
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let clear = scope.spawn(|| {
+                start.wait();
+                assert!(!services.prepare_clear_session(&body).unwrap());
+            });
+            start.wait();
+            drop(lease);
+            clear.join().unwrap();
+        });
+        // No clear worker or extra pruning runs after dispatch.
+        assert_eq!(services.refresh_locks.lock().unwrap().len(), 0);
+    }
+}
+
+#[test]
 fn clear_session_scopes_origin_and_always_removes_legacy_credentials() {
     let mut services = one_shot_test_services(None);
     let origin_a = "https://auth.kodera.io";
@@ -1934,6 +2051,7 @@ fn clear_session_scopes_origin_and_always_removes_legacy_credentials() {
             &body.to_string(),
             &DeepLinkAdmissionPolicy::default(),
             0,
+            None,
         )
     };
     assert_eq!(
@@ -2051,7 +2169,8 @@ fn clear_session_attempts_remaining_origins_and_legacy_after_delete_failure() {
                 "desktop_oidc_clear_session",
                 r#"{"realm":"community"}"#,
                 &DeepLinkAdmissionPolicy::default(),
-                0
+                0,
+                None,
             )
             .unwrap_err(),
         "oidc_keychain"

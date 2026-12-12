@@ -1160,6 +1160,47 @@ mod native_auth {
     }
 
     #[test]
+    fn scoped_clear_cancels_interactive_task_held_before_worker_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let launches = Arc::new(AtomicUsize::new(0));
+        let observed = launches.clone();
+        let browser = Browser(Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Err("unexpected browser launch".into())
+        }));
+        let (mut bridge, store) = setup(unused_http(), browser);
+        seed(&store);
+        let mut held = None;
+        bridge
+            .handle_ipc_request_with_native_dispatch(
+                &format!("{INTERNAL_ASSET_ORIGIN}/index.html"),
+                &envelope(
+                    "desktop_oidc_exchange_loopback",
+                    args("desktop_oidc_exchange_loopback"),
+                ),
+                |task| {
+                    held = Some(task);
+                    WebViewIpcOutcome {
+                        eval_scripts: vec![],
+                        window_action: None,
+                    }
+                },
+            )
+            .unwrap();
+        let cleared = invoke(
+            &mut bridge,
+            "desktop_oidc_clear_session",
+            json!({"realm":"community","issuer_origin":"https://auth.kodera.io"}),
+        );
+        assert_eq!(payload(&cleared, true), json!({"ok":true}));
+        assert!(stored(&store).is_none());
+        let result = held.unwrap().run();
+        assert_eq!(payload(&result, false)["error"], "oidc_cancelled");
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert!(stored(&store).is_none());
+    }
+
+    #[test]
     fn refresh_rotates_keychain_and_clear_removes_slot() {
         let http = Http(Arc::new(|_, body| {
             assert_eq!(

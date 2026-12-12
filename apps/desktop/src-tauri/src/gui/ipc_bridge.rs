@@ -728,7 +728,13 @@ impl DesktopWebViewBridge {
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     self.native_oidc.prune_idle_refresh_slots();
                 }
+                let interactive_slot = if cmd_raw == "desktop_oidc_exchange_loopback" {
+                    self.native_oidc.admit_interactive_slot(json_body)
+                } else {
+                    None
+                };
                 return Ok(dispatch(NativeIpcTask::Oidc(NativeOidcTask {
+                    interactive_slot,
                     services: self.native_oidc.clone(),
                     policy: self.policy.clone(),
                     command: cmd_raw.to_owned(),
