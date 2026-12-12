@@ -136,6 +136,7 @@ fun SignedInScreen(
     signOutFinishing: Boolean = false,
     onSignOutRetry: () -> Unit = {},
     onSignOutWorkspace: ((String) -> Unit)? = null,
+    workspaceSignOutNotice: Int? = null,
 ) {
     val context = LocalContext.current
     val animatorScale = remember(context) {
@@ -262,6 +263,9 @@ fun SignedInScreen(
                                     if (onSignOutWorkspace != null) OutlinedButton(onClick = {
                                         onSignOutWorkspace(presentation.workspace.snapshot.organisationId)
                                     }) { Text(stringResource(R.string.workspace_sign_out)) }
+                                    workspaceSignOutNotice?.let { text ->
+                                        Text(stringResource(text), style = NativeTypography.body, color = palette.ink2)
+                                    }
                                     ProfileContent(presentation.member, onRetry, onCheckAgain, onSignOut) {
                                         navigation = navigation.openDiagnostics()
                                     }

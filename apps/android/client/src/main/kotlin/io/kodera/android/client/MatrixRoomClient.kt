@@ -2509,7 +2509,12 @@ class MatrixChannelConversationTransport private constructor(
             rememberedGuard(mode)?.let { checkAccount(it) }
             val account = mode.accountFor(inMem.serverName)
             checkAccount(account)
-            if (!account.isRefused(inMem.accessToken) && resolvedBinding(mode)?.renewalDue?.invoke(inMem) != true) return inMem.homeserverOrigin to inMem.accessToken
+            val binding = resolvedBinding(mode)
+            if (binding == null || "${binding.serverSlug}.$matrixDomain" == inMem.serverName) {
+                val due = binding?.renewalDue?.invoke(inMem) == true
+                if (!account.isRefused(inMem.accessToken) && !due) return inMem.homeserverOrigin to inMem.accessToken
+                if (due) resolvedBinding(mode, revalidate = true)
+            }
             synchronized(stateLock) { if (cachedSession === inMem) cachedSession = null }
         }
         return establishExchanged(strategy, mode, refused = inMem).session.let { it.homeserverOrigin to it.accessToken }
@@ -2916,28 +2921,30 @@ class MatrixChannelConversationTransport private constructor(
 
     private fun isMemberAction(): Boolean = memberAction.get() == true
 
-    /**
-     * Exchange mode only: establishes the workspace's session silently (never a prompt or a browser) and
-     * runs one workspace-wide `/sync` before any channel opens. Returns `next_batch`.
-     */
-    fun maintainSession() { resolveAuthenticatedContext() }
+    /** Renews only an existing session for the tenant Core currently resolves. */
+    fun maintainSession() {
+        val strategy = authStrategy as? AuthStrategy.SsoVault ?: return
+        val mode = strategy.exchange ?: return
+        establishExchanged(strategy, mode, refused = null, existingOnly = true)
+    }
 
-    fun syncWorkspace(): String {
-        if ((authStrategy as? AuthStrategy.SsoVault)?.exchange == null) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
+    /** Opens the workspace message stream without a browser. */
+    fun syncWorkspace(revalidateTenant: Boolean = false): String {
+        val mode = (authStrategy as? AuthStrategy.SsoVault)?.exchange ?: throw MatrixClientException(MatrixClientError.INVALID_INPUT)
+        if (revalidateTenant) resolvedBinding(mode, revalidate = true)
         return withAuthenticatedRetry { origin, token, _, guard -> roomClient.syncWorkspace(origin, token, guard) }
     }
 
     /**
-     * The tenant's homeserver, read once per transport; a failed read is not kept, so the next call reads
-     * again. One read without a usable URL is read again on the member's own action, so a Retry finds a URL
-     * Core advertised since.
+     * Keeps the validated binding for ordinary requests. Foreground reuse and due renewal read Core again
+     * and discard the earlier exchange URL even if Core is unavailable.
      */
-    private fun resolvedBinding(mode: MatrixExchangeMode): MatrixExchangeBinding? {
+    private fun resolvedBinding(mode: MatrixExchangeMode, revalidate: Boolean = false): MatrixExchangeBinding? {
         val known = exchangeBinding
-        if (known != null && (known.exchange != null || !isMemberAction())) return known
+        if (!revalidate && known != null && (known.exchange != null || !isMemberAction())) return known
+        if (revalidate) synchronized(stateLock) { exchangeBinding = null }
         return mode.resolve()?.also { binding ->
-            // Kept, durably, before it is used: a later failed read (in this process or the next) never offers
-            // the organisation slug's homeserver in place of this tenant. A slug that cannot be kept is not used.
+            // Keep the tenant before using it. A later offline read can still guard against ended access.
             val kept = try { mode.rememberTenant(binding.serverSlug) } catch (_: MatrixExchangeStorageException) {
                 throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
             }
@@ -2947,7 +2954,7 @@ class MatrixChannelConversationTransport private constructor(
                 matrixServerName = "${binding.serverSlug}.$matrixDomain"
                 exchangeBinding = binding
             }
-        } ?: known
+        } ?: known.takeUnless { revalidate }
     }
 
     private class Established(val session: PersistedMatrixSession, val interactive: Boolean)
@@ -3039,13 +3046,24 @@ class MatrixChannelConversationTransport private constructor(
         strategy: AuthStrategy.SsoVault,
         mode: MatrixExchangeMode,
         refused: PersistedMatrixSession?,
-    ): Established {
+    ): Established = checkNotNull(establishExchanged(strategy, mode, refused, existingOnly = false))
+
+    private fun establishExchanged(
+        strategy: AuthStrategy.SsoVault,
+        mode: MatrixExchangeMode,
+        refused: PersistedMatrixSession?,
+        existingOnly: Boolean,
+    ): Established? {
         val expectedSub = strategy.expectedSubjectProvider()
-        val binding = resolvedBinding(mode) ?: return gatedFallback(strategy, mode, expectedSub, null, refused)
+        val binding = resolvedBinding(mode)
+        val exchange = binding?.exchange
+        if (binding == null || exchange == null) {
+            return if (existingOnly) null else gatedFallback(strategy, mode, expectedSub, binding, refused)
+        }
         checkAccess(mode)
-        val exchange = binding.exchange ?: return gatedFallback(strategy, mode, expectedSub, binding, refused)
         if (exchangeFallbackPending) {
             // No new token is sent on a poll; the member's action opens the fallback, or tries again where it cannot.
+            if (existingOnly) return null
             if (!isMemberAction() || mode.fallbackAvailable()) return gatedFallback(strategy, mode, expectedSub, binding, refused)
             exchangeFallbackPending = false
         }
@@ -3058,7 +3076,9 @@ class MatrixChannelConversationTransport private constructor(
             val exchangeLogouts = ArrayList<() -> Unit>()
             val step: Any? = try { account.lock.withLock {
                 account.checkNotEnded()
-                usable(binding.loadVault, expectedSub, account, refused)?.takeUnless(binding.renewalDue)?.let { return@withLock it }
+                val existing = usable(binding.loadVault, expectedSub, account, refused)
+                if (existing == null && existingOnly) return@withLock null
+                existing?.takeUnless(binding.renewalDue)?.let { return@withLock it }
                 when (val outcome = exchange(reason, { account.markEndedNow() }, exchangeLogouts)) {
                     is MatrixExchangeOutcome.Issued -> outcome.session.also { issued ->
                         owedLogout = issued
@@ -3086,7 +3106,7 @@ class MatrixChannelConversationTransport private constructor(
             when (step) {
                 is PersistedMatrixSession -> return Established(adopt(strategy, step), interactive = false)
                 is MatrixExchangeOutcome.Wait -> binding.pause(step.millis)
-                else -> return gatedFallback(strategy, mode, expectedSub, binding, refused)
+                else -> return if (existingOnly) null else gatedFallback(strategy, mode, expectedSub, binding, refused)
             }
         }
     }

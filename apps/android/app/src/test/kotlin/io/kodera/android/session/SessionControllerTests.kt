@@ -111,6 +111,8 @@ private class FakeBrowser : AuthorizationBackend, BrowserAuthorization {
 
     /** The OIDC `sub` the grants it issues carry; null like a grant without a verified ID token. */
     @Volatile var subject: String? = null
+    @Volatile var restoredSubject: String? = null
+    override fun authenticatedSubject(grant: StoredGrant): String? = grant.subject ?: restoredSubject
 
     @Volatile var refreshAnswer: ((StoredGrant, Boolean) -> FreshToken)? = null
     override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken =
@@ -2147,7 +2149,9 @@ class SessionControllerTests {
                 memory.wipe()
             }
         }
-        val service = KoderaSignInService(configuration, coreStore, browser)
+        var service = KoderaSignInService(configuration, coreStore, browser)
+            private set
+        @Volatile var beforeMember: () -> Unit = {}
         private val answers = LinkedBlockingQueue(members.toList())
         @Volatile private var lastAnswer: MeOutcome = members.last()
         private val submitted = java.util.concurrent.CopyOnWriteArrayList<java.util.concurrent.FutureTask<Unit>>()
@@ -2163,7 +2167,7 @@ class SessionControllerTests {
                 submitted += future
                 workers.execute(future)
             },
-            fetchMember = { (answers.poll() ?: lastAnswer).also { lastAnswer = it } },
+            fetchMember = { beforeMember(); (answers.poll() ?: lastAnswer).also { lastAnswer = it } },
             fetchWorkspace = { _, id -> loaded("General", id) },
             rustSessionVault = vault, sessionStateDir = sessionDir,
             syncDirectory = { path -> directorySyncs.add(path); syncDirectory(path) },
@@ -2184,9 +2188,10 @@ class SessionControllerTests {
          * directory, launches. Returns once the launch has settled; the session it restored, if any, has
          * loaded its member and workspace.
          */
-        fun restart() {
+        fun restart(freshService: Boolean = false) {
             drainWorkers()
             controller.close()
+            if (freshService) service = KoderaSignInService(configuration, coreStore, browser)
             controller = build()
             controller.start()
             runMainUntil("vaulted cold start") { controller.phase !is SessionPhase.Restoring }
@@ -3054,7 +3059,8 @@ class SessionControllerTests {
         @Volatile var onLogout: () -> Unit = {}
         private var issued = 0
         val clock = java.util.concurrent.atomic.AtomicLong(1_000_000L)
-        var offline = false
+        @Volatile var offline = false
+        @Volatile var beforePause: () -> Unit = {}
         val revocations = java.util.concurrent.CopyOnWriteArrayList<io.kodera.android.client.MatrixHttpInspection>()
         val pushers = java.util.concurrent.CopyOnWriteArrayList<io.kodera.android.client.MatrixHttpInspection>()
         val events = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -3084,7 +3090,7 @@ class SessionControllerTests {
                 """"access_token":"syt_exchanged_${++issued}","refresh_token":"syr_exchanged","expires_in_ms":300000}""").toByteArray())
         }
         private fun clientOver(store: io.kodera.android.client.MatrixSessionExchangeDeadlines) =
-            io.kodera.android.client.MatrixSessionExchangeClient(exchangeService, { clock.get() }, { millis, _ -> clock.addAndGet(millis) }, { 0.0 }, store)
+            io.kodera.android.client.MatrixSessionExchangeClient(exchangeService, { clock.get() }, { millis, _ -> beforePause(); clock.addAndGet(millis) }, { 0.0 }, store)
         val client = clientOver(store)
         val wiring get() = MatrixSessionExchangeWiring(enabled, client) { fallbackAvailable }
         /** The same service as a new process sees it: a new client over [store] (a new store over the same files). */
@@ -3126,9 +3132,10 @@ class SessionControllerTests {
             durableSignOut: Boolean = false,
             clockMs: () -> Long = System::currentTimeMillis,
             pusher: io.kodera.android.client.MatrixPusherRegistration? = null,
+            revokePush: (io.kodera.android.client.PushWakeupCoordinator, String) -> Unit = { _, _ -> },
         ) = VaultedController(*members,
             matrixHttpStub = matrix, exchange = wiring, ssoAuthorizer = sso,
-            tenants = tenants, stateDir = stateDir, durableSignOut = durableSignOut, clockMs = clockMs, pusher = pusher,
+            tenants = tenants, stateDir = stateDir, durableSignOut = durableSignOut, clockMs = clockMs, pusher = pusher, revokePush = revokePush,
         ).also { f ->
             var n = 0
             f.browser.refreshAnswer = { grant, force ->
@@ -4365,6 +4372,7 @@ class SessionControllerTests {
             f.controller.retrySignOuts(); f.drainWorkers()
             assertNull(f.coreStore.load())
             assertFalse(java.io.File(f.sessionDir, "vault-unwiped.flag").exists())
+            assertEquals(1, f.browser.revocations.get())
             f.beforeGrantWipe = {}
         }
     }
@@ -4389,7 +4397,7 @@ class SessionControllerTests {
     }
 
     @Test fun definiteNonIssuingExchangeAnswersLeaveNoDurableUnknownAdmission() {
-        for (status in listOf(404, 405, 409, 400, 401, 403, 429, 503)) {
+        for (status in listOf(404, 405, 409, 400, 401, 403)) {
             val world = ExchangeWorld(exchangeStatus = status)
             world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
                 f.signIn("grant-non-issuing")
@@ -4505,6 +4513,7 @@ class SessionControllerTests {
             f.controller.signOutWorkspace(workspaceA.id); f.drainWorkers()
             assertTrue(world.revocations.isEmpty())
             assertNotNull(f.vault.open(f.tenantBinding())?.session)
+            assertEquals(R.string.workspace_sign_out_shared, f.controller.workspaceSignOutNotice)
         }
     }
 
@@ -4523,22 +4532,339 @@ class SessionControllerTests {
         }
     }
 
-    @Test fun storageUnavailableClearsTheCurrentInstallationsUnknownAdmissionWithoutSending() {
-        val memory = io.kodera.android.client.MatrixSessionExchangeDeadlines.InMemory()
-        val blocked = object : io.kodera.android.client.MatrixSessionExchangeDeadlines by memory {
-            override fun load(scope: io.kodera.android.client.MatrixExchangeScope, record: String): String? {
-                if (record.startsWith("endpoint\n")) throw io.kodera.android.client.MatrixExchangeStorageException("unavailable")
-                return memory.load(scope, record)
+    @Test fun uncertainExchangesRemainSealableDuringBackoffAndAfterAStorageOutage() {
+        for (resumeIntoStorageFailure in listOf(false, true)) {
+            val failEndpointRead = java.util.concurrent.atomic.AtomicBoolean()
+            val memory = io.kodera.android.client.MatrixSessionExchangeDeadlines.InMemory()
+            val store = object : io.kodera.android.client.MatrixSessionExchangeDeadlines by memory {
+                override fun load(scope: io.kodera.android.client.MatrixExchangeScope, record: String): String? {
+                    if (failEndpointRead.get() && record.startsWith("endpoint\n"))
+                        throw io.kodera.android.client.MatrixExchangeStorageException("unavailable")
+                    return memory.load(scope, record)
+                }
+            }
+            val world = ExchangeWorld(store = store).apply { offline = true }
+            val paused = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            world.beforePause = { paused.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)) }
+            world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+                try {
+                    f.controller.signIn(issuer)
+                    f.browser.awaitOpened()
+                    assertTrue(f.browser.answer("grant-uncertain"))
+                    runMainUntil("exchange backing off") { paused.count == 0L }
+                    val intents = checkNotNull(f.intents)
+                    val admission = intents.admissions().single()
+                    val held = f.runningTasks()
+                    if (resumeIntoStorageFailure) {
+                        failEndpointRead.set(true)
+                        release.countDown()
+                        f.drainWorkers()
+                        assertEquals(WorkspaceMessagesState.Failed(io.kodera.android.client.MatrixClientError.SERVICE_UNAVAILABLE),
+                            f.controller.workspaceMessages)
+                    }
+                    assertEquals(admission.installationId, intents.admissions().single().installationId)
+                    f.controller.signOut()
+                    f.awaitWorkersExcept(if (resumeIntoStorageFailure) emptyList() else held)
+                    val sealed = intents.pending().single()
+                    assertEquals(admission.installationId, sealed.installationId)
+                    assertNull(sealed.accessToken)
+                    assertTrue(intents.admissions().isEmpty())
+                } finally { release.countDown(); f.drainWorkers() }
             }
         }
-        val world = ExchangeWorld(store = blocked)
+    }
+
+    @Test fun aForegroundExchangePausedAfterItsDeadlineReadCannotWritePastFullRetirement() {
+        val pause = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val reads = AtomicInteger()
+        val memory = io.kodera.android.client.MatrixSessionExchangeDeadlines.InMemory()
+        val store = object : io.kodera.android.client.MatrixSessionExchangeDeadlines by memory {
+            override fun load(scope: io.kodera.android.client.MatrixExchangeScope, record: String): String? {
+                val value = memory.load(scope, record)
+                if (record.startsWith("endpoint\n") && reads.incrementAndGet() == 2) {
+                    pause.countDown()
+                    assertTrue(resume.await(5, TimeUnit.SECONDS))
+                }
+                return value
+            }
+        }
+        val world = ExchangeWorld(store = store)
         world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            try {
+                f.controller.signIn(issuer)
+                f.browser.awaitOpened()
+                assertTrue(f.browser.answer("grant-paused"))
+                runMainUntil("exchange at its send boundary") { pause.count == 0L }
+                val held = f.runningTasks()
+                f.controller.signOut()
+                f.awaitWorkersExcept(held)
+                assertFalse(f.service.isSignedIn)
+                assertFalse(f.unwipedMarker.exists())
+                resume.countDown()
+                f.drainWorkers()
+                assertTrue(checkNotNull(f.intents).admissions().isEmpty())
+                assertTrue(f.intents.pending().isEmpty())
+                assertTrue(world.exchangeRequests.isEmpty())
+            } finally { resume.countDown() }
+        }
+    }
+
+    @Test fun workspaceSignOutRevokesBothTheStoredAndDifferentLegacySession() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-coexistence")
+            val binding = f.tenantBinding()
+            f.writeLegacy(binding, "syt_legacy", binding.deviceId)
+            assertNotNull(f.vault.open(binding)?.session)
+            assertTrue(f.legacyFile.exists())
+            f.controller.signOutWorkspace(workspaceA.id)
+            f.drainWorkers()
+            assertEquals(1, world.revocations.size)
+            assertEquals(listOf("Bearer syt_legacy"), world.logouts.toList())
+            assertNull(f.vault.open(binding)?.session)
+            assertNull(f.keys.legacy.key)
+            assertFalse(f.legacyFile.exists())
+        }
+    }
+
+    @Test fun markerRecoveryPreservesLegacyWhenTheMarkerOrDeviceBindingCannotBeRead() {
+        for (failMarkerRead in listOf(false, true)) {
+            val world = ExchangeWorld()
+            world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+                val binding = f.tenantBinding()
+                f.writeLegacy(binding, "syt_legacy", binding.deviceId)
+                val key = f.keys.legacy.key
+                val marker = "v2\n$issuer\n${workspaceA.id}"
+                f.unwipedMarker.writeText(marker)
+                val unreadable = if (failMarkerRead) f.unwipedMarker else f.deviceIdFile
+                assertTrue(unreadable.delete())
+                assertTrue(unreadable.mkdir())
+                java.io.File(unreadable, "blocked").writeText("unavailable")
+                f.restart(freshService = true)
+                assertEquals(SessionPhase.SignedOut, f.controller.phase)
+                assertEquals(R.string.session_not_wiped, f.controller.notice)
+                assertTrue(f.controller.signOutFinishing)
+                assertTrue(f.unwipedMarker.exists())
+                assertSame(key, f.keys.legacy.key)
+                assertTrue(f.legacyFile.exists())
+            }
+        }
+    }
+
+    @Test fun aFreshRealmOwnerFinishesTokenlessMarkerRecoveryBeforeWipingTheGrant() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-cold")
+            f.browser.restoredSubject = vaultSubject
             val installation = checkNotNull(f.vault.open(f.tenantBinding())).installationId
-            checkNotNull(f.intents).admit(io.kodera.android.client.SignOutIntent(issuer, vaultSubject,
+            checkNotNull(f.intents).seal(io.kodera.android.client.SignOutIntent(issuer, vaultSubject,
                 url(ConnectionPolicy.HTTPS, tenantServer), tenantServer, "$exchangeUrl/sign-out", installation))
-            f.signIn("grant-storage-unavailable")
-            assertTrue(world.exchangeRequests.isEmpty())
-            assertTrue(f.intents.admissions().isEmpty())
+            f.unwipedMarker.writeText("v2\n$issuer\n${workspaceA.id}")
+            f.beforeGrantWipe = {
+                assertEquals(1, world.revocations.size)
+                assertEquals(1, f.browser.revocations.get())
+            }
+            val oldService = f.service
+            f.restart(freshService = true)
+            assertNotSame(oldService, f.service)
+            assertEquals(SessionPhase.SignedOut, f.controller.phase)
+            assertFalse(f.controller.signOutFinishing)
+            assertTrue(f.intents.pending().isEmpty())
+            assertNull(f.coreStore.load())
+            assertFalse(f.unwipedMarker.exists())
+        }
+    }
+
+    @Test fun retryCannotRetireTheDetachedOwnerWhileFullSignOutRevokesPush() {
+        val world = ExchangeWorld()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        world.controller(memberOf(workspaceA), durableSignOut = true, revokePush = { _, _ ->
+            entered.countDown()
+            assertTrue(release.await(5, TimeUnit.SECONDS))
+        }).use { f ->
+            try {
+                f.signIn("grant-push")
+                f.pushIdFile.writeText("test-push")
+                val owner = checkNotNull(f.service.captureAcceptedOwner())
+                f.controller.signOut()
+                assertEquals(SessionPhase.SignedOut, f.controller.phase)
+                f.controller.retrySignOuts()
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                val held = f.runningTasks()
+                f.controller.retrySignOuts()
+                f.awaitWorkersExcept(held)
+                assertFalse(owner.isRetired)
+                assertEquals(0, f.browser.revocations.get())
+                assertTrue(world.revocations.isEmpty())
+                release.countDown()
+                f.drainWorkers()
+                assertTrue(owner.isRetired)
+                assertEquals(1, f.browser.revocations.get())
+                assertEquals(1, world.revocations.size)
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test fun explicitSignOutRevokesTheLiveOwnerWithoutAVerifiedSubject() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.browser.subject = null
+            f.signIn("grant-no-subject")
+            val owner = checkNotNull(f.service.captureAcceptedOwner())
+            assertNull(owner.authenticatedSubject())
+            f.controller.signOut()
+            f.drainWorkers()
+            assertTrue(owner.isRetired)
+            assertFalse(f.service.isSignedIn)
+            assertNull(f.coreStore.load())
+            assertEquals(1, f.browser.revocations.get())
+        }
+    }
+
+    @Test fun retryRepeatsWorkspaceSignOutAfterDeviceBindingReadFails() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-device-binding")
+            val binding = f.tenantBinding()
+            val device = f.deviceIdFile.readText()
+            assertTrue(f.deviceIdFile.delete())
+            assertTrue(f.deviceIdFile.mkdir())
+            f.controller.signOutWorkspace(workspaceA.id)
+            f.drainWorkers()
+            assertTrue(f.controller.signOutFinishing)
+            assertNotNull(f.vault.open(binding)?.session)
+            assertTrue(world.revocations.isEmpty())
+            assertTrue(f.deviceIdFile.delete())
+            f.deviceIdFile.writeText(device)
+            f.controller.retrySignOuts()
+            f.drainWorkers()
+            assertNull(f.vault.open(binding)?.session)
+            assertFalse(f.controller.signOutFinishing)
+            assertEquals(1, world.revocations.size)
+        }
+    }
+
+    @Test fun stoppingTheColdStartJobDuringMemberLoadCannotRunUnfencedMaintenance() {
+        val world = ExchangeWorld()
+        val pusher = io.kodera.android.client.MatrixPusherRegistration("test-pushkey", "io.kodera.app",
+            url(ConnectionPolicy.HTTPS, "push.kodera.test/notify"))
+        world.controller(memberOf(workspaceA), clockMs = { world.clock.get() }, pusher = pusher).use { f ->
+            f.signIn("grant-job")
+            world.clock.addAndGet(MatrixReexchangeJobService.INTERVAL_MS)
+            val restarted = f.replaceColdStartController()
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            f.beforeMember = { entered.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)) }
+            val fence = io.kodera.android.client.SessionFence()
+            var finished = 0
+            val exchanges = world.exchangeRequests.size
+            val pushers = world.pushers.size
+            try {
+                restarted.runBackgroundMaintenance(fence) { finished++ }
+                runMainUntil("job restoring its member") { entered.count == 0L }
+                fence.invalidate()
+                release.countDown()
+                f.drainWorkers()
+                assertEquals(1, finished)
+                assertEquals(exchanges, world.exchangeRequests.size)
+                assertEquals(pushers, world.pushers.size)
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test fun maintenanceSkipsAnEmptyResolvedTenantEvenWhenTheRememberedTenantHasASession() {
+        val world = ExchangeWorld()
+        var tenant = io.kodera.android.client.ResolvedTenant("atelier", exchangeUrl)
+        val pusher = io.kodera.android.client.MatrixPusherRegistration("test-pushkey", "io.kodera.app",
+            url(ConnectionPolicy.HTTPS, "push.kodera.test/notify"))
+        world.controller(memberOf(workspaceA), clockMs = { world.clock.get() }, pusher = pusher,
+            tenants = { io.kodera.android.client.TenantResolution.Tenant(tenant) }).use { f ->
+            f.signIn("grant-tenant-changed")
+            f.controller.onBackground()
+            tenant = io.kodera.android.client.ResolvedTenant("unvisited", url(ConnectionPolicy.HTTPS,
+                "unvisited.kodera.test/_kodera/matrix/session"))
+            world.clock.addAndGet(MatrixReexchangeJobService.INTERVAL_MS)
+            val pushers = world.pushers.size
+            val exchanges = world.exchangeRequests.size
+            f.controller.runBackgroundMaintenance { }
+            f.drainWorkers()
+            assertEquals(exchanges, world.exchangeRequests.size)
+            assertEquals(pushers, world.pushers.size)
+            assertNotNull(f.vault.open(f.tenantBinding())?.session)
+        }
+    }
+
+    @Test fun foregroundRenewalUsesTheCurrentExchangeAdvertisement() {
+        val rotated = url(ConnectionPolicy.HTTPS, "matrix.$tenantServer/_kodera/matrix/session")
+        for (replacement in listOf(null, rotated)) {
+            val world = ExchangeWorld()
+            var advertisement: String? = exchangeUrl
+            world.controller(memberOf(workspaceA), clockMs = { world.clock.get() }, tenants = {
+                io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant("atelier", advertisement))
+            }).use { f ->
+                f.signIn("grant-host-change")
+                f.controller.onBackground()
+                advertisement = replacement
+                world.clock.addAndGet(MatrixReexchangeJobService.INTERVAL_MS)
+                f.controller.onForeground()
+                f.drainWorkers()
+                assertEquals(listOfNotNull(exchangeUrl, replacement), world.exchangeRequests.map { it.url })
+                assertEquals(0, world.ssoOpens.get())
+            }
+        }
+    }
+
+    @Test fun anOverLengthIdTokenLeavesStartupReplayPendingAndRetryable() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-long-replay")
+            f.browser.restoredSubject = vaultSubject
+            val installation = checkNotNull(f.vault.open(f.tenantBinding())).installationId
+            checkNotNull(f.intents).seal(io.kodera.android.client.SignOutIntent(issuer, vaultSubject,
+                url(ConnectionPolicy.HTTPS, tenantServer), tenantServer, "$exchangeUrl/sign-out", installation))
+            f.unwipedMarker.writeText("v2\n$issuer\n${workspaceA.id}")
+            f.browser.refreshAnswer = { grant, _ ->
+                FreshToken("access", StoredGrant(grant.issuer, "long-replay", vaultSubject), "x".repeat(8193))
+            }
+            f.restart(freshService = true)
+            assertEquals(SessionPhase.SignedOut, f.controller.phase)
+            assertTrue(f.controller.signOutFinishing)
+            assertTrue(world.revocations.isEmpty())
+            assertNotNull(f.coreStore.load())
+            assertEquals(1, f.intents.pending().size)
+            f.browser.refreshAnswer = { grant, _ ->
+                FreshToken("access", StoredGrant(grant.issuer, "valid-replay", vaultSubject), "valid-id")
+            }
+            f.controller.retrySignOuts()
+            f.drainWorkers()
+            assertEquals(1, world.revocations.size)
+            assertTrue(f.intents.pending().isEmpty())
+            assertFalse(f.controller.signOutFinishing)
+        }
+    }
+
+    @Test fun maintenanceContinuesToTheNextWorkspaceAfterATenantReadFails() {
+        val world = ExchangeWorld()
+        var failFirst = false
+        val attempted = java.util.concurrent.CopyOnWriteArrayList<String>()
+        world.controller(memberOf(workspaceA, workspaceB), clockMs = { world.clock.get() }, tenants = { id ->
+            attempted += id
+            if (id == workspaceA.id && failFirst) throw IllegalStateException("tenant unavailable")
+            io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant("atelier", exchangeUrl))
+        }).use { f ->
+            f.signIn("grant-maintenance-isolation", organisationId = workspaceB.id)
+            f.controller.onBackground()
+            world.clock.addAndGet(MatrixReexchangeJobService.INTERVAL_MS)
+            failFirst = true
+            attempted.clear()
+            val before = world.exchangeRequests.size
+            f.controller.runBackgroundMaintenance { }
+            f.drainWorkers()
+            assertEquals(listOf(workspaceA.id, workspaceB.id), attempted.toList())
+            assertEquals(before + 1, world.exchangeRequests.size)
         }
     }
 

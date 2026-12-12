@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show when two workspaces share a sign-in, and let you retry a workspace sign-out if the first attempt could not finish.
+
 - Keep unfinished sign-outs visible with Retry on every screen, and allow signing out of a single workspace. Preserve offline cleanup across restarts without interrupting messages on routine connection changes.
 
 - Finish offline sign-outs on reconnect and renew message access quietly while keeping the same device.

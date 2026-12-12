@@ -84,6 +84,8 @@ class AcceptedOwner internal constructor(val session: Session, internal val serv
     fun refreshWithIdToken(): OwnerRefresh = service.refreshWithIdTokenFor(this)
     /** Wipes only this owner's stored grant; its in-memory credential can still finish device revocation. */
     fun forgetLocalGrantForSignOut() { service.forgetLocalGrantForSignOut(this) }
+    /** Revokes a recovered grant before deleting its stored copy. Blocks. */
+    fun finishRecoveredSignOut(): Boolean = service.finishRecoveredSignOutFor(this)
     /** Explicit sign-out of this owner only; a replacement is left untouched. Blocks. */
     fun signOut() { service.signOutFor(this) }
     /** Returns the authenticated OIDC `sub` identity bound to this exact owner, or null if retired/absent. */
@@ -140,6 +142,8 @@ interface SignInService : AccessTokenProvider {
     fun cancelSignIn(attempt: SignInAttempt): Boolean = false
     /** No network. A repeated restore of the same held grant returns the same receipt. */
     fun restoreAccepted(): AcceptedOwner?
+    /** Recovers a retiring owner without interpreting an unavailable store as a missing grant. */
+    fun restoreAcceptedForSignOut(): AcceptedOwner? = restoreAccepted()
     /** Capture once when constructing a legacy requester; absent owners must fail closed. No store I/O. */
     fun captureAcceptedOwner(): AcceptedOwner?
 

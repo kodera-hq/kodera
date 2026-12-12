@@ -36,7 +36,7 @@ class MatrixReexchangeJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        running?.takeIf { it.parameters === params }?.let { it.fence.invalidate(); complete(it) }
+        running?.takeIf { it.parameters.jobId == params.jobId }?.let { it.fence.invalidate(); complete(it) }
         return true
     }
 

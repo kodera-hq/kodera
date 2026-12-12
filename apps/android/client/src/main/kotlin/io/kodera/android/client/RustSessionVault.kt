@@ -165,13 +165,39 @@ class RustSessionVault(
      *
      * @throws TokenStoreException when the entry cannot be read or written.
      */
-    fun removeSessionIfActive(binding: SessionVaultBinding, isActive: () -> Boolean): Boolean = synchronized(GATE) {
+    fun removeSessionIfActive(
+        binding: SessionVaultBinding,
+        sealSignOut: ((String, MatrixSessionRecord) -> Unit)? = null,
+        isActive: () -> Boolean,
+    ): Boolean = synchronized(GATE) {
         if (!isActive()) return false
         drain(binding)
         if (!isActive()) return false
         val (entry, key) = prepare(binding)
-        readable(entry, binding.account, key)?.let { record ->
-            sealBeforeWipe?.invoke(binding.issuer, entry.installationId.orEmpty(), listOf(binding.account to record))
+        fun seal(installation: String, record: MatrixSessionRecord) {
+            if (sealSignOut != null) sealSignOut(installation, record)
+            else sealBeforeWipe?.invoke(binding.issuer, installation, listOf(binding.account to record))
+        }
+        readable(entry, binding.account, key)?.let { seal(entry.installationId.orEmpty(), it) }
+        val legacy = read(legacyFile)
+        val legacyKey = legacy?.let { keystore { legacyKeys.existing() } }
+        if (legacy != null && legacyKey != null) {
+            val plaintext = try {
+                Kdv2SessionVaultCodec.openV1Checked(legacy, binding.organisationId, binding.deviceId, legacyKey)
+            } catch (_: VaultV2Failure) {
+                null
+            } catch (_: VaultKeyOperationException) {
+                throw TokenStoreException("session vault key unavailable")
+            }
+            val record = plaintext?.let {
+                try { MatrixSessionRecord.fromKdv1PersistedSessionJson(it, binding.account, now()) }
+                catch (_: VaultV2Failure) { null }
+                finally { it.fill(0) }
+            }
+            if (record != null) {
+                seal("", record)
+                retireLegacy()
+            }
         }
         if (entry.removeSession(binding.account)) write(entryFile(accountName(binding.issuer)), entry.toCanonicalBytes())
         true

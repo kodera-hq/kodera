@@ -662,9 +662,10 @@ class MatrixSessionExchangeClient internal constructor(
                 val latest = deadlines.read(realm, url) ?: MatrixExchangeHold()
                 pending(latest)?.let { if (it === SLEPT) continue else return it }
                 val counted = latest.copy(notBeforeMillis = 0L, recordedAtMillis = 0L, attempts = latest.attempts + 1)
+                fence.checkActive()
                 beforeAttempt()
                 val answer = send(endpoint, token, body, fence, cancelInFlight)
-                if (answer is Answer.Status) afterResponse()
+                if (answer is Answer.Status && answer.code in listOf(400, 401, 403, 404, 405, 409)) afterResponse()
                 val outcome: MatrixExchangeOutcome? = when (answer) {
                     is Answer.Session -> {
                         // The session is issued: whatever the store says, it reaches [issued], which logs it out
@@ -786,7 +787,8 @@ class MatrixSessionExchangeClient internal constructor(
 
     /** The caller has already checked endpoint and subject binding. Never follows redirects. */
     fun signOut(url: String, installationId: String, idToken: String, fence: SessionFence = SessionFence()): SignOutAnswer {
-        require(idToken.length in 1..8192 && idToken.all { it.code in 0x21..0x7e })
+        if (idToken.length !in 1..8192 || idToken.any { it.code !in 0x21..0x7e })
+            throw MatrixClientException(MatrixClientError.TRY_LATER)
         val body = JsonObject().apply { addProperty("installation_id", installationId) }.toString().toByteArray()
         val request = Request.Builder().url(url).header("Authorization", "Bearer $idToken")
             .header("Cache-Control", "no-store").post(oneShotBody(body)).build()
@@ -889,7 +891,11 @@ class MatrixSessionExchangeClient internal constructor(
                 else if (response.code == 200) Answer.Session(readBounded(response))
                 else Answer.Status(response.code, retryAfterSeconds(response, clockMillis()))
             }
-            if (cancelInFlight) fencedRequest(request, fence, receive) else http.newCall(request).execute().use(receive)
+            if (cancelInFlight) fencedRequest(request, fence, receive) else {
+                val call = http.newCall(request)
+                fence.checkActive()
+                call.execute().use(receive)
+            }
         } catch (error: IOException) {
             fence.checkActive()
             Answer.Failed(reason(error))

@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
                             onWorkspaceRetry = session::retryWorkspace,
                             onSignOut = session::signOut,
                             onSignOutWorkspace = session::signOutWorkspace,
+                            workspaceSignOutNotice = session.workspaceSignOutNotice,
                             signOutFinishing = session.signOutFinishing,
                             onSignOutRetry = session::retrySignOuts,
                             telecomCoordinator = session.telecomCoordinator,

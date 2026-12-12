@@ -51,12 +51,15 @@ class SignOutIntentStore(
     private val loopback: LoopbackPolicy = LoopbackPolicy.REFUSE,
     private val sync: (File) -> Unit = RustSessionVault::fsync,
 ) {
-    /** Nonblocking reservation closes the UI-to-worker gap before the vault can be read and sealed. */
+    private fun issuerState(issuer: String): IssuerState =
+        RESERVATIONS.computeIfAbsent(directory.absolutePath + "\n" + issuer) { IssuerState() }
+
+    /** Publishes retirement without making the main thread wait for a disk operation. */
     fun reserveIssuer(issuer: String): () -> Unit {
-        val counter = RESERVATIONS.computeIfAbsent(directory.absolutePath + "\n" + issuer) { java.util.concurrent.atomic.AtomicInteger() }
-        counter.incrementAndGet()
-        val released = java.util.concurrent.atomic.AtomicBoolean()
-        return { if (released.compareAndSet(false, true)) counter.decrementAndGet() }
+        val state = issuerState(issuer)
+        synchronized(state) { state.generation++; state.reservations++ }
+        var released = false
+        return { synchronized(state) { if (!released) { released = true; state.reservations-- } } }
     }
 
     fun seal(intent: SignOutIntent) = synchronized(GATE) {
@@ -73,7 +76,18 @@ class SignOutIntentStore(
     /** Unknown HTTP outcomes survive process death under the same independent encrypted key. */
     fun admit(intent: SignOutIntent) = synchronized(GATE) {
         validate(intent)
-        write(File(directory, name(intent).removeSuffix(".sealed") + ".admission"), intent)
+        val file = File(directory, name(intent).removeSuffix(".sealed") + ".admission")
+        // A later failure must never delete the record of an earlier request.
+        if (!Files.notExists(file.toPath())) {
+            read(file)
+            storage { syncParents(); sync(directory) }
+            return@synchronized
+        }
+        try { write(file, intent) } catch (error: TokenStoreException) {
+            // This attempt has yet to send, and no older admission was present.
+            runCatching { remove(file) }
+            throw error
+        }
     }
 
     fun admissions(issuer: String? = null): List<SignOutIntent> = synchronized(GATE) {
@@ -85,14 +99,30 @@ class SignOutIntentStore(
         if (file.exists()) remove(file)
     }
 
-    /** The admission and reservation check is atomic; the caller's HTTP work runs outside the gate. */
-    fun <T> beforeExchange(issuer: String, grant: SignOutGrant?, block: () -> T): T {
-        fun reserved() = (RESERVATIONS[directory.absolutePath + "\n" + issuer]?.get() ?: 0) > 0
-        if (synchronized(GATE) { reserved() } || !replay(issuer, grant)) throw SignOutPendingException()
-        synchronized(GATE) {
-            if (reserved() || pending(issuer).isNotEmpty()) throw SignOutPendingException()
+    /** The caller persists each attempted send through the supplied guard, outside the replay and deadline reads. */
+    fun <T> beforeExchange(issuer: String, grant: SignOutGrant?, block: (admit: (SignOutIntent, SessionFence) -> Unit) -> T): T {
+        val state = issuerState(issuer)
+        val generation = synchronized(state) {
+            if (state.reservations != 0) throw SignOutPendingException()
+            state.generation
         }
-        return block()
+        if (!replay(issuer, grant)) throw SignOutPendingException()
+        fun checkReservation() {
+            if (pending(issuer).isNotEmpty()) throw SignOutPendingException()
+            synchronized(state) {
+                if (state.reservations != 0 || state.generation != generation) throw SignOutPendingException()
+            }
+        }
+        synchronized(GATE) { checkReservation() }
+        return block { intent, fence ->
+            require(intent.issuer == issuer)
+            synchronized(GATE) {
+                fence.checkActive()
+                // If retirement starts after this check, its snapshot still waits for the admitted write.
+                checkReservation()
+                admit(intent)
+            }
+        }
     }
 
     /** Claims serialize each intent, without holding the disk gate during network calls or sleeps. */
@@ -137,8 +167,10 @@ class SignOutIntentStore(
                 }
                 val token = intent.accessToken
                 if (token != null && client.completeLogout(intent.homeserverOrigin, token, fence)) update(null)
-            } catch (_: IOException) { /* Keep the same step after an offline or identity refresh failure. */ }
-            finally { synchronized(GATE) { CLAIMS.remove(file.absolutePath) } }
+            } catch (_: IOException) { /* Keep the same step after an offline failure. */ }
+            catch (error: MatrixClientException) {
+                if (error.reason != MatrixClientError.TRY_LATER) throw error
+            } finally { synchronized(GATE) { CLAIMS.remove(file.absolutePath) } }
         }
         if (retryWait > 0) {
             client.pause(retryWait, fence)
@@ -211,9 +243,11 @@ class SignOutIntentStore(
     private inline fun <T> storage(block: () -> T): T = try { block() }
     catch (_: Exception) { throw TokenStoreException("sign-out intents unavailable") }
 
+    private class IssuerState(var generation: Long = 0, var reservations: Int = 0)
+
     private companion object {
         val GATE = Any()
         val CLAIMS = HashSet<String>()
-        val RESERVATIONS = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+        val RESERVATIONS = java.util.concurrent.ConcurrentHashMap<String, IssuerState>()
     }
 }

@@ -229,22 +229,77 @@ class SignOutIntentStoreTests {
 
     @Test fun completedDeviceSignOutLeavesTheOldRefreshCredentialRefused() {
         var revoked = false
+        var replacementIssued = false
+        val exchangeUrl = endpoint.removeSuffix("/sign-out")
         answer = { request ->
             when {
                 request.url == endpoint -> { revoked = true; MatrixHttpReply(204) }
-                request.url.endsWith("/refresh") && revoked -> MatrixHttpReply(401,
-                    """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
+                request.url == exchangeUrl && revoked -> {
+                    replacementIssued = true
+                    MatrixHttpReply(200, ("""{"user_id":"@alice:$server","device_id":"KDR${"A".repeat(26)}",""" +
+                        """"access_token":"syt_replacement","refresh_token":"syr_replacement","expires_in_ms":300000}""").toByteArray())
+                }
+                request.url.endsWith("/refresh") && revoked && replacementIssued ->
+                    if ("syr_replacement" in request.bodyUtf8.orEmpty()) {
+                        MatrixHttpReply(200, """{"access_token":"syt_rotated","refresh_token":"syr_rotated"}""".toByteArray())
+                    } else MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
                 else -> MatrixHttpReply(500)
             }
         }
         store().seal(intent())
-        assertTrue(store().replay(grant = grant()))
+        val issued = store().beforeExchange(issuer, grant()) { admit ->
+            val replacementInstallation = "01935800-0000-7000-8000-000000000043"
+            val fence = SessionFence()
+            client.exchange(checkNotNull(MatrixSessionExchangeEndpoint.validate(exchangeUrl, server)), server,
+                "@alice:$server", replacementInstallation, { "fresh-alice" }, fence,
+                beforeAttempt = { admit(intent(access = null, id = replacementInstallation), fence) })
+        } as MatrixExchangeOutcome.Issued
+        assertTrue(revoked)
+        assertTrue(replacementIssued)
+        assertEquals(listOf(endpoint, exchangeUrl), requests.map { it.url })
+        assertEquals("syt_replacement", issued.session.accessToken)
         val matrix = MatrixRoomClient(CoreRequester("https://core.kodera.test", io.kodera.android.domain.LoopbackPolicy.REFUSE, FakeTokens()),
             io.kodera.android.domain.LoopbackPolicy.REFUSE, httpStub = MatrixHttpStub { request -> requests += request; answer(request) })
         assertEquals(MatrixClientError.UNAUTHORIZED, assertThrows(MatrixClientException::class.java) {
             matrix.refreshSession(origin, "old-refresh")
         }.reason)
         assertTrue(requests.last().bodyUtf8.orEmpty().contains("old-refresh"))
+        assertEquals("syt_rotated", matrix.refreshSession(origin, checkNotNull(issued.session.refreshToken)).first)
+    }
+
+    @Test fun aCompletedRetirementRefusesAWorkerPausedBeforeAdmission() {
+        val store = store()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val resume = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val fence = SessionFence()
+        try {
+            val exchange = pool.submit<Throwable?> {
+                runCatching {
+                    store.beforeExchange(issuer, grant()) { admit ->
+                        val url = endpoint.removeSuffix("/sign-out")
+                        client.exchange(checkNotNull(MatrixSessionExchangeEndpoint.validate(url, server)), server, "@alice:$server",
+                            installation, idToken = {
+                                entered.countDown()
+                                assertTrue(resume.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                                "fresh-alice"
+                            }, fence = fence, beforeAttempt = { admit(intent(access = null), fence) })
+                    }
+                }.exceptionOrNull()
+            }
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val freshInstance = store()
+            val release = freshInstance.reserveIssuer(issuer)
+            try {
+                assertTrue(freshInstance.admissions(issuer).isEmpty())
+                freshInstance.seal(intent())
+                assertTrue(freshInstance.replay(issuer, grant()))
+            } finally { release() }
+            resume.countDown()
+            assertTrue(exchange.get(5, java.util.concurrent.TimeUnit.SECONDS) is SignOutPendingException)
+            assertTrue(freshInstance.admissions(issuer).isEmpty())
+            assertEquals(listOf(endpoint), requests.map { it.url })
+        } finally { resume.countDown(); pool.shutdownNow() }
     }
 
     @Test fun exchangeBlockAndRetrySleepLeaveTheDiskGateAvailable() {
