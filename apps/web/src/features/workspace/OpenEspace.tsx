@@ -11,18 +11,17 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { beginMatrixSignIn, getMatrixSession } from '../../auth/matrix'
 import {
-  beginMatrixSignIn,
-  getMatrixSession,
+  recoverMatrixRealmSignIn,
   signInToMatrixDesktop,
   updateDesktopMatrixExchangeTarget,
-  recoverMatrixRealmSignIn,
-} from '../../auth/matrix'
+} from '../../auth/matrixDesktop'
 import {
   DesktopMatrixExchangeRefused,
-  isDesktopBundledOrigin,
   matrixExchangeOrigin,
-} from '../../auth/desktopOidc'
+} from '../../auth/desktopMatrixExchange'
+import { isDesktopBundledOrigin } from '../../auth/desktopOidc'
 import { authAdapter } from '../../auth/oidc'
 import type { MatrixSession } from '../../auth/matrix'
 import { espaceDevHomeserver, espaceDevServerName, matrixDomain } from '../../config'

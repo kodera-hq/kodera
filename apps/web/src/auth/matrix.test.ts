@@ -667,7 +667,7 @@ describe('host-owned messaging sign-in', () => {
   }
   it('uses the host and refreshes there while keeping every credential out of storage and markup', async () => {
     const invoke = await setup()
-    const { signInToMatrixDesktop } = await import('./matrix')
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
     const { session } = await signInToMatrixDesktop(HS, '/workspace', SUB, target)
     expect(invoke).toHaveBeenCalledOnce()
     expect(invoke).toHaveBeenCalledWith('desktop_matrix_exchange_session', {
@@ -704,7 +704,8 @@ describe('host-owned messaging sign-in', () => {
     'withdraws the live address before renewal: %s',
     async (url) => {
       const invoke = await setup()
-      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } =
+        await import('./matrixDesktop')
       const { session } = await signInToMatrixDesktop(HS, '/workspace', SUB, target)
       updateDesktopMatrixExchangeTarget(
         target.serverName,
@@ -718,9 +719,9 @@ describe('host-owned messaging sign-in', () => {
     'blocks renewal from a replaced registration for the same account and origin: %s',
     async (outcome) => {
       const invoke = await setup()
-      const desktopOidc = await import('./desktopOidc')
+      const desktopOidc = await import('./desktopMatrixExchange')
       const hostSession = vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession')
-      const { signInToMatrixDesktop } = await import('./matrix')
+      const { signInToMatrixDesktop } = await import('./matrixDesktop')
       const origin = 'https://matrix.example.org'
       const aliceTarget = {
         ...target,
@@ -746,7 +747,7 @@ describe('host-owned messaging sign-in', () => {
     'keeps a replacement registration when an earlier renewal finishes: %s',
     async (outcome) => {
       const invoke = await setup()
-      const { signInToMatrixDesktop } = await import('./matrix')
+      const { signInToMatrixDesktop } = await import('./matrixDesktop')
       const first = (await signInToMatrixDesktop(HS, '/', SUB, target)).session
       let release!: () => void
       invoke.mockReturnValueOnce(
@@ -777,7 +778,8 @@ describe('host-owned messaging sign-in', () => {
   )
   it('keeps a renewal valid when another workspace updates its target', async () => {
     const invoke = await setup()
-    const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+    const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } =
+      await import('./matrixDesktop')
     const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
     let release!: (value: unknown) => void
     invoke.mockReturnValueOnce(
@@ -801,9 +803,10 @@ describe('host-owned messaging sign-in', () => {
     'blocks dispatch if the target is withdrawn while loading the auth adapter: renewal=%s',
     async (renewal) => {
       const invoke = await setup()
-      const desktopOidc = await import('./desktopOidc')
+      const desktopOidc = await import('./desktopMatrixExchange')
       const hostSession = vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession')
-      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } =
+        await import('./matrixDesktop')
       const session = renewal
         ? (await signInToMatrixDesktop(HS, '/', SUB, target)).session
         : undefined
@@ -829,8 +832,9 @@ describe('host-owned messaging sign-in', () => {
     'checks the target again before installing credentials: renewal=%s restored=%s',
     async (renewal, restored) => {
       await setup()
-      const desktopOidc = await import('./desktopOidc')
-      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      const desktopOidc = await import('./desktopMatrixExchange')
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } =
+        await import('./matrixDesktop')
       const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
       type Bootstrap = Awaited<ReturnType<typeof desktopOidc.desktopMatrixExchangeSession>>
       let release!: (value: Bootstrap) => void
@@ -866,8 +870,9 @@ describe('host-owned messaging sign-in', () => {
     'clears a matching session when target withdraws on initial retryable rejection: restored=%s',
     async (restored) => {
       await setup()
-      const desktopOidc = await import('./desktopOidc')
-      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      const desktopOidc = await import('./desktopMatrixExchange')
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } =
+        await import('./matrixDesktop')
       await signInToMatrixDesktop(HS, '/', SUB, target)
       let fail!: (error: Error) => void
       const hostSession = vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession').mockReturnValueOnce(
@@ -876,7 +881,10 @@ describe('host-owned messaging sign-in', () => {
         })
       )
       const pending = signInToMatrixDesktop(HS, '/', SUB, target)
-      const rejected = expect(pending).rejects.toMatchObject({ problem: 'refused' })
+      const rejected = Promise.all([
+        expect(pending).rejects.toBeInstanceOf(MatrixSignInFailed),
+        expect(pending).rejects.toMatchObject({ problem: 'refused' }),
+      ])
       await vi.waitFor(() => expect(hostSession).toHaveBeenCalledOnce())
       fail(new desktopOidc.DesktopMatrixExchangeRefused('matrix_retry_later'))
       queueMicrotask(() => {
@@ -889,7 +897,8 @@ describe('host-owned messaging sign-in', () => {
   )
   it('refuses renewal after Core changes the exchange origin', async () => {
     const invoke = await setup()
-    const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+    const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } =
+      await import('./matrixDesktop')
     const { session } = await signInToMatrixDesktop(HS, '/workspace', SUB, target)
     const updated = {
       ...target,
@@ -910,7 +919,8 @@ describe('host-owned messaging sign-in', () => {
     'rejects a withdrawn in-flight address during renewal=%s restored=%s',
     async (renewal, restored) => {
       const invoke = await setup()
-      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } =
+        await import('./matrixDesktop')
       const session = renewal
         ? (await signInToMatrixDesktop(HS, '/', SUB, target)).session
         : undefined
@@ -937,7 +947,7 @@ describe('host-owned messaging sign-in', () => {
   )
   it.each(['device_id', 'user_id'])('refuses a renewal with a changed %s', async (field) => {
     const invoke = await setup()
-    const { signInToMatrixDesktop } = await import('./matrix')
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
     const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
     invoke.mockResolvedValueOnce({
       ...ready,
@@ -951,7 +961,8 @@ describe('host-owned messaging sign-in', () => {
     'clears only the captured registration on in-flight sign-in withdrawal: replaced=%s',
     async (replaced) => {
       const invoke = await setup()
-      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } =
+        await import('./matrixDesktop')
       const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
       expect(getMatrixSession()).toBe(session)
       let release!: (value: unknown) => void
@@ -979,7 +990,7 @@ describe('host-owned messaging sign-in', () => {
     'matrix_other_person',
   ])('ends renewal after %s', async (problem) => {
     const invoke = await setup()
-    const { signInToMatrixDesktop } = await import('./matrix')
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
     const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
     invoke.mockResolvedValueOnce({ outcome: 'refused', problem })
     await expect(session.refresh(session.refreshToken)).rejects.toBeInstanceOf(RefreshRefused)
@@ -989,8 +1000,8 @@ describe('host-owned messaging sign-in', () => {
     'keeps the registered session and the original renewal error after %s',
     async (problem) => {
       await setup()
-      const desktopOidc = await import('./desktopOidc')
-      const { signInToMatrixDesktop } = await import('./matrix')
+      const desktopOidc = await import('./desktopMatrixExchange')
+      const { signInToMatrixDesktop } = await import('./matrixDesktop')
       const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
       const error = new desktopOidc.DesktopMatrixExchangeRefused(problem)
       vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession').mockRejectedValueOnce(error)
@@ -1013,7 +1024,7 @@ describe('host-owned messaging sign-in', () => {
         finish = resolve
       })
     )
-    const { signInToMatrixDesktop } = await import('./matrix')
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
     const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
     invoke.mockResolvedValueOnce({ outcome: 'refused', problem: 'matrix_realm_sign_in_required' })
     await expect(session.refresh(session.refreshToken)).rejects.toBeInstanceOf(RefreshRefused)
@@ -1040,7 +1051,7 @@ describe('host-owned messaging sign-in', () => {
           release = resolve
         })
       )
-      const { signInToMatrixDesktop } = await import('./matrix')
+      const { signInToMatrixDesktop } = await import('./matrixDesktop')
       const pending = signInToMatrixDesktop(HS, '/', SUB, target)
       const rejected = expect(pending).rejects.toMatchObject({
         problem: 'matrix_realm_sign_in_required',
@@ -1071,7 +1082,7 @@ describe('host-owned messaging sign-in', () => {
     're-exchanges directly only for a hard unknown-token refusal: %s',
     async (hard) => {
       const invoke = await setup()
-      const { signInToMatrixDesktop } = await import('./matrix')
+      const { signInToMatrixDesktop } = await import('./matrixDesktop')
       const { refreshingFetch } = await import('../features/espace/matrix/refresh')
       const { session } = await signInToMatrixDesktop(HS, '/workspace', SUB, target)
       invoke.mockResolvedValueOnce({ ...ready, access_token: 'renewed-access' })
@@ -1114,7 +1125,7 @@ describe('host-owned messaging sign-in', () => {
       const signIn = vi.spyOn(authAdapter, 'signIn').mockResolvedValue()
       const signOut = vi.spyOn(authAdapter, 'signOut').mockResolvedValue()
       invoke.mockResolvedValue({ outcome: 'refused', problem })
-      const { signInToMatrixDesktop } = await import('./matrix')
+      const { signInToMatrixDesktop } = await import('./matrixDesktop')
       await expect(signInToMatrixDesktop(HS, '/', SUB, target)).rejects.toMatchObject({ problem })
       expect(signIn).toHaveBeenCalledTimes(problem === 'matrix_realm_sign_in_required' ? 1 : 0)
       if (problem === 'matrix_realm_sign_in_required') expect(signIn).toHaveBeenCalledWith('work')
@@ -1130,7 +1141,7 @@ describe('host-owned messaging sign-in', () => {
         refuse = resolve
       })
     )
-    const { signInToMatrixDesktop } = await import('./matrix')
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
     const pending = signInToMatrixDesktop(HS, '/', SUB, target)
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce())
     const replacement: MatrixSession = {
@@ -1164,7 +1175,7 @@ describe('host-owned messaging sign-in', () => {
         'fetch',
         vi.fn(async () => json(200, login))
       )
-      const { signInToMatrixDesktop } = await import('./matrix')
+      const { signInToMatrixDesktop } = await import('./matrixDesktop')
       const { session } = await signInToMatrixDesktop(HS, '/workspace', SUB, target)
       expect(session.userId).toBe(login.user_id)
       expect(invoke.mock.calls.map(([command]) => command)).toEqual([
@@ -1183,7 +1194,7 @@ describe('host-owned messaging sign-in', () => {
   ])('never falls back or changes realm credentials after %s', async (problem) => {
     const invoke = await setup()
     invoke.mockResolvedValue({ outcome: 'refused', problem })
-    const { signInToMatrixDesktop } = await import('./matrix')
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
     await expect(signInToMatrixDesktop(HS, '/workspace', SUB, target)).rejects.toMatchObject({
       problem,
     })
@@ -1195,7 +1206,7 @@ describe('host-owned messaging sign-in', () => {
   })
   it('ends only the displayed workspace when access ends and leaves another workspace alone', async () => {
     const invoke = await setup()
-    const { signInToMatrixDesktop } = await import('./matrix')
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
     const another: MatrixSession = {
       baseUrl: 'https://other.example.org',
       userId: `@${SUB}:other.example.org`,
@@ -1225,14 +1236,14 @@ describe('host-owned messaging sign-in', () => {
   ])('fails closed on malformed host data %#', async (payload) => {
     const invoke = await setup()
     invoke.mockResolvedValue(payload)
-    const { signInToMatrixDesktop } = await import('./matrix')
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
     await expect(signInToMatrixDesktop(HS, '/workspace', SUB, target)).rejects.toThrow()
     expect(invoke).toHaveBeenCalledOnce()
     expect(getMatrixSession()).toBeUndefined()
   })
   it('the browser never invokes the exchange even when Core advertises it', async () => {
     const invoke = await setup(false)
-    const { desktopMatrixExchangeSession } = await import('./desktopOidc')
+    const { desktopMatrixExchangeSession } = await import('./desktopMatrixExchange')
     expect(await desktopMatrixExchangeSession(target, SUB)).toBeUndefined()
     let navigated = ''
     beginMatrixSignIn(HS, '/workspace', {
@@ -1251,7 +1262,8 @@ describe('host-owned messaging sign-in', () => {
   })
   it('rejects every advertised URL ambiguity before IPC', async () => {
     const invoke = await setup()
-    const { desktopMatrixExchangeSession, matrixExchangeOrigin } = await import('./desktopOidc')
+    const { desktopMatrixExchangeSession, matrixExchangeOrigin } =
+      await import('./desktopMatrixExchange')
     for (const url of [
       target.matrixSessionExchangeUrl.replace('https:', 'http:'),
       target.matrixSessionExchangeUrl.replace('matrix.acme', 'evilacme'),

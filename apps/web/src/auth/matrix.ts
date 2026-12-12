@@ -29,25 +29,11 @@
 // One device per homeserver per browser: two tabs share it, and signing out in one ends the
 // other's session too, since Synapse's `/logout` deletes the device.
 
-import {
-  DesktopMatrixExchangeRefused,
-  desktopMatrixSsoLoopback,
-  desktopMatrixExchangeSession,
-  isDesktopBundledOrigin,
-  matrixExchangeOrigin,
-} from './desktopOidc'
-import type { DesktopMatrixExchangeTarget } from './desktopOidc'
-
-const DEVICE_KEY = 'kodera.web.espace.device:'
-/**
- * The Console page Synapse returns to. Every tenant's `sso.client_whitelist` names the Console's
- * origin (ADR-0009) with a trailing `/`: Synapse matches by prefix, and without the slash
- * `https://app.kodera.io.elsewhere.example/` would receive the login token too.
- */
 export const MATRIX_CALLBACK_PATH = '/espace/callback'
+const DEVICE_KEY = 'kodera.web.espace.device:'
 /** Signing out never waits on the homeserver longer than this. */
 const SIGN_OUT_WAIT_MS = 3_000
-const PENDING_KEY = 'kodera.web.espace.signin'
+export const MATRIX_PENDING_KEY = 'kodera.web.espace.signin'
 /** How Synapse lists the Console's devices to the member. */
 const DEVICE_NAME = 'Kodera'
 
@@ -82,50 +68,6 @@ export class MatrixSignInFailed extends Error {
 
 export interface MatrixRefreshOptions {
   hardUnknownToken?: boolean
-}
-const exchangeTargets = new Map<string, DesktopMatrixExchangeTarget | undefined>()
-const exchangeTargetVersions = new Map<string, number>()
-/** Updated from the latest Core tenant record, including withdrawal. */
-export function updateDesktopMatrixExchangeTarget(
-  serverName: string,
-  target: DesktopMatrixExchangeTarget | undefined
-): void {
-  exchangeTargetVersions.set(serverName, (exchangeTargetVersions.get(serverName) ?? 0) + 1)
-  exchangeTargets.set(
-    serverName,
-    target !== undefined &&
-      target.serverName === serverName &&
-      matrixExchangeOrigin(target.matrixSessionExchangeUrl, serverName) !== undefined
-      ? { ...target }
-      : undefined
-  )
-}
-const recoveredRealmRefusals = new WeakSet<Error>()
-export interface MatrixRealmIdentity {
-  issuer: string
-  subject: string
-  realm: string
-}
-export async function recoverMatrixRealmSignIn(
-  error: unknown,
-  expected: MatrixRealmIdentity | undefined
-): Promise<void> {
-  if (
-    !(error instanceof DesktopMatrixExchangeRefused) ||
-    error.problem !== 'matrix_realm_sign_in_required' ||
-    recoveredRealmRefusals.has(error)
-  )
-    return
-  recoveredRealmRefusals.add(error)
-  const { authAdapter } = await import('./oidc')
-  const user = authAdapter.getSnapshot().user
-  if (
-    expected !== undefined &&
-    user?.realm === expected.realm &&
-    user.identity?.issuer === expected.issuer &&
-    user.identity.subject === expected.subject
-  )
-    await authAdapter.signIn(expected.realm)
 }
 
 /** A Synapse access token, and how to buy the next one. The shape Espace's store takes. */
@@ -187,6 +129,11 @@ export function getMatrixSession(): MatrixSession | undefined {
   return activeSession
 }
 
+/** Opaque session generation; changes whenever a session is installed or cleared. */
+export function getMatrixSessionGeneration(): number {
+  return sessionGeneration
+}
+
 /** Opaque registration identity; never contains credentials or user metadata. */
 export function getMatrixRegistrationStamp(): object {
   return registrationStamp
@@ -206,7 +153,11 @@ export function registerMatrixSession(session: MatrixSession, onClear?: () => vo
   installMatrixSession(session, {}, onClear)
 }
 
-function installMatrixSession(session: MatrixSession, stamp: object, onClear?: () => void): void {
+export function installMatrixSession(
+  session: MatrixSession,
+  stamp: object,
+  onClear?: () => void
+): void {
   sessionGeneration += 1
   registrationRevision += 1
   registrationStamp = stamp
@@ -305,7 +256,7 @@ export function homeserverOrigin(baseUrl: string): string {
   return url.origin
 }
 
-function randomState(): string {
+export function randomMatrixState(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
@@ -328,178 +279,21 @@ export function beginMatrixSignIn(
   deps: Dependencies & { navigate?: (url: string) => void } = {}
 ): void {
   const origin = homeserverOrigin(baseUrl)
-  const state = randomState()
+  const state = randomMatrixState()
   const pending: Pending = { state, baseUrl: origin, returnTo }
-  ;(deps.sessionStorage ?? window.sessionStorage).setItem(PENDING_KEY, JSON.stringify(pending))
+  ;(deps.sessionStorage ?? window.sessionStorage).setItem(
+    MATRIX_PENDING_KEY,
+    JSON.stringify(pending)
+  )
   const back = new URL(MATRIX_CALLBACK_PATH, deps.consoleOrigin ?? window.location.origin)
   back.searchParams.set('state', state)
   const target = `${origin}/_matrix/client/v3/login/sso/redirect?redirectUrl=${encodeURIComponent(back.href)}`
   ;(deps.navigate ?? ((url: string) => window.location.assign(url)))(target)
 }
 
-/** Completes native browser SSO while keeping the bundled WebView at its internal origin. */
-export async function signInToMatrixDesktop(
-  baseUrl: string,
-  returnTo: string,
-  expectedSub: string,
-  exchangeTarget?: DesktopMatrixExchangeTarget,
-  resolveInteractiveOrigin?: () => Promise<string>
-): Promise<{ session: MatrixSession; returnTo: string }> {
-  if (expectedSub.length === 0) throw new MatrixSignInFailed('other-person')
-  let origin = homeserverOrigin(baseUrl)
-  const generation = sessionGeneration
-  if (isDesktopBundledOrigin() && exchangeTarget !== undefined) {
-    const { serverName, issuer } = exchangeTarget
-    updateDesktopMatrixExchangeTarget(serverName, exchangeTarget)
-    const captureTarget = () => {
-      const target = exchangeTargets.get(serverName)
-      if (target === undefined || target.issuer !== issuer) return undefined
-      const targetOrigin = matrixExchangeOrigin(target.matrixSessionExchangeUrl, serverName)
-      if (targetOrigin === undefined) return undefined
-      const targetVersion = exchangeTargetVersions.get(serverName) ?? 0
-      return {
-        target,
-        targetOrigin,
-        current: () => {
-          const latest = exchangeTargets.get(serverName)
-          return (
-            latest?.issuer === issuer &&
-            latest.matrixSessionExchangeUrl === target.matrixSessionExchangeUrl &&
-            (exchangeTargetVersions.get(serverName) ?? 0) === targetVersion
-          )
-        },
-      }
-    }
-    const refuseSignIn = (endSession?: () => void): never => {
-      endSession?.()
-      throw new MatrixSignInFailed('refused')
-    }
-    const hostSession = async (
-      binding: NonNullable<ReturnType<typeof captureTarget>>,
-      refresh: boolean,
-      current: () => boolean,
-      endSession?: () => void
-    ) => {
-      const { authAdapter } = await import('./oidc')
-      const user = authAdapter.getSnapshot().user
-      const expected =
-        user?.identity?.issuer !== issuer || user.identity.subject !== expectedSub
-          ? undefined
-          : { issuer, subject: expectedSub, realm: user.realm }
-      if (!current()) return refuseSignIn(endSession)
-      let result
-      try {
-        result = await desktopMatrixExchangeSession(binding.target, expectedSub, refresh)
-      } catch (error) {
-        if (!current()) return refuseSignIn(endSession)
-        if (
-          error instanceof DesktopMatrixExchangeRefused &&
-          (error.problem === 'matrix_access_ended' ||
-            error.problem === 'matrix_realm_sign_in_required')
-        ) {
-          const recovery = recoverMatrixRealmSignIn(error, expected).catch(() => undefined)
-          if (endSession === undefined) void recovery
-          else {
-            await recovery
-            if (!current()) return refuseSignIn(endSession)
-            endSession()
-          }
-        }
-        throw error
-      }
-      if (!current() || (result !== undefined && result.baseUrl !== binding.targetOrigin))
-        return refuseSignIn(endSession)
-      return result
-    }
-    const binding = captureTarget()
-    const captured = activeSession
-    const stamp = registrationStamp
-    const endSession = () => {
-      if (
-        activeSession === captured &&
-        registrationStamp === stamp &&
-        captured?.userId === `@${expectedSub}:${serverName}`
-      )
-        clearMatrixSession()
-    }
-    if (binding === undefined) return refuseSignIn(endSession)
-    let bootstrap
-    try {
-      bootstrap = await hostSession(binding, false, binding.current, endSession)
-    } catch (error) {
-      if (!binding.current()) return refuseSignIn(endSession)
-      throw error
-    }
-    if (!binding.current()) return refuseSignIn(endSession)
-    if (sessionGeneration !== generation) throw new MatrixSignInFailed('unexpected-callback')
-    if (bootstrap !== undefined) {
-      const sessionStamp = {}
-      const isRegistered = () => activeSession === session && registrationStamp === sessionStamp
-      const session: MatrixSession = {
-        ...bootstrap,
-        // An opaque local marker satisfies the store interface; the host owns rotation.
-        refreshToken: 'desktop-host-owned',
-        refresh: async (_token, options) => {
-          if (!isRegistered()) throw new RefreshRefused()
-          const refuse = (): never => {
-            if (isRegistered()) clearMatrixSession()
-            throw new RefreshRefused()
-          }
-          const target = captureTarget()
-          if (target?.targetOrigin !== session.baseUrl) return refuse()
-          const current = () => isRegistered() && target.current()
-          let renewed
-          try {
-            renewed = await hostSession(target, options?.hardUnknownToken !== true, current)
-          } catch (error) {
-            if (
-              !current() ||
-              (error instanceof MatrixSignInFailed && error.problem === 'refused') ||
-              (error instanceof DesktopMatrixExchangeRefused &&
-                (error.problem === 'matrix_access_ended' ||
-                  error.problem === 'matrix_realm_sign_in_required' ||
-                  error.problem === 'matrix_protocol' ||
-                  error.problem === 'matrix_other_person'))
-            )
-              return refuse()
-            throw error
-          }
-          if (
-            !current() ||
-            renewed === undefined ||
-            renewed.baseUrl !== session.baseUrl ||
-            renewed.userId !== session.userId ||
-            renewed.deviceId !== session.deviceId
-          )
-            return refuse()
-          session.accessToken = renewed.accessToken
-          return { accessToken: renewed.accessToken }
-        },
-      }
-      installMatrixSession(session, sessionStamp)
-      return { session, returnTo }
-    }
-  }
-  if (resolveInteractiveOrigin !== undefined)
-    origin = homeserverOrigin(await resolveInteractiveOrigin())
-  const state = randomState()
-  const pending: Pending = { state, baseUrl: origin, returnTo }
-  const storage = window.sessionStorage
-  const serialized = JSON.stringify(pending)
-  storage.setItem(PENDING_KEY, serialized)
-  try {
-    const callbackUri = await desktopMatrixSsoLoopback({ homeserverOrigin: origin, state })
-    if (sessionGeneration !== generation || storage.getItem(PENDING_KEY) !== serialized)
-      throw new MatrixSignInFailed('unexpected-callback')
-    return await completeMatrixSignIn(callbackUri, expectedSub, { replaceUrl: () => {} })
-  } finally {
-    if (storage.getItem(PENDING_KEY) === serialized) storage.removeItem(PENDING_KEY)
-  }
-}
-
 function readPending(storage: Storage): Pending | null {
-  const raw = storage.getItem(PENDING_KEY)
-  storage.removeItem(PENDING_KEY)
+  const raw = storage.getItem(MATRIX_PENDING_KEY)
+  storage.removeItem(MATRIX_PENDING_KEY)
   if (raw === null) return null
   try {
     const value = JSON.parse(raw) as Partial<Pending>

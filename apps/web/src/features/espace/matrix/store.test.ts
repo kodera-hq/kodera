@@ -61,12 +61,9 @@ it.each([
   'realm-required',
 ])('stops the store without forwarding a replacement credential after %s', async (change) => {
   const config = await import('../../../config')
-  const {
-    signInToMatrixDesktop,
-    updateDesktopMatrixExchangeTarget,
-    clearMatrixSession,
-    RefreshRefused,
-  } = await import('../../../auth/matrix')
+  const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } =
+    await import('../../../auth/matrixDesktop')
+  const { clearMatrixSession, RefreshRefused } = await import('../../../auth/matrix')
   vi.spyOn(config, 'isDesktopBundledOrigin').mockReturnValue(true)
   const target = {
     issuer: 'https://auth.example.org/realms/work',

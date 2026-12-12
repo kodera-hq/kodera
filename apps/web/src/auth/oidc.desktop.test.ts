@@ -33,7 +33,8 @@ vi.mock('../features/login/LoginScreen', () => ({ LoginScreen: () => null }))
 vi.mock('../features/login/CommunityWelcome', () => ({ CommunityWelcome: () => null }))
 
 import { OidcAuthAdapter, authAdapter } from './oidc'
-import { clearMatrixSession, getMatrixSession, signInToMatrixDesktop } from './matrix'
+import { clearMatrixSession, getMatrixSession } from './matrix'
+import { signInToMatrixDesktop } from './matrixDesktop'
 import { LoginRoute } from '../features/login/LoginRoute'
 import { rememberReturnTo } from './return-to'
 

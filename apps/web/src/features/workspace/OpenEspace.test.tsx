@@ -56,6 +56,7 @@ it.each([false, true])(
     const { OpenEspaceButton, useOpenEspace } = await import('./OpenEspace')
     const desktop = await import('../../auth/desktopOidc')
     const matrix = await import('../../auth/matrix')
+    const matrixDesktop = await import('../../auth/matrixDesktop')
     const homeserver = await import('../espace/homeserver')
     const config = await import('../../config')
     const { authAdapter } = await import('../../auth/oidc')
@@ -74,7 +75,7 @@ it.each([false, true])(
         identity: { issuer: 'https://auth.kodera.io/realms/community', subject: 'member' },
       },
     })
-    const signin = vi.spyOn(matrix, 'signInToMatrixDesktop').mockResolvedValue({
+    const signin = vi.spyOn(matrixDesktop, 'signInToMatrixDesktop').mockResolvedValue({
       returnTo: '/',
       session: {
         baseUrl: 'https://community.kodera.io',
@@ -129,7 +130,8 @@ it.each(['matrix_realm_sign_in_required', 'matrix_unauthenticated'])(
     const { act } = await import('@testing-library/react')
     const { useOpenEspace } = await import('./OpenEspace')
     const desktop = await import('../../auth/desktopOidc')
-    const matrix = await import('../../auth/matrix')
+    const desktopMatrixExchange = await import('../../auth/desktopMatrixExchange')
+    const matrixDesktop = await import('../../auth/matrixDesktop')
     const homeserver = await import('../espace/homeserver')
     const config = await import('../../config')
     const { authAdapter } = await import('../../auth/oidc')
@@ -150,9 +152,9 @@ it.each(['matrix_realm_sign_in_required', 'matrix_unauthenticated'])(
     const signIn = vi.spyOn(authAdapter, 'signIn').mockResolvedValue()
     const signOut = vi.spyOn(authAdapter, 'signOut').mockResolvedValue()
     const native = vi
-      .spyOn(matrix, 'signInToMatrixDesktop')
+      .spyOn(matrixDesktop, 'signInToMatrixDesktop')
       .mockRejectedValue(
-        new desktop.DesktopMatrixExchangeRefused(
+        new desktopMatrixExchange.DesktopMatrixExchangeRefused(
           problem as 'matrix_realm_sign_in_required' | 'matrix_unauthenticated'
         )
       )
@@ -171,7 +173,7 @@ it.each(['matrix_realm_sign_in_required', 'matrix_unauthenticated'])(
 
 it('publishes the latest Core address including withdrawal while mounted', async () => {
   const { useOpenEspace } = await import('./OpenEspace')
-  const matrix = await import('../../auth/matrix')
+  const matrixDesktop = await import('../../auth/matrixDesktop')
   const config = await import('../../config')
   const { authAdapter } = await import('../../auth/oidc')
   vi.spyOn(config, 'matrixDomain').mockReturnValue('kodera.io')
@@ -184,7 +186,7 @@ it('publishes the latest Core address including withdrawal while mounted', async
       identity: { issuer: 'https://auth.kodera.io/realms/community', subject: 'member' },
     },
   })
-  const update = vi.spyOn(matrix, 'updateDesktopMatrixExchangeTarget')
+  const update = vi.spyOn(matrixDesktop, 'updateDesktopMatrixExchangeTarget')
   const { rerender } = renderHook(
     ({ url }: { url: string | null }) => useOpenEspace('community', url),
     { initialProps: { url: 'https://community.kodera.io/_kodera/matrix/session' as string | null } }
