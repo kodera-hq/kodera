@@ -9,7 +9,7 @@ from uuid import UUID
 from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 
-from .models import SLUG, STOP_OVERRIDE_FIELDS, Tenant, is_reserved_tenant_slug
+from .models import SLUG, Tenant, is_reserved_tenant_slug
 
 SLUG_PATTERN = re.compile(SLUG.removesuffix("$") + r"\Z")
 
@@ -251,23 +251,25 @@ def record_exchange_status(
 
     enabled, disabled_at, stopped_at, latest, override_at = row
     # A serving receipt at or after the disable or the override proves the agent was still up, so
-    # an operator's stop override no longer stands. One from before both leaves it in place.
-    voided: dict[str, None] = {}
+    # an operator's stop override no longer stands. One from before both leaves it in place. The
+    # API role holds no UPDATE on the override, so a definer function with the same predicate
+    # clears it.
     if (
         socket_serving
         and override_at is not None
         and (override_at <= received_at or (disabled_at is not None and disabled_at <= received_at))
     ):
-        voided = dict.fromkeys(STOP_OVERRIDE_FIELDS)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT public.tenancy_clear_exchange_stop_override(%s, %s)",
+                [tenant_id, received_at],
+            )
     if latest is not None and received_at < latest:
         # A concurrent request committed first. Keep its newer observations. If this
         # serving receipt interrupted its stop interval, require a fresh non-serving
         # receipt to start confirmation again.
-        interrupted: dict[str, None] = {}
         if socket_serving and stopped_at is not None and stopped_at <= received_at:
-            interrupted = {"matrix_session_exchange_stopped_at": None}
-        if interrupted or voided:
-            rows.update(**interrupted, **voided)
+            rows.update(matrix_session_exchange_stopped_at=None)
         return True
 
     if socket_serving:
@@ -285,6 +287,5 @@ def record_exchange_status(
         matrix_session_exchange_sweep_failing=sweep_failing,
         matrix_session_exchange_last_sweep_at=last_sweep_at,
         matrix_session_exchange_stopped_at=stopped_at,
-        **voided,
     )
     return True

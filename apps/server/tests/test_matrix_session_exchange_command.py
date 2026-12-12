@@ -536,9 +536,15 @@ def test_unapplying_the_override_migration_sets_its_timeouts_before_any_drop():
     call_command("sqlmigrate", "tenancy", "0010_exchange_stop_override", backwards=True, stdout=out)
     sql = out.getvalue()
     timeouts = sql.index("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'")
-    drops = [sql.index(word) for word in ("DROP CONSTRAINT", "DROP COLUMN")]
+    drops = [
+        sql.index(word)
+        for word in ("DROP TRIGGER", "DROP FUNCTION", "DROP CONSTRAINT", "DROP COLUMN")
+    ]
     assert timeouts < min(drops), sql
     assert sql.count("DROP CONSTRAINT") == 2 and sql.count("DROP COLUMN") == 3, sql
+    assert sql.count("DROP TRIGGER") == 1 and sql.count("DROP FUNCTION") == 2, sql
+    # The trigger and the functions go before the columns they name.
+    assert sql.rindex("DROP FUNCTION") < sql.index("DROP COLUMN"), sql
 
 
 # --- the operator profiles read the suffix from the environment -----------------------------------

@@ -13,6 +13,7 @@ the same role in tests/test_membership_writer_role.py.
 import json
 import uuid
 from datetime import timedelta
+from io import StringIO
 
 import pytest
 import time_machine
@@ -24,6 +25,7 @@ from test_intake_writer_role import INSUFFICIENT_PRIVILEGE, acting_as, current_u
 
 from apps.audit.models import AuditEvent
 from apps.engine_intents.models import EngineAgentCredential, EngineCommand
+from apps.tenancy.models import Tenant
 from dev.api_writer_role import grant_statements
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -260,3 +262,100 @@ def test_configured_api_role_can_only_write_the_exchange_report(monkeypatch, org
         assert row.matrix_session_exchange_stopped_at == row.matrix_session_exchange_reported_at
         assert row.matrix_session_exchange_sweep_failing is True
         transaction.set_rollback(True)
+
+
+@pytest.fixture
+def configured_api_role(monkeypatch):
+    """Provision `kodera_api` with its deployed grants; the caller rolls them back."""
+    import secrets
+
+    from django.core.management import call_command
+    from test_api_database_boundary import database_url
+
+    monkeypatch.setenv(
+        "KODERA_API_DATABASE_URL", database_url("kodera_api", secrets.token_urlsafe(32))
+    )
+    return lambda: call_command("configure_api_role", stdout=StringIO())
+
+
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_configured_api_role_voids_a_stop_override_through_the_definer_function(
+    configured_api_role, org, out_of_order
+):
+    from django.db import transaction
+    from test_matrix_exchange_eligibility import OPERATOR_ID, at, override_fields, report, tenant
+
+    from apps.tenancy import matrix_exchange
+
+    row = tenant(org.organisation, "alpine", matrix_session_exchange_disabled_at=at(0))
+    Tenant.objects.filter(pk=row.pk).update(
+        matrix_session_exchange_stop_override_at=at(1),
+        matrix_session_exchange_stop_override_by=OPERATOR_ID,
+        matrix_session_exchange_stop_override_reason="agent host lost",
+    )
+    with transaction.atomic():
+        configured_api_role()
+        with acting_as("kodera_api"):
+            # A serving receipt from before both the disable and the override voids nothing,
+            # and neither does the role calling the function directly with such a receipt.
+            report(row, at(-1), serving=True)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT public.tenancy_clear_exchange_stop_override(%s, %s)", [row.pk, at(-1)]
+                )
+            assert override_fields(row) == (at(1), uuid.UUID(OPERATOR_ID), "agent host lost")
+            if out_of_order:
+                report(row, at(15, 30), serving=False)
+            report(row, at(15), serving=True)
+            assert override_fields(row) == (None, None, None)
+        assert matrix_exchange._confirmed_stopped(row, at(16)) is False
+        transaction.set_rollback(True)
+
+
+def test_configured_api_role_cannot_write_a_stop_override_directly(configured_api_role, org):
+    from django.db import IntegrityError, transaction
+    from test_matrix_exchange_eligibility import OPERATOR_ID, at, tenant
+
+    override = {
+        "matrix_session_exchange_stop_override_at": at(1),
+        "matrix_session_exchange_stop_override_by": OPERATOR_ID,
+        "matrix_session_exchange_stop_override_reason": "agent host lost",
+    }
+    with transaction.atomic():
+        configured_api_role()
+        with acting_as("kodera_api"):
+            for column in override:
+                statement = f"UPDATE tenancy_tenant SET {column} = NULL"  # noqa: S608
+                assert refused(statement) == INSUFFICIENT_PRIVILEGE, column
+            assert (
+                refused(
+                    "UPDATE tenancy_tenant SET matrix_session_exchange_stop_override_at = now()"
+                )
+                == INSUFFICIENT_PRIVILEGE
+            )
+            with pytest.raises(IntegrityError) as created, transaction.atomic():
+                tenant(org.organisation, "valley", **override)
+            assert created.value.__cause__.sqlstate == "23514"
+            assert (
+                created.value.__cause__.diag.constraint_name
+                == "tenancy_exchange_stop_override_insert_empty"
+            )
+            # A tenant created without an override is still the API's to create.
+            plain = tenant(org.organisation, "summit")
+        assert Tenant.objects.filter(pk=plain.pk).exists()
+        assert not Tenant.objects.filter(slug="valley").exists()
+        transaction.set_rollback(True)
+
+
+def test_only_the_api_role_executes_the_stop_override_definer_function():
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT p.prosecdef, p.proconfig, EXISTS(SELECT 1 FROM aclexplode("
+            "coalesce(p.proacl, acldefault('f', p.proowner))) a "
+            "WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE') FROM pg_proc p WHERE p.oid = "
+            "'public.tenancy_clear_exchange_stop_override(uuid,timestamptz)'::regprocedure"
+        )
+        definer, config, public_execute = cursor.fetchone()
+    assert definer is True
+    assert config == ["search_path=pg_catalog, public, pg_temp"]
+    assert public_execute is False

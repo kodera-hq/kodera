@@ -1090,6 +1090,7 @@ EXECUTE_FUNCTIONS = (
     "billing_issue_boost_refund_credit_note(uuid, text, bigint, bigint)",
     "billing_issue_draft_invoice(uuid, uuid, text, integer)",
     "billing_issue_invoice_refund_credit_note(uuid, text, bigint)",
+    "tenancy_clear_exchange_stop_override(uuid, timestamp with time zone)",
 )
 
 
