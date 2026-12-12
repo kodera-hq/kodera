@@ -747,7 +747,10 @@ mod native_auth {
         (bridge, keychain)
     }
     fn stored(store: &Arc<Mutex<KeychainCredentialStore>>) -> Option<String> {
-        let (org, user) = super::super::super::desktop_oidc::credential_slot("community");
+        stored_at(store, "https://auth.kodera.io")
+    }
+    fn stored_at(store: &Arc<Mutex<KeychainCredentialStore>>, origin: &str) -> Option<String> {
+        let (org, user) = super::super::super::desktop_oidc::credential_slot(origin, "community");
         store
             .lock()
             .unwrap()
@@ -756,7 +759,10 @@ mod native_auth {
             .map(|(_, s)| s.expose_for_keychain_write().to_owned())
     }
     fn seed(store: &Arc<Mutex<KeychainCredentialStore>>) {
-        let (org, user) = super::super::super::desktop_oidc::credential_slot("community");
+        seed_at(store, "https://auth.kodera.io");
+    }
+    fn seed_at(store: &Arc<Mutex<KeychainCredentialStore>>, origin: &str) {
+        let (org, user) = super::super::super::desktop_oidc::credential_slot(origin, "community");
         kodera_rs::OrganisationId::parse(&org).unwrap();
         store
             .lock()
@@ -909,7 +915,7 @@ mod native_auth {
             }));
             let http = Http(Arc::new(move |_, _| {
                 // Even a valid access-token identity cannot replace the interactive ID token.
-                let mut body = json!({"access_token":jwt(json!({"iss":"https://auth.kodera.io/realms/community","sub":"member","aud":"kodera-desktop","exp":4102444800u64,"nonce":*nonce.lock().unwrap()})),"refresh_token":"new-native-refresh","expires_in":300});
+                let mut body = json!({"access_token":jwt(json!({"iss":"https://auth.kodera.io/realms/community","sub":"member","aud":"kodera-desktop","exp":4102444800u64,"nonce":*nonce.lock().unwrap()})).replace(".c2ln", ".YWNjZXNz"),"refresh_token":"new-native-refresh","expires_in":300});
                 if let Some(mut claims) = identity.clone() {
                     if claims.get("exp").is_none() {
                         claims["exp"] = json!(4102444800u64);
@@ -1019,7 +1025,7 @@ mod native_auth {
                     .native_oidc
                     .revision
                     .load(std::sync::atomic::Ordering::SeqCst),
-                revision
+                revision + u64::from(!refused)
             );
             assert_eq!(
                 bridge
@@ -1492,10 +1498,20 @@ mod native_auth {
             .unwrap();
         let mut input = args("desktop_oidc_refresh_session");
         input["issuer_origin"] = json!("https://login.example.test");
+        let denied = invoke(&mut bridge, "desktop_oidc_refresh_session", input.clone());
+        assert_eq!(
+            payload(&denied, false)["error"],
+            "oidc_refused:no_refresh_credential"
+        );
+        seed_at(&store, "https://login.example.test");
         let result = invoke(&mut bridge, "desktop_oidc_refresh_session", input);
         assert_eq!(
             payload(&result, true)["issuer"],
             "https://login.example.test/realms/community"
+        );
+        assert_eq!(
+            stored_at(&store, "https://login.example.test").as_deref(),
+            Some("refresh-before-native")
         );
         assert_eq!(stored(&store).as_deref(), Some("refresh-before-native"));
     }

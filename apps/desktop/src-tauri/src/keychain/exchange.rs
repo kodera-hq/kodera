@@ -3,6 +3,9 @@ use super::{os_backend::LocalExchangeBackend, *};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+/// Worst-case quoting doubles this cap; with a 512-byte keychain path the CLI stays below 4000.
+pub const MAX_EXCHANGE_ENTRY_BYTES: usize = 1600;
+
 // Also serializes distinct store handles targeting the same local item in this process.
 static EXCHANGE_IO: Mutex<()> = Mutex::new(());
 
@@ -19,11 +22,24 @@ mod secret_wire {
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         d: D,
     ) -> Result<RedactedSessionSecret, D::Error> {
-        let raw = Zeroizing::new(String::deserialize(d)?);
-        if raw.trim() != raw.as_str() {
-            return Err(serde::de::Error::custom("invalid_secret"));
+        struct SecretVisitor;
+        impl<'de> serde::de::Visitor<'de> for SecretVisitor {
+            type Value = RedactedSessionSecret;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a session secret")
+            }
+            fn visit_str<E: serde::de::Error>(self, raw: &str) -> Result<Self::Value, E> {
+                if raw.trim() != raw {
+                    return Err(E::custom("invalid_secret"));
+                }
+                RedactedSessionSecret::new(raw).map_err(|_| E::custom("invalid_secret"))
+            }
+            fn visit_string<E: serde::de::Error>(self, raw: String) -> Result<Self::Value, E> {
+                self.visit_str(&Zeroizing::new(raw))
+            }
         }
-        RedactedSessionSecret::new(&raw).map_err(|_| serde::de::Error::custom("invalid_secret"))
+        // Unescaped values borrow the zeroizing input; escaped JSON uses parser-owned scratch.
+        d.deserialize_str(SecretVisitor)
     }
 }
 
@@ -45,6 +61,7 @@ pub struct ExchangeMatrixSession {
 pub struct IssuerExchangeEntry {
     version: u8,
     issuer: String,
+    machine_fingerprint: String,
     installation_id: ExchangeSecret,
     sessions: Vec<ExchangeMatrixSession>,
 }
@@ -60,20 +77,57 @@ macro_rules! redacted {
 }
 redacted!(ExchangeSecret, ExchangeMatrixSession, IssuerExchangeEntry);
 
-/// Accepts only a bare HTTPS origin; DNS case and an optional root slash are normalized.
+/// Accepts the complete realm issuer; only host case and a trailing slash normalize.
 pub fn canonical_exchange_issuer(raw: &str) -> Result<String, KeychainError> {
-    let host = raw
+    let raw = raw.strip_suffix('/').unwrap_or(raw);
+    let (host, realm) = raw
         .strip_prefix("https://")
+        .and_then(|v| v.split_once("/realms/"))
         .ok_or(KeychainError::InvalidIssuer)?;
-    let host = host.strip_suffix('/').unwrap_or(host).to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
     validate_docs_host(&host).map_err(|_| KeychainError::InvalidIssuer)?;
-    Ok(format!("https://{host}"))
-}
-fn installation_valid(raw: &str) -> bool {
-    raw.len() == 32
-        && raw
+    if !(1..=63).contains(&realm.len())
+        || !realm
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || !realm.as_bytes()[0].is_ascii_alphanumeric()
+        || !realm.as_bytes()[realm.len() - 1].is_ascii_alphanumeric()
+    {
+        return Err(KeychainError::InvalidIssuer);
+    }
+    Ok(format!("https://{host}/realms/{realm}"))
+}
+const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+fn installation_valid(raw: &str) -> bool {
+    let bytes = raw.len() * 6 / 8;
+    if !(16..=32).contains(&bytes) || raw.len() != (bytes * 8).div_ceil(6) {
+        return false;
+    }
+    let mut last = 0;
+    for b in raw.bytes() {
+        let Some(index) = BASE64URL.iter().position(|v| *v == b) else {
+            return false;
+        };
+        last = index;
+    }
+    last & ((1 << (raw.len() * 6 % 8)) - 1) == 0
+}
+fn installation_encode(bytes: &[u8]) -> Zeroizing<String> {
+    let mut output = Zeroizing::new(String::with_capacity((bytes.len() * 8).div_ceil(6)));
+    let mut bits = 0u32;
+    let mut count = 0;
+    for b in bytes {
+        bits = (bits << 8) | u32::from(*b);
+        count += 8;
+        while count >= 6 {
+            count -= 6;
+            output.push(BASE64URL[((bits >> count) & 63) as usize] as char);
+        }
+    }
+    if count > 0 {
+        output.push(BASE64URL[((bits << (6 - count)) & 63) as usize] as char);
+    }
+    output
 }
 impl ExchangeMatrixSession {
     pub fn new(
@@ -107,7 +161,12 @@ impl ExchangeMatrixSession {
         if parse_canonical_matrix_user_id(&self.user_id)?.1 != self.server_name {
             return Err(KeychainError::InvalidMatrixUserId);
         }
-        if !is_valid_device_id(&self.device_id) {
+        if self.device_id.len() != 29
+            || !self.device_id.starts_with("KDR")
+            || !self.device_id.as_bytes()[3..]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(b))
+        {
             return Err(KeychainError::InvalidDeviceId);
         }
         if !installation_valid(installation)
@@ -141,16 +200,13 @@ impl ExchangeMatrixSession {
     }
 }
 impl IssuerExchangeEntry {
-    fn new(issuer: &str) -> Result<Self, KeychainError> {
+    fn new(issuer: &str, machine_fingerprint: String) -> Result<Self, KeychainError> {
         let mut bytes = Zeroizing::new([0u8; 16]);
         getrandom::fill(bytes.as_mut()).map_err(|_| KeychainError::BackendUnavailable)?;
-        let mut id = Zeroizing::new(String::with_capacity(32));
-        use std::fmt::Write;
-        for b in bytes.iter() {
-            let _ = write!(id, "{b:02x}");
-        }
+        let id = installation_encode(bytes.as_ref());
         Ok(Self {
             version: 1,
+            machine_fingerprint,
             issuer: issuer.into(),
             installation_id: ExchangeSecret(RedactedSessionSecret::new(&id)?),
             sessions: Vec::new(),
@@ -172,8 +228,9 @@ impl IssuerExchangeEntry {
         {
             return Err(KeychainError::InvalidInstallation);
         }
-        let metadata =
-            std::iter::once(self.issuer.as_str()).chain(self.sessions.iter().flat_map(|s| {
+        let metadata = [self.issuer.as_str(), self.machine_fingerprint.as_str()]
+            .into_iter()
+            .chain(self.sessions.iter().flat_map(|s| {
                 [
                     s.server_name.as_str(),
                     s.user_id.as_str(),
@@ -198,7 +255,7 @@ impl IssuerExchangeEntry {
         for session in &self.sessions {
             session.validate(self.installation_id(), issuer)?;
             if !keys.insert((&session.server_name, &session.user_id)) {
-                return Err(KeychainError::BackendFailure);
+                return Err(KeychainError::InvalidMatrixUserId);
             }
         }
         Ok(())
@@ -220,24 +277,31 @@ impl IssuerExchangeStore {
         Self { backend }
     }
     fn read(&self, issuer: &str) -> Result<Option<IssuerExchangeEntry>, KeychainError> {
+        let fingerprint = self.backend.machine_fingerprint()?;
         let Some(raw) = self.backend.read(issuer)? else {
             return Ok(None);
         };
-        if raw.len() > MAX_KEYCHAIN_SECRET_BYTES {
+        if raw.len() > MAX_EXCHANGE_ENTRY_BYTES {
             return Err(KeychainError::SecretTooLarge);
         }
         let entry: IssuerExchangeEntry =
             serde_json::from_slice(&raw).map_err(|_| KeychainError::BackendFailure)?;
+        if entry.machine_fingerprint != fingerprint {
+            return Ok(None);
+        }
         entry.validate(issuer)?;
         Ok(Some(entry))
     }
     fn write(&self, issuer: &str, entry: &IssuerExchangeEntry) -> Result<(), KeychainError> {
         entry.validate(issuer)?;
+        if entry.machine_fingerprint != self.backend.machine_fingerprint()? {
+            return Err(KeychainError::InvalidInstallation);
+        }
         // A fixed-size writer refuses overflow without reallocating and abandoning secret bytes.
-        let mut raw = Zeroizing::new(vec![0u8; MAX_KEYCHAIN_SECRET_BYTES]);
+        let mut raw = Zeroizing::new(vec![0u8; MAX_EXCHANGE_ENTRY_BYTES]);
         let length = {
             let mut writer = std::io::Cursor::new(raw.as_mut_slice());
-            serde_json::to_writer(&mut writer, entry).map_err(|_| KeychainError::SecretTooLarge)?;
+            serde_json::to_writer(&mut writer, entry).map_err(serialization_error)?;
             writer.position() as usize
         };
         raw.truncate(length);
@@ -258,7 +322,7 @@ impl IssuerExchangeStore {
         if let Some(entry) = self.read(&issuer)? {
             return Ok(entry);
         }
-        let entry = IssuerExchangeEntry::new(&issuer)?;
+        let entry = IssuerExchangeEntry::new(&issuer, self.backend.machine_fingerprint()?)?;
         self.write(&issuer, &entry)?;
         Ok(entry)
     }
@@ -314,7 +378,7 @@ impl IssuerExchangeStore {
         let _guard = EXCHANGE_IO
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
-        let entry = IssuerExchangeEntry::new(&issuer)?;
+        let entry = IssuerExchangeEntry::new(&issuer, self.backend.machine_fingerprint()?)?;
         self.write(&issuer, &entry)?;
         Ok(entry)
     }
@@ -337,5 +401,58 @@ impl Drop for ExchangeMatrixSession {
 impl Drop for IssuerExchangeEntry {
     fn drop(&mut self) {
         self.issuer.zeroize();
+        self.machine_fingerprint.zeroize();
+    }
+}
+
+fn serialization_error(error: serde_json::Error) -> KeychainError {
+    if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+        KeychainError::SecretTooLarge
+    } else {
+        KeychainError::BackendFailure
+    }
+}
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    #[test]
+    fn installation_encoding_is_canonical_for_the_entire_contract_range() {
+        for size in 16..=32 {
+            let raw = installation_encode(&vec![255; size]);
+            assert!(installation_valid(&raw));
+            assert!(!installation_valid(&format!("{}=", raw.as_str())));
+        }
+        assert_eq!(
+            installation_encode(&[0; 16]).as_str(),
+            "AAAAAAAAAAAAAAAAAAAAAA"
+        );
+        for raw in [
+            "AAAAAAAAAAAAAAAAAAAAAB",
+            "AAAAAAAAAAAAAAAAAAAAA",
+            "AAAAAAAAAAAAAAAAAAAAAA=",
+            "0123456789abcdef",
+            "!!!!!!!!!!!!!!!!!!!!!!",
+        ] {
+            assert!(!installation_valid(raw));
+        }
+    }
+    #[test]
+    fn serialization_errors_distinguish_capacity_from_other_failures() {
+        let error =
+            serde_json::to_writer(std::io::Cursor::new(&mut [0u8; 1][..]), "long").unwrap_err();
+        assert_eq!(serialization_error(error), KeychainError::SecretTooLarge);
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("unavailable"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            serialization_error(serde_json::to_writer(Broken, "value").unwrap_err()),
+            KeychainError::BackendFailure
+        );
     }
 }

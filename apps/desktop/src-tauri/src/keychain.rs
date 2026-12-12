@@ -24,7 +24,7 @@ mod os_backend;
 pub use exchange::{
     canonical_exchange_issuer, ExchangeMatrixSession, IssuerExchangeEntry, IssuerExchangeStore,
 };
-pub use os_backend::LocalExchangeBackend;
+pub use os_backend::{LocalExchangeBackend, MachineIdentityProvider};
 #[cfg(test)]
 mod tests;
 

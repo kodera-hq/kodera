@@ -20,6 +20,7 @@ const BROWSER_LAUNCH_GRACE: Duration = Duration::from_millis(300);
 const INTERACTIVE_TIMEOUT_MS: u64 = 180_000;
 const MAX_RESPONSE_BYTES: u64 = 128 * 1024;
 type NativeResult<T> = Result<T, String>;
+type RefreshLocks = Arc<Mutex<std::collections::BTreeMap<String, Arc<Mutex<()>>>>>;
 
 pub struct NativeOidcHttpResponse {
     pub status: u16,
@@ -557,6 +558,7 @@ pub(super) struct NativeOidcServices {
     pub timeout_ms: u64,
     pub revision: Arc<AtomicU64>,
     pub epoch: Arc<AtomicU64>,
+    refresh_locks: RefreshLocks,
 }
 impl Default for NativeOidcServices {
     fn default() -> Self {
@@ -568,6 +570,7 @@ impl Default for NativeOidcServices {
             timeout_ms: INTERACTIVE_TIMEOUT_MS,
             revision: Arc::new(AtomicU64::new(0)),
             epoch: Arc::new(AtomicU64::new(0)),
+            refresh_locks: Arc::default(),
         }
     }
 }
@@ -704,9 +707,10 @@ fn decode_payload(jwt: &str) -> NativeResult<Zeroizing<Vec<u8>>> {
     Ok(output)
 }
 
-/// Realm-scoped deterministic version-5 UUID-shaped keychain namespace, derived from SHA-256.
-pub(super) fn credential_slot(realm: &str) -> (String, String) {
-    let mut digest = sha256(format!("kodera-desktop-oidc-realm:{realm}").as_bytes());
+/// Origin-and-realm-scoped deterministic version-5 UUID-shaped keychain namespace, derived from SHA-256.
+pub(super) fn credential_slot(origin: &str, realm: &str) -> (String, String) {
+    let mut digest =
+        sha256(format!("kodera-desktop-oidc-issuer:{origin}/realms/{realm}").as_bytes());
     digest[6] = (digest[6] & 15) | 0x50;
     digest[8] = (digest[8] & 63) | 0x80;
     let hex = digest[..16]
@@ -809,19 +813,22 @@ impl NativeOidcServices {
             prompt: None,
             kc_action: None,
         };
-        self.refresh(&args, self.revision.load(Ordering::SeqCst), epoch)
-            .map(|(_, id)| id)
+        self.refresh(&args, epoch).map(|(_, id)| id)
     }
-    fn refresh(
-        &self,
-        args: &OidcArgs,
-        revision: u64,
-        epoch: u64,
-    ) -> NativeResult<(Value, OneShotIdToken)> {
+    fn refresh(&self, args: &OidcArgs, epoch: u64) -> NativeResult<(Value, OneShotIdToken)> {
+        let lock = self
+            .refresh_locks
+            .lock()
+            .map_err(|_| "oidc_keychain")?
+            .entry(format!("{}/realms/{}", args.issuer_origin, args.realm))
+            .or_default()
+            .clone();
+        let _guard = lock.lock().map_err(|_| "oidc_keychain")?;
+        let revision = self.revision.load(Ordering::SeqCst);
         if self.epoch.load(Ordering::SeqCst) != epoch {
             return Err("oidc_cancelled".into());
         }
-        let (org, user) = credential_slot(&args.realm);
+        let (org, user) = credential_slot(&args.issuer_origin, &args.realm);
         let stored = self
             .keychain
             .lock()
@@ -836,8 +843,14 @@ impl NativeOidcServices {
         ]);
         self.token(args, &body, None, true, revision, epoch)
     }
-    fn delete(&self, realm: &str, expected_revision: Option<u64>, epoch: u64) -> NativeResult<()> {
-        let (org, user) = credential_slot(realm);
+    fn delete(
+        &self,
+        origin: &str,
+        realm: &str,
+        expected_revision: Option<u64>,
+        epoch: u64,
+    ) -> NativeResult<()> {
+        let (org, user) = credential_slot(origin, realm);
         let mut store = self
             .keychain
             .lock()
@@ -885,7 +898,7 @@ impl NativeOidcServices {
             });
             if let Some(error) = refusal {
                 if refreshing {
-                    self.delete(&args.realm, Some(revision), epoch)?;
+                    self.delete(&args.issuer_origin, &args.realm, Some(revision), epoch)?;
                 }
                 return Err(format!("oidc_refused:{error}"));
             }
@@ -899,6 +912,13 @@ impl NativeOidcServices {
                     && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
             })
             .ok_or_else(|| "oidc_invalid_response".to_string())?;
+        if token
+            .id_token
+            .as_ref()
+            .is_some_and(|id| id.as_str() == access)
+        {
+            return Err("oidc_invalid_response".into());
+        }
         let expires = token
             .expires_in
             .filter(|n| *n > 0 && *n <= 31_536_000)
@@ -972,11 +992,17 @@ impl NativeOidcServices {
         }) {
             return Err("oidc_invalid_refresh".into());
         }
-        let (org, user) = credential_slot(&args.realm);
+        let (org, user) = credential_slot(&args.issuer_origin, &args.realm);
         let mut store = self
             .keychain
             .lock()
             .map_err(|_| "oidc_keychain".to_string())?;
+        // The interactive epoch owns sign-in. Background rotation must not retire it.
+        let revision = if refreshing {
+            revision
+        } else {
+            self.revision.load(Ordering::SeqCst)
+        };
         if self.revision.load(Ordering::SeqCst) != revision
             || self.epoch.load(Ordering::SeqCst) != epoch
         {
@@ -1004,8 +1030,19 @@ impl NativeOidcServices {
                 .map_err(|_| "oidc_keychain".to_string())?;
         }
         // A navigation or sign-out may retire an operation during an OS keychain write.
-        if self.revision.load(Ordering::SeqCst) != revision
-            || self.epoch.load(Ordering::SeqCst) != epoch
+        if self.epoch.load(Ordering::SeqCst) != epoch
+            || if wrote_refresh {
+                self.revision
+                    .compare_exchange(
+                        revision,
+                        revision.wrapping_add(1),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_err()
+            } else {
+                self.revision.load(Ordering::SeqCst) != revision
+            }
         {
             if wrote_refresh {
                 store
@@ -1035,7 +1072,9 @@ impl NativeOidcServices {
             if args.command.as_deref().is_some_and(|v| v != command) || !valid_realm(&args.realm) {
                 return Err("oidc_invalid_args".into());
             }
-            self.delete(&args.realm, None, epoch)?;
+            for origin in self.allowlist.admitted_origins() {
+                self.delete(origin, &args.realm, None, epoch)?;
+            }
             return Ok(json!({"ok":true}));
         }
         if command == "desktop_matrix_sso_loopback" {
@@ -1076,9 +1115,7 @@ impl NativeOidcServices {
             return Err("oidc_untrusted_issuer".into());
         }
         if command == "desktop_oidc_refresh_session" {
-            return self
-                .refresh(&args, revision, epoch)
-                .map(|(payload, _)| payload);
+            return self.refresh(&args, epoch).map(|(payload, _)| payload);
         }
         let listener =
             OidcLoopbackListener::bind_ephemeral().map_err(|_| "oidc_loopback".to_string())?;
@@ -1360,7 +1397,7 @@ fn one_shot_test_services(id_token: Option<Value>) -> NativeOidcServices {
         ))),
         ..NativeOidcServices::default()
     };
-    let (org, user) = credential_slot("community");
+    let (org, user) = credential_slot("https://auth.kodera.io", "community");
     services
         .keychain
         .lock()
@@ -1422,7 +1459,7 @@ fn refresh_ipc_payload_never_contains_raw_id_token() {
     let id = one_shot_test_jwt();
     let services = one_shot_test_services(Some(json!(id)));
     let args: OidcArgs = serde_json::from_value(json!({"issuer_origin":"https://auth.kodera.io","realm":"community","client_id":"kodera-desktop"})).unwrap();
-    let (payload, mut once) = services.refresh(&args, 0, 0).unwrap();
+    let (payload, mut once) = services.refresh(&args, 0).unwrap();
     assert!(payload.get("id_token").is_none());
     assert!(!payload.to_string().contains(&id));
     assert_eq!(once.take().unwrap().as_str(), id);
@@ -1430,4 +1467,116 @@ fn refresh_ipc_payload_never_contains_raw_id_token() {
     assert!(services
         .force_refresh_for_exchange("https://other.example.org", "community", 0)
         .is_err());
+}
+
+#[test]
+fn admitted_origins_with_the_same_realm_cannot_share_refresh_credentials() {
+    let mut services = one_shot_test_services(None);
+    let origin = "https://alternate.example.org";
+    services.allowlist.add_issuer_origin(origin).unwrap();
+    assert_ne!(
+        credential_slot(origin, "community"),
+        credential_slot("https://auth.kodera.io", "community")
+    );
+    assert_eq!(
+        services
+            .force_refresh_for_exchange(origin, "community", 0)
+            .unwrap_err(),
+        "oidc_refused:no_refresh_credential"
+    );
+    // The alternate origin neither sent nor retired the first origin's grant.
+    services
+        .force_refresh_for_exchange("https://auth.kodera.io", "community", 0)
+        .unwrap();
+}
+#[test]
+fn equal_access_and_identity_tokens_are_rejected() {
+    let id = one_shot_test_jwt().replace(".c2ln", ".YWNjZXNz");
+    assert_eq!(
+        one_shot_test_services(Some(json!(id)))
+            .force_refresh_for_exchange("https://auth.kodera.io", "community", 0)
+            .unwrap_err(),
+        "oidc_invalid_response"
+    );
+}
+#[test]
+fn concurrent_forced_and_ipc_refreshes_use_successive_rotated_credentials() {
+    use std::sync::{mpsc, Condvar};
+    struct Rotating {
+        next: Mutex<usize>,
+        entered: mpsc::Sender<usize>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl NativeOidcHttpClient for Rotating {
+        fn post_form(&self, _: &str, body: &str) -> NativeResult<NativeOidcHttpResponse> {
+            let index = {
+                let mut next = self.next.lock().unwrap();
+                let index = *next;
+                *next += 1;
+                index
+            };
+            self.entered.send(index).unwrap();
+            if index == 0 {
+                let (lock, signal) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = signal.wait(released).unwrap();
+                }
+            }
+            let expected = if index == 0 {
+                "refresh_fixture_0123456789".to_owned()
+            } else {
+                format!("rotated_refresh_{index:016}")
+            };
+            let valid = body.contains(&format!("refresh_token={expected}"));
+            let body = if valid {
+                json!({"access_token":one_shot_test_jwt().replace(".c2ln", ".YWNjZXNz"),"id_token":one_shot_test_jwt(),"expires_in":300,"refresh_token":format!("rotated_refresh_{:016}",index+1)})
+            } else {
+                json!({"error":"invalid_grant"})
+            };
+            Ok(NativeOidcHttpResponse {
+                status: if valid { 200 } else { 400 },
+                body: Zeroizing::new(body.to_string().into_bytes()),
+            })
+        }
+    }
+    let (entered, observed) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut services = one_shot_test_services(None);
+    services.http = Arc::new(Rotating {
+        next: Mutex::new(0),
+        entered,
+        release: release.clone(),
+    });
+    let forced = services.clone();
+    let first = std::thread::spawn(move || {
+        forced.force_refresh_for_exchange("https://auth.kodera.io", "community", 0)
+    });
+    assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+    let ipc = services.clone();
+    let second = std::thread::spawn(move || {
+        ipc.execute("desktop_oidc_refresh_session",
+        r#"{"issuer_origin":"https://auth.kodera.io","realm":"community","client_id":"kodera-desktop"}"#,
+        &DeepLinkAdmissionPolicy::default(), 0)
+    });
+    let early = observed.recv_timeout(Duration::from_millis(100));
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+    assert!(first.join().unwrap().is_ok());
+    assert!(second.join().unwrap().is_ok());
+    assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    assert_eq!(services.revision.load(Ordering::SeqCst), 2);
+    let (org, user) = credential_slot("https://auth.kodera.io", "community");
+    let stored = services
+        .keychain
+        .lock()
+        .unwrap()
+        .load_credential_secret(KeychainSecretKind::OidcRefresh, &org, &user)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.1.expose_for_keychain_write(),
+        "rotated_refresh_0000000000000002"
+    );
 }
