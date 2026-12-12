@@ -368,6 +368,13 @@ class SessionController internal constructor(
     private val pendingFlagParentSyncs = LinkedHashSet<File>()
     /** Clean-up flags deleted whose directory sync has not succeeded yet. Guarded by [vaultStateLock]. */
     private val pendingFlagDeleteSyncs = HashSet<String>()
+    /**
+     * Whether the clean-up flags' directory was synced by this controller since it was created and since its last
+     * flag deletion. False at start: a deletion an earlier process made, whose sync failed before it stopped,
+     * leaves no flag behind, so the first settle here syncs the directory before any session reads the store.
+     * Guarded by [vaultStateLock].
+     */
+    private var stateDirDeletionSynced = false
     @Volatile private var activeMatrixSession: PersistedMatrixSession? = null
     /** Cancellations still registered on the live session fence: for leak checks. */
     internal val sessionFenceCancellations: Int get() = activeSessionFence.pendingCancellations
@@ -1879,14 +1886,15 @@ class SessionController internal constructor(
                 MatrixExchangeBinding(
                     serverSlug = tenant.slug,
                     exchange = endpoint?.let { checked ->
-                        exchange@{ _: MatrixExchangeReason, onAccessEnded: () -> Unit ->
+                        exchange@{ _: MatrixExchangeReason, onAccessEnded: () -> Unit, owedLogouts: MutableList<() -> Unit> ->
                             val realm = try { scope() } catch (_: MatrixExchangeStorageException) {
                                 return@exchange MatrixExchangeOutcome.StorageUnavailable
                             } ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT)
                             val installationId = installationId(vault, binding, isActive)
                             client.exchange(checked, serverName, account.userId, installationId,
                                 idToken = { freshIdToken(owner) }, fence = fence, scope = realm,
-                                waitOutside = true, sessionActive = sessionActive, onAccessEnded = onAccessEnded)
+                                waitOutside = true, sessionActive = sessionActive, onAccessEnded = onAccessEnded,
+                                owedLogouts = owedLogouts)
                         }
                     },
                     loadVault = {
@@ -1943,18 +1951,28 @@ class SessionController internal constructor(
         store: MatrixSessionExchangeDeadlines,
         scope: () -> MatrixExchangeScope?,
     ): String? {
-        when (val held = exchangeAccounts.tenantLookup(tenantKey)) {
-            is MatrixTenantLookup.Found -> return held.slug
+        fun held(): MatrixTenantLookup = exchangeAccounts.tenantLookup(tenantKey)
+        when (val lookup = held()) {
+            is MatrixTenantLookup.Found -> return lookup.slug
             MatrixTenantLookup.KnownAbsent -> return null
             MatrixTenantLookup.Unloaded -> Unit
         }
-        val realm = scope() ?: return null
-        val read = store.readTenant(realm, organisationId)
-        // Held only for the owner that is still the session: a read that overtook the sign-out's clear never
-        // leaves an ended session's tenant (or its absence) for the next one.
-        return synchronized(vaultStateLock) {
-            if (owner.isRetired || generation !== owner) read
-            else exchangeAccounts.cacheTenantIfUnloaded(tenantKey, read)
+        // The first read from disk runs under the read side of the publication lock: a writer holds the write side
+        // from its disk write to its publication, so no slug is read here before it is published.
+        return exchangeAccounts.tenantPublishLock.readLock().withLock {
+            when (val lookup = held()) {
+                is MatrixTenantLookup.Found -> return@withLock lookup.slug
+                MatrixTenantLookup.KnownAbsent -> return@withLock null
+                MatrixTenantLookup.Unloaded -> Unit
+            }
+            val realm = scope() ?: return@withLock null
+            val read = store.readTenant(realm, organisationId)
+            // Held only for the owner that is still the session: a read that overtook the sign-out's clear never
+            // leaves an ended session's tenant (or its absence) for the next one.
+            synchronized(vaultStateLock) {
+                if (owner.isRetired || generation !== owner) read
+                else exchangeAccounts.cacheTenantIfUnloaded(tenantKey, read)
+            }
         }
     }
 
@@ -2001,14 +2019,27 @@ class SessionController internal constructor(
         val realm = exchangeScopeFor(owner) ?: return false
         // One writer at a time, from the disk write to the publication: the slug kept in memory is always the
         // one left on disk, whichever of two concurrent resolutions writes last.
+        val tenantKey = exchangeTenantKey(owner.session.issuer, subject, organisationId)
         synchronized(tenantWriteLock(owner)) {
-            if (owner.isRetired || generation !== owner || !store.writeTenant(realm, organisationId, slug)) return false
-            // Published under the write side of the tenant-publication lock: a transport between the comparison of
-            // its locked accounts and the commit of its seal holds the read side, so no tenant appears unseen there.
+            if (owner.isRetired || generation !== owner) return false
+            // Written and published under the write side of the tenant-publication lock: a transport between the
+            // comparison of its locked accounts and the commit of its seal holds the read side, and a first read
+            // from disk takes it too, so no tenant appears unseen there, and no incoming slug is ever read back
+            // before it is published (or after its write failed).
             exchangeAccounts.tenantPublishLock.writeLock().withLock {
+                // What the disk held before this write is held in memory first: a write that fails after its slug
+                // reached the disk never becomes what a later first read finds.
+                if (exchangeAccounts.tenantLookup(tenantKey) == MatrixTenantLookup.Unloaded) {
+                    val prior = store.readTenant(realm, organisationId)
+                    synchronized(vaultStateLock) {
+                        if (owner.isRetired || generation !== owner) return false
+                        exchangeAccounts.cacheTenantIfUnloaded(tenantKey, prior)
+                    }
+                }
+                if (!store.writeTenant(realm, organisationId, slug)) return false
                 synchronized(vaultStateLock) {
                     if (owner.isRetired || generation !== owner) return false
-                    exchangeAccounts.rememberTenant(exchangeTenantKey(owner.session.issuer, subject, organisationId), slug)
+                    exchangeAccounts.rememberTenant(tenantKey, slug)
                 }
             }
         }
@@ -2022,6 +2053,10 @@ class SessionController internal constructor(
             exchangeScopeFor(owner)
         }
     }
+
+    /** What this process holds for [organisationId]'s remembered tenant (unread, known absent, or a slug); for tests. */
+    internal fun exchangeTenantLookup(issuer: String, subject: String?, organisationId: String): MatrixTenantLookup =
+        exchangeAccounts.tenantLookup(exchangeTenantKey(issuer, subject, organisationId))
 
     /** The tenant-publication lock every transport of this process shares; for tests. */
     internal val exchangeTenantPublishLock: java.util.concurrent.locks.ReentrantReadWriteLock
@@ -2058,7 +2093,12 @@ class SessionController internal constructor(
                 else -> throw MatrixExchangeStorageException("clean-up flag unreadable")
             }
         } ?: false
-        if (!flagged && issuer !in owedExchangeCleanups) return
+        if (!flagged && issuer !in owedExchangeCleanups) {
+            // No flag left, but an earlier deletion's sync may still be owed (an earlier process's included).
+            if (flag != null && !stateDirDeletionSynced && flag.absoluteFile.parentFile?.isDirectory == true &&
+                !deleteFlagDurablyLocked(flag)) throw MatrixExchangeStorageException("clean-up flag sync owed")
+            return
+        }
         if (!store.beginRetirement(issuer).forget()) throw MatrixExchangeStorageException("clean-up owed")
         if (flag != null && !deleteFlagDurablyLocked(flag)) throw MatrixExchangeStorageException("clean-up flag kept")
         owedExchangeCleanups.remove(issuer)
@@ -2083,6 +2123,8 @@ class SessionController internal constructor(
             // The flag's link in its directory is durable only once the directory itself is synced.
             syncDirectory(dir.toPath())
             pendingFlagDeleteSyncs -= flag.absolutePath
+            // The same sync made every earlier deletion in the directory durable.
+            stateDirDeletionSynced = true
             true
         } catch (_: java.io.IOException) {
             false
@@ -2124,10 +2166,15 @@ class SessionController internal constructor(
      */
     private fun deleteFlagDurablyLocked(flag: File): Boolean = try {
         val key = flag.absolutePath
-        if (java.nio.file.Files.deleteIfExists(flag.toPath())) pendingFlagDeleteSyncs += key
-        if (key in pendingFlagDeleteSyncs) {
-            syncDirectory(flag.absoluteFile.parentFile.toPath())
+        if (java.nio.file.Files.deleteIfExists(flag.toPath())) {
+            pendingFlagDeleteSyncs += key
+            stateDirDeletionSynced = false
+        }
+        if (key in pendingFlagDeleteSyncs || !stateDirDeletionSynced) {
+            val dir = flag.absoluteFile.parentFile
+            if (dir.isDirectory) syncDirectory(dir.toPath())
             pendingFlagDeleteSyncs -= key
+            stateDirDeletionSynced = true
         }
         true
     } catch (_: java.io.IOException) {

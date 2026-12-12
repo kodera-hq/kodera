@@ -83,6 +83,8 @@ class MatrixExchangeTransportTests {
             rememberedTenant = { if (rememberedHook()) null else accounts.tenant(orgId) ?: scope?.let { store?.readTenant(it, orgId) } },
             rememberedTenantNow = { accounts.tenant(orgId)?.let { accounts.existingAccount("$it.kodera.test") } },
             tenantPublishReadLock = accounts.tenantPublishLock.readLock())
+        /** Set: the binding's exchange is this call (a real exchange client) instead of the scripted [outcomes]. */
+        var realExchange: ((onAccessEnded: () -> Unit, owedLogouts: MutableList<() -> Unit>) -> MatrixExchangeOutcome)? = null
         /** Runs each time the remembered tenant is read; true answers that read as if none were remembered yet. */
         var rememberedHook: () -> Boolean = { false }
         private val requester = CoreRequester("https://core.test", LoopbackPolicy.REFUSE, FakeTokens())
@@ -106,7 +108,8 @@ class MatrixExchangeTransportTests {
         }
         val binding get() = MatrixExchangeBinding(
             serverSlug = "atelier",
-            exchange = if (!advertised) null else { reason, onAccessEnded ->
+            exchange = if (!advertised) null else realExchange?.let { real -> { reason, onAccessEnded, owed -> reasons += reason; real(onAccessEnded, owed) } }
+                ?: { reason, onAccessEnded, _ ->
                 reasons += reason
                 onExchange()
                 synchronized(outcomes) { outcomes.removeAt(0) }.also { if (it == MatrixExchangeOutcome.AccessEnded) onAccessEnded() }
@@ -1796,11 +1799,179 @@ class MatrixExchangeTransportTests {
         assertEquals(MatrixTenantLookup.KnownAbsent, accounts.tenantLookup("k"))
         assertNull(accounts.tenant("k"))
         assertNull("a later read never replaces what is held", accounts.cacheTenantIfUnloaded("k", "atelier"))
+        assertEquals("still known absent", MatrixTenantLookup.KnownAbsent, accounts.tenantLookup("k"))
+        assertNull(accounts.tenant("k"))
         accounts.rememberTenant("k", "atelier")
         assertEquals(MatrixTenantLookup.Found("atelier"), accounts.tenantLookup("k"))
         assertEquals("atelier", accounts.cacheTenantIfUnloaded("k", "studio"))
+        assertEquals("the publication stands", MatrixTenantLookup.Found("atelier"), accounts.tenantLookup("k"))
+        assertEquals("atelier", accounts.tenant("k"))
         assertEquals("studio", accounts.cacheTenantIfUnloaded("j", "studio"))
         accounts.clear()
         assertEquals(MatrixTenantLookup.Unloaded, accounts.tenantLookup("k"))
+    }
+    // ---- Round 10 ----
+
+    /**
+     * Switched off, Matrix answers `/refresh` with a valid rotation and the fence closes in the strip that runs on that
+     * answer (before the body is read). The call fails closed, nothing is stored, and the rotation Matrix just issued
+     * is logged out rather than left live. The same holds for a fence that closes while the rotation is saved.
+     */
+    @Test fun aRotationAnsweredAsTheFenceClosesIsLoggedOutAndNeverKept() {
+        for (closes in listOf("strip", "save")) Fixture().use { f ->
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            val channel = SessionFence()
+            f.legacySave = { bytes ->
+                val row = PersistedMatrixSession.decodeVaultBytes(bytes)
+                if (closes == "save" && row.accessToken == "syt-rot") channel.invalidate()
+                f.legacySaved += bytes; f.legacyStored = row; true
+            }
+            val transport = f.newTransport(channel, exchanged = false, strip = realmStrip(f) { if (closes == "strip") channel.invalidate() })
+            assertEquals("s-syt-old", transport.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            assertEquals(closes, MatrixClientError.SIGNED_OUT, f.failure { transport.syncWorkspaceLegacy() })
+            assertTrue("$closes: the rotation is logged out", "syt-rot" in f.logouts)
+            if (closes == "strip") {
+                assertTrue("no rotation is saved", f.legacySaved.none { PersistedMatrixSession.decodeVaultBytes(it).accessToken == "syt-rot" })
+                assertEquals("syt-old", f.legacyStored?.accessToken)
+            }
+            assertNull("$closes: no refresh token of a spent or logged-out session is left", f.legacyStored?.refreshToken)
+            assertEquals(1, f.refreshBodies.size)
+        }
+    }
+
+    /**
+     * Two switch-off transports share one vault row and both get `401` for it while the first one's `/refresh` is
+     * still in flight: the second waits for that outcome and never sends the same refresh token. A valid rotation
+     * is adopted by both; a spent answer makes both refuse it (the second signs in again instead).
+     */
+    @Test fun concurrentSwitchOffRecoveriesOfOneRowSendASingleRefresh() {
+        for (answer in listOf("rotated", "spent")) for (shared in listOf(true, false)) Fixture().use { f ->
+            val label = "$answer/shared=$shared"
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            f.legacySave = { bytes -> f.legacySaved += bytes; f.legacyStored = PersistedMatrixSession.decodeVaultBytes(bytes); true }
+            val spent = if (shared) MatrixSpentRefreshTokens() else null
+            val first = f.newTransport(exchanged = false, strip = realmStrip(f), spent = spent)
+            val second = f.newTransport(exchanged = false, strip = realmStrip(f), spent = spent)
+            assertEquals("s-syt-old", first.syncWorkspaceLegacy())
+            assertEquals("s-syt-old", second.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = if (answer == "rotated") rotated else unusableRotation
+            val entered = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            f.onRefresh = { entered.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+            val one = async { first.syncWorkspaceLegacy() }
+            val waiterThread = java.util.concurrent.atomic.AtomicReference<Thread>()
+            val two: java.util.concurrent.Future<String>
+            try {
+                assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                two = async { waiterThread.set(Thread.currentThread()); second.syncWorkspaceLegacy() }
+                // The second transport got its `401` and is parked on the first one's `/refresh`.
+                val deadline = System.nanoTime() + 10_000_000_000L
+                while (System.nanoTime() < deadline && f.requests.count { it.endsWith("/sync Bearer syt-old") } < 4) Thread.sleep(5)
+                while (System.nanoTime() < deadline && waiterThread.get()?.state.let {
+                        it != Thread.State.TIMED_WAITING && it != Thread.State.WAITING }) Thread.sleep(5)
+                Thread.sleep(100)
+                assertEquals("$label: only one /refresh in flight", 1, f.refreshBodies.size)
+            } finally {
+                release.countDown()
+            }
+            if (answer == "rotated") {
+                assertEquals(label, "s-syt-rot", outcomeOf(one))
+                assertEquals(label, "s-syt-rot", outcomeOf(two))
+                assertEquals("syt-rot", f.legacyStored?.accessToken)
+            } else {
+                assertEquals(label, MatrixClientError.PROTOCOL_VIOLATION, outcomeOf(one))
+                assertEquals("$label: the spent token is refused, the waiter signs in again",
+                    MatrixClientError.SSO_CALLBACK_UNAVAILABLE, outcomeOf(two))
+            }
+            assertEquals("$label: one /refresh in all", 1, f.refreshBodies.size)
+        }
+    }
+
+    /**
+     * Switched off, a sibling stores a fresh sign-in while this transport's `/refresh` is in flight. The rotation that
+     * then arrives never overwrites it (with the app's strip and with the stand-in): the row keeps the sign-in, the
+     * rotation is logged out, and this transport goes on with the sibling's session.
+     */
+    @Test fun aDelayedRotationNeverOverwritesASiblingsNewerSignIn() {
+        for (hooked in listOf(true, false)) Fixture().use { f ->
+            f.legacySave = { bytes -> f.legacySaved += bytes; f.legacyStored = PersistedMatrixSession.decodeVaultBytes(bytes); true }
+            val strip = if (hooked) realmStrip(f) else null
+            f.legacyStored = session("syt-b", refresh = null, server = orgServer)
+            val sibling = f.newTransport(exchanged = false, strip = strip)
+            assertEquals("s-syt-b", sibling.syncWorkspaceLegacy())
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            val transport = f.newTransport(exchanged = false, strip = strip)
+            assertEquals("s-syt-old", transport.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old", "syt-b")
+            f.ssoGrant = "login-1"
+            f.ssoSession = session("syt-sso", server = orgServer)
+            f.refreshReply = rotated
+            // While `/refresh` is in flight, the sibling's `401` leads to a sign-in that stores `syt-sso`.
+            f.onRefresh = { f.onRefresh = {}; assertEquals("s-syt-sso", sibling.syncWorkspaceLegacy()) }
+            assertEquals("hooked=$hooked", "s-syt-sso", transport.syncWorkspaceLegacy())
+            assertEquals("hooked=$hooked: the sign-in is the row", "syt-sso", f.legacyStored?.accessToken)
+            assertEquals("syr-sso", f.legacyStored?.refreshToken)
+            assertTrue("hooked=$hooked: the rotation was never stored",
+                f.legacySaved.none { PersistedMatrixSession.decodeVaultBytes(it).accessToken == "syt-rot" })
+            assertEquals("hooked=$hooked: the rotation is logged out", listOf("syt-rot"), f.logouts.toList())
+            assertEquals(1, f.refreshBodies.size)
+        }
+    }
+
+    /** Switched off, a first sign-in whose save throws is logged out before the storage failure surfaces. */
+    @Test fun aFirstSignInWhoseSaveThrowsIsLoggedOut() {
+        Fixture().use { f ->
+            f.ssoGrant = "login-1"
+            f.ssoSession = session("syt-sso", server = orgServer)
+            f.legacySave = { throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE) }
+            val transport = f.newTransport(exchanged = false)
+            assertEquals(MatrixClientError.SERVICE_UNAVAILABLE, f.failure { transport.syncWorkspaceLegacy() })
+            assertEquals(listOf("syt-sso"), f.logouts.toList())
+            assertTrue(f.requests.none { "/sync" in it })
+        }
+    }
+
+    /**
+     * With the real exchange client, each issued session the exchange cannot hand over (the realm session ended in
+     * flight, a `200` outside the contract, the fence closed as it arrived) is logged out only once the account's
+     * lock is released: while that `/logout` is held, a sibling transport of the account takes the lock at once.
+     */
+    @Test fun theExchangeClientsLogoutsRunWithTheAccountLockReleased() {
+        val endpoint = checkNotNull(MatrixSessionExchangeEndpoint.validate("https://$tenantServer/_kodera/matrix/session", tenantServer))
+        val valid = """{"user_id":"@$subject:$tenantServer","device_id":"$device","access_token":"syt-issued","refresh_token":"syr-issued","expires_in_ms":300000}"""
+        for (path in listOf("ended", "invalid", "fenced")) Fixture().use { f ->
+            val exchangeFence = SessionFence()
+            val issuedLogouts = CopyOnWriteArrayList<String>()
+            val siblingAcquired = CopyOnWriteArrayList<Boolean>()
+            val lock = f.accounts.account(tenantServer).lock
+            val client = MatrixSessionExchangeClient(MatrixHttpStub { request ->
+                if (request.url.endsWith("/_matrix/client/v3/logout")) {
+                    issuedLogouts += request.authorizationHeader.orEmpty()
+                    // `/logout` is held until a sibling transport has tried the account's lock.
+                    val held = java.util.concurrent.CountDownLatch(1)
+                    siblingAcquired += async {
+                        try { lock.tryLock(2, java.util.concurrent.TimeUnit.SECONDS).also { if (it) lock.unlock() } }
+                        finally { held.countDown() }
+                    }.get(10, java.util.concurrent.TimeUnit.SECONDS)
+                    held.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    MatrixHttpReply(200, "{}".toByteArray())
+                } else {
+                    if (path == "fenced") exchangeFence.invalidate()
+                    MatrixHttpReply(200, (if (path == "invalid") valid.replace(device, "not-a-device") else valid).toByteArray())
+                }
+            }, { 1_000_000L }, { _, _ -> }, { 0.0 })
+            f.realExchange = { onAccessEnded, owed ->
+                client.exchange(endpoint, tenantServer, "@$subject:$tenantServer", "AAAAAAAAAAAAAAAAAAAAAA", { "idt" },
+                    exchangeFence, waitOutside = true, sessionActive = { path != "ended" }, onAccessEnded = onAccessEnded,
+                    owedLogouts = owed)
+            }
+            runCatching { f.transport.syncWorkspace() }
+            assertEquals(path, listOf("Bearer syt-issued"), issuedLogouts.toList())
+            assertEquals("$path: the sibling took the account's lock while /logout was held", listOf(true), siblingAcquired.toList())
+            assertFalse(lock.isLocked)
+        }
     }
 }

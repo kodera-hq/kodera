@@ -364,8 +364,17 @@ abstract class EpochedMatrixExchangeStore : MatrixSessionExchangeDeadlines {
                 synchronized(metaLock) { writtenAt.remove(name) }
             } catch (_: MatrixExchangeStorageException) { complete = false }
         }
+        // Nothing left to delete still leaves an earlier removal (this process's or an earlier one's) to make durable;
+        // a removal that failed here already tried, and stays owed.
+        if (complete && !settleRemovals()) complete = false
         complete
     }
+
+    /**
+     * Callers hold [ioLock]. Makes every removal already done durable; false while it cannot. A store whose removals
+     * are durable as they happen has nothing to do.
+     */
+    protected open fun settleRemovals(): Boolean = true
 
     /** Callers hold [metaLock]. */
     private fun isRetiredScope(scope: MatrixExchangeScope, issuerKey: String): Boolean =
@@ -399,8 +408,23 @@ class FileMatrixSessionExchangeDeadlines(
     private val syncDirectory: (Path) -> Unit = { dir -> FileChannel.open(dir, StandardOpenOption.READ).use { it.force(true) } },
 ) : EpochedMatrixExchangeStore() {
     private val unsaved = HashMap<String, String?>()
-    /** A removal left [directory] unsynced: every later removal (and write) syncs it before it counts. */
-    private var pendingDeleteSync = false
+    /**
+     * Whether [directory] was synced by this instance since it was created and since its last removal. False at
+     * start: a removal an earlier process made, whose sync failed before it stopped, leaves no trace but the
+     * missing file, so the first removal or retirement here syncs the directory before it counts.
+     */
+    private var directorySynced = false
+
+    /** Syncs [directory] where it exists; nothing to sync where it does not. */
+    private fun syncDirectoryIfPresent() {
+        if (directory.isDirectory) syncDirectory(directory.toPath())
+        directorySynced = true
+    }
+
+    override fun settleRemovals(): Boolean {
+        if (directorySynced) return true
+        return try { syncDirectoryIfPresent(); true } catch (_: IOException) { false } catch (_: SecurityException) { false }
+    }
 
     override fun readRaw(name: String): String? {
         if (unsaved.containsKey(name)) return unsaved[name]
@@ -431,11 +455,9 @@ class FileMatrixSessionExchangeDeadlines(
                 // A removal whose directory sync failed is gone from the listing but not yet durable: the sync stays
                 // owed, and a retry that finds nothing left to delete still runs it before the removal counts.
                 val removed = Files.deleteIfExists(file.toPath())
-                if (removed) pendingDeleteSync = true
-                if (pendingDeleteSync) {
-                    syncDirectory(directory.toPath())
-                    pendingDeleteSync = false
-                } else if (!directoryAnswers()) throw IOException("not deleted")
+                if (removed) directorySynced = false
+                if (!directorySynced) syncDirectoryIfPresent()
+                if (!removed && !directoryAnswers()) throw IOException("not deleted")
             } else {
                 ensureDirectory()
                 val temporary = File(directory, "$name.tmp")
@@ -450,7 +472,7 @@ class FileMatrixSessionExchangeDeadlines(
                 }
                 syncDirectory(directory.toPath())
                 // The same directory sync made every earlier removal durable too.
-                pendingDeleteSync = false
+                directorySynced = true
             }
             unsaved.remove(name)
         } catch (error: IOException) {
@@ -551,8 +573,9 @@ class MatrixSessionExchangeClient internal constructor(
      * [MatrixExchangeOutcome.StorageUnavailable] with nothing sent, except a `403`, which is always
      * [MatrixExchangeOutcome.AccessEnded].
      *
-     * A `200` that arrives after [fence] was invalidated, or that fails the contract, is logged out at once
-     * with its own token before this returns or throws.
+     * A `200` that arrives after [fence] was invalidated, or that fails the contract, is logged out with its own
+     * token: at once, before this returns or throws, or, with [owedLogouts], handed there instead (also before
+     * this returns or throws) for a caller that holds locks to run once it released them.
      *
      * [onAccessEnded] runs on a `403`, while the realm session holds, before anything about it is written: the
      * caller publishes the end in memory first, so no check made while the record is being written misses it.
@@ -571,8 +594,13 @@ class MatrixSessionExchangeClient internal constructor(
         waitOutside: Boolean = false,
         sessionActive: () -> Boolean = { true },
         onAccessEnded: (() -> Unit)? = null,
+        owedLogouts: MutableList<() -> Unit>? = null,
     ): MatrixExchangeOutcome {
         fence.checkActive()
+        /** An issued token that cannot be kept: logged out now, or owed to the caller. */
+        fun discard(homeserverOrigin: String, accessToken: String) {
+            if (owedLogouts != null) owedLogouts += { logout(homeserverOrigin, accessToken) } else logout(homeserverOrigin, accessToken)
+        }
         if (!INSTALLATION_ID.matches(installationId)) return MatrixExchangeOutcome.Unavailable
         val realm = scope ?: defaultScope
         val url = endpoint.url
@@ -638,10 +666,10 @@ class MatrixSessionExchangeClient internal constructor(
                         // when it cannot be kept. A state that cannot be cleared on disk is cleared for the process.
                         // The store refuses the clear once [realm] retired, whatever [sessionActive] says.
                         val stillCurrent = try { deadlines.write(realm, url, null) } catch (_: MatrixExchangeStorageException) { true }
-                        val outcome = issued(answer.body, endpoint, serverName, expectedUserId, fence)
+                        val outcome = issued(answer.body, endpoint, serverName, expectedUserId, fence, ::discard)
                         if (outcome is MatrixExchangeOutcome.Issued && (!stillCurrent || !sessionActive())) {
                             // The realm session ended while the request was in flight: no live token is left behind.
-                            logout(outcome.session)
+                            discard(outcome.session.homeserverOrigin, outcome.session.accessToken)
                             throw MatrixClientException(MatrixClientError.SIGNED_OUT)
                         }
                         return outcome
@@ -750,12 +778,12 @@ class MatrixSessionExchangeClient internal constructor(
     }
 
     private fun issued(body: ByteArray?, endpoint: MatrixSessionExchangeEndpoint, serverName: String,
-        expectedUserId: String, fence: SessionFence): MatrixExchangeOutcome {
+        expectedUserId: String, fence: SessionFence, discard: (String, String) -> Unit): MatrixExchangeOutcome {
         val root = body?.let { runCatching { StrictJson.parse(it, BODY_LIMIT).objectValue() }.getOrNull() }
             ?: return MatrixExchangeOutcome.Unavailable
         val access = (root["access_token"] as? JsonValue.StringValue)?.value
         fun refuse(): MatrixExchangeOutcome {
-            access?.let { logout(endpoint.homeserverOrigin, it) }
+            access?.let { discard(endpoint.homeserverOrigin, it) }
             return MatrixExchangeOutcome.Unavailable
         }
         if (root.keys != RESPONSE_KEYS) return refuse()
@@ -771,7 +799,7 @@ class MatrixSessionExchangeClient internal constructor(
         } catch (_: MatrixClientException) { return refuse() }
         // Issued after the member left: logged out before the cancellation surfaces.
         if (fence.isInvalidated) {
-            logout(session)
+            discard(session.homeserverOrigin, session.accessToken)
             throw MatrixClientException(MatrixClientError.SIGNED_OUT)
         }
         return MatrixExchangeOutcome.Issued(session)

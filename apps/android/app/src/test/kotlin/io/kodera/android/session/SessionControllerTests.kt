@@ -3731,6 +3731,34 @@ class SessionControllerTests {
         }
     }
 
+    /** Delegates to [inner], counting every read of a tenant record. */
+    private class CountingStore(private val inner: io.kodera.android.client.MatrixSessionExchangeDeadlines) :
+        io.kodera.android.client.MatrixSessionExchangeDeadlines by inner {
+        val tenantLoads = AtomicInteger()
+        override fun load(scope: io.kodera.android.client.MatrixExchangeScope, record: String): String? {
+            if (record.startsWith("tenant\n")) tenantLoads.incrementAndGet()
+            return inner.load(scope, record)
+        }
+    }
+
+    /**
+     * Delegates to [inner]. An armed [pauseAfterTenant] runs once, right after a tenant slug was written; with
+     * [failTenantWrites], a tenant slug that reached [inner] is then reported as not made durable.
+     */
+    private class FlakyTenantStore(private val inner: io.kodera.android.client.MatrixSessionExchangeDeadlines) :
+        io.kodera.android.client.MatrixSessionExchangeDeadlines by inner {
+        @Volatile var pauseAfterTenant: (() -> Unit)? = null
+        @Volatile var failTenantWrites = false
+        override fun store(scope: io.kodera.android.client.MatrixExchangeScope, record: String, value: String?): Boolean {
+            val written = inner.store(scope, record, value)
+            if (record.startsWith("tenant\n")) {
+                synchronized(this) { pauseAfterTenant.also { pauseAfterTenant = null } }?.invoke()
+                if (failTenantWrites) throw io.kodera.android.client.MatrixExchangeStorageException("directory sync failed")
+            }
+            return written
+        }
+    }
+
     /** Delegates to [inner]; an armed [pauseAfterTenant] runs once, right after a tenant slug was written. */
     private class PausingStore(private val inner: io.kodera.android.client.MatrixSessionExchangeDeadlines) :
         io.kodera.android.client.MatrixSessionExchangeDeadlines by inner {
@@ -3907,7 +3935,8 @@ class SessionControllerTests {
      */
     @Test fun aTenantWrittenToDiskButNotYetPublishedStaysUnseenUnderThePublicationReadLock() {
         val exchangeState = java.nio.file.Files.createTempDirectory("exchange-tenant-cache").toFile()
-        val world = ExchangeWorld(store = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(exchangeState))
+        val store = CountingStore(io.kodera.android.client.FileMatrixSessionExchangeDeadlines(exchangeState))
+        val world = ExchangeWorld(store = store)
         world.controller(memberOf(workspaceA), tenants = { io.kodera.android.client.TenantResolution.Unavailable }).use { f ->
             f.signIn("grant-cache")
             f.drainWorkers()
@@ -3919,6 +3948,9 @@ class SessionControllerTests {
                 lock.readLock().lock()
                 val sibling = try {
                     assertNull("read once from disk: absent", f.controller.readRememberedExchangeTenant(owner, vaultSubject, organisationA))
+                    val loadsAfterFirstRead = store.tenantLoads.get()
+                    assertTrue("the first lookup read the disk", loadsAfterFirstRead > 0)
+                    val filesBefore = exchangeState.list().orEmpty().toSet()
                     val sibling = pool.submit<Boolean> {
                         f.controller.rememberExchangeTenant(owner, vaultSubject, organisationA, "atelier").also {
                             // Ended by the sibling right as it publishes.
@@ -3928,14 +3960,17 @@ class SessionControllerTests {
                     val deadline = System.nanoTime() + 10_000_000_000L
                     while (!lock.hasQueuedThreads() && System.nanoTime() < deadline) Thread.sleep(5)
                     assertTrue("the sibling waits to publish", lock.hasQueuedThreads())
-                    assertTrue("its slug is on disk", exchangeState.listFiles()!!.isNotEmpty())
+                    assertEquals("it waits before its slug reaches the disk", filesBefore, exchangeState.list().orEmpty().toSet())
                     assertNull("the second read of the section agrees with the first",
                         f.controller.readRememberedExchangeTenant(owner, vaultSubject, organisationA))
+                    assertEquals("known absent: no further disk read", loadsAfterFirstRead, store.tenantLoads.get())
                     sibling
                 } finally { lock.readLock().unlock() }
                 assertTrue(sibling.get(10, TimeUnit.SECONDS))
             } finally { pool.shutdownNow() }
+            val loadsBeforePublishedRead = store.tenantLoads.get()
             assertEquals("atelier", f.controller.readRememberedExchangeTenant(owner, vaultSubject, organisationA))
+            assertEquals("a published tenant is read from memory", loadsBeforePublishedRead, store.tenantLoads.get())
             world.matrixRequests.clear()
             val conversation = f.openExchangeChannel()
             assertEquals(io.kodera.android.client.MatrixClientError.ACCESS_ENDED, conversation.messagesNotice)
@@ -4010,6 +4045,118 @@ class SessionControllerTests {
             assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
             assertEquals("the owed sync ran once more, and settled the debt", before + 1, deletionSyncs.get())
             assertEquals(exchanges + 1, world.exchangeRequests.size)
+            f.controller.onBackground(); f.controller.onForeground(); f.settle()
+            assertEquals("nothing more is owed", before + 1, deletionSyncs.get())
+        }
+    }
+    // ---- Round 10 ----
+
+    /**
+     * Nothing is held in memory yet for the organisation when a writer's slug reaches the disk and the writer pauses
+     * before publishing it. A first lookup meanwhile finds what was published before (none), never that incoming slug.
+     */
+    @Test fun aFirstLookupNeverReadsAWritersIncomingSlug() {
+        val exchangeState = java.nio.file.Files.createTempDirectory("exchange-tenant-incoming").toFile()
+        val disk = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(exchangeState)
+        val store = FlakyTenantStore(disk)
+        val world = ExchangeWorld(store = store)
+        val organisation = "0b7c1f2e-3d4a-4b5c-8d6e-7f8091a2b3c4"
+        world.controller(memberOf(workspaceA), tenants = { io.kodera.android.client.TenantResolution.Unavailable }).use { f ->
+            f.signIn("grant-incoming")
+            f.drainWorkers()
+            val owner = checkNotNull(f.service.captureAcceptedOwner())
+            assertEquals(io.kodera.android.client.MatrixTenantLookup.Unloaded,
+                f.controller.exchangeTenantLookup(issuer, vaultSubject, organisation))
+            val written = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            store.pauseAfterTenant = { written.countDown(); resume.await(10, TimeUnit.SECONDS) }
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+            try {
+                val writer = pool.submit<Boolean> { f.controller.rememberExchangeTenant(owner, vaultSubject, organisation, "incoming") }
+                assertTrue("the incoming slug is on disk", written.await(10, TimeUnit.SECONDS))
+                // The lookup finds what was published before the write (none), never the unpublished slug.
+                val reader = pool.submit<String?> { f.controller.readRememberedExchangeTenant(owner, vaultSubject, organisation) }
+                assertNull("the lookup never returns the unpublished slug", reader.get(10, TimeUnit.SECONDS))
+                assertNull("nothing is published yet", f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisation))
+                resume.countDown()
+                assertTrue(writer.get(10, TimeUnit.SECONDS))
+                assertEquals("published, then read", "incoming",
+                    f.controller.readRememberedExchangeTenant(owner, vaultSubject, organisation))
+            } finally {
+                resume.countDown()
+                pool.shutdownNow()
+            }
+        }
+    }
+
+    /**
+     * Nothing is held in memory yet when a writer's slug reaches the disk but its write fails (its directory sync).
+     * The first lookup afterwards finds what was published before (none), never the slug of the failed write.
+     */
+    @Test fun aFirstLookupAfterAFailedWriteNeverReturnsItsSlug() {
+        val exchangeState = java.nio.file.Files.createTempDirectory("exchange-tenant-failed").toFile()
+        val disk = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(exchangeState)
+        val store = FlakyTenantStore(disk)
+        val world = ExchangeWorld(store = store)
+        val organisation = "0b7c1f2e-3d4a-4b5c-8d6e-7f8091a2b3c5"
+        world.controller(memberOf(workspaceA), tenants = { io.kodera.android.client.TenantResolution.Unavailable }).use { f ->
+            f.signIn("grant-failed")
+            f.drainWorkers()
+            val owner = checkNotNull(f.service.captureAcceptedOwner())
+            assertEquals(io.kodera.android.client.MatrixTenantLookup.Unloaded,
+                f.controller.exchangeTenantLookup(issuer, vaultSubject, organisation))
+            store.failTenantWrites = true
+            org.junit.Assert.assertThrows(io.kodera.android.client.MatrixExchangeStorageException::class.java) {
+                f.controller.rememberExchangeTenant(owner, vaultSubject, organisation, "failed")
+            }
+            store.failTenantWrites = false
+            val realm = disk.beginSession(issuer, vaultSubject)
+            assertEquals("the failed slug did reach the disk", "failed", disk.readTenant(realm, organisation))
+            assertNull("the first lookup finds what was published before",
+                f.controller.readRememberedExchangeTenant(owner, vaultSubject, organisation))
+            assertNull(f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisation))
+        }
+    }
+
+    /**
+     * The flag's deletion lands but its directory sync fails, and the process stops. A fresh controller over the same
+     * session directory finds no flag, yet still owes that sync: the next session's first use tries it and fails
+     * closed while it fails, and settles once a sync succeeds.
+     */
+    @Test fun aFlagDeletionSyncOwedAcrossARestartIsRetriedBeforeTheStoreIsRead() {
+        val world = ExchangeWorld(store = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(
+            java.nio.file.Files.createTempDirectory("flag-delete-restart").toFile()))
+        world.controller(memberOf(workspaceA), memberOf(workspaceA)).use { f ->
+            f.signIn("grant-first")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            fun flagged() = f.directory.listFiles()!!.any { it.name.startsWith("exchange-cleanup-") }
+            val deletionSyncs = AtomicInteger()
+            val failing = java.util.concurrent.atomic.AtomicBoolean(true)
+            f.syncDirectory = { path ->
+                if (path == f.directory.toPath() && !flagged()) {
+                    deletionSyncs.incrementAndGet()
+                    if (failing.get()) throw java.io.IOException("sync refused")
+                }
+            }
+            f.controller.signOut()
+            f.drainWorkers()
+            assertFalse("the flag itself is deleted", flagged())
+            assertEquals("its directory sync was tried", 1, deletionSyncs.get())
+
+            f.restart()
+            val afterRestart = deletionSyncs.get()
+            f.signIn("grant-second")
+            f.drainWorkers()
+            assertEquals("the fresh controller retries the owed sync, and fails closed",
+                WorkspaceMessagesState.Failed(io.kodera.android.client.MatrixClientError.SERVICE_UNAVAILABLE), f.controller.workspaceMessages)
+            assertTrue("the sync was attempted", deletionSyncs.get() > afterRestart)
+
+            failing.set(false)
+            val before = deletionSyncs.get()
+            f.controller.onBackground(); f.controller.onForeground(); f.settle()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            assertEquals("the owed sync ran once more, and settled", before + 1, deletionSyncs.get())
             f.controller.onBackground(); f.controller.onForeground(); f.settle()
             assertEquals("nothing more is owed", before + 1, deletionSyncs.get())
         }

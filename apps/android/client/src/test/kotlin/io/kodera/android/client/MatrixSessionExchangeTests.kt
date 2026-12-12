@@ -1089,6 +1089,40 @@ class MatrixSessionExchangeTests {
         assertTrue(attempts.isEmpty())
     }
 
+    /**
+     * A removal lands but its directory sync fails, and the process stops. A fresh store over the same directory finds
+     * nothing left to delete, yet still owes that sync: its retirement tries it (and fails closed while it fails), and
+     * counts as done only once a sync succeeds.
+     */
+    @Test fun aRemovalWhoseDirectorySyncFailedStaysOwedAcrossARestart() {
+        val root = java.nio.file.Files.createTempDirectory("exchange-delete-restart").toFile()
+        val directory = java.io.File(root, "holds")
+        val issuer = "https://id.kodera.test/realms/kodera"
+        var failing = false
+        val attempts = CopyOnWriteArrayList<java.nio.file.Path>()
+        val sync: (java.nio.file.Path) -> Unit = { path ->
+            attempts.add(path)
+            if (failing) throw IOException("sync refused")
+        }
+        val before = FileMatrixSessionExchangeDeadlines(directory, sync)
+        assertTrue(before.writeTenant(before.beginSession(issuer, "sub-1"), "org-1", "atelier"))
+        failing = true
+        assertFalse("the delete landed but its sync failed", before.beginRetirement(issuer).forget())
+        assertTrue("the file itself is gone", directory.listFiles().orEmpty().none { !it.name.endsWith(".tmp") })
+
+        val restarted = FileMatrixSessionExchangeDeadlines(directory, sync)
+        attempts.clear()
+        assertFalse("still owed after the restart", restarted.beginRetirement(issuer).forget())
+        assertEquals("the restarted store tried the sync", listOf(directory.toPath()), attempts.toList())
+        failing = false
+        attempts.clear()
+        assertTrue(restarted.beginRetirement(issuer).forget())
+        assertEquals("the owed sync ran again, and succeeded", listOf(directory.toPath()), attempts.toList())
+        attempts.clear()
+        assertTrue("settled: nothing more is owed", restarted.beginRetirement(issuer).forget())
+        assertTrue(attempts.isEmpty())
+    }
+
     /** A store whose record write stalls until released, as a file and directory sync can. */
     private class StallingStore : EpochedMatrixExchangeStore() {
         val records = java.util.concurrent.ConcurrentHashMap<String, String>()
