@@ -106,7 +106,7 @@ final class AppSessionModel: ObservableObject {
     /// With the exchange on: the active workspace's start, which resolves its tenant, exchanges and runs the
     /// first sync before any channel opens (SRV-ADR-0027 "At app start"). Its value is the tenant slug, `nil`
     /// when Core could not say. Nothing of it exists while the exchange is switched off.
-    private var workspaceMatrixStart: (organisationId: String, task: Task<String?, Never>)?
+    private var workspaceMatrixStart: (organisationId: String, id: UUID, task: Task<String?, Never>)?
     private var workspaceMatrixTransport: MatrixChannelConversationTransport?
     /// The active organisation's newest tenant slug, once Core gave it (exchange on only).
     private var resolvedTenantSlug: (organisationId: String, slug: String)?
@@ -116,6 +116,9 @@ final class AppSessionModel: ObservableObject {
         case failed(MatrixClientFailure)
     }
     @Published private(set) var workspaceMessages: WorkspaceMessagesState = .idle
+    /// Homeserver accounts whose access ended (exchange `403`), for every transport of this model: a reopened
+    /// channel and the workspace start see them too. Keyed by issuer, server name and user ID.
+    private let matrixAccessEndedAccounts = MatrixAccessEndedAccounts()
     private var pendingOrganisationSelection: (id: String?, slug: String?) = (nil, nil)
     /// The signed-in session's Core clients: one `CoreRequester`, bound to the configured Core origin and
     /// shared by every Core client of that session. Nil when signed out or when Core is not configured.
@@ -773,8 +776,10 @@ final class AppSessionModel: ObservableObject {
         let pushDeviceId = registeredPushDeviceId ?? defaults.string(forKey: Self.pushDeviceIdDefaultsKey)
         let matrixTransport = activeMatrixTransport
         var matrixSessionToLogout = activeMatrixSession
+        // An account whose access ended is not restored even to log it out: its homeserver already refused it.
         if matrixSessionToLogout == nil,
-           let binding = vaultBinding(), let restored = try? Self.persistedSession(sessionVault.open(binding).session, binding: binding) {
+           let binding = vaultBinding(), matrixAccessEndedAccounts.state(Self.accountKey(binding)) == nil,
+           let restored = try? Self.persistedSession(sessionVault.open(binding).session, binding: binding) {
             matrixSessionToLogout = restored
         }
         activeMatrixTransport = nil
@@ -969,6 +974,7 @@ final class AppSessionModel: ObservableObject {
             defaults.removeObject(forKey: Self.wipeIssuerKey)
             vaultUnwiped = false
             defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+            matrixAccessEndedAccounts.vaultWiped()
             return true
         } catch {
             defaults.set(vaultIssuer, forKey: Self.wipeIssuerKey)
@@ -1016,11 +1022,10 @@ final class AppSessionModel: ObservableObject {
     /// with the exchange on, the resolved tenant's slug once Core gave it (the two can differ).
     private func vaultBinding() -> SessionVaultBinding? {
         guard let parts = vaultBindingParts(), let org = channels.loadedOrganisation else { return nil }
-        var slug = org.slug
-        if matrixSessionExchange.isEnabled, let resolved = resolvedTenantSlug, resolved.organisationId == org.id {
-            slug = resolved.slug
-        }
-        return parts.binding(slug: slug)
+        guard matrixSessionExchange.isEnabled else { return parts.binding(slug: org.slug) }
+        // Never the organisation's slug as a stand-in: until Core named the tenant there is no slot.
+        guard let resolved = resolvedTenantSlug, resolved.organisationId == org.id else { return nil }
+        return parts.binding(slug: resolved.slug)
     }
 
     /// Plain copy for what the Matrix session exchange could not recover from. `nil` for the failures the
@@ -1037,6 +1042,9 @@ final class AppSessionModel: ObservableObject {
     /// With the exchange on, the active workspace exchanges and syncs as soon as it loads, before any channel
     /// opens (SRV-ADR-0027 "At app start"). Never opens a sign-in sheet. Switched off, it does nothing: no
     /// tenant read, no ID token, no exchange.
+    ///
+    /// A start in flight or that succeeded is not repeated for the same organisation; one that failed is let go,
+    /// so the next workspace load for that organisation tries again.
     private func startWorkspaceMessages(organisationId: String) {
         guard matrixSessionExchange.isEnabled, conversationTransportFactory == nil,
               workspaceMatrixStart?.organisationId != organisationId,
@@ -1045,18 +1053,21 @@ final class AppSessionModel: ObservableObject {
         let fence = SessionFence()
         _ = activeSessionFence.registerCancellation { fence.invalidate() }
         workspaceMessages = .connecting
+        let id = UUID()
         let task = Task { @MainActor [weak self] () -> String? in
             let resolution = await CoreTenantClient(requester: requester).resolveTenant(organisationId: organisationId)
             guard let self, !fence.isInvalidated else { return nil }
             guard case let .tenant(tenant) = resolution else {
                 // Core could not say which homeserver: nothing is exchanged, nothing opens by itself.
-                self.workspaceMessages = .failed(.serviceUnavailable)
+                self.workspaceStartFailed(id: id, .serviceUnavailable)
                 return nil
             }
             self.resolvedTenantSlug = (organisationId, tenant.slug)
             guard let transport = self.makeMatrixTransport(organisationId: organisationId, fence: fence,
-                                                           homeserver: .tenant({ tenant.slug })) else {
-                self.workspaceMessages = .failed(.serviceUnavailable)
+                                                           homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
+                                                               tenant.slug
+                                                           })) else {
+                self.workspaceStartFailed(id: id, .serviceUnavailable)
                 return tenant.slug
             }
             self.workspaceMatrixTransport = transport
@@ -1064,26 +1075,39 @@ final class AppSessionModel: ObservableObject {
                 _ = try await transport.syncWorkspace()
                 if !fence.isInvalidated { self.workspaceMessages = .synced }
             } catch {
-                if !fence.isInvalidated { self.workspaceMessages = .failed(error) }
+                if !fence.isInvalidated { self.workspaceStartFailed(id: id, error) }
             }
             return tenant.slug
         }
-        workspaceMatrixStart = (organisationId, task)
+        workspaceMatrixStart = (organisationId, id, task)
+    }
+
+    /// The workspace start `id` failed: its state says why, and it no longer stands in the way of the next start.
+    private func workspaceStartFailed(id: UUID, _ failure: MatrixClientFailure) {
+        workspaceMessages = .failed(failure)
+        if workspaceMatrixStart?.id == id {
+            workspaceMatrixStart = nil
+            workspaceMatrixTransport = nil
+        }
     }
 
     /// The homeserver slug a channel of the active workspace uses (exchange on): the workspace start's tenant
     /// once it finished (so the channel restores the session it stored rather than exchanging again), else a
-    /// fresh tenant read, else the organisation's slug. Closing the channel stops the wait.
-    private func workspaceTenantSlug(organisationId: String, organisationSlug: String, fence: SessionFence) async -> String {
+    /// fresh tenant read. When Core cannot say (an outage, the page bound), the channel fails with
+    /// `.serviceUnavailable` and resolves nothing: the organisation's slug never names the homeserver, no vault
+    /// slot is opened for it, and the next attempt (Try again, a poll) reads Core again. Closing the channel
+    /// stops the wait.
+    private func workspaceTenantSlug(organisationId: String, fence: SessionFence) async throws(MatrixClientFailure) -> String {
         if let start = workspaceMatrixStart, start.organisationId == organisationId,
            let slug = await Self.firstValue(of: start.task, fence: fence) {
             return slug
         }
-        guard !fence.isInvalidated else { return organisationSlug }
+        try fence.checkActive()
         if let resolved = resolvedTenantSlug, resolved.organisationId == organisationId { return resolved.slug }
-        guard let requester = core?.requester else { return organisationSlug }
-        guard case let .tenant(tenant) = await CoreTenantClient(requester: requester).resolveTenant(organisationId: organisationId),
-              !fence.isInvalidated else { return organisationSlug }
+        guard let requester = core?.requester else { throw .serviceUnavailable }
+        let resolution = await CoreTenantClient(requester: requester).resolveTenant(organisationId: organisationId)
+        try fence.checkActive()
+        guard case let .tenant(tenant) = resolution else { throw .serviceUnavailable }
         if channels.loadedOrganisation?.id == organisationId { resolvedTenantSlug = (organisationId, tenant.slug) }
         return tenant.slug
     }
@@ -1102,6 +1126,25 @@ final class AppSessionModel: ObservableObject {
             }
         } onCancel: {
             once.resume(nil)
+        }
+    }
+
+    /// The account key of `MatrixAccessEndedAccounts`: issuer, server name and user ID.
+    private nonisolated static func accountKey(_ binding: SessionVaultBinding) -> String {
+        "\(binding.issuer)\n\(binding.account.serverName)\n\(binding.account.userId)"
+    }
+
+    /// Removes the stored session of an account whose access ended. `false` when the Keychain refused the
+    /// removal or the session already ended: the account then stays held back, and the removal is retried before
+    /// anything else for it. Never `try?`: a failed removal must not read as a removed session.
+    private nonisolated static func removeEndedSession(_ vault: KeychainSessionVault, binding: SessionVaultBinding,
+                                                       fence: SessionFence) -> Bool {
+        guard !fence.isInvalidated else { return false }
+        do {
+            _ = try vault.removeSession(binding, isActive: { !fence.isInvalidated })
+            return !fence.isInvalidated
+        } catch {
+            return false
         }
     }
 
@@ -1129,10 +1172,10 @@ final class AppSessionModel: ObservableObject {
         guard let org = channels.loadedOrganisation, org.id == scope.organisationId else { return nil }
         let homeserver: HomeserverSource
         if matrixSessionExchange.isEnabled {
-            let organisationId = org.id, organisationSlug = org.slug
-            homeserver = .tenant({ [weak self] in
-                await self?.workspaceTenantSlug(organisationId: organisationId, organisationSlug: organisationSlug,
-                                                fence: fence) ?? organisationSlug
+            let organisationId = org.id
+            homeserver = .tenant({ [weak self] () async throws(MatrixClientFailure) -> String in
+                guard let self else { throw .signedOut }
+                return try await self.workspaceTenantSlug(organisationId: organisationId, fence: fence)
             })
         } else {
             homeserver = .organisation
@@ -1147,8 +1190,9 @@ final class AppSessionModel: ObservableObject {
     private enum HomeserverSource {
         /// The organisation's slug: the path while the exchange is switched off, unchanged.
         case organisation
-        /// The workspace's newest tenant (exchange on), resolved before the first authenticated operation.
-        case tenant(@Sendable () async -> String)
+        /// The workspace's newest tenant (exchange on), resolved before the first authenticated operation. It
+        /// throws while Core cannot say; the transport then stays unresolved and asks again next time.
+        case tenant(@Sendable () async throws(MatrixClientFailure) -> String)
     }
 
     private final class VaultBindingBox: @unchecked Sendable {
@@ -1176,6 +1220,7 @@ final class AppSessionModel: ObservableObject {
             return nil
         }
         let vault = sessionVault
+        let endedAccounts = matrixAccessEndedAccounts
         let box = VaultBindingBox()
         var resolveSlug: (@Sendable () async throws(MatrixClientFailure) -> String)?
         switch homeserver {
@@ -1186,7 +1231,7 @@ final class AppSessionModel: ObservableObject {
         case let .tenant(slug):
             resolveSlug = { () async throws(MatrixClientFailure) -> String in
                 try fence.checkActive()
-                let resolved = await slug()
+                let resolved = try await slug()
                 try fence.checkActive()
                 guard let binding = parts.binding(slug: resolved) else { throw .invalidInput }
                 // Opening the slot migrates a KDV1 session; a locked Keychain stops here, before any credential moves.
@@ -1286,12 +1331,22 @@ final class AppSessionModel: ObservableObject {
             interactiveFallbackAvailable: matrixSessionExchange.interactiveFallbackAvailable,
             homeserverSlug: resolveSlug,
             forgetVault: { _, _ in
-                guard let binding = box.binding else { return }
-                _ = try? vault.removeSession(binding, isActive: { !fence.isInvalidated })
+                guard let binding = box.binding else { return false }
+                let removed = Self.removeEndedSession(vault, binding: binding, fence: fence)
+                endedAccounts.record(Self.accountKey(binding), removed: removed)
+                return removed
+            },
+            admitAccount: { memberTapped in
+                // Not resolved yet: no account to hold back, and nothing stored is read before resolution.
+                guard let binding = box.binding else { return true }
+                return endedAccounts.admits(Self.accountKey(binding), memberTapped: memberTapped) {
+                    Self.removeEndedSession(vault, binding: binding, fence: fence)
+                }
             },
             onAccessEnded: { [weak self] in
                 Task { @MainActor in await self?.matrixAccessEnded(fence: fence) }
-            }
+            },
+            sessionFence: fence
         )
     }
 

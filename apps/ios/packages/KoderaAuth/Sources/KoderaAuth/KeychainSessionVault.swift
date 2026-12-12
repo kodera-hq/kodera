@@ -41,6 +41,12 @@ public struct KeychainSessionVault: Sendable {
         self.init(keyStore: keyStore, sealedStore: sealedStore, item: items.item, wipeItems: items.wipe)
     }
 
+    /// Previews and hosted tests whose items the caller provides (a hosted test makes one Keychain write fail).
+    public init(keyStore: any TokenStore, sealedStore: any TokenStore,
+                items: @escaping @Sendable (String) -> any TokenStore, wipe: @escaping @Sendable () throws -> Void) {
+        self.init(keyStore: keyStore, sealedStore: sealedStore, item: items, wipeItems: wipe)
+    }
+
     init(keyStore: any TokenStore, sealedStore: any TokenStore,
          item: @escaping @Sendable (String) -> any TokenStore, wipeItems: @escaping @Sendable () throws -> Void) {
         self.keyStore = keyStore

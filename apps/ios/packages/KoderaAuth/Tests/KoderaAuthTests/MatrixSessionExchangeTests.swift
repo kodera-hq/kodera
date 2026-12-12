@@ -284,6 +284,80 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(endpoint().url)), 48, accuracy: 0.001)
     }
 
+    func testAnAttemptWakingFromItsBackOffHonoursTheDeadlineAnotherAttemptKept() async throws {
+        let clock = TestClock(), deadlines = MatrixSessionExchangeDeadlines(), released = DispatchSemaphore(value: 0)
+        let advertised = try endpoint()
+        // B asks first; its answer, `429 Retry-After: 600`, arrives only once A sleeps after its own `503`.
+        ExchangeFixture.install([.gated(released, Self.json(429, retryAfter: 600)), Self.json(503, retryAfter: 15),
+                                 Self.json(200, Self.sessionJSON)])
+        guard let b = try exchanger(FakeIDTokens(), clock: clock, deadlines: deadlines) else { return XCTFail() }
+        let request = Self.request
+        let bTask = Task { () -> Result<MatrixExchangeResult, MatrixClientFailure> in
+            do throws(MatrixClientFailure) { return .success(try await b(request)) } catch { return .failure(error) }
+        }
+        try await until { ExchangeFixture.requests.count == 1 }
+        let aTokens = FakeIDTokens()
+        let a = MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: false,
+            sleep: { duration in
+                released.signal()
+                _ = await bTask.value
+                clock.advance(duration)
+            }, unit: { 0 }, now: { clock.now }, deadlines: deadlines)
+            .makeExchanger(lookup: { _ in .advertised(advertised) }, installationId: { Self.installationId },
+                           idTokens: aTokens, fence: SessionFence(), loopback: .refuse, protocolClass: ExchangeFixture.self)
+        do { let observed = await run(a); XCTAssertEqual(observed, .failure(.rateLimited)) }
+        do { let observed = await bTask.value; XCTAssertEqual(observed, .failure(.rateLimited)) }
+        // A woke at 15 s into B's 600 s deadline: no early POST, no second ID token.
+        XCTAssertEqual(exchangeRequests.count, 2)
+        do { let observed = await aTokens.issued; XCTAssertEqual(observed, 1) }
+        XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(advertised.url)), 600, accuracy: 0.001)
+    }
+
+    func testAnInterruptedShortWaitKeepsItsDeadlineForTheNextAttempt() async throws {
+        let clock = TestClock(), deadlines = MatrixSessionExchangeDeadlines(), tokens = FakeIDTokens()
+        let advertised = try endpoint()
+        ExchangeFixture.install([Self.json(429, retryAfter: 30), Self.json(200, Self.sessionJSON)])
+        guard let first = MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: false,
+            sleep: { _ in try await Task.sleep(for: .seconds(60)) }, unit: { 0 }, now: { clock.now }, deadlines: deadlines)
+            .makeExchanger(lookup: { _ in .advertised(advertised) }, installationId: { Self.installationId },
+                           idTokens: tokens, fence: SessionFence(), loopback: .refuse, protocolClass: ExchangeFixture.self)
+        else { return XCTFail() }
+        let request = Self.request
+        let task = Task { () -> Result<MatrixExchangeResult, MatrixClientFailure> in
+            do throws(MatrixClientFailure) { return .success(try await first(request)) } catch { return .failure(error) }
+        }
+        // The deadline is kept before the 30 s sleep starts.
+        try await until { deadlines.notBefore(advertised.url) != nil }
+        XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(advertised.url)), 30, accuracy: 0.001)
+        // The member closes the channel mid-wait.
+        task.cancel()
+        do { let observed = await task.value; XCTAssertEqual(observed, .failure(.transport(.other))) }
+        XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(advertised.url)), 30, accuracy: 0.001)
+
+        // Reopened at once, then just before the deadline: nothing sent, no ID token asked for.
+        for at in [0.0, 29.9] {
+            clock.set(at)
+            do { let observed = await run(try exchanger(tokens, clock: clock, deadlines: deadlines))
+                 XCTAssertEqual(observed, .failure(.rateLimited)) }
+        }
+        XCTAssertEqual(exchangeRequests.count, 1)
+        do { let observed = await tokens.issued; XCTAssertEqual(observed, 1) }
+        // Once due: a fresh ID token and the session.
+        clock.set(30)
+        guard case .success(.session) = await run(try exchanger(tokens, clock: clock, deadlines: deadlines)) else {
+            return XCTFail()
+        }
+        XCTAssertEqual(exchangeRequests.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer idt-1", "Bearer idt-2"])
+    }
+
+    private func until(_ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition() {
+            guard Date() < deadline else { XCTFail("timed out"); throw CancellationError() }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
     func testOnlyConsecutiveServerErrorsCountTowardTheFallback() async throws {
         let sleeps = SleepLog()
         ExchangeFixture.install([Self.json(503), Self.json(503), Self.json(429, retryAfter: 5), Self.json(503), Self.json(503),
@@ -531,6 +605,8 @@ final class ExchangeFixture: URLProtocol, @unchecked Sendable {
         /// Runs `between` after the headers and before the body, and `after` once the load finished.
         case split(status: Int, headers: [String: String], body: Data, between: @Sendable () -> Void,
                    after: @Sendable () -> Void = {})
+        /// `response`, once `released` is signalled (at most 5 s later).
+        indirect case gated(DispatchSemaphore, Response)
     }
     private static let lock = NSLock()
     private nonisolated(unsafe) static var responses: [Response] = []
@@ -566,6 +642,10 @@ final class ExchangeFixture: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
             return
         }
+        deliver(next, url: url)
+    }
+
+    private func deliver(_ next: Response, url: URL) {
         switch next {
         case let .body(status, headers, body):
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
@@ -593,6 +673,12 @@ final class ExchangeFixture: URLProtocol, @unchecked Sendable {
                 load.protocolLoad.client?.urlProtocol(load.protocolLoad, didLoad: body)
                 load.protocolLoad.client?.urlProtocolDidFinishLoading(load.protocolLoad)
                 after()
+            }
+        case let .gated(released, response):
+            let load = UncheckedLoad(self)
+            DispatchQueue.global().async {
+                _ = released.wait(timeout: .now() + 5)
+                (load.protocolLoad as? ExchangeFixture)?.deliver(response, url: url)
             }
         }
     }

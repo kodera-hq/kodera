@@ -47,8 +47,9 @@ public enum MatrixSessionExchangeBackoff {
     }
 }
 
-/// What each exchange endpoint asked the client to wait for, kept across attempts: a poll, Try again or a
-/// reopened channel. Keyed by the endpoint URL; one store per `MatrixSessionExchangeWiring`.
+/// What each exchange endpoint asked the client to wait for, shared by every attempt on that endpoint: one
+/// already waiting, a poll, Try again or a reopened channel. Keyed by the endpoint URL; one store per
+/// `MatrixSessionExchangeWiring`. Every wait is kept before it starts and stays kept if it is interrupted.
 public final class MatrixSessionExchangeDeadlines: @unchecked Sendable {
     struct Kept: Equatable {
         /// On the wiring's clock (`now`), in seconds.
@@ -57,6 +58,18 @@ public final class MatrixSessionExchangeDeadlines: @unchecked Sendable {
         var serverErrors: Int
         /// The one `409` retry was already used.
         var conflictRetried: Bool
+        /// The attempt that is sleeping through this wait, if any: it alone may go on when it wakes.
+        var owner: UUID?
+    }
+
+    /// Whether an attempt may submit now.
+    enum Admission: Equatable {
+        /// Nothing is kept, or the attempt's own wait is over.
+        case clear
+        /// Another attempt's wait is over: its counts carry on here.
+        case resume(serverErrors: Int, conflictRetried: Bool)
+        /// The endpoint asked for a wait that is not over.
+        case wait
     }
 
     private let lock = NSLock()
@@ -64,9 +77,30 @@ public final class MatrixSessionExchangeDeadlines: @unchecked Sendable {
 
     public init() {}
 
-    func take(_ key: String) -> Kept? { lock.withLock { kept.removeValue(forKey: key) } }
     func peek(_ key: String) -> Kept? { lock.withLock { kept[key] } }
-    func keep(_ key: String, _ value: Kept) { lock.withLock { kept[key] = value } }
+
+    /// Keeps a wait. A later deadline already kept by another attempt is never shortened.
+    func keep(_ key: String, _ value: Kept) {
+        lock.withLock {
+            if let current = kept[key], current.owner != value.owner, current.notBefore > value.notBefore { return }
+            kept[key] = value
+        }
+    }
+
+    /// Checked before every submission. An attempt waking from its own wait goes on even if the clock says
+    /// otherwise (the device may have slept); any other attempt's deadline holds until the clock reaches it.
+    func admit(_ key: String, attempt: UUID, now: Double) -> Admission {
+        lock.withLock {
+            guard let current = kept[key] else { return .clear }
+            if current.owner == attempt {
+                kept.removeValue(forKey: key)
+                return .clear
+            }
+            guard now >= current.notBefore else { return .wait }
+            kept.removeValue(forKey: key)
+            return .resume(serverErrors: current.serverErrors, conflictRetried: current.conflictRetried)
+        }
+    }
 
     /// When the endpoint may be asked again, on the wiring's clock; `nil` when nothing is kept.
     public func notBefore(_ url: URL) -> Double? { peek(url.absoluteString)?.notBefore }
@@ -176,18 +210,21 @@ public struct MatrixSessionExchangeClient: Sendable {
               (try? MatrixUserId(expectedUserId)) != nil,
               expectedUserId.hasSuffix(":" + endpoint.serverName) else { throw .invalidInput }
         let key = endpoint.url.absoluteString
+        let attempt = UUID()
         var counts = Counts()
-        if let kept = deadlines.peek(key) {
-            // The endpoint asked for a wait that is not over: nothing is sent and no ID token is asked for.
-            guard now() >= kept.notBefore else { throw .rateLimited }
-            _ = deadlines.take(key)
-            counts.serverErrors = kept.serverErrors
-            counts.conflictRetried = kept.conflictRetried
-        }
         // Only the app role: iOS asks for no notifications session until the extension ships (B2, ruling 2).
         let body = Data(#"{"installation_id":"\#(installationId)","role":"\#(Self.role)"}"#.utf8)
         while true {
             try fence.checkActive()
+            // Before every submission, this attempt's first and each retry: a wait the endpoint asked for and
+            // that is not over (this attempt's own excepted) means nothing is sent and no ID token is asked for.
+            switch deadlines.admit(key, attempt: attempt, now: now()) {
+            case .clear: break
+            case let .resume(serverErrors, conflictRetried):
+                counts.serverErrors = max(counts.serverErrors, serverErrors)
+                counts.conflictRetried = counts.conflictRetried || conflictRetried
+            case .wait: throw .rateLimited
+            }
             let idToken = try await freshIDToken()
             try fence.checkActive()
             let answer = await ExchangeHTTPTransport(protocolClass: protocolClass, fence: fence)
@@ -205,7 +242,7 @@ public struct MatrixSessionExchangeClient: Sendable {
                 guard counts.transportRetries < MatrixSessionExchangeBackoff.maxRetries else { throw .transport(reason) }
                 counts.transportRetries += 1
                 try await pause(MatrixSessionExchangeBackoff.delay(retry: counts.transportRetries, retryAfter: nil,
-                                                                   unit: unit()), key: key, counts: counts)
+                                                                   unit: unit()), key: key, counts: counts, attempt: nil)
             case let .response(status, retryAfter, _):
                 // Only consecutive server errors count toward the fallback.
                 if !(502...504).contains(status) { counts.serverErrors = 0 }
@@ -215,13 +252,13 @@ public struct MatrixSessionExchangeClient: Sendable {
                 case 409:
                     guard !counts.conflictRetried else { return .unavailable }
                     counts.conflictRetried = true
-                    try await pause(.seconds(retryAfter ?? 30), key: key, counts: counts)
+                    try await pause(.seconds(retryAfter ?? 30), key: key, counts: counts, attempt: attempt)
                 case 502, 503, 504:
                     guard counts.serverErrors < MatrixSessionExchangeBackoff.maxRetries else { return .unavailable }
                     counts.serverErrors += 1
                     try await pause(MatrixSessionExchangeBackoff.delay(retry: counts.serverErrors,
                                                                        retryAfter: retryAfter, unit: unit()),
-                                    key: key, counts: counts)
+                                    key: key, counts: counts, attempt: attempt)
                 case 401:
                     // One retry with a fresh ID token (the loop asks for one); a second `401` ends the attempt.
                     guard !counts.unauthenticatedRetried else { throw .identityUnavailable }
@@ -231,11 +268,11 @@ public struct MatrixSessionExchangeClient: Sendable {
                 case 429:
                     let wait = Duration.seconds(retryAfter ?? MatrixSessionExchangeBackoff.defaultRetryAfter)
                     guard counts.rateRetries < MatrixSessionExchangeBackoff.maxRetries else {
-                        keep(wait, key: key, counts: counts)
+                        keep(wait, key: key, counts: counts, owner: nil)
                         throw .rateLimited
                     }
                     counts.rateRetries += 1
-                    try await pause(wait, key: key, counts: counts)
+                    try await pause(wait, key: key, counts: counts, attempt: attempt)
                 default:
                     throw .protocolViolation
                 }
@@ -260,24 +297,27 @@ public struct MatrixSessionExchangeClient: Sendable {
         return token
     }
 
-    /// Sleeps `duration`; a cancelled wait ends the attempt. A wait longer than the foreground allows is not
-    /// slept: the endpoint's deadline and counts are kept for the next attempt, which this one ends as
-    /// `.rateLimited` ("Try again in a moment"), never as a fallback.
-    private func pause(_ duration: Duration, key: String, counts: Counts) async throws(MatrixClientFailure) {
+    /// Sleeps `duration`. The wait is kept for the endpoint before the sleep starts, so a concurrent attempt
+    /// and the next one (a poll, Try again, a reopened channel) honour it too, and it stays kept when the sleep
+    /// is interrupted (the channel closed, the app went away). A wait longer than the foreground allows is not
+    /// slept: the attempt ends as `.rateLimited` ("Try again in a moment"), never as a fallback. `attempt` is
+    /// `nil` for a lost connection's own back-off: the endpoint asked for nothing, so nothing is kept for it.
+    private func pause(_ duration: Duration, key: String, counts: Counts, attempt: UUID?) async throws(MatrixClientFailure) {
         guard duration <= .seconds(MatrixSessionExchangeBackoff.longestForegroundSleep) else {
-            keep(duration, key: key, counts: counts)
+            keep(duration, key: key, counts: counts, owner: nil)
             throw .rateLimited
         }
+        if let attempt { keep(duration, key: key, counts: counts, owner: attempt) }
         do { try await sleep(duration) } catch {
             throw fence.isInvalidated ? .signedOut : .transport(.other)
         }
         try fence.checkActive()
     }
 
-    private func keep(_ wait: Duration, key: String, counts: Counts) {
+    private func keep(_ wait: Duration, key: String, counts: Counts, owner: UUID?) {
         let seconds = Double(wait.components.seconds) + Double(wait.components.attoseconds) / 1e18
         deadlines.keep(key, .init(notBefore: now() + seconds, serverErrors: counts.serverErrors,
-                                  conflictRetried: counts.conflictRetried))
+                                  conflictRetried: counts.conflictRetried, owner: owner))
     }
 
     /// The `200` body, checked field by field before anything is stored. A session that fails a check, or

@@ -250,7 +250,26 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         private var _saved: Data?
         private var _forgotten = 0
         private var _accessEnded = 0
+        private var _workspaceReads = 0
+        private var _removeFails = false
         var saveFails = false
+        /// The app's shared record of ended accounts, as `AppSessionModel` wires it.
+        let ended = MatrixAccessEndedAccounts()
+        /// The Keychain refuses the removal while this is set.
+        var removeFails: Bool {
+            get { lock.withLock { _removeFails } }
+            set { lock.withLock { _removeFails = newValue } }
+        }
+        var workspaceReads: Int { lock.withLock { _workspaceReads } }
+        func readWorkspace() -> Int { lock.withLock { _workspaceReads += 1; return _workspaceReads } }
+        /// The vault removal: fails while `removeFails`, otherwise drops the stored session.
+        func remove() -> Bool {
+            lock.withLock {
+                guard !_removeFails else { return false }
+                _saved = nil; _forgotten += 1
+                return true
+            }
+        }
         var reasons: [MatrixExchangeReason] { lock.withLock { _requests.map(\.reason) } }
         var requests: [MatrixExchangeRequest] { lock.withLock { _requests } }
         var prompts: Int { lock.withLock { _prompts } }
@@ -260,12 +279,12 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         func request(_ r: MatrixExchangeRequest) { lock.withLock { _requests.append(r) } }
         func prompt() { lock.withLock { _prompts += 1 } }
         func save(_ d: Data) { lock.withLock { _saved = d } }
-        func forget() { lock.withLock { _saved = nil; _forgotten += 1 } }
-        func ended() { lock.withLock { _accessEnded += 1 } }
+        func accessEndedHeard() { lock.withLock { _accessEnded += 1 } }
     }
 
     private func transport(_ calls: Calls, fallback: Bool = true, organisationSlug: String = "atelier",
                            homeserverSlug: String? = nil,
+                           workspace: (@Sendable (Int) -> WorkspaceOutcome?)? = nil, fence: SessionFence? = nil,
                            exchanger: @escaping @Sendable (MatrixExchangeRequest) throws(MatrixClientFailure) -> MatrixExchangeResult)
         throws -> MatrixChannelConversationTransport {
         let client = MatrixRoomClient(coreRequester: try makeRequester(), loopback: .refuse, protocolClass: URLProtocolFixture.self)
@@ -289,15 +308,24 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                 if calls.saveFails { throw .protocolViolation }
                 calls.save(data); return true
             },
-            fetchWorkspace: { _ in .loaded(snapshot) },
+            fetchWorkspace: { _ in
+                let read = calls.readWorkspace()
+                return workspace?(read) ?? .loaded(snapshot)
+            },
             sessionExchanger: { request throws(MatrixClientFailure) in
                 calls.request(request)
                 return try exchanger(request)
             },
             interactiveFallbackAvailable: fallback,
             homeserverSlug: resolver,
-            forgetVault: { _, _ in calls.forget() },
-            onAccessEnded: { calls.ended() })
+            forgetVault: { _, _ in
+                let removed = calls.remove()
+                calls.ended.record(Self.userId, removed: removed)
+                return removed
+            },
+            admitAccount: { tapped in calls.ended.admits(Self.userId, memberTapped: tapped) { calls.remove() } },
+            onAccessEnded: { calls.accessEndedHeard() },
+            sessionFence: fence)
     }
 
     private var roomAnswers: [URLProtocolFixture.Response] {
@@ -356,8 +384,8 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             // The member's tap on a platform without the fallback: "not available yet", no sheet.
             let blocked = Calls()
             let second = try transport(blocked, fallback: false) { _ in result }
-            await second.armInteractiveFallback()
-            do { _ = try await second.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId); XCTFail() }
+            do { _ = try await second.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId,
+                                                    allowsInteractiveFallback: true); XCTFail() }
             catch { XCTAssertEqual(error, .serviceUnavailable) }
             XCTAssertEqual(blocked.prompts, 0)
 
@@ -372,9 +400,9 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             XCTAssertEqual(untapped.prompts, 0)
             XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
 
-            // The tap: the sheet, once; the next operation needs a tap of its own.
-            await third.armInteractiveFallback()
-            _ = try await third.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+            // The tap: the sheet, once, for that one call.
+            _ = try await third.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId,
+                                              allowsInteractiveFallback: true)
             XCTAssertEqual(untapped.prompts, 1)
         }
     }
@@ -383,9 +411,9 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         for failure in [MatrixClientFailure.accessEnded, .rateLimited, .identityUnavailable] {
             let calls = Calls()
             let transport = try transport(calls) { _ throws(MatrixClientFailure) in throw failure }
-            await transport.armInteractiveFallback()
             URLProtocolFixture.install(.body(status: 500, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
-            do { _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId); XCTFail() }
+            do { _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId,
+                                                       allowsInteractiveFallback: true); XCTFail() }
             catch { XCTAssertEqual(error, failure) }
             XCTAssertEqual(calls.prompts, 0)
             XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
@@ -463,19 +491,127 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         XCTAssertEqual(calls.forgotten, 1)
         XCTAssertEqual(calls.accessEnded, 1)
 
-        // The next poll: no cached and no stored session, so the stale token is never sent again.
+        XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+
+        // The next poll: terminal for this homeserver. No Matrix request, no ID token, no second exchange.
         URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2","rooms":{"join":{}}}"#.utf8)]))
         do { _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: false); XCTFail() }
         catch { XCTAssertEqual(error, .accessEnded) }
         XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
-        XCTAssertEqual(calls.reasons, [.noSession, .refreshRefused, .noSession])
+        XCTAssertEqual(calls.reasons, [.noSession, .refreshRefused])
 
-        // Reopening the channel: a new transport finds nothing stored either.
+        // Reopening the channel: a new transport of the same session model is held off too.
         let reopened = try self.transport(calls) { _ throws(MatrixClientFailure) in throw .accessEnded }
         do { _ = try await reopened.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId); XCTFail() }
         catch { XCTAssertEqual(error, .accessEnded) }
         XCTAssertFalse(URLProtocolFixture.requests.contains { $0.value(forHTTPHeaderField: "Authorization") == "Bearer mat_stale" })
+        XCTAssertFalse(URLProtocolFixture.requests.contains { $0.url?.path.hasPrefix("/_matrix/") ?? false })
+        XCTAssertEqual(calls.reasons, [.noSession, .refreshRefused])
         XCTAssertEqual(calls.prompts, 0)
+
+        // Only the member's own tap tries this homeserver again: a fresh exchange, never the stale session.
+        do { _ = try await reopened.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId,
+                                                  allowsInteractiveFallback: true); XCTFail() }
+        catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertEqual(calls.reasons, [.noSession, .refreshRefused, .noSession])
+        XCTAssertFalse(URLProtocolFixture.requests.contains { $0.value(forHTTPHeaderField: "Authorization") == "Bearer mat_stale" })
+    }
+
+    func testAFailedRemovalAfterAccessEndedNeverLetsTheStaleSessionBeRestored() async throws {
+        let calls = Calls()
+        let first = try session(access: "mat_stale")
+        let transport = try transport(calls) { request throws(MatrixClientFailure) in
+            if request.reason == .noSession && calls.ended.state(Self.userId) == nil { return .session(first) }
+            throw .accessEnded
+        }
+        URLProtocolFixture.install(sequence: roomAnswers)
+        _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+
+        // The Keychain refuses the removal when the exchange answers 403.
+        calls.removeFails = true
+        URLProtocolFixture.install(sequence: [
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)]),
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)]),
+        ])
+        do { _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: false); XCTFail() }
+        catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertNotNil(calls.saved, "the stale session is still stored")
+        XCTAssertEqual(calls.ended.state(Self.userId), .removalPending)
+
+        // Two polls, a reopened channel and even a tap: the removal is retried first and fails, so nothing
+        // is restored and nothing is sent.
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2","rooms":{"join":{}}}"#.utf8)]))
+        for _ in 0..<2 {
+            do { _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: false); XCTFail() }
+            catch { XCTAssertEqual(error, .accessEnded) }
+        }
+        let reopened = try self.transport(calls) { _ in .session(first) }
+        for tapped in [false, true] {
+            do { _ = try await reopened.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId,
+                                                      allowsInteractiveFallback: tapped); XCTFail() }
+            catch { XCTAssertEqual(error, .accessEnded) }
+        }
+        XCTAssertFalse(URLProtocolFixture.requests.contains { $0.url?.path.hasPrefix("/_matrix/") ?? false })
+        XCTAssertEqual(calls.reasons, [.noSession, .refreshRefused])
+
+        // The Keychain recovers: the next automatic poll completes the removal and still sends nothing.
+        calls.removeFails = false
+        do { _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: false); XCTFail() }
+        catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertNil(calls.saved)
+        XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
+        XCTAssertEqual(calls.prompts, 0)
+    }
+
+    func testATapIsSpentByItsOwnCallEvenWhenCoreFailsBeforeTheExchange() async throws {
+        let calls = Calls()
+        // The tapped load's workspace read fails; later reads succeed.
+        let transport = try transport(calls, workspace: { read in read == 1 ? .unavailable(.serviceUnavailable) : nil }) { _ in .unavailable }
+        do { _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId,
+                                                   allowsInteractiveFallback: true); XCTFail() }
+        catch { XCTAssertEqual(error, .serviceUnavailable) }
+        XCTAssertTrue(calls.requests.isEmpty)
+        // The member backgrounds and comes back: the automatic load carries no permission of its own.
+        URLProtocolFixture.install(sequence: ssoAnswers + roomAnswers)
+        do { _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId); XCTFail() }
+        catch { XCTAssertEqual(error, .interactionRequired) }
+        do { _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: nil, allowsSignInPrompt: true); XCTFail() }
+        catch { XCTAssertEqual(error, .interactionRequired) }
+        XCTAssertEqual(calls.prompts, 0)
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
+    }
+
+    func testASessionIssuedAfterTheCallerWasCancelledIsNeverStoredAndIsLoggedOut() async throws {
+        let calls = Calls()
+        let issued = try session(access: "mat_issued")
+        let transport = try transport(calls) { _ in
+            // The channel closes as the exchange hands back its 200.
+            withUnsafeCurrentTask { $0?.cancel() }
+            return .session(issued)
+        }
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        let result = await Task { () -> MatrixClientFailure? in
+            do throws(MatrixClientFailure) {
+                _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+                return nil
+            } catch { return error }
+        }.value
+        XCTAssertEqual(result, .signedOut)
+        XCTAssertNil(calls.saved)
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.path }, ["/_matrix/client/v3/logout"])
+        XCTAssertEqual(URLProtocolFixture.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_issued")
+        // The session fence ending in the same window is refused the same way.
+        let fence = SessionFence()
+        let fenced = try self.transport(calls, fence: fence) { _ in
+            fence.invalidate()
+            return .session(issued)
+        }
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        do { _ = try await fenced.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId); XCTFail() }
+        catch { XCTAssertEqual(error, .signedOut) }
+        XCTAssertNil(calls.saved)
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.path }, ["/_matrix/client/v3/logout"])
     }
 
     func testTheWorkspaceSyncsBeforeAnyRoomOpensAndNeverOpensTheSheet() async throws {

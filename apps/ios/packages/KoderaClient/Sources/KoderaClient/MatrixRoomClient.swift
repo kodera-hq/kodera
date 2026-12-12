@@ -155,6 +155,51 @@ public struct MatrixExchangeRequest: Equatable, Sendable {
 /// is not over), `.identityUnavailable` (`401` twice, or no fresh ID token); none of them falls back.
 public typealias MatrixSessionExchanger = @Sendable (MatrixExchangeRequest) async throws(MatrixClientFailure) -> MatrixExchangeResult
 
+/// The homeserver accounts whose access ended (exchange `403`, SRV-ADR-0027), keyed by the caller's account
+/// key (issuer, server name and user ID). Shared by every transport of a session model, so a reopened channel
+/// knows too. Nothing here touches another homeserver or the Core realm grant.
+public final class MatrixAccessEndedAccounts: @unchecked Sendable {
+    public enum State: Equatable, Sendable {
+        /// The stored session could not be removed yet: it is never restored, and its removal is retried first.
+        case removalPending
+        /// The stored session is gone. No automatic work (poll, workspace start, reopened channel) goes back to
+        /// that homeserver; only the member's own tap tries again.
+        case ended
+    }
+
+    private let lock = NSLock()
+    private var states: [String: State] = [:]
+
+    public init() {}
+
+    public func state(_ key: String) -> State? { lock.withLock { states[key] } }
+
+    /// Records a `403` for `key`: `removed` says whether its stored session is gone.
+    public func record(_ key: String, removed: Bool) {
+        lock.withLock { states[key] = removed ? .ended : .removalPending }
+    }
+
+    /// Whether `key` may be restored, synced or exchanged now. A pending removal is retried first (`remove`,
+    /// outside the lock) and nothing is admitted until it succeeds; an ended account is admitted again only on
+    /// the member's own tap, which clears it.
+    public func admits(_ key: String, memberTapped: Bool, remove: () -> Bool) -> Bool {
+        guard let current = state(key) else { return true }
+        if current == .removalPending {
+            guard remove() else { return false }
+            lock.withLock { if states[key] == .removalPending { states[key] = .ended } }
+        }
+        guard memberTapped else { return false }
+        lock.withLock { _ = states.removeValue(forKey: key) }
+        return true
+    }
+
+    /// Forgets every account once the whole vault was wiped (sign-out): no stored session is left to hold back,
+    /// and a later sign-in starts afresh.
+    public func vaultWiped() {
+        lock.withLock { states.removeAll() }
+    }
+}
+
 /// Matrix device session credentials sealed inside `KeychainSessionVault` (`KDV1`).
 public struct PersistedMatrixSession: Equatable, Sendable {
     public let homeserverOrigin: String
@@ -295,12 +340,19 @@ public struct AttachmentUploadPayload: Equatable, Sendable {
 public protocol ChannelConversationTransport: Sendable {
     var ownUserId: String { get }
     func updateChannelSecurity(organisationId: String, channelId: String, isConfidential: Bool?) async
-    func armInteractiveFallback() async
     func bootstrapRoom(organisationId: String, channelId: String) async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch)
+    /// `allowsInteractiveFallback: true` only for the load the member's own tap started ("Open messages", Try
+    /// again, refresh): that one call, and nothing after it, may let the sign-in sheet stand in for an
+    /// unavailable exchange. The permission is never kept on the transport.
+    func bootstrapRoom(organisationId: String, channelId: String,
+                       allowsInteractiveFallback: Bool) async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch)
     func syncRoom(roomId: String, since: String?) async throws(MatrixClientFailure) -> MatrixSyncBatch
     /// `allowsSignInPrompt: false` is for background polling: when the session cannot be renewed silently it
     /// fails with `.unauthorized` instead of opening the sign-in sheet.
     func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch
+    /// As `bootstrapRoom(organisationId:channelId:allowsInteractiveFallback:)`, for one update.
+    func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool,
+                  allowsInteractiveFallback: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch
     func sendMessage(
         roomId: String,
         transactionId: String,
@@ -348,12 +400,19 @@ public protocol ChannelConversationTransport: Sendable {
 public extension ChannelConversationTransport {
     func updateChannelSecurity(organisationId: String, channelId: String, isConfidential: Bool?) async {}
 
-    /// The member just asked ("Open messages" or Try again): the next authenticated operation may fall back to
-    /// the sign-in sheet where the exchange cannot serve. Transports without the exchange ignore it.
-    func armInteractiveFallback() async {}
+    /// Transports without the exchange have no fallback to permit.
+    func bootstrapRoom(organisationId: String, channelId: String,
+                       allowsInteractiveFallback: Bool) async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch) {
+        try await bootstrapRoom(organisationId: organisationId, channelId: channelId)
+    }
 
     func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch {
         try await syncRoom(roomId: roomId, since: since)
+    }
+
+    func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool,
+                  allowsInteractiveFallback: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch {
+        try await syncRoom(roomId: roomId, since: since, allowsSignInPrompt: allowsSignInPrompt)
     }
 
     func backfillRoomPage(roomId: String, fromToken: String, toToken: String?, limit: Int) async throws(MatrixClientFailure) -> MatrixTimelinePage {
@@ -1767,11 +1826,16 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     private let homeserverSlug: (@Sendable () async throws(MatrixClientFailure) -> String)?
     private var homeserverResolved: Bool
     /// Removes this homeserver account's stored session and pushers (and nothing else) when its access ended.
-    private let forgetVault: (@Sendable (String, String) -> Void)?
+    /// Returns whether the removal succeeded (nothing stored counts as success); a failure is never ignored:
+    /// the account stays blocked until a later removal succeeds (`admitAccount`).
+    private let forgetVault: (@Sendable (String, String) -> Bool)?
+    /// Asked before anything is restored, synced or exchanged for this homeserver account (`memberTapped`):
+    /// `false` while its access ended, so nothing is sent. The app backs it with `MatrixAccessEndedAccounts`.
+    private let admitAccount: (@Sendable (_ memberTapped: Bool) -> Bool)?
     /// Told after this homeserver ended the member's access, once this transport dropped its own copy.
     private let onAccessEnded: (@Sendable () -> Void)?
-    /// The member's "Open messages" or Try again, for the next authenticated operation only.
-    private var fallbackArmed = false
+    /// The session this transport belongs to: an issued session is never stored once it ended.
+    private let sessionFence: SessionFence?
 
     private let userIdBox: UserIdBox
     public nonisolated var ownUserId: String { userIdBox.value }
@@ -1805,7 +1869,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         self.homeserverSlug = nil
         self.homeserverResolved = true
         self.forgetVault = nil
+        self.admitAccount = nil
         self.onAccessEnded = nil
+        self.sessionFence = nil
     }
 
     public init(
@@ -1824,8 +1890,10 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         sessionExchanger: MatrixSessionExchanger? = nil,
         interactiveFallbackAvailable: Bool = true,
         homeserverSlug: (@Sendable () async throws(MatrixClientFailure) -> String)? = nil,
-        forgetVault: (@Sendable (String, String) -> Void)? = nil,
-        onAccessEnded: (@Sendable () -> Void)? = nil
+        forgetVault: (@Sendable (String, String) -> Bool)? = nil,
+        admitAccount: (@Sendable (_ memberTapped: Bool) -> Bool)? = nil,
+        onAccessEnded: (@Sendable () -> Void)? = nil,
+        sessionFence: SessionFence? = nil
     ) {
         self.sessionExchanger = sessionExchanger
         self.interactiveFallbackAvailable = interactiveFallbackAvailable
@@ -1833,7 +1901,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         // A switch, not `== nil`: comparing a typed-throws function type needs newer runtime support.
         if case .some = homeserverSlug { self.homeserverResolved = false } else { self.homeserverResolved = true }
         self.forgetVault = forgetVault
+        self.admitAccount = admitAccount
         self.onAccessEnded = onAccessEnded
+        self.sessionFence = sessionFence
         let serverName = "\(organisationSlug.lowercased()).\(matrixDomain.lowercased())"
         let initialUser = "@\(initialExpectedSubject ?? "member"):\(serverName)"
         self.userIdBox = UserIdBox(initialUser)
@@ -1860,10 +1930,6 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         guard let session = cachedSession else { return }
         cachedSession = nil
         await roomClient.logout(homeserverOrigin: session.homeserverOrigin, matrixAccessToken: session.accessToken)
-    }
-
-    public func armInteractiveFallback() async {
-        fallbackArmed = true
     }
 
     /// Drops the in-memory session without a logout: another transport learned that this homeserver ended the
@@ -1910,6 +1976,12 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         vaultDeviceId: String,
         saveVault: @Sendable (String, String, Data) throws(MatrixClientFailure) -> Bool
     ) async throws(MatrixClientFailure) {
+        // The caller gave up (channel closed, app backgrounded) or the session ended after the session was
+        // issued: it is not written, and it is logged out rather than left behind.
+        if Task.isCancelled || sessionFence?.isInvalidated == true {
+            await dispose(session)
+            throw .signedOut
+        }
         let saved: Bool
         do {
             saved = try saveVault(organisationId, vaultDeviceId, try session.encodeVaultData())
@@ -1925,7 +1997,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
 
     private func resolveAuthenticatedContext(
         allowsSignInPrompt: Bool = true,
-        fallbackArmed armed: Bool = false
+        allowsInteractiveFallback armed: Bool = false
     ) async throws(MatrixClientFailure) -> (origin: String, token: String) {
         switch authStrategy {
         case let .staticToken(accessToken):
@@ -1946,10 +2018,17 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             saveVault,
             onSessionEstablished
         ):
+            try await resolveHomeserver()
+            // Access to this homeserver ended: nothing cached or stored is used and nothing is sent, until its
+            // removal succeeded and the member asks again.
+            if let admitAccount, !admitAccount(armed) {
+                cachedSession = nil
+                cachedHomeserverOrigin = nil
+                throw .accessEnded
+            }
             if let cachedSession {
                 return (cachedSession.homeserverOrigin, cachedSession.accessToken)
             }
-            try await resolveHomeserver()
             let expectedSubject = try await expectedSubjectProvider()
             if let rawVault = loadVault(organisationId, vaultDeviceId),
                let restored = try? PersistedMatrixSession.decodeVaultData(rawVault),
@@ -2034,19 +2113,19 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     private func endAccess(organisationId: String, vaultDeviceId: String) {
         cachedSession = nil
         cachedHomeserverOrigin = nil
-        forgetVault?(organisationId, vaultDeviceId)
+        // A failed removal is recorded by the callback; the account then stays blocked (`admitAccount`).
+        _ = forgetVault?(organisationId, vaultDeviceId)
         onAccessEnded?()
     }
 
+    /// `allowsInteractiveFallback` is this one operation's: the member's tap that started it.
     private func withAuthenticatedRetry<T: Sendable>(
         allowsSignInPrompt: Bool = true,
+        allowsInteractiveFallback armed: Bool = false,
         _ operation: (String, String) async throws -> T
     ) async throws(MatrixClientFailure) -> T {
-        // A tap arms the fallback for this one operation, whatever it comes to.
-        let armed = fallbackArmed
-        fallbackArmed = false
         let (origin, token) = try await resolveAuthenticatedContext(allowsSignInPrompt: allowsSignInPrompt,
-                                                                    fallbackArmed: armed)
+                                                                    allowsInteractiveFallback: armed)
         do {
             return try await operation(origin, token)
         } catch let failure as MatrixClientFailure {
@@ -2136,6 +2215,14 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         organisationId: String,
         channelId: String
     ) async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch) {
+        try await bootstrapRoom(organisationId: organisationId, channelId: channelId, allowsInteractiveFallback: false)
+    }
+
+    public func bootstrapRoom(
+        organisationId: String,
+        channelId: String,
+        allowsInteractiveFallback: Bool
+    ) async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch) {
         guard TrustPolicy.canonicalNonNilUUID(organisationId) else { throw .invalidInput }
         let confidential: Bool?
         if let fetchWorkspace {
@@ -2143,7 +2230,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         } else {
             confidential = try await roomClient.channelConfidentiality(organisationId: organisationId, channelId: channelId)
         }
-        return try await withAuthenticatedRetry { origin, token in
+        return try await withAuthenticatedRetry(allowsInteractiveFallback: allowsInteractiveFallback) { origin, token in
             let roomId = try await roomClient.resolveChannelRoomId(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -2167,7 +2254,14 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     }
 
     public func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch {
-        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token in
+        try await syncRoom(roomId: roomId, since: since, allowsSignInPrompt: allowsSignInPrompt,
+                           allowsInteractiveFallback: false)
+    }
+
+    public func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool,
+                         allowsInteractiveFallback: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch {
+        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt,
+                                         allowsInteractiveFallback: allowsInteractiveFallback) { origin, token in
             try await roomClient.sync(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
