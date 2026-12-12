@@ -14,7 +14,7 @@ dependencies = [
   "psycopg[binary]==3.3.9",
   "django-environ==0.14.0",
   "PyJWT[crypto]==2.15.1",
-  "cryptography==50.0.2",
+  "cryptography==51.0.1",
   "uuid6==2025.0.1",
 ]
 
