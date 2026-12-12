@@ -3653,11 +3653,11 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         defer { leases.finishAll() }
         // Before every ID token and every `POST`, retries included: a sibling's `403` ends this attempt.
         let stopped = ExchangeStopFlag()
-        let beforeSubmit: @Sendable () throws(MatrixClientFailure) -> Void = {
+        let beforeSubmit: @Sendable () throws(MatrixClientFailure) -> Void = { () throws(MatrixClientFailure) in
             guard let admission, let current else { return }
             guard current(admission) else {
                 stopped.set()
-                throw .accessEnded
+                throw MatrixClientFailure.accessEnded
             }
         }
         let result: MatrixExchangeResult
@@ -3887,11 +3887,11 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                            admission: MatrixAccountAdmission?) async throws(MatrixClientFailure) -> MatrixSyncBatch {
         let current = admissionCurrent
         let stopped = ExchangeStopFlag()
-        let beforeRequest: @Sendable () throws(MatrixClientFailure) -> Void = {
+        let beforeRequest: @Sendable () throws(MatrixClientFailure) -> Void = { () throws(MatrixClientFailure) in
             guard let admission, let current else { return }
             guard current(admission) else {
                 stopped.set()
-                throw .accessEnded
+                throw MatrixClientFailure.accessEnded
             }
         }
         do {
