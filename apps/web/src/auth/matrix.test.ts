@@ -862,6 +862,31 @@ describe('host-owned messaging sign-in', () => {
       expect(session.accessToken).toBe(ready.access_token)
     }
   )
+  it.each([[false], [true]])(
+    'clears a matching session when target withdraws on initial retryable rejection: restored=%s',
+    async (restored) => {
+      await setup()
+      const desktopOidc = await import('./desktopOidc')
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      await signInToMatrixDesktop(HS, '/', SUB, target)
+      let fail!: (error: Error) => void
+      const hostSession = vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession').mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          fail = reject
+        })
+      )
+      const pending = signInToMatrixDesktop(HS, '/', SUB, target)
+      const rejected = expect(pending).rejects.toMatchObject({ problem: 'refused' })
+      await vi.waitFor(() => expect(hostSession).toHaveBeenCalledOnce())
+      fail(new desktopOidc.DesktopMatrixExchangeRefused('matrix_retry_later'))
+      queueMicrotask(() => {
+        updateDesktopMatrixExchangeTarget(target.serverName, undefined)
+        if (restored) updateDesktopMatrixExchangeTarget(target.serverName, target)
+      })
+      await rejected
+      expect(getMatrixSession()).toBeUndefined()
+    }
+  )
   it('refuses renewal after Core changes the exchange origin', async () => {
     const invoke = await setup()
     const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')

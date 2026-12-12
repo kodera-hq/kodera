@@ -423,7 +423,13 @@ export async function signInToMatrixDesktop(
         clearMatrixSession()
     }
     if (binding === undefined) return refuseSignIn(endSession)
-    const bootstrap = await hostSession(binding, false, binding.current, endSession)
+    let bootstrap
+    try {
+      bootstrap = await hostSession(binding, false, binding.current, endSession)
+    } catch (error) {
+      if (!binding.current()) return refuseSignIn(endSession)
+      throw error
+    }
     if (!binding.current()) return refuseSignIn(endSession)
     if (sessionGeneration !== generation) throw new MatrixSignInFailed('unexpected-callback')
     if (bootstrap !== undefined) {
