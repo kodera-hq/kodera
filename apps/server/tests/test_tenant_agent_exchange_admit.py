@@ -228,7 +228,7 @@ def test_unsuccessful_pulls_expire_within_ten_minutes(rig, monkeypatch, cause):
         "credential-revoked": urllib.error.HTTPError("https://core.test", 401, "refused", {}, None),
         "egress-blocked": TimeoutError("blocked"),
     }
-    monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=errors[cause]))
+    monkeypatch.setattr(api, "_opener", SimpleNamespace(open=Mock(side_effect=errors[cause])))
     agent = Agent(api, SimpleNamespace(kinds=()), rig.state, rig.config)
     for age in (1, 300, 600, 601):
         monkeypatch.setattr("tenant_agent.exchange.wall_time", lambda age=age: NOW + age)
@@ -996,9 +996,8 @@ def test_unapplied_member_sync_blocks_freshness_until_valid_sync(rig, monkeypatc
         monkeypatch.setattr("tenant_agent.exchange.wall_time", lambda age=age: NOW + age)
         assert agent.poll_once() == 0
         assert rig.state.last_pull() == NOW
-        assert rig.admit(exp=NOW + 900)["status"] == (
-            "unavailable" if age > PULL_MAX_AGE_S else "ready"
-        )
+        # The unapplied set is held durably: admission closes at once, not when the pull ages.
+        assert rig.admit(exp=NOW + 900)["status"] == "unavailable"
     assert "commands remain unapplied" in caplog.text
     monkeypatch.setattr(rig.state, "keep", keep)
     api.commands.return_value = [member_command(3)]
@@ -1138,7 +1137,8 @@ def test_corrupt_member_set_does_not_stop_recording_or_downstream_channels(
     channels.apply.assert_called_once()
     assert rig.state.channel_set()["revision"] == 1
     assert api.result.call_count == 2
-    assert read_members.call_count == (2 if enabled else 1)
+    # Enabled, the page's member revisions are also retained before it runs (A4).
+    assert read_members.call_count == (3 if enabled else 1)
     api.commands.return_value = []
     assert agent.poll_once() == 0
     pull.assert_not_called()

@@ -111,6 +111,8 @@ class Exchange:
                     or self.state.sweep_blocked()
                     or last_pull is None
                     or not 0 <= now - last_pull <= PULL_MAX_AGE_S
+                    # A member set Core sent is retained but not yet applied (A4).
+                    or self.state.member_sync_hold() is not None
                 ):
                     return {"status": "unavailable"}
                 if exp > now + WATERMARK_RETENTION_S:
@@ -148,6 +150,8 @@ class Exchange:
                     or self.state.sweep_blocked()
                     or last_pull is None
                     or not 0 <= now - last_pull <= PULL_MAX_AGE_S
+                    # A member set Core sent is retained but not yet applied (A4).
+                    or self.state.member_sync_hold() is not None
                 ):
                     return {"status": "unavailable"}
                 watermark = self.state.watermark(device_id, now=now)

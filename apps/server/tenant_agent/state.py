@@ -2181,6 +2181,19 @@ class State:
             doc = self.sweep_work()
             return bool(doc["blocked"] or doc["recovery"] or doc["targets"])
 
+    def exchange_cleanup_outstanding(self) -> bool:
+        """Whether any exchange cleanup awaits a sweep: a hold, scan or deletion work, a device
+        still in the ledger, or a pending re-sweep. A ledger present but unreadable is
+        outstanding; any other unreadable record raises (the caller reports failing)."""
+        with self._lock:
+            if self.sweep_blocked():
+                return True
+            if self._exchange("devices.json").exists():
+                doc = self._ledger_doc()
+                if doc is None or doc["devices"]:
+                    return True
+            return bool(self.pending_resweeps())
+
     def last_pull(self) -> float | None:
         """When the agent last pulled from Core successfully; `None` before any is recorded."""
         with self._lock:
@@ -2227,3 +2240,81 @@ class State:
         now = time.time() if now is None else now
         with self._lock:
             self._write_exchange("last_pull.json", {"at": now})
+
+    # -- what must outlive the process: Core's visibility window, the status report ----------
+    # Each record is written by `_write_durable` (owner-only, flushed, atomic rename). Times are
+    # wall-clock seconds, the only clock two processes share.
+
+    def visibility_barrier(self) -> float | None:
+        """Until when an empty command page proves nothing: Core may still hide a command it
+        delivered to an earlier pull (`VISIBILITY_TIMEOUT_S`). Unreadable raises."""
+        with self._lock:
+            stored = self._read_exchange("visibility_barrier.json", reject_duplicates=True)
+            if stored is None and not self._exchange("visibility_barrier.json").exists():
+                return None
+            if (
+                not isinstance(stored, dict)
+                or set(stored) != {"until"}
+                or not _finite_number(stored["until"])
+            ):
+                raise ValueError("unreadable visibility barrier")
+            return float(stored["until"])
+
+    def keep_visibility_barrier(self, until: float) -> None:
+        with self._lock:
+            self._write_exchange("visibility_barrier.json", {"until": float(until)})
+
+    def sweep_failure_latch(self) -> str | None:
+        """The `last_sweep_at` of a failing sweep Core has not yet acknowledged with `204`.
+        Unreadable raises: the caller reports failing."""
+        with self._lock:
+            stored = self._read_exchange("sweep_failure_latch.json", reject_duplicates=True)
+            if stored is None and not self._exchange("sweep_failure_latch.json").exists():
+                return None
+            if (
+                not isinstance(stored, dict)
+                or set(stored) != {"last_sweep_at"}
+                or not isinstance(stored["last_sweep_at"], str)
+            ):
+                raise ValueError("unreadable sweep failure latch")
+            return str(stored["last_sweep_at"])
+
+    def latch_sweep_failure(self, last_sweep_at: str) -> None:
+        with self._lock:
+            self._write_exchange("sweep_failure_latch.json", {"last_sweep_at": last_sweep_at})
+
+    def clear_sweep_failure_latch(self, last_sweep_at: str) -> None:
+        """Only the failure that was reported: a newer one latched since stays."""
+        with self._lock:
+            try:
+                current = self.sweep_failure_latch()
+            except ValueError:
+                current = None  # unreadable: the report just sent was `sweep_failing=True`
+            else:
+                if current is not None and current != last_sweep_at:
+                    return
+            path = self._exchange("sweep_failure_latch.json")
+            if path.exists():
+                path.unlink()
+                _fsync_directory(path.parent)
+
+    def status_report(self) -> dict[str, Any] | None:
+        """The report's retry schedule: `{"not_before", "unsupported", "failing"}`."""
+        with self._lock:
+            stored = self._read_exchange("status_report.json", reject_duplicates=True)
+            if stored is None and not self._exchange("status_report.json").exists():
+                return None
+            if (
+                not isinstance(stored, dict)
+                or set(stored) != {"not_before", "unsupported", "failing"}
+                or not (stored["not_before"] is None or _finite_number(stored["not_before"]))
+                or type(stored["unsupported"]) is not int
+                or not 0 <= stored["unsupported"] <= 10**6
+                or type(stored["failing"]) is not bool
+            ):
+                raise ValueError("unreadable status report schedule")
+            return stored
+
+    def keep_status_report(self, doc: dict[str, Any]) -> None:
+        with self._lock:
+            self._write_exchange("status_report.json", doc)

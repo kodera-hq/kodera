@@ -1,7 +1,8 @@
 """`python -m tenant_agent run` (the loop, the LiveKit webhook, the 15-minute re-application, the
 5-minute guard sweep, the 30-second join of members who signed in, and the session exchange socket
 with its per-pass status report), `once` (one poll, for cron), `reapply` (after a restore), or
-`repair-legacy-rooms` (operator-only pre-v12 room repair). Only `run` ever starts the socket."""
+`repair-legacy-rooms` (operator-only pre-v12 room repair). Only `run` ever starts the socket;
+`run` and `once` both report exchange status (`once` always as not serving)."""
 
 import contextlib
 import fcntl
@@ -116,10 +117,10 @@ class Periodic:
             swept = self._agent.sweep_exchange()
         except Exception:
             log.warning("exchange sweep unavailable: cleanup remains pending")
-        last_sweep_at = sweep_instant()
+        last_sweep_at = sweep_instant()  # when this pass's sweep attempt ended
         self._reconcile_socket(log)
         # IC-13: this pass's outcome reaches Core in this pass, before convergence's slow work.
-        self._report(now, swept, last_sweep_at, log)
+        self._report(swept, last_sweep_at, log)
         try:
             if now >= self.next_reapply:
                 self.next_reapply, self.next_sweep = now + REAPPLY_S, now + SWEEP_S
@@ -165,22 +166,54 @@ class Periodic:
             log.info("exchange socket serving")
         self._socket_warned = False
 
-    def _report(self, now: float, swept: bool, last_sweep_at: str, log: logging.Logger) -> None:
+    def _report(self, swept: bool, last_sweep_at: str, log: logging.Logger) -> None:
+        # The reporter reads its own clock, before and after the attempt: a slow sweep never
+        # shortens the wait it schedules after a failure.
         if self._reporter is None:
             return
-        try:
-            self._reporter.report(
-                now,
-                socket_serving=self.socket_serving,
-                sweep_failing=self._agent.exchange_sweep_failing(swept),
-                last_sweep_at=last_sweep_at,
-            )
-        except Exception:  # noqa: BLE001 - the reporter already contains its own failures
-            log.warning("exchange status report unavailable")
+        report_status(self._agent, self._reporter, swept, last_sweep_at, self.socket_serving, log)
 
     def sleep_s(self, poll_after_s: float) -> float:
         """Core's poll hint, cut to the join check's period while a member is waiting."""
         return min(poll_after_s, JOIN_RETRY_S) if self._agent.waiting else poll_after_s
+
+
+def report_status(
+    agent: Agent,
+    reporter: ExchangeStatusReporter,
+    swept: bool,
+    last_sweep_at: str,
+    socket_serving: bool,
+    log: logging.Logger,
+) -> None:
+    try:
+        reporter.report(
+            socket_serving=socket_serving,
+            sweep_failing=agent.exchange_sweep_failing(swept),
+            last_sweep_at=last_sweep_at,
+        )
+    except Exception:  # noqa: BLE001 - the reporter already contains its own failures
+        log.warning("exchange status report unavailable")
+
+
+def run_once(agent: Agent, reporter: ExchangeStatusReporter) -> None:
+    """One poll, one sweep, one report. `once` never binds the socket, so it always reports
+    `socket_serving=False` (IC-2's stop confirmation after a `run`). Its retry spacing and any
+    unreported failing sweep are durable, so they hold across separate invocations."""
+    log = logging.getLogger("tenant_agent")
+    failure: BaseException | None = None
+    try:
+        agent.poll_once()
+    except Exception as exc:  # noqa: BLE001 - re-raised once the sweep has been reported
+        failure = exc
+    swept = False
+    try:
+        swept = agent.sweep_exchange()
+    except Exception:  # noqa: BLE001 - reported as failing below
+        log.warning("exchange sweep unavailable: cleanup remains pending")
+    report_status(agent, reporter, swept, sweep_instant(), False, log)
+    if failure is not None:
+        raise failure
 
 
 USAGE = (
@@ -289,8 +322,7 @@ def main(argv: list[str]) -> int:
             else:
                 agent, guard, api = build(config)
             if mode == "once":
-                agent.poll_once()
-                agent.sweep_exchange()
+                run_once(agent, ExchangeStatusReporter(api, agent.exchange_state))
                 return 0
             if mode == "reapply":
                 outcome = agent.reapply()
@@ -349,7 +381,7 @@ def main(argv: list[str]) -> int:
                 guard,
                 time.monotonic(),
                 supervisor=supervisor,
-                reporter=ExchangeStatusReporter(api),
+                reporter=ExchangeStatusReporter(api, agent.exchange_state),
             )
             try:
                 while True:

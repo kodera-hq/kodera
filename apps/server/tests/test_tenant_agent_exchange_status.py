@@ -4,8 +4,13 @@ import io
 import json
 import logging
 import os
+import socket
+import stat
+import threading
+import time
 import urllib.error
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,12 +18,13 @@ from unittest.mock import Mock
 import jsonschema_rs
 import pytest
 import yaml
-from test_tenant_agent_exchange_admit import NOW, SUB, connect, rig, rpc  # noqa: F401
+from test_tenant_agent_exchange_admit import DEVICE, NOW, SUB, USER, connect, rig, rpc  # noqa: F401
 
-from tenant_agent import __main__ as entry, exchange_socket
+from tenant_agent import __main__ as entry, core_api, exchange_socket
 from tenant_agent.agent import (
     TRANSIENT_RETRY_S,
     UNSUPPORTED_BACKOFF_S,
+    VISIBILITY_TIMEOUT_S,
     Agent,
     ExchangeStatusReporter,
     sweep_instant,
@@ -32,7 +38,7 @@ from tenant_agent.core_api import (
 )
 from tenant_agent.exchange_socket import SocketSupervisor
 from tenant_agent.handlers import MEMBER_KIND, Outcome
-from tenant_agent.state import MemberSet
+from tenant_agent.state import MemberSet, State
 
 SECRETS = ("test-token", "private-bearer", "private-jti", "private-assertion", "private-install")
 LEAKY = CoreUnavailableError(" ".join(SECRETS))
@@ -40,28 +46,38 @@ FIELDS = ("exchange_socket", "exchange_signing_key", "exchange_peer_uid")
 
 
 class Answer:
-    """What `urlopen` returns as a context manager."""
+    """What the opener returns as a context manager."""
 
-    def __init__(self, body=b""):
-        self.body = body
+    def __init__(self, body=b"", status=204):
+        self.body, self.status = body, status
 
     def __enter__(self):
-        return SimpleNamespace(read=lambda: self.body)
+        return SimpleNamespace(read=lambda: self.body, status=self.status)
 
     def __exit__(self, *args):
         return False
 
 
-def opener(sent, *, status=204):
-    """A stand-in for `urlopen` that records each request and answers with `status`."""
+def opener(sent, *, status=204, body=b""):
+    """A stand-in for `CoreApi._opener` that records each request and answers with `status`."""
 
-    def urlopen(request, timeout):
+    def open_(request, timeout):
         sent.append(SimpleNamespace(request=request, timeout=timeout))
-        if status >= 400:
+        if status >= 300:
             raise urllib.error.HTTPError(request.full_url, status, "no", {}, io.BytesIO(b""))
-        return Answer()
+        return Answer(body, status)
 
-    return urlopen
+    return SimpleNamespace(open=open_)
+
+
+class Clock:
+    """Wall-clock seconds that a test moves by hand, shared by every process it builds."""
+
+    def __init__(self, at=float(NOW)):
+        self.t = at
+
+    def __call__(self):
+        return self.t
 
 
 @pytest.fixture
@@ -69,12 +85,21 @@ def api():
     return CoreApi("https://core.test", "private-bearer", boot_id="b00t")
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    now = Clock()
+    monkeypatch.setattr("tenant_agent.exchange.wall_time", now)
+    monkeypatch.setattr("tenant_agent.state.time", SimpleNamespace(time=now))
+    monkeypatch.setattr("tenant_agent.agent.time", SimpleNamespace(time=now))
+    return now
+
+
 # --- CoreApi.report_exchange_status ---------------------------------------------------------
 
 
 def test_report_posts_exactly_the_contract_body(api, monkeypatch):
     sent = []
-    monkeypatch.setattr("urllib.request.urlopen", opener(sent))
+    monkeypatch.setattr(api, "_opener", opener(sent))
     api.report_exchange_status(
         socket_serving=True, sweep_failing=False, last_sweep_at="2026-12-12T00:00:01.250Z"
     )
@@ -91,26 +116,36 @@ def test_report_posts_exactly_the_contract_body(api, monkeypatch):
         "last_sweep_at": "2026-12-12T00:00:01.250Z",
     }
     assert type(body["socket_serving"]) is bool and type(body["sweep_failing"]) is bool
+    assert call.request.deadline is not None  # the whole call is bounded, not each receive
 
 
 def test_404_is_unsupported_and_other_failures_are_transient(api, monkeypatch):
     args = {"socket_serving": False, "sweep_failing": True, "last_sweep_at": sweep_instant()}
-    monkeypatch.setattr("urllib.request.urlopen", opener([], status=404))
+    monkeypatch.setattr(api, "_opener", opener([], status=404))
     with pytest.raises(ExchangeStatusUnsupportedError):
         api.report_exchange_status(**args)
     for status in (400, 401, 403, 500, 503):
-        monkeypatch.setattr("urllib.request.urlopen", opener([], status=status))
+        monkeypatch.setattr(api, "_opener", opener([], status=status))
         with pytest.raises(CoreUnavailableError):
             api.report_exchange_status(**args)
     monkeypatch.setattr(
-        "urllib.request.urlopen", Mock(side_effect=urllib.error.URLError("refused"))
+        api, "_opener", SimpleNamespace(open=Mock(side_effect=urllib.error.URLError("refused")))
     )
     with pytest.raises(CoreUnavailableError):
         api.report_exchange_status(**args)
     # A 404 on the command routes keeps its old meaning: Core is unavailable, not pre-C3.
-    monkeypatch.setattr("urllib.request.urlopen", opener([], status=404))
+    monkeypatch.setattr(api, "_opener", opener([], status=404))
     with pytest.raises(CoreUnavailableError):
         api.commands(("engine_set_member_subjects",), 0)
+
+
+@pytest.mark.parametrize("status", [200, 201, 202, 203, 205, 206])
+def test_only_an_exact_204_is_acceptance(api, monkeypatch, status):
+    monkeypatch.setattr(api, "_opener", opener([], status=status, body=b'{"ok": true}'))
+    with pytest.raises(CoreUnavailableError, match=f"answered {status}"):
+        api.report_exchange_status(
+            socket_serving=False, sweep_failing=False, last_sweep_at=sweep_instant()
+        )
 
 
 @pytest.mark.parametrize(
@@ -129,7 +164,7 @@ def test_404_is_unsupported_and_other_failures_are_transient(api, monkeypatch):
 )
 def test_malformed_reports_are_refused_before_any_request(api, monkeypatch, overrides):
     sent = []
-    monkeypatch.setattr("urllib.request.urlopen", opener(sent))
+    monkeypatch.setattr(api, "_opener", opener(sent))
     args = {"socket_serving": False, "sweep_failing": False, "last_sweep_at": sweep_instant()}
     with pytest.raises((TypeError, ValueError)):
         api.report_exchange_status(**(args | overrides))
@@ -150,7 +185,7 @@ def schema():
 @pytest.mark.parametrize("failing", [True, False])
 def test_contract_parity_with_the_openapi_schema(api, monkeypatch, schema, serving, failing):
     sent = []
-    monkeypatch.setattr("urllib.request.urlopen", opener(sent))
+    monkeypatch.setattr(api, "_opener", opener(sent))
     api.report_exchange_status(
         socket_serving=serving, sweep_failing=failing, last_sweep_at=sweep_instant()
     )
@@ -186,10 +221,10 @@ def test_contract_parity_with_the_core_view(db, monkeypatch):
                 request.full_url, response.status_code, "", {}, io.BytesIO(response.content)
             )
         assert response.status_code == 204 and response.content == b""
-        return Answer(response.content)
+        return Answer(response.content, response.status_code)
 
-    monkeypatch.setattr("urllib.request.urlopen", through_django)
     agent_api = CoreApi("https://core.test", token, boot_id="b00t")
+    monkeypatch.setattr(agent_api, "_opener", SimpleNamespace(open=through_django))
     for serving, failing in ((False, True), (True, False)):
         swept_at = sweep_instant()
         agent_api.report_exchange_status(
@@ -209,42 +244,261 @@ def test_contract_parity_with_the_core_view(db, monkeypatch):
         agent_api._request("POST", EXCHANGE_STATUS_PATH, {"socket_serving": False})
 
 
-# --- The reporter's back-off ---------------------------------------------------------------
+# --- Strict pages, no redirect, bounded answers ----------------------------------------------
 
 
-def report(reporter, now, **flags):
-    return reporter.report(
-        now,
-        socket_serving=flags.get("serving", False),
-        sweep_failing=flags.get("failing", False),
-        last_sweep_at="2026-12-12T00:00:00.000Z",
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (204, b""),
+        (200, b""),
+        (200, b"{}"),
+        (200, b"null"),
+        (200, b"[]"),
+        (200, b'{"commands": "bad"}'),
+        (200, b'{"commands": null}'),
+        (200, b'{"commands": {}}'),
+        (200, b'{"commands": ["bad"]}'),
+        (200, b'{"commands": [{}, 1]}'),
+        (200, b"{not json"),
+        (202, b'{"commands": []}'),
+    ],
+)
+def test_a_page_outside_the_contract_raises_and_never_refreshes_the_pull(
+    rig,  # noqa: F811
+    clock,
+    monkeypatch,
+    status,
+    body,
+):
+    api = CoreApi("https://core.test", "private-bearer", boot_id="b00t")
+    monkeypatch.setattr(api, "_opener", opener([], status=status, body=body))
+    with pytest.raises(CoreUnavailableError):
+        api.commands((MEMBER_KIND,), 0)
+    rig.state.record_pull(now=NOW - 601)
+    agent = Agent(api, SimpleNamespace(kinds=(MEMBER_KIND,)), rig.state, rig.config)
+    for _ in range(2):
+        with pytest.raises(CoreUnavailableError):
+            agent.poll_once()
+        assert rig.state.last_pull() == NOW - 601
+        assert rig.admit()["status"] == "unavailable"
+    # The answer may have hidden what Core delivered: a valid empty page waits out the window.
+    monkeypatch.setattr(api, "_opener", opener([], status=200, body=b'{"commands": []}'))
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW - 601
+    clock.t = NOW + VISIBILITY_TIMEOUT_S
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW + VISIBILITY_TIMEOUT_S
+
+
+def test_a_valid_page_is_returned_with_its_poll_hint(api, monkeypatch):
+    page = {"commands": [{"command_id": "x"}], "poll_after_s": 7}
+    monkeypatch.setattr(api, "_opener", opener([], status=200, body=json.dumps(page).encode()))
+    assert api.commands((MEMBER_KIND,), 0) == [{"command_id": "x"}]
+    assert api.poll_after_s == 7
+
+
+@pytest.fixture
+def loopback(monkeypatch):
+    """Real HTTP servers on 127.0.0.1, reached without any proxy."""
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.setenv("no_proxy", "*")
+    servers = []
+
+    def start(respond):
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):  # noqa: N802 - http.server's naming
+                self.server.seen.append(
+                    (self.command, self.path, self.headers.get("Authorization"))
+                )
+                try:
+                    respond(self)
+                except OSError:
+                    pass  # the client stopped reading: exactly what some tests expect
+
+            do_POST = do_GET  # noqa: N815
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        server.seen = []
+        server.url = f"http://127.0.0.1:{server.server_address[1]}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return server
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def raw(handler, data):
+    handler.wfile.write(data)
+    handler.wfile.flush()
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_redirects_are_refused_and_the_bearer_never_leaves_core(loopback, code):
+    target = loopback(lambda h: raw(h, b"HTTP/1.1 204 No Content\r\n\r\n"))
+
+    def redirect(handler):
+        location = f"{target.url}{handler.path}".encode()
+        raw(
+            handler,
+            b"HTTP/1.1 %d Moved\r\nLocation: %s\r\nContent-Length: 0\r\n\r\n" % (code, location),
+        )
+
+    origin = loopback(redirect)
+    api = CoreApi(origin.url, "private-bearer", boot_id="b00t")
+    with pytest.raises(CoreUnavailableError, match=f"answered {code}"):
+        api.report_exchange_status(
+            socket_serving=True, sweep_failing=False, last_sweep_at=sweep_instant()
+        )
+    with pytest.raises(CoreUnavailableError, match=f"answered {code}"):
+        api.commands((MEMBER_KIND,), 0)
+    with pytest.raises(CoreUnavailableError, match=f"answered {code}"):
+        api.ack("c0ffee00-1111-4222-8333-000000000001")
+    assert [seen[2] for seen in origin.seen] == ["Bearer private-bearer"] * 3
+    assert target.seen == []  # no request, so no bearer, ever reached the other origin
+
+
+def test_a_real_204_is_accepted_and_202_is_refused(loopback):
+    answers = iter(
+        [b"HTTP/1.1 204 No Content\r\n\r\n", b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n"]
     )
+    server = loopback(lambda h: raw(h, next(answers)))
+    api = CoreApi(server.url, "private-bearer", boot_id="b00t")
+    args = {"socket_serving": True, "sweep_failing": False, "last_sweep_at": sweep_instant()}
+    api.report_exchange_status(**args)
+    with pytest.raises(CoreUnavailableError, match="answered 202"):
+        api.report_exchange_status(**args)
+    assert [seen[:2] for seen in server.seen] == [("POST", EXCHANGE_STATUS_PATH)] * 2
+
+
+def test_a_202_never_resets_the_404_back_off(loopback):
+    answers = iter(
+        [
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        ]
+    )
+    server = loopback(lambda h: raw(h, next(answers)))
+    now = Clock(0.0)
+    reporter = ExchangeStatusReporter(
+        CoreApi(server.url, "private-bearer", boot_id="b00t"), clock=now
+    )
+    assert report(reporter) is False
+    assert reporter.not_before == UNSUPPORTED_BACKOFF_S[0]
+    now.t = reporter.not_before
+    assert report(reporter) is False  # the 202: refused as transient, never as acceptance
+    assert reporter.not_before == now.t + TRANSIENT_RETRY_S
+    now.t = reporter.not_before
+    assert report(reporter) is False
+    # The schedule continued at its second step: the 202 did not reset it to 60 s.
+    assert reporter.not_before == now.t + UNSUPPORTED_BACKOFF_S[1]
+    assert len(server.seen) == 3
+
+
+def test_a_trickling_answer_is_cut_at_the_time_limit(loopback, monkeypatch):
+    stop = threading.Event()
+
+    def trickle(handler):
+        raw(handler, b"HTTP/1.1 204 No Content\r\n")
+        while not stop.wait(0.05):
+            raw(handler, b"X")  # one header byte at a time: each receive succeeds
+
+    server = loopback(trickle)
+    monkeypatch.setattr(core_api, "EXCHANGE_STATUS_TIMEOUT_S", 0.5)
+    api = CoreApi(server.url, "private-bearer", boot_id="b00t")
+    started = time.monotonic()
+    try:
+        with pytest.raises(CoreUnavailableError):
+            api.report_exchange_status(
+                socket_serving=False, sweep_failing=False, last_sweep_at=sweep_instant()
+            )
+    finally:
+        stop.set()
+    assert time.monotonic() - started < 0.5 + 1.0
+
+
+def test_an_oversized_answer_is_never_read(loopback):
+    sent = []
+    stop = threading.Event()
+
+    def flood(handler):
+        raw(handler, b"HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n")
+        chunk = b"x" * 65536
+        while not stop.is_set() and sum(sent) < 1073741824:
+            handler.wfile.write(chunk)
+            sent.append(len(chunk))
+
+    server = loopback(flood)
+    api = CoreApi(server.url, "private-bearer", boot_id="b00t")
+    started = time.monotonic()
+    try:
+        with pytest.raises(CoreUnavailableError, match="answered 200"):
+            api.report_exchange_status(
+                socket_serving=False, sweep_failing=False, last_sweep_at=sweep_instant()
+            )
+    finally:
+        stop.set()
+    assert time.monotonic() - started < 2.0
+    # The client closed instead of draining: the server could push at most socket buffers.
+    assert sum(sent) < 64 * 1024 * 1024
+
+
+def test_a_report_slower_than_its_limit_is_refused_even_if_it_answers(api, monkeypatch):
+    monotonic = iter([100.0, 100.0 + EXCHANGE_STATUS_TIMEOUT_S + 0.001])
+    monkeypatch.setattr(core_api, "time", SimpleNamespace(monotonic=lambda: next(monotonic)))
+    monkeypatch.setattr(api, "_opener", opener([], status=204))
+    with pytest.raises(CoreUnavailableError, match="time limit"):
+        api.report_exchange_status(
+            socket_serving=False, sweep_failing=False, last_sweep_at=sweep_instant()
+        )
+
+
+# --- The reporter's back-off, latch and durability ------------------------------------------
+
+
+def report(reporter, *, serving=False, failing=False, at="2026-12-12T00:00:00.000Z"):
+    return reporter.report(socket_serving=serving, sweep_failing=failing, last_sweep_at=at)
 
 
 def test_404_logs_once_and_backs_off_60_300_900_capped_then_resets(caplog):
     caplog.set_level(logging.INFO)
     core = Mock()
     core.report_exchange_status.side_effect = ExchangeStatusUnsupportedError("pre-C3")
-    reporter = ExchangeStatusReporter(core)
+    now = Clock(0.0)
+    reporter = ExchangeStatusReporter(core, clock=now)
     assert UNSUPPORTED_BACKOFF_S == (60.0, 300.0, 900.0)
-    now, attempts = 0.0, []
+    attempts = []
     # One pass per second for over an hour: only the back-off schedule reaches Core.
-    while now < 3700:
+    while now.t < 3700:
         before = core.report_exchange_status.call_count
-        assert report(reporter, now) is False
+        assert report(reporter) is False
         if core.report_exchange_status.call_count > before:
-            attempts.append(now)
-        now += 1
+            attempts.append(now.t)
+        now.t += 1
     assert attempts[:5] == [0, 60, 360, 1260, 2160]
     assert all(b - a <= 900 for a, b in zip(attempts, attempts[1:], strict=False))
     assert len(attempts) == 6
     assert caplog.text.count("unsupported by Core") == 1
     core.report_exchange_status.side_effect = None
-    assert report(reporter, reporter.not_before) is True
+    now.t = reporter.not_before
+    assert report(reporter) is True
     assert "exchange status report accepted" in caplog.text
     assert reporter.not_before is None
     core.report_exchange_status.side_effect = ExchangeStatusUnsupportedError("rolled back")
-    assert report(reporter, 10_000) is False
+    now.t = 10_000
+    assert report(reporter) is False
     assert reporter.not_before == 10_000 + 60  # the schedule restarts at its first step
     assert caplog.text.count("unsupported by Core") == 2
 
@@ -252,52 +506,190 @@ def test_404_logs_once_and_backs_off_60_300_900_capped_then_resets(caplog):
 def test_transient_failures_log_once_per_streak_and_are_spaced(caplog):
     core = Mock()
     core.report_exchange_status.side_effect = LEAKY
-    reporter = ExchangeStatusReporter(core)
+    now = Clock(0.0)
+    reporter = ExchangeStatusReporter(core, clock=now)
     for second in range(60):
-        assert report(reporter, float(second)) is False
+        now.t = float(second)
+        assert report(reporter) is False
     assert core.report_exchange_status.call_count == 60 // int(TRANSIENT_RETRY_S)
     assert caplog.text.count("exchange status report unavailable") == 1
     core.report_exchange_status.side_effect = RuntimeError("anything else")
-    assert report(reporter, 1000.0) is False  # never raises, whatever the cause
+    now.t = 1000.0
+    assert report(reporter) is False  # never raises, whatever the cause
     core.report_exchange_status.side_effect = None
-    assert report(reporter, 2000.0) is True
-    assert report(reporter, 2000.5) is True  # once accepted, every pass reports again
+    now.t = 2000.0
+    assert report(reporter) is True
+    now.t = 2000.5
+    assert report(reporter) is True  # once accepted, every pass reports again
     for secret in SECRETS:
         assert secret not in caplog.text
+
+
+def test_the_retry_deadline_runs_from_the_end_of_the_failed_attempt():
+    now = Clock(0.0)
+    core = Mock()
+
+    def slow_failure(**_):
+        now.t += 7.0  # the attempt itself takes 7 s before failing
+        raise LEAKY
+
+    core.report_exchange_status.side_effect = slow_failure
+    reporter = ExchangeStatusReporter(core, clock=now)
+    now.t = 20.0  # a 20 s sweep ran before this pass's report
+    assert report(reporter) is False
+    assert now.t == 27.0 and reporter.not_before == 27.0 + TRANSIENT_RETRY_S
+    now.t = 27.0 + TRANSIENT_RETRY_S - 0.001
+    assert report(reporter) is False
+    assert core.report_exchange_status.call_count == 1
+    core.report_exchange_status.side_effect = None
+    now.t = 27.0 + TRANSIENT_RETRY_S
+    assert report(reporter) is True
+
+
+def test_an_unreported_failure_is_latched_durably_across_back_off(rig):  # noqa: F811
+    """Reporting passes at 0 s, 3 s, 6 s and 15 s: the failure at 0 s is never lost."""
+    core = Mock()
+    core.report_exchange_status.side_effect = LEAKY
+    now = Clock(0.0)
+    reporter = ExchangeStatusReporter(core, rig.state, clock=now)
+    assert report(reporter, serving=False, failing=True, at="2026-12-12T00:00:00.000Z") is False
+    latch = rig.config.state_dir / "exchange" / "sweep_failure_latch.json"
+    assert stat.S_IMODE(latch.stat().st_mode) == 0o600
+    core.report_exchange_status.side_effect = None
+    for second, at in ((3.0, "2026-12-12T00:00:03.000Z"), (6.0, "2026-12-12T00:00:06.000Z")):
+        now.t = second
+        assert report(reporter, serving=True, failing=False, at=at) is False  # backing off
+    assert core.report_exchange_status.call_count == 1
+    # A restart in between: a brand-new reporter over a brand-new State still has both.
+    reporter = ExchangeStatusReporter(core, State(rig.config.state_dir), clock=now)
+    now.t = 15.0
+    assert report(reporter, serving=True, failing=False, at="2026-12-12T00:00:15.000Z") is True
+    assert core.report_exchange_status.call_args.kwargs == {
+        "socket_serving": True,  # the live value, not the latched pass's
+        "sweep_failing": True,
+        "last_sweep_at": "2026-12-12T00:00:00.000Z",  # the failing sweep's instant
+    }
+    assert not latch.exists()
+    now.t = 16.0
+    assert report(reporter, serving=True, failing=False, at="2026-12-12T00:00:16.000Z") is True
+    assert core.report_exchange_status.call_args.kwargs == {
+        "socket_serving": True,
+        "sweep_failing": False,  # recovery, on the pass after the latch cleared
+        "last_sweep_at": "2026-12-12T00:00:16.000Z",
+    }
+
+
+def test_a_newer_failure_replaces_the_latched_instant(rig):  # noqa: F811
+    core = Mock()
+    core.report_exchange_status.side_effect = LEAKY
+    now = Clock(0.0)
+    reporter = ExchangeStatusReporter(core, rig.state, clock=now)
+    report(reporter, failing=True, at="2026-12-12T00:00:00.000Z")
+    now.t = 5.0
+    report(reporter, failing=True, at="2026-12-12T00:00:05.000Z")
+    assert rig.state.sweep_failure_latch() == "2026-12-12T00:00:05.000Z"
+    core.report_exchange_status.side_effect = None
+    now.t = 15.0
+    report(reporter, failing=False, at="2026-12-12T00:00:15.000Z")
+    assert core.report_exchange_status.call_args.kwargs["last_sweep_at"] == (
+        "2026-12-12T00:00:05.000Z"
+    )
+    assert rig.state.sweep_failure_latch() is None
+
+
+@pytest.mark.parametrize("corrupt", ["{bad", "[]", '{"last_sweep_at": 1}'])
+def test_an_unreadable_latch_reports_failing_until_accepted(rig, corrupt):  # noqa: F811
+    latch = rig.config.state_dir / "exchange" / "sweep_failure_latch.json"
+    latch.write_text(corrupt)
+    core = Mock()
+    reporter = ExchangeStatusReporter(core, rig.state, clock=Clock(0.0))
+    assert report(reporter, failing=False, at="2026-12-12T00:00:01.000Z") is True
+    assert core.report_exchange_status.call_args.kwargs["sweep_failing"] is True
+    assert not latch.exists()
+    assert report(reporter, failing=False, at="2026-12-12T00:00:02.000Z") is True
+    assert core.report_exchange_status.call_args.kwargs["sweep_failing"] is False
+
+
+def test_the_schedule_is_durable_owner_only_and_clamped_after_a_clock_jump(rig):  # noqa: F811
+    core = Mock()
+    core.report_exchange_status.side_effect = ExchangeStatusUnsupportedError()
+    now = Clock(1000.0)
+    ExchangeStatusReporter(core, rig.state, clock=now).report(
+        socket_serving=False, sweep_failing=False, last_sweep_at=sweep_instant()
+    )
+    path = rig.config.state_dir / "exchange" / "status_report.json"
+    assert json.loads(path.read_text()) == {
+        "not_before": 1060.0,
+        "unsupported": 1,
+        "failing": False,
+    }
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    now.t = -10_000.0  # the clock was set back by hours: the wait stays bounded
+    reporter = ExchangeStatusReporter(core, State(rig.config.state_dir), clock=now)
+    assert report(reporter) is False
+    assert reporter.not_before == -10_000.0 + UNSUPPORTED_BACKOFF_S[-1]
 
 
 # --- One pass: sweep, socket, report -------------------------------------------------------
 
 
+def process(rig, core, clock, *, state=None, handle=None):  # noqa: F811
+    """One `run` process over the state directory: its own `State`, `Agent`, supervisor and
+    reporter, as a restart builds them. Core's API is `core`; the sweep is mocked."""
+    state = State(rig.config.state_dir) if state is None else state
+    supervisor = SocketSupervisor(state, rig.synapse, credentials=lambda _: os.geteuid())
+    handlers = SimpleNamespace(
+        kinds=(MEMBER_KIND,), waiting=False, handle=Mock() if handle is None else handle
+    )
+    agent = Agent(core, handlers, state, rig.config, wall_time=clock)
+    agent.exchange_synapse = rig.synapse
+    sweeps = Mock(return_value=True)
+    agent.sweep_exchange = sweeps
+    guard = Mock()
+    periodic = entry.Periodic(
+        agent,
+        guard,
+        0,
+        supervisor=supervisor,
+        reporter=ExchangeStatusReporter(core, state, clock=clock),
+    )
+    periodic.next_reapply = periodic.next_sweep = periodic.next_join = 10**9
+    return SimpleNamespace(
+        rig=rig,
+        core=core,
+        clock=clock,
+        state=state,
+        agent=agent,
+        sweeps=sweeps,
+        guard=guard,
+        supervisor=supervisor,
+        periodic=periodic,
+        handlers=handlers,
+    )
+
+
 @pytest.fixture
-def lifecycle(rig, monkeypatch):  # noqa: F811 - registers the shared fixture
+def lifecycle(rig, clock):  # noqa: F811 - registers the shared fixture
     """A `run` pass over the real state and supervisor, Core's API mocked."""
     core = Mock()
     core.commands.return_value = []
-    supervisor = SocketSupervisor(rig.state, rig.synapse, credentials=lambda _: os.geteuid())
-    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), waiting=False, handle=Mock())
-    agent = Agent(core, handlers, rig.state, rig.config)
-    agent.exchange_synapse = rig.synapse
-    sweeps = Mock(return_value=True)
-    monkeypatch.setattr(agent, "sweep_exchange", sweeps)
-    guard = Mock()
-    periodic = entry.Periodic(
-        agent, guard, 0, supervisor=supervisor, reporter=ExchangeStatusReporter(core)
-    )
-    periodic.next_reapply = periodic.next_sweep = periodic.next_join = 10**9
+    lc = process(rig, core, clock, state=rig.state)
     try:
-        yield SimpleNamespace(
-            rig=rig,
-            core=core,
-            agent=agent,
-            sweeps=sweeps,
-            guard=guard,
-            supervisor=supervisor,
-            periodic=periodic,
-            handlers=handlers,
-        )
+        yield lc
     finally:
-        supervisor.stop()
+        lc.supervisor.stop()
+
+
+def fresh_pull(lc):
+    """Activation arms Core's visibility window: wait it out, then pull an empty page."""
+    lc.clock.t += VISIBILITY_TIMEOUT_S
+    lc.core.commands.return_value = []
+    lc.agent.poll_once()
+    assert lc.state.last_pull() == lc.clock.t
+
+
+def admit(lc, jti):
+    return rpc(lc.rig, jti=jti, iat=int(lc.clock.t), exp=int(lc.clock.t) + 300)["status"]
 
 
 def last_report(lc):
@@ -421,12 +813,69 @@ def test_report_failures_never_stall_sweeps_convergence_or_polling(lifecycle, ca
     assert lc.sweeps.call_count == 2 and lc.guard.enforce.call_count == 2
     assert lc.core.report_exchange_status.call_count == 1
     lc.core.report_exchange_status.side_effect = ExchangeStatusUnsupportedError()
-    lc.periodic.run(1 + TRANSIENT_RETRY_S)
-    lc.periodic.run(2 + TRANSIENT_RETRY_S)
+    lc.clock.t += TRANSIENT_RETRY_S
+    lc.periodic.run(3)
+    lc.clock.t += 1
+    lc.periodic.run(4)
     assert lc.core.report_exchange_status.call_count == 2
     assert lc.sweeps.call_count == 4
     for secret in SECRETS:
         assert secret not in caplog.text
+
+
+def test_a_slow_sweep_never_shortens_the_retry_wait(lifecycle):
+    lc = lifecycle
+
+    def slow_sweep():
+        lc.clock.t += 20.0
+        return True
+
+    lc.sweeps.side_effect = slow_sweep
+    lc.core.report_exchange_status.side_effect = LEAKY
+    started = lc.clock.t
+    lc.periodic.run(0)
+    failed_at = started + 20.0
+    assert lc.core.report_exchange_status.call_count == 1
+    lc.sweeps.side_effect = None
+    lc.clock.t = failed_at + TRANSIENT_RETRY_S - 0.001
+    lc.periodic.run(1)
+    assert lc.core.report_exchange_status.call_count == 1  # >= 15 s after the failed attempt
+    lc.core.report_exchange_status.side_effect = None
+    lc.clock.t = failed_at + TRANSIENT_RETRY_S
+    lc.periodic.run(2)
+    assert lc.core.report_exchange_status.call_count == 2
+
+
+def test_an_unlinked_socket_leaf_is_not_serving_and_is_rebound(lifecycle):
+    lc = lifecycle
+    lc.periodic.run(1)
+    path = lc.rig.config.exchange_socket
+    first = lc.supervisor._thread
+    assert lc.supervisor.serving
+    path.unlink()  # the accept thread is still alive, but no client can reach it
+    assert first.is_alive()
+    assert lc.supervisor.serving is False
+    lc.periodic.run(2)
+    assert last_report(lc)["socket_serving"] is True
+    assert lc.supervisor.serving and lc.supervisor._thread is not first
+    assert stat.S_ISSOCK(os.lstat(path).st_mode)
+    assert admit(lc, "private-jti-leaf") == "unavailable"  # connected: an answer came back
+
+
+def test_a_replaced_socket_leaf_is_not_serving(lifecycle):
+    lc = lifecycle
+    lc.periodic.run(1)
+    path = lc.rig.config.exchange_socket
+    path.unlink()
+    impostor = socket.socket(socket.AF_UNIX)
+    try:
+        impostor.bind(str(path))  # another socket, a different inode, at the same path
+        assert lc.supervisor.serving is False
+        lc.periodic.run(2)  # the owned stale leaf is reclaimed and the listener rebound
+        assert lc.supervisor.serving
+        assert admit(lc, "private-jti-replaced") == "unavailable"
+    finally:
+        impostor.close()
 
 
 def test_a_periodic_without_a_lifecycle_owner_never_reports_or_binds(rig, monkeypatch):  # noqa: F811
@@ -436,68 +885,318 @@ def test_a_periodic_without_a_lifecycle_owner_never_reports_or_binds(rig, monkey
     assert not rig.config.exchange_socket.exists()
 
 
-# --- Off -> on: no stale member set is admitted ---------------------------------------------
+# --- No Synapse admin: nothing can sweep ---------------------------------------------------
 
 
-def member_command(revision, suffix):
+@pytest.mark.parametrize("missing", ["synapse", "config"])
+def test_outstanding_cleanup_without_a_sweeper_reports_failing(rig, clock, missing):  # noqa: F811
+    core = Mock()
+    agent = Agent(core, SimpleNamespace(kinds=()), rig.state, rig.config)
+    agent.exchange_synapse = None if missing == "synapse" else rig.synapse
+    if missing == "config":
+        agent.exchange_config = None
+    assert agent.sweep_exchange() is True  # a bound ledger with no device: nothing to do
+    # A device admitted two days ago is overdue for its 24-hour sweep, and nothing can run it.
+    rig.state.record_exchanged_device(
+        DEVICE, USER, marker="test-ledger", key_fingerprint=rig.signer.fingerprint, now=NOW - 172800
+    )
+    assert agent.sweep_exchange() is False
+    assert agent.exchange_sweep_failing(False) is True
+    reporter = ExchangeStatusReporter(core, rig.state, clock=clock)
+    periodic = entry.Periodic(agent, Mock(), 0, reporter=reporter)
+    periodic.next_reapply = periodic.next_sweep = periodic.next_join = 10**9
+    periodic.run(1)
+    assert core.report_exchange_status.call_args.kwargs["sweep_failing"] is True
+    assert core.report_exchange_status.call_args.kwargs["socket_serving"] is False
+
+
+@pytest.mark.parametrize("work", ["hold", "resweep", "sweep-work", "lost-ledger", "unreadable"])
+def test_any_outstanding_exchange_state_without_a_sweeper_is_failing(rig, work):  # noqa: F811
+    agent = Agent(Mock(), SimpleNamespace(kinds=()), rig.state, rig.config)
+    exchange = rig.config.state_dir / "exchange"
+    if work == "hold":
+        rig.state.hold_sweep()
+    elif work == "resweep":
+        rig.state.record_resweep(USER, now=NOW)
+    elif work == "sweep-work":
+        rig.state.keep_sweep_work({"blocked": True, "recovery": None, "targets": []})
+    elif work == "lost-ledger":
+        (exchange / "devices.json").write_text("{torn")
+    else:
+        (exchange / "sweep.json").write_text("{torn")
+    assert agent.sweep_exchange() is False
+    assert agent.exchange_sweep_failing(False) is True
+
+
+# --- Off -> on and restarts: no stale member set is admitted ---------------------------------
+
+
+def member_command(revision, suffix, *, active=False):
     return {
         "command_id": f"c0ffee00-1111-4222-8333-{suffix:012d}",
         "kind": MEMBER_KIND,
         "expires_at": "2099-01-01T00:00:00Z",
-        "payload": {"revision": revision},
+        "payload": {"revision": revision, "active": active},
     }
 
 
-def test_off_to_on_waits_for_a_fresh_pull_despite_an_earlier_one(lifecycle):
+def applying(current):
+    """A member-set handler over whichever process is current (a restart replaces it)."""
+
+    def handle(kind, payload):
+        active = frozenset({SUB}) if payload["active"] else frozenset()
+        inactive = frozenset() if payload["active"] else frozenset({SUB})
+        current.state.keep(MemberSet(payload["revision"], active, inactive, frozenset()))
+        return Outcome("succeeded")
+
+    return handle
+
+
+def test_off_to_on_waits_for_the_window_and_a_fresh_pull_despite_an_earlier_one(lifecycle):
     lc = lifecycle
     assert lc.rig.admit()["status"] == "ready"  # an earlier process recorded a pull at NOW
     lc.periodic.run(1)
     assert lc.supervisor.serving
-    assert lc.rig.state.last_pull() is None
-    assert rpc(lc.rig, jti="private-jti-1")["status"] == "unavailable"
-    lc.agent.poll_once()  # an empty page, nothing pending: this process's own pull
-    assert lc.rig.state.last_pull() == NOW
-    assert rpc(lc.rig, jti="private-jti-2")["status"] == "ready"
+    assert lc.state.last_pull() is None
+    barrier = lc.rig.config.state_dir / "exchange" / "visibility_barrier.json"
+    assert json.loads(barrier.read_text()) == {"until": NOW + VISIBILITY_TIMEOUT_S}
+    assert stat.S_IMODE(barrier.stat().st_mode) == 0o600
+    assert admit(lc, "private-jti-1") == "unavailable"
+    lc.clock.t = NOW + VISIBILITY_TIMEOUT_S - 1
+    lc.agent.poll_once()  # an empty page inside the window proves nothing
+    assert lc.state.last_pull() is None
+    assert admit(lc, "private-jti-2") == "unavailable"
+    lc.clock.t = NOW + VISIBILITY_TIMEOUT_S
+    lc.agent.poll_once()  # this process's own pull, once the window has passed
+    assert lc.state.last_pull() == NOW + VISIBILITY_TIMEOUT_S
+    assert admit(lc, "private-jti-3") == "ready"
     lc.periodic.run(2)  # serving already: the pull is not discarded again
-    assert lc.rig.state.last_pull() == NOW
+    assert lc.state.last_pull() == NOW + VISIBILITY_TIMEOUT_S
 
 
 def test_a_revocation_whose_result_report_fails_is_applied_never_stale(lifecycle):
     lc = lifecycle
     lc.periodic.run(1)
-    command = member_command(2, 1)
-
-    def revoke(*args):
-        lc.rig.state.keep(MemberSet(2, frozenset(), frozenset({SUB}), frozenset()))
-        return Outcome("succeeded")
-
-    lc.handlers.handle.side_effect = revoke
-    lc.core.commands.return_value = [command]
+    fresh_pull(lc)
+    lc.handlers.handle.side_effect = applying(lc)
+    lc.core.commands.return_value = [member_command(2, 1)]
     lc.core.ack.return_value = {"cancelled": False}
     lc.core.result.side_effect = CoreUnavailableError("private-bearer")
     with pytest.raises(CoreUnavailableError):
         lc.agent.poll_once()
-    assert lc.rig.state.last_pull() is None
-    assert rpc(lc.rig, jti="private-jti-3")["status"] == "unavailable"
-    lc.core.commands.return_value = []
-    lc.agent.poll_once()
-    # The recorded result made the revocation durable before its report: the pull is fresh
-    # and the admitted set is the new one.
-    assert rpc(lc.rig, jti="private-jti-4")["status"] == "ended"
+    # Recorded before its report: the revocation is in force and its hold is released.
+    assert lc.state.member_set().revision == 2
+    assert lc.state.member_sync_hold() is None
+    assert admit(lc, "private-jti-4") == "ended"
 
 
 def test_an_unapplied_command_keeps_admission_closed_after_activation(lifecycle):
     lc = lifecycle
     lc.periodic.run(1)
+    fresh_pull(lc)
     lc.core.commands.return_value = [member_command(2, 2), member_command(3, 3)]
     lc.core.ack.return_value = {"cancelled": False}
     lc.handlers.handle.side_effect = OSError("disk full")
     with pytest.raises(OSError):
         lc.agent.poll_once()
+    assert lc.state.member_sync_hold() == 3  # retained before the first command ran
+    assert admit(lc, "private-jti-5") == "unavailable"  # at once, not when the pull ages
     lc.core.commands.return_value = []  # Core hides both until their visibility timeout
+    pulled = lc.state.last_pull()
+    lc.clock.t += 2 * VISIBILITY_TIMEOUT_S
     lc.agent.poll_once()
-    assert lc.rig.state.last_pull() is None
-    assert rpc(lc.rig, jti="private-jti-5")["status"] == "unavailable"
+    assert lc.state.last_pull() == pulled
+    assert admit(lc, "private-jti-6") == "unavailable"
+
+
+def restart(old, rig, core, clock, current):  # noqa: F811
+    """The process stops (its listener with it) and a brand-new one starts and activates."""
+    old.supervisor.stop()
+    new = process(rig, core, clock, handle=applying(current))
+    current.state = new.state
+    new.periodic.run(0)
+    assert new.supervisor.serving
+    return new
+
+
+@pytest.fixture
+def restarts(rig, clock):  # noqa: F811
+    core = Mock()
+    core.commands.return_value = []
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=None)
+    first = process(rig, core, clock, handle=applying(current))
+    current.state = first.state
+    first.periodic.run(0)
+    fresh_pull(first)
+    assert admit(first, "private-jti-before") == "ready"
+    procs = [first]
+    try:
+        yield SimpleNamespace(rig=rig, core=core, clock=clock, current=current, procs=procs)
+    finally:
+        for proc in procs:
+            proc.supervisor.stop()
+
+
+def empty_polls_stay_unavailable(proc, until):
+    proc.core.commands.return_value = []
+    while proc.clock.t < until:
+        proc.agent.poll_once()
+        assert proc.state.last_pull() is None
+        assert admit(proc, f"private-jti-{proc.clock.t}") == "unavailable"
+        proc.clock.t += 60
+
+
+@pytest.mark.parametrize("stays_active", [False, True])
+def test_restart_after_a_failed_result_report_waits_for_the_rest_of_the_page(
+    restarts, stays_active
+):
+    """(a) `[rev=2, rev=3]`: rev 2 applies and its result report fails before rev 3 runs."""
+    r = restarts
+    first = r.procs[0]
+    r.core.commands.return_value = [
+        member_command(2, 2, active=True),
+        member_command(3, 3, active=stays_active),
+    ]
+    r.core.result.side_effect = CoreUnavailableError("private-bearer")
+    with pytest.raises(CoreUnavailableError):
+        first.agent.poll_once()
+    assert first.state.member_set().revision == 2
+    assert first.state.member_sync_hold() == 3
+    r.core.result.side_effect = None
+    restarted_at = r.clock.t = r.clock.t + 10  # well before Core's 300 s
+    second = restart(first, r.rig, r.core, r.clock, r.current)
+    r.procs.append(second)
+    empty_polls_stay_unavailable(second, restarted_at + VISIBILITY_TIMEOUT_S + 120)
+    # The window has passed, but rev 3 is still awaited: no empty page reopens admission.
+    assert second.state.member_sync_hold() == 3
+    r.core.commands.return_value = [member_command(3, 3, active=stays_active)]
+    second.agent.poll_once()
+    assert second.state.member_sync_hold() is None
+    r.core.commands.return_value = []
+    second.agent.poll_once()
+    assert second.state.last_pull() == r.clock.t
+    assert admit(second, "private-jti-after") == ("ready" if stays_active else "ended")
+
+
+def test_restart_after_a_failed_ack_waits_for_the_revocation(restarts):
+    """(b) The ack fails before restart: the revocation was never applied."""
+    r = restarts
+    first = r.procs[0]
+    r.core.commands.return_value = [member_command(2, 2)]
+    r.core.ack.side_effect = CoreUnavailableError("private-bearer")
+    with pytest.raises(CoreUnavailableError):
+        first.agent.poll_once()
+    assert first.state.member_set().revision == 1
+    assert first.state.member_sync_hold() == 2
+    assert admit(first, "private-jti-acked") == "unavailable"
+    r.core.ack.side_effect = None
+    restarted_at = r.clock.t = r.clock.t + 10
+    second = restart(first, r.rig, r.core, r.clock, r.current)
+    r.procs.append(second)
+    empty_polls_stay_unavailable(second, restarted_at + VISIBILITY_TIMEOUT_S + 120)
+    r.core.commands.return_value = [member_command(2, 2)]  # redelivered after its timeout
+    second.agent.poll_once()
+    r.core.commands.return_value = []
+    second.agent.poll_once()
+    assert second.state.last_pull() == r.clock.t
+    assert admit(second, "private-jti-revoked") == "ended"
+
+
+def test_restart_after_a_lost_pull_answer_waits_out_the_window(restarts):
+    """(c) The pull reached Core and its answer was lost: the window is durable."""
+    r = restarts
+    first = r.procs[0]
+    lost_at = r.clock.t
+    r.core.commands.side_effect = CoreUnavailableError("private-bearer")
+    with pytest.raises(CoreUnavailableError):
+        first.agent.poll_once()
+    assert State(r.rig.config.state_dir).visibility_barrier() == lost_at + VISIBILITY_TIMEOUT_S
+    r.core.commands.side_effect = None
+    restarted_at = r.clock.t = lost_at + 10
+    second = restart(first, r.rig, r.core, r.clock, r.current)
+    r.procs.append(second)
+    empty_polls_stay_unavailable(second, restarted_at + VISIBILITY_TIMEOUT_S)
+    r.clock.t = restarted_at + VISIBILITY_TIMEOUT_S
+    second.agent.poll_once()
+    assert second.state.last_pull() == r.clock.t
+    assert admit(second, "private-jti-window") == "ready"
+
+
+def test_a_lost_pull_answer_holds_a_new_process_that_does_not_activate(rig, clock):  # noqa: F811
+    """The barrier itself is durable: a later process that never binds (`once`) honours it."""
+    core = Mock()
+    core.commands.side_effect = CoreUnavailableError("private-bearer")
+    agent = Agent(
+        core, SimpleNamespace(kinds=(MEMBER_KIND,)), rig.state, rig.config, wall_time=clock
+    )
+    with pytest.raises(CoreUnavailableError):
+        agent.poll_once()
+    core.commands.side_effect = None
+    core.commands.return_value = []
+    clock.t = NOW + 100
+    later = Agent(
+        core,
+        SimpleNamespace(kinds=(MEMBER_KIND,)),
+        State(rig.config.state_dir),
+        rig.config,
+        wall_time=clock,
+    )
+    later.poll_once()
+    assert rig.state.last_pull() == NOW  # the pull recorded before the lost answer
+    clock.t = NOW + VISIBILITY_TIMEOUT_S
+    later.poll_once()
+    assert rig.state.last_pull() == NOW + VISIBILITY_TIMEOUT_S
+
+
+@pytest.mark.parametrize("corrupt", ["{bad", "[]", '{"until": "soon"}', '{"until": 1e999}'])
+def test_an_unreadable_barrier_is_a_full_window(rig, clock, corrupt):  # noqa: F811
+    (rig.config.state_dir / "exchange" / "visibility_barrier.json").write_text(corrupt)
+    core = Mock()
+    core.commands.return_value = []
+    agent = Agent(
+        core, SimpleNamespace(kinds=(MEMBER_KIND,)), rig.state, rig.config, wall_time=clock
+    )
+    rig.state.record_pull(now=NOW - 601)
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW - 601
+    assert rig.state.visibility_barrier() == NOW + VISIBILITY_TIMEOUT_S
+    clock.t = NOW + VISIBILITY_TIMEOUT_S
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW + VISIBILITY_TIMEOUT_S
+
+
+def test_a_barrier_set_by_a_clock_now_behind_is_clamped(rig, clock):  # noqa: F811
+    rig.state.keep_visibility_barrier(NOW + 10 * 86400)
+    core = Mock()
+    core.commands.return_value = []
+    agent = Agent(
+        core, SimpleNamespace(kinds=(MEMBER_KIND,)), rig.state, rig.config, wall_time=clock
+    )
+    agent.poll_once()
+    assert rig.state.visibility_barrier() == NOW + VISIBILITY_TIMEOUT_S
+    clock.t = NOW + VISIBILITY_TIMEOUT_S
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW + VISIBILITY_TIMEOUT_S
+
+
+def test_the_window_is_injectable(rig, clock):  # noqa: F811
+    core = Mock()
+    core.commands.return_value = []
+    agent = Agent(
+        core,
+        SimpleNamespace(kinds=(MEMBER_KIND,)),
+        rig.state,
+        rig.config,
+        visibility_timeout_s=5.0,
+        wall_time=clock,
+    )
+    agent.forget_pull()
+    agent.poll_once()
+    assert rig.state.last_pull() is None
+    clock.t = NOW + 5.0
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW + 5.0
 
 
 # --- The built `__main__`: release floor ----------------------------------------------------
@@ -558,7 +1257,7 @@ def test_run_without_all_three_settings_reports_and_never_binds(built, monkeypat
 
 
 @pytest.mark.parametrize(
-    "argv", [["once"], ["reapply"], ["repair-legacy-rooms"], ["repair-legacy-rooms", "--dry-run"]]
+    "argv", [["reapply"], ["repair-legacy-rooms"], ["repair-legacy-rooms", "--dry-run"]]
 )
 def test_other_modes_never_start_the_socket_or_report(built, monkeypatch, argv):
     start = Mock(side_effect=AssertionError("socket started outside run"))
@@ -567,6 +1266,126 @@ def test_other_modes_never_start_the_socket_or_report(built, monkeypatch, argv):
     start.assert_not_called()
     assert built.reports == []
     assert not built.config.exchange_socket.exists()
+
+
+def once(built):
+    return entry.main(["tenant_agent", "once"])
+
+
+@pytest.fixture
+def once_clock(built, monkeypatch):
+    """Wall-clock seconds for separate `once` invocations (each a fresh process's objects)."""
+    now = Clock(0.0)
+    monkeypatch.setattr("tenant_agent.agent.time", SimpleNamespace(time=now))
+    bind = Mock(side_effect=AssertionError("once bound the socket"))
+    monkeypatch.setattr(exchange_socket._Server, "server_bind", bind)
+    monkeypatch.setattr(SocketSupervisor, "reconcile", bind)
+    yield now
+    bind.assert_not_called()
+    assert not built.config.exchange_socket.exists()
+
+
+def test_once_reports_not_serving_and_never_binds(built, once_clock):
+    assert once(built) == 0
+    (sent,) = built.reports
+    assert sent["socket_serving"] is False and sent["sweep_failing"] is False
+    assert sent["last_sweep_at"].endswith("Z")
+
+
+@pytest.mark.parametrize(
+    ("error", "schedule"),
+    [
+        (
+            ExchangeStatusUnsupportedError,
+            [
+                (0, True),
+                (59, False),
+                (60, True),
+                (359, False),
+                (360, True),
+                (1259, False),
+                (1260, True),
+            ],
+        ),
+        (CoreUnavailableError, [(0, True), (14, False), (15, True), (29, False), (30, True)]),
+    ],
+)
+def test_once_keeps_the_retry_spacing_across_invocations(
+    built, once_clock, monkeypatch, error, schedule
+):
+    attempts = Mock(side_effect=error("private-bearer"))
+    monkeypatch.setattr(CoreApi, "report_exchange_status", attempts)
+    for at, expected in schedule:
+        once_clock.t = float(at)
+        before = attempts.call_count
+        assert once(built) == 0
+        assert (attempts.call_count > before) is expected, at
+    path = built.config.state_dir / "exchange" / "status_report.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    attempts.side_effect = None
+    once_clock.t += UNSUPPORTED_BACKOFF_S[-1]
+    assert once(built) == 0
+    assert json.loads(path.read_text()) == {"not_before": None, "unsupported": 0, "failing": False}
+
+
+def test_once_latches_an_unreported_failure_across_invocations(built, once_clock, monkeypatch):
+    sent = []
+    failing = Mock(side_effect=CoreUnavailableError("private-bearer"))
+    monkeypatch.setattr(CoreApi, "report_exchange_status", failing)
+    monkeypatch.setattr(entry.Agent, "sweep_exchange", lambda _: False)
+    assert once(built) == 0
+    latched = failing.call_args.kwargs["last_sweep_at"]
+    monkeypatch.setattr(entry.Agent, "sweep_exchange", lambda _: True)
+    monkeypatch.setattr(CoreApi, "report_exchange_status", lambda api, **body: sent.append(body))
+    once_clock.t = TRANSIENT_RETRY_S
+    assert once(built) == 0
+    assert sent[-1] == {"socket_serving": False, "sweep_failing": True, "last_sweep_at": latched}
+    once_clock.t += 1
+    assert once(built) == 0
+    assert sent[-1]["sweep_failing"] is False and sent[-1]["last_sweep_at"] != latched
+
+
+def test_once_confirms_the_stop_after_run_and_honours_runs_back_off(built, monkeypatch):
+    now = Clock(0.0)
+    monkeypatch.setattr("tenant_agent.agent.time", SimpleNamespace(time=now))
+    with pytest.raises(KeyboardInterrupt):
+        entry.main(["tenant_agent", "run"])
+    assert [r["socket_serving"] for r in built.reports] == [True, True]
+    # `run` was stopped right after a report failed: its spacing outlives the process.
+    monkeypatch.setattr(
+        CoreApi, "report_exchange_status", Mock(side_effect=CoreUnavailableError("down"))
+    )
+    built.passes.clear()
+    with pytest.raises(KeyboardInterrupt):
+        entry.main(["tenant_agent", "run"])
+    reports = built.reports
+    monkeypatch.setattr(
+        CoreApi,
+        "report_exchange_status",
+        lambda api, **body: reports.append(body | {"socket_exists": False}),
+    )
+    bind = Mock(side_effect=AssertionError("once bound the socket"))
+    monkeypatch.setattr(SocketSupervisor, "reconcile", bind)
+    count = len(reports)
+    now.t = TRANSIENT_RETRY_S - 1
+    assert entry.main(["tenant_agent", "once"]) == 0
+    assert len(reports) == count  # still inside `run`'s transient wait
+    now.t = TRANSIENT_RETRY_S
+    assert entry.main(["tenant_agent", "once"]) == 0
+    assert reports[-1]["socket_serving"] is False  # IC-2: the stop, confirmed by `once`
+    bind.assert_not_called()
+
+
+def test_once_still_sweeps_and_reports_when_its_poll_fails(built, once_clock, monkeypatch):
+    swept = Mock(return_value=True)
+    monkeypatch.setattr(entry.Agent, "sweep_exchange", lambda _: swept())
+    monkeypatch.setattr(
+        entry.Agent, "poll_once", Mock(side_effect=CoreUnavailableError("private-bearer"))
+    )
+    with pytest.raises(CoreUnavailableError):
+        once(built)
+    swept.assert_called_once()
+    assert built.reports[-1]["socket_serving"] is False
 
 
 def test_run_logs_no_secret_through_report_and_socket_failures(built, monkeypatch, caplog):
