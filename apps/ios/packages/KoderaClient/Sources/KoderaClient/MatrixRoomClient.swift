@@ -3914,8 +3914,17 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             let held = try await store(recovered, issued: issued, admission: admission,
                                        organisationId: organisationId, vaultDeviceId: vaultDeviceId,
                                        saveVault: saveVault)
+            guard epoch == authorityEpoch?() else {
+                dropCachedSession()
+                throw .serviceUnavailable
+            }
             try await prepareSession?(recovered)
             try ensureAdmissionHolds(held)
+            guard epoch == authorityEpoch?() else {
+                dropCachedSession()
+                throw .serviceUnavailable
+            }
+            lastAuthorityEpoch = epoch
             cache(recovered, admission: held)
             onSessionEstablished?(recovered)
             guard admissionHolds(held) else {
@@ -3923,6 +3932,10 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 throw .accessEnded
             }
             do {
+                guard epoch == authorityEpoch?() else {
+                    dropCachedSession()
+                    throw MatrixClientFailure.serviceUnavailable
+                }
                 return try await operation(recovered.homeserverOrigin, recovered.accessToken, held)
             } catch let retryFailure as MatrixClientFailure {
                 throw retryFailure

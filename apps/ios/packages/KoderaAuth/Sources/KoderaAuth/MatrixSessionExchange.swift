@@ -274,7 +274,7 @@ public struct MatrixSessionExchangeClient: Sendable {
                 .post(endpoint.url, bearer: idToken, body: body, submit: submit)
             if let vault, scope != nil {
                 if case let .response(status, _, payload) = answer {
-                    let nonIssuing = [400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 431].contains(status)
+                    let nonIssuing = [400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 429, 431].contains(status)
                     if status == 200, case let .session(issued) = endpoint.decodeSession(payload, expectedUserId: expectedUserId) {
                         vault.recordIssuedExchange(attempt, token: issued.accessToken)
                     } else if nonIssuing && !unknown {

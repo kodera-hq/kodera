@@ -2258,17 +2258,28 @@ actor ExchangeAppBackend: AuthorizationBackend {
     let subject: String
     /// The provider refuses every refresh: the stored grant is no longer usable.
     let refusesRefresh: Bool
+    private let beforeAuthorize: (@Sendable (AdmittedIssuer) async -> Void)?
+    private let beforeForcedRefresh: (@Sendable () async -> Void)?
     private(set) var forcedIDTokens = 0
     private(set) var revocations = 0
-    init(subject: String, refusesRefresh: Bool = false) { self.subject = subject; self.refusesRefresh = refusesRefresh }
+    init(subject: String, refusesRefresh: Bool = false,
+         beforeAuthorize: (@Sendable (AdmittedIssuer) async -> Void)? = nil,
+         beforeForcedRefresh: (@Sendable () async -> Void)? = nil) {
+        self.subject = subject
+        self.refusesRefresh = refusesRefresh
+        self.beforeAuthorize = beforeAuthorize
+        self.beforeForcedRefresh = beforeForcedRefresh
+    }
 
     func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure) -> StoredGrant {
-        StoredGrant(issuer: issuer.issuer, archive: Data("grant".utf8), subject: subject)
+        await beforeAuthorize?(issuer)
+        return StoredGrant(issuer: issuer.issuer, archive: Data("grant".utf8), subject: subject)
     }
 
     func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
         if refusesRefresh { throw .refused }
         guard forceRefresh else { return FreshToken(accessToken: "core-token", grant: grant) }
+        await beforeForcedRefresh?()
         forcedIDTokens += 1
         return FreshToken(accessToken: "core-token", grant: grant, idToken: "id-\(forcedIDTokens)")
     }
@@ -2531,10 +2542,12 @@ final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
             let second = options.secondOrganisationId ?? ""
             let channels = options.secondTenantSlug == nil ? "" : #"{"id":"34343434-3434-4343-8343-343434343434","kind":"text","name":"annexe","template_key":null,"topic":"","lifecycle":"active","room_state":"ready","is_confidential":false}"#
             body = #"{"organisation_id":"\#(second)","state":"initialised","setup":{"state":"ready","reason":null},"can_initialise":false,"id":"77777777-7777-4777-8777-777777777777","categories":[],"uncategorised_channels":[\#(channels)]}"#
-        case ("GET", _) where options.secondTenantSlug != nil
-            && options.secondOrganisationId.map { path == "/api/v1/organisations/\($0)/tenants" } ?? false:
-            let slug = options.secondTenantSlug ?? ""
-            body = #"{"data":[{"id":"45454545-4545-4545-8545-454545454545","slug":"\#(slug)","status":"active","created_at":"2026-06-01T00:00:00Z","matrix_session_exchange":true,"matrix_session_exchange_url":"https://\#(slug).kodera.test/_kodera/matrix/session"}],"has_more":false,"next_cursor":null}"#
+        case ("GET", _) where options.secondOrganisationId.map { path == "/api/v1/organisations/\($0)/tenants" } ?? false:
+            if let slug = options.secondTenantSlug {
+                body = #"{"data":[{"id":"45454545-4545-4545-8545-454545454545","slug":"\#(slug)","status":"active","created_at":"2026-06-01T00:00:00Z","matrix_session_exchange":true,"matrix_session_exchange_url":"https://\#(slug).kodera.test/_kodera/matrix/session"}],"has_more":false,"next_cursor":null}"#
+            } else {
+                body = #"{"data":[],"has_more":false,"next_cursor":null}"#
+            }
         case ("GET", "/api/v1/organisations/\(scenario.organisationId)/tenants"):
             let query = url.query ?? ""
             scenario.recordTenants(query: query)

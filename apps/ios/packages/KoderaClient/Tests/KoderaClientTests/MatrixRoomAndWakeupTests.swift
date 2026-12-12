@@ -1187,6 +1187,62 @@ private final class CounterBox: @unchecked Sendable {
 }
 
 extension MatrixRoomAndWakeupTests {
+    func testWorkspaceRecoverySendsNoBearerAfterForegroundAuthorityIsWithdrawn() async throws {
+        let origin = "https://atelier.kodera.test"
+        let client = MatrixRoomClient(coreRequester: try makeRequester(), loopback: .refuse,
+                                      protocolClass: URLProtocolFixture.self, timeout: 5)
+        let session = try PersistedMatrixSession(homeserverOrigin: origin, serverName: "atelier.kodera.test",
+            userId: "@alice:atelier.kodera.test", deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            accessToken: "fixture-original", refreshToken: "fixture-refresh")
+        let vault = VaultBytesBox(), epoch = CounterBox()
+        vault.save(try session.encodeVaultData())
+        let registration = try MatrixPusherRegistration(pushKey: "fixture-push-key",
+            gateway: XCTUnwrap(URL(string: "https://push.example.test/notify")), appId: "io.kodera.test",
+            appName: "Kodera", deviceName: "Test", language: "en")
+        let transport = MatrixChannelConversationTransport(roomClient: client, organisationId: Self.orgId,
+            organisationSlug: "atelier", matrixDomain: "kodera.test", vaultDeviceId: Self.deviceId,
+            expectedSubjectProvider: { "alice" },
+            ssoAuthorizer: { _ throws(MatrixClientFailure) in throw .unauthorized },
+            loadVault: { _, _ in vault.load() },
+            saveVault: { _, _, data, _, _ in vault.save(data); return true },
+            authorityEpoch: { UInt64(epoch.value) },
+            prepareSession: { session throws(MatrixClientFailure) in
+                try await client.setPusher(registration, session: session)
+            },
+            revalidateRecovery: { _ in epoch.value == 0 })
+        let refresh = URLProtocolResponseGate()
+        URLProtocolFixture.install(sequence: [
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)]),
+            .gated(status: 200, data: Data(#"{"access_token":"fixture-recovered"}"#.utf8), gate: refresh),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"recovered"}"#.utf8)]),
+        ])
+        let worker = Task { try await transport.syncWorkspace() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while URLProtocolFixture.requests.count < 3, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let requestsBeforeReturn = URLProtocolFixture.requests
+        guard requestsBeforeReturn.map({ $0.url?.path }) == [
+            "/_matrix/client/v3/pushers/set", "/_matrix/client/v3/sync", "/_matrix/client/v3/refresh",
+        ] else {
+            worker.cancel()
+            _ = await worker.result
+            return XCTFail("workspace sync must reach the held refresh")
+        }
+        await refresh.waitUntilStarted()
+        // Foreground revalidation advances the authority epoch when Core withdraws the origin.
+        epoch.increment()
+        refresh.release()
+        do {
+            _ = try await worker.value
+            XCTFail("recovery must stop after the origin is withdrawn")
+        } catch { XCTAssertEqual(error as? MatrixClientFailure, .serviceUnavailable) }
+        let afterReturn = URLProtocolFixture.requests.dropFirst(requestsBeforeReturn.count)
+        XCTAssertTrue(afterReturn.isEmpty, "no pusher or sync request may send the recovered bearer")
+    }
+
     func testPusherSendsTheSessionCredentialAndClassifiesConnectionLoss() async throws {
         let client = MatrixRoomClient(coreRequester: try makeRequester(), loopback: .refuse,
                                       protocolClass: URLProtocolFixture.self)

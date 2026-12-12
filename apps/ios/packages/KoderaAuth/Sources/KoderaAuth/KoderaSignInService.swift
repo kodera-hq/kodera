@@ -51,9 +51,13 @@ public actor KoderaSignInService: SignInService {
     private var refreshing = false
     private var waiters: [Waiter] = []
     private var nextWaiter: UInt64 = 0
-    /// The generation the last sign-out set out to end. While it is still the current generation, that
-    /// sign-out is waiting for a refresh in flight: whichever way a sign-out ends, it bumps the generation.
-    private var signOutTarget: UInt64?
+    private struct PendingSignOut {
+        var waiters = 0
+        var wipeFailed = false
+    }
+
+    /// Keep a generation's wipe result until every sign-out waiting on it can report it.
+    private var pendingSignOuts: [UInt64: PendingSignOut] = [:]
     /// The last revocation sent. A sign-in waits for it before the browser opens: Keycloak detaches this
     /// client from every session the member has, so a revocation landing after the new sign-in would end it.
     private var revocation: Task<Void, Never>?
@@ -235,7 +239,7 @@ public actor KoderaSignInService: SignInService {
         guard let held = currentGrant() else { return nil }
         // A sign-out waits only behind a refresh, which holds a grant in memory, so the grant returned here
         // is that sign-out's and never a leftover stored copy.
-        let signedOut = signOutTarget == generation
+        let signedOut = pendingSignOuts[generation] != nil
         // Also bumps the generation, so a refresh of the held grant still in flight is dropped, and the
         // waiting sign-out finds nothing of its own left to end. A stored copy is a session too, unless it
         // is the leftover of a wipe that failed in this process: that session's end was reported already.
@@ -432,20 +436,22 @@ public actor KoderaSignInService: SignInService {
     /// A sign-in that starts while this call waits takes the revocation over (see `dropHeld()`).
     public func signOut() async throws(SessionNotWiped) {
         let target = generation
-        signOutTarget = target
+        pendingSignOuts[target, default: PendingSignOut()].waiters += 1
         let held = await acquire(within: signOutWait)
         var revoking: Task<Void, Never>?
-        var wiped = true
         // Fenced: a session that a refused refresh already ended is not this call's to end again, and one
         // a new sign-in replaced was revoked by that sign-in.
         if generation == target {
             let previous = grant.flatMap { grant in admitted.map { (grant, $0) } }
-            wiped = wipeLocal(.explicitSignOut)
+            wipeLocal(.explicitSignOut)
             if let (grant, issuer) = previous { revoking = revoke(grant, issuer) }
         }
+        let wipeFailed = pendingSignOuts[target]?.wipeFailed == true
+        pendingSignOuts[target]?.waiters -= 1
+        if pendingSignOuts[target]?.waiters == 0 { pendingSignOuts.removeValue(forKey: target) }
         if held { release() }
         await revoking?.value
-        guard wiped else { throw SessionNotWiped() }
+        guard !wipeFailed else { throw SessionNotWiped() }
     }
 
     /// The revocation's end, `limit` or `latch` opened by a cancel, whichever comes first. The revocation is
@@ -495,6 +501,7 @@ public actor KoderaSignInService: SignInService {
             wiped = true
         } catch {
             wiped = false
+            pendingSignOuts[ended.session]?.wipeFailed = true
         }
         unwiped = !wiped
         if ending { sessionEnded(ended) }

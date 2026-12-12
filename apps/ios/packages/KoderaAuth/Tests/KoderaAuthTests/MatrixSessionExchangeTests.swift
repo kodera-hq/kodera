@@ -628,6 +628,64 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(exchangeRequests.map { $0.url }, [endpoint.url])
     }
 
+    func testRateLimitBeforeWithdrawalLeavesOnlyAnEarlierUncertainAdmission() async throws {
+        let endpoint = try endpoint()
+        let binding = try SessionVaultBinding(issuer: "https://auth.kodera.test/realms/atelier",
+            account: VaultAccount(serverName: Self.server, userId: Self.userId),
+            organisationId: "00000000-0000-4000-8000-000000000001", deviceId: "fixture-device")
+        for earlierUncertainSend in [false, true] {
+            let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: InMemoryTokenStore())
+            let item = InMemoryTokenStore(), itemKey = InMemoryTokenStore()
+            let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                item: { $0.hasPrefix("key-") ? itemKey : item }, wipeItems: {}, retirement: journal)
+            let installation = try vault.open(binding).installationId
+            let withdrawn = EndedFlag(), clock = TestClock(), tokens = FakeIDTokens()
+            let wiring = MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: false,
+                sleep: { duration in
+                    clock.advance(duration)
+                    if duration == .seconds(1) { withdrawn.set() }
+                }, unit: { 0 }, now: { clock.now })
+            guard let exchange = wiring.makeExchanger(
+                lookup: { _ in withdrawn.isSet ? .notAdvertised : .advertised(endpoint) },
+                installationId: { installation }, idTokens: tokens, fence: SessionFence(),
+                loopback: .refuse, protocolClass: ExchangeFixture.self, vault: vault, binding: { binding })
+            else { return XCTFail("exchange is enabled") }
+            let earlierAnswers = earlierUncertainSend ? [Self.json(503)] : []
+            ExchangeFixture.install(earlierAnswers + [Self.json(429, retryAfter: 1)])
+
+            let result = await run(exchange)
+            let issued = await tokens.issued
+            XCTAssertEqual(result, .failure(.serviceUnavailable))
+            XCTAssertEqual(issued, earlierAnswers.count + 1)
+            XCTAssertEqual(exchangeRequests.count, issued)
+            XCTAssertEqual(try journal.read().admissions.count, earlierAnswers.count)
+            try vault.retireSessions(issuer: binding.issuer) {}
+            let intents = try vault.pendingSignOuts()
+            XCTAssertEqual(intents.count, earlierAnswers.count)
+            XCTAssertTrue(intents.allSatisfy { $0.accessToken == nil })
+
+            let otherUser = "@72faf4cf-a41a-4040-97f4-20ff36845144:\(Self.server)"
+            let other = try SessionVaultBinding(issuer: binding.issuer,
+                account: VaultAccount(serverName: Self.server, userId: otherUser),
+                organisationId: binding.organisationId, deviceId: binding.deviceId)
+            guard let otherExchange = wiring.makeExchanger(lookup: { _ in .advertised(endpoint) },
+                installationId: { try vault.open(other).installationId }, idTokens: tokens, fence: SessionFence(),
+                loopback: .refuse, protocolClass: ExchangeFixture.self, vault: vault, binding: { other })
+            else { return XCTFail("exchange is enabled") }
+            ExchangeFixture.install([Self.json(404)])
+            let otherRequest = MatrixExchangeRequest(reason: .noSession, serverName: Self.server, expectedUserId: otherUser)
+            do {
+                let result = try await otherExchange(otherRequest)
+                XCTAssertFalse(earlierUncertainSend, "an uncertain admission must still block exchange")
+                XCTAssertEqual(result, .unavailable)
+            } catch {
+                XCTAssertTrue(earlierUncertainSend, "a first 429 must leave another member free to exchange")
+                XCTAssertEqual(error, .serviceUnavailable)
+            }
+            XCTAssertEqual(exchangeRequests.count, earlierUncertainSend ? 0 : 1)
+        }
+    }
+
     func testFirstGoneAndUnprocessableAnswersLeaveNoAdmissionToRetire() async throws {
         let endpoint = try endpoint()
         let binding = try SessionVaultBinding(issuer: "https://auth.kodera.test/realms/atelier",

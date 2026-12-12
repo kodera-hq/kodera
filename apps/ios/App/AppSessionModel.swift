@@ -1345,8 +1345,8 @@ final class AppSessionModel: ObservableObject {
                 case .unavailable:
                     servers = Set(known.filter { $0.organisationId == other.id }.map(\.account.serverName))
                 case .none:
-                    let fallback = matrixSessionExchange.isEnabled ? nil : parts.binding(slug: other.slug)
-                    servers = Set([fallback?.account.serverName].compactMap { $0 })
+                    if matrixSessionExchange.isEnabled { continue }
+                    servers = Set([parts.binding(slug: other.slug)?.account.serverName].compactMap { $0 })
                 }
                 if servers.contains(binding.account.serverName) {
                     workspaceSignOutNotice = "session.workspace_sign_out_shared"

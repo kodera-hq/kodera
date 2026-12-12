@@ -15,6 +15,7 @@ enum MatrixExchangeAppFixture {
         let model: AppSessionModel
         let scenario: ExchangeAppScenario
         let backend: ExchangeAppBackend
+        let service: KoderaSignInService
         let ssoPrompts: ExchangeAppCounter
         let vault: KeychainSessionVault
         let grants: InMemoryTokenStore
@@ -30,6 +31,7 @@ enum MatrixExchangeAppFixture {
                           organisationId selected: String? = nil,
                           oidcStore: WipeRefusingTokenStore? = nil,
                           refusesRefresh: Bool = false,
+                          backend injectedBackend: ExchangeAppBackend? = nil,
                           pusher: MatrixPusherRegistration? = nil,
                           beforeSignIn: (ExchangeAppScenario) -> Void = { _ in }) async throws -> Harness {
         let defaultsName = reused ?? "matrix-exchange-app-\(UUID().uuidString)"
@@ -46,7 +48,7 @@ enum MatrixExchangeAppFixture {
         }, loopback: .refuse, admitsDevelopmentIssuer: false)
         let store: any TokenStore = oidcStore ?? InMemoryTokenStore()
         let grants = oidcStore?.inner ?? (store as? InMemoryTokenStore) ?? InMemoryTokenStore()
-        let backend = ExchangeAppBackend(subject: subject, refusesRefresh: refusesRefresh)
+        let backend = injectedBackend ?? ExchangeAppBackend(subject: subject, refusesRefresh: refusesRefresh)
         let service = KoderaSignInService(configuration: try XCTUnwrap(configuration.signIn), store: store, backend: backend)
         let scenario = ExchangeAppScenario(organisationId: orgId, subject: subject, options: options)
         ExchangeAppProtocol.install(scenario)
@@ -85,13 +87,13 @@ enum MatrixExchangeAppFixture {
             model.signIn(issuer: issuer, organisationId: selected)
             try await wait("the workspace loads") { if case .loaded = model.workspace { true } else { false } }
         }
-        return Harness(model: model, scenario: scenario, backend: backend, ssoPrompts: prompts, vault: vault, grants: grants,
+        return Harness(model: model, scenario: scenario, backend: backend, service: service, ssoPrompts: prompts, vault: vault, grants: grants,
                        defaultsName: defaultsName)
     }
 
-    static func wait(_ description: String, condition: () -> Bool) async throws {
+    static func wait(_ description: String, condition: @MainActor () async -> Bool) async throws {
         let until = Date().addingTimeInterval(5)
-        while !condition() {
+        while await !condition() {
             guard Date() < until else {
                 XCTFail("Timed out waiting for \(description)")
                 throw CancellationError()
@@ -141,6 +143,73 @@ final class MatrixSignOutReexchangeAppTests: XCTestCase {
         await active.model.signOutTask?.value
         XCTAssertFalse(active.model.signOutFinishing)
 
+        let relaunched = try await MatrixExchangeAppFixture.open(self, wiring, defaultsName: coldName,
+            launchOnly: true, marksFirstLaunch: false, oidcStore: coldStore)
+        let revocations = await relaunched.backend.revocations
+        XCTAssertEqual(relaunched.model.phase, .signedOut)
+        XCTAssertNil(try coldStore.load())
+        XCTAssertEqual(revocations, 1)
+        XCTAssertFalse(relaunched.model.signOutFinishing)
+    }
+
+    func testFailedWipeDuringReplacementSignInLeavesRealmRetirementForColdLaunch() async throws {
+        let issuerA = MatrixExchangeAppFixture.issuer
+        let issuerB = "https://auth.kodera.test/realms/annexe"
+        let refreshPause = IO3BackendPause(), authorizationPause = IO3BackendPause()
+        let backend = ExchangeAppBackend(subject: MatrixExchangeAppFixture.subject, beforeAuthorize: { issuer in
+            if issuer.issuer == issuerB { await authorizationPause.wait() }
+        }, beforeForcedRefresh: { await refreshPause.wait() })
+        let store = WipeRefusingTokenStore()
+        let wiring = wiring(clock: IO3Clock())
+        let active = try await MatrixExchangeAppFixture.open(self, wiring, .init(exchangeURL: .absent),
+                                                             oidcStore: store, backend: backend)
+        addTeardownBlock {
+            await refreshPause.release()
+            await authorizationPause.release()
+        }
+        try await MatrixExchangeAppFixture.wait("no messaging sign-in") {
+            active.model.workspaceMessages == .failed(.unauthorized)
+        }
+        let originalGrant = try XCTUnwrap(store.load())
+        let refresh = Task { try? await active.service.accessToken(forceRefresh: true) }
+        try await MatrixExchangeAppFixture.wait("the refresh is in flight") { await refreshPause.isWaiting }
+        store.refusesWipe = true
+        active.model.signOut()
+        let signOut = try XCTUnwrap(active.model.signOutTask)
+        try await MatrixExchangeAppFixture.wait("the app's sign-out is queued") { await active.service.queuedForRefresh == 1 }
+        // A second waiter at the same generation observes the service's typed result directly.
+        let serviceSignOut = Task { () -> Result<Void, SessionNotWiped> in
+            do throws(SessionNotWiped) {
+                try await active.service.signOut()
+                return .success(())
+            } catch { return .failure(error) }
+        }
+        try await MatrixExchangeAppFixture.wait("both sign-outs are queued") { await active.service.queuedForRefresh == 2 }
+        active.model.signIn(issuer: issuerB)
+        try await MatrixExchangeAppFixture.wait("issuer B reaches authorization after the failed wipe") {
+            await authorizationPause.isWaiting
+        }
+        await refreshPause.release()
+        let obsoleteRefresh = await refresh.value
+        XCTAssertNil(obsoleteRefresh)
+        await signOut.value
+        switch await serviceSignOut.value {
+        case .success: XCTFail("the superseded generation's wipe failed")
+        case let .failure(error): XCTAssertEqual(error, SessionNotWiped())
+        }
+        XCTAssertTrue(active.model.signOutFinishing)
+        XCTAssertEqual(try store.load(), originalGrant)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: active.defaultsName))
+        let persisted = try XCTUnwrap(defaults.persistentDomain(forName: active.defaultsName))
+        XCTAssertEqual(persisted["io.kodera.app.session.explicit_retirement"] as? String, issuerA)
+
+        let coldName = "realm-retirement-\(UUID().uuidString)"
+        let coldDefaults = try XCTUnwrap(UserDefaults(suiteName: coldName))
+        coldDefaults.setPersistentDomain(persisted, forName: coldName)
+        let coldStore = WipeRefusingTokenStore()
+        try coldStore.save(XCTUnwrap(store.load()))
+        await authorizationPause.release()
+        await active.model.signInTask?.value
         let relaunched = try await MatrixExchangeAppFixture.open(self, wiring, defaultsName: coldName,
             launchOnly: true, marksFirstLaunch: false, oidcStore: coldStore)
         let revocations = await relaunched.backend.revocations
@@ -387,6 +456,34 @@ final class MatrixSignOutReexchangeAppTests: XCTestCase {
         if case .signedIn = harness.model.phase {} else { XCTFail("the realm still serves the sibling workspace") }
     }
 
+    func testWorkspaceSignOutSwitchesToSiblingWithoutMessaging() async throws {
+        let harness = try await MatrixExchangeAppFixture.open(self, wiring(clock: IO3Clock()),
+            .init(secondOrganisationId: secondOrg), organisationId: MatrixExchangeAppFixture.orgId) {
+            $0.signOutStatus = 204
+        }
+        try await MatrixExchangeAppFixture.wait("workspace ready") { harness.model.workspaceMessages == .synced }
+        let selected = try binding("atelier")
+        XCTAssertNotNil(try harness.vault.existingSession(selected))
+        guard case let .loaded(snapshot) = harness.model.workspace else { return XCTFail("workspace shell stays") }
+        let channel = try XCTUnwrap(snapshot.categories.first?.channels.first)
+        harness.model.openChannel(channel, organisationId: snapshot.organisationId)
+        let conversation = try XCTUnwrap(harness.model.activeConversation)
+
+        harness.model.signOutWorkspace()
+        try await MatrixExchangeAppFixture.wait("the sibling is selected and retirement finishes") {
+            harness.model.presentationWorkspace?.organisationId == secondOrg && !harness.model.signOutFinishing
+        }
+        XCTAssertNil(harness.model.workspaceSignOutNotice)
+        XCTAssertNil(harness.model.activeConversation)
+        XCTAssertTrue(conversation.fence.isInvalidated)
+        await conversation.waitUntilIdle()
+        XCTAssertTrue(try harness.vault.workspaceIsRetired(issuer: selected.issuer,
+            subject: MatrixExchangeAppFixture.subject, organisationId: selected.organisationId))
+        XCTAssertNil(try harness.vault.existingSession(selected))
+        XCTAssertEqual(harness.scenario.signOutBearers.count, 1)
+        if case .signedIn = harness.model.phase {} else { XCTFail("the realm still serves the sibling workspace") }
+    }
+
     func testSameAccountRetiresTheOldInstallationBeforeTheReplacementExchanges() async throws {
         let harness = try await MatrixExchangeAppFixture.open(self, wiring(clock: IO3Clock()), pusher: pusher()) {
             $0.issueDistinctTokens = true
@@ -464,6 +561,23 @@ final class MatrixSignOutReexchangeAppTests: XCTestCase {
         XCTAssertTrue(first.fence.isInvalidated)
         XCTAssertEqual(receipt.values, [false, true])
         XCTAssertEqual(MatrixBackgroundRefresh.identifier, "io.kodera.app.matrix-reexchange")
+    }
+}
+
+private actor IO3BackendPause {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    var isWaiting: Bool { continuation != nil }
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }
 
