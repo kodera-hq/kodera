@@ -263,7 +263,7 @@ export async function desktopMatrixExchangeSession(
     typeof value['access_token'] !== 'string' ||
     !/^[\x21-\x7e]{1,8192}$/.test(value['access_token'])
   ) {
-    throw new Error('Invalid messaging response.')
+    throw new DesktopMatrixExchangeRefused('matrix_protocol')
   }
   return {
     baseUrl: origin,

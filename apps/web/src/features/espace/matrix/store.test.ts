@@ -51,6 +51,97 @@ function setup() {
   }
 }
 
+it.each([
+  'origin',
+  'in-flight-origin',
+  'withdrawal',
+  'device_id',
+  'user_id',
+  'access-ended',
+  'realm-required',
+])('stops the store without forwarding a replacement credential after %s', async (change) => {
+  const config = await import('../../../config')
+  const {
+    signInToMatrixDesktop,
+    updateDesktopMatrixExchangeTarget,
+    clearMatrixSession,
+    RefreshRefused,
+  } = await import('../../../auth/matrix')
+  vi.spyOn(config, 'isDesktopBundledOrigin').mockReturnValue(true)
+  const target = {
+    issuer: 'https://auth.example.org/realms/work',
+    serverName: 'acme-sa.kodera.test',
+    matrixSessionExchangeUrl: `${HS}/_kodera/matrix/session`,
+  }
+  const ready = {
+    outcome: 'ready',
+    base_url: HS,
+    user_id: '@me:acme-sa.kodera.test',
+    device_id: 'KDRAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    access_token: 'old',
+  }
+  const invoke = vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(
+    async () => ready
+  )
+  Object.assign(window, { koderaDesktop: { identifier: 'fixture', invoke } })
+  const { session } = await signInToMatrixDesktop(HS, '/', 'me', target)
+  const refresh = vi.spyOn(session, 'refresh')
+  const base = vi.fn<typeof fetch>(async () => expired())
+  const store = createEspaceStore(session, base)
+  try {
+    let release!: (value: unknown) => void
+    invoke.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve
+      })
+    )
+    if (change === 'origin')
+      updateDesktopMatrixExchangeTarget(target.serverName, {
+        ...target,
+        matrixSessionExchangeUrl: 'https://new.acme-sa.kodera.test/_kodera/matrix/session',
+      })
+    const whoami = matrixClientForTests(store)
+      .whoami()
+      .catch((error: unknown) => error)
+    await vi.waitFor(() => expect(base).toHaveBeenCalledOnce())
+    if (change !== 'origin') {
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2))
+      if (change === 'withdrawal') updateDesktopMatrixExchangeTarget(target.serverName, undefined)
+      if (change === 'in-flight-origin')
+        updateDesktopMatrixExchangeTarget(target.serverName, {
+          ...target,
+          matrixSessionExchangeUrl: 'https://new.acme-sa.kodera.test/_kodera/matrix/session',
+        })
+      release(
+        change === 'access-ended' || change === 'realm-required'
+          ? {
+              outcome: 'refused',
+              problem:
+                change === 'access-ended' ? 'matrix_access_ended' : 'matrix_realm_sign_in_required',
+            }
+          : {
+              ...ready,
+              access_token: 'replacement-access',
+              ...(change === 'device_id' ? { device_id: 'KDRBBBBBBBBBBBBBBBBBBBBBBBBBB' } : {}),
+              ...(change === 'user_id' ? { user_id: '@other:acme-sa.kodera.test' } : {}),
+            }
+      )
+    }
+    expect(await whoami).toMatchObject({ httpStatus: 401 })
+    expect(refresh).toHaveBeenCalledOnce()
+    await expect(refresh.mock.results[0]!.value).rejects.toBeInstanceOf(RefreshRefused)
+    expect(store.getSnapshot().status).toBe('signed-out')
+    expect(base).toHaveBeenCalledOnce()
+    expect(bearerOf(...base.mock.calls[0]!)).toBe('Bearer old')
+    expect(invoke).toHaveBeenCalledTimes(change === 'origin' ? 1 : 2)
+  } finally {
+    store.stop()
+    clearMatrixSession()
+    vi.restoreAllMocks()
+    delete (window as Window & { koderaDesktop?: unknown }).koderaDesktop
+  }
+})
+
 describe("the store's one refresh, shared with the room-access call", () => {
   it('buys one token when the SDK is refused while the room-access call is already renewing', async () => {
     const { store, refresh, base, answer } = setup()

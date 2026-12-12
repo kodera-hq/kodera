@@ -183,11 +183,20 @@ export function useOpenEspace(serverSlug: string, matrixSessionExchangeUrl?: str
       if (options === undefined) return
       opening.current = true
       setState('opening')
+      const user = authAdapter.getSnapshot().user
+      const expected =
+        user?.identity === undefined
+          ? undefined
+          : {
+              issuer: user.identity.issuer,
+              subject: user.identity.subject,
+              realm: user.realm,
+            }
       try {
         if (isDesktopBundledOrigin()) {
-          const expectedSub = authAdapter.getSnapshot().user?.identity?.subject
+          const expectedSub = expected?.subject
           if (expectedSub === undefined) throw new Error('Missing sign-in identity.')
-          const issuer = authAdapter.getSnapshot().user?.identity?.issuer
+          const issuer = expected?.issuer
           const exchangeOrigin = matrixSessionExchangeUrl
             ? matrixExchangeOrigin(matrixSessionExchangeUrl, serverNameFor(serverSlug, options))
             : undefined
@@ -219,7 +228,7 @@ export function useOpenEspace(serverSlug: string, matrixSessionExchangeUrl?: str
           replace ? { navigate: (url) => window.location.replace(url) } : {}
         )
       } catch (error) {
-        await recoverMatrixRealmSignIn(error)
+        await recoverMatrixRealmSignIn(error, expected)
         opening.current = false
         setState(
           error instanceof DesktopMatrixExchangeRefused && error.problem === 'matrix_access_ended'

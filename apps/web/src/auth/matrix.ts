@@ -84,22 +84,32 @@ export interface MatrixRefreshOptions {
   hardUnknownToken?: boolean
 }
 const exchangeTargets = new Map<string, DesktopMatrixExchangeTarget | undefined>()
+let exchangeTargetVersion = 0
 /** Updated from the latest Core tenant record, including withdrawal. */
 export function updateDesktopMatrixExchangeTarget(
   serverName: string,
   target: DesktopMatrixExchangeTarget | undefined
 ): void {
+  exchangeTargetVersion += 1
   exchangeTargets.set(
     serverName,
     target !== undefined &&
       target.serverName === serverName &&
       matrixExchangeOrigin(target.matrixSessionExchangeUrl, serverName) !== undefined
-      ? target
+      ? { ...target }
       : undefined
   )
 }
 const recoveredRealmRefusals = new WeakSet<Error>()
-export async function recoverMatrixRealmSignIn(error: unknown): Promise<void> {
+export interface MatrixRealmIdentity {
+  issuer: string
+  subject: string
+  realm: string
+}
+export async function recoverMatrixRealmSignIn(
+  error: unknown,
+  expected: MatrixRealmIdentity | undefined
+): Promise<void> {
   if (
     !(error instanceof DesktopMatrixExchangeRefused) ||
     error.problem !== 'matrix_realm_sign_in_required' ||
@@ -108,8 +118,14 @@ export async function recoverMatrixRealmSignIn(error: unknown): Promise<void> {
     return
   recoveredRealmRefusals.add(error)
   const { authAdapter } = await import('./oidc')
-  const realm = authAdapter.getSnapshot().user?.realm
-  if (realm !== undefined) await authAdapter.signIn(realm)
+  const user = authAdapter.getSnapshot().user
+  if (
+    expected !== undefined &&
+    user?.realm === expected.realm &&
+    user.identity?.issuer === expected.issuer &&
+    user.identity.subject === expected.subject
+  )
+    await authAdapter.signIn(expected.realm)
 }
 
 /** A Synapse access token, and how to buy the next one. The shape Espace's store takes. */
@@ -330,22 +346,83 @@ export async function signInToMatrixDesktop(
   const generation = sessionGeneration
   if (isDesktopBundledOrigin() && exchangeTarget !== undefined) {
     updateDesktopMatrixExchangeTarget(exchangeTarget.serverName, exchangeTarget)
-    const hostSession = async (refresh = false) => {
+    const hostSession = async (refresh = false, renewal = false) => {
       const target = exchangeTargets.get(exchangeTarget.serverName)
-      if (target === undefined || target.issuer !== exchangeTarget.issuer)
-        throw new MatrixSignInFailed('refused')
+      const targetOrigin =
+        target && matrixExchangeOrigin(target.matrixSessionExchangeUrl, target.serverName)
+      const targetVersion = exchangeTargetVersion
       const stamp = registrationStamp
-      try {
-        return await desktopMatrixExchangeSession(target, expectedSub, refresh)
-      } catch (error) {
+      const captured = activeSession
+      const refuse = (): never => {
         if (
-          error instanceof DesktopMatrixExchangeRefused &&
-          error.problem === 'matrix_access_ended' &&
+          captured !== undefined &&
+          activeSession === captured &&
           registrationStamp === stamp &&
-          activeSession?.userId === `@${expectedSub}:${target.serverName}`
+          captured.userId === `@${expectedSub}:${exchangeTarget.serverName}`
         )
           clearMatrixSession()
-        await recoverMatrixRealmSignIn(error)
+        throw renewal ? new RefreshRefused() : new MatrixSignInFailed('refused')
+      }
+      if (
+        target === undefined ||
+        target.issuer !== exchangeTarget.issuer ||
+        targetOrigin === undefined
+      )
+        return refuse()
+      const { authAdapter } = await import('./oidc')
+      const user = authAdapter.getSnapshot().user
+      const expected =
+        user?.identity?.issuer !== target.issuer || user.identity.subject !== expectedSub
+          ? undefined
+          : {
+              issuer: user.identity.issuer,
+              subject: user.identity.subject,
+              realm: user.realm,
+            }
+      try {
+        const result = await desktopMatrixExchangeSession(target, expectedSub, refresh)
+        const current = exchangeTargets.get(exchangeTarget.serverName)
+        if (
+          current === undefined ||
+          current.issuer !== target.issuer ||
+          current.matrixSessionExchangeUrl !== target.matrixSessionExchangeUrl ||
+          exchangeTargetVersion !== targetVersion ||
+          (result !== undefined && result.baseUrl !== targetOrigin)
+        )
+          return refuse()
+        return result
+      } catch (error) {
+        const current = exchangeTargets.get(exchangeTarget.serverName)
+        if (
+          exchangeTargetVersion !== targetVersion ||
+          current === undefined ||
+          current.issuer !== target.issuer
+        )
+          return refuse()
+        if (
+          error instanceof DesktopMatrixExchangeRefused &&
+          (error.problem === 'matrix_access_ended' ||
+            error.problem === 'matrix_realm_sign_in_required')
+        ) {
+          const recovery = recoverMatrixRealmSignIn(error, expected).catch(() => undefined)
+          if (renewal) {
+            void recovery
+            return refuse()
+          }
+          await recovery
+          if (
+            activeSession === captured &&
+            registrationStamp === stamp &&
+            captured?.userId === `@${expectedSub}:${target.serverName}`
+          )
+            clearMatrixSession()
+        }
+        if (
+          renewal &&
+          error instanceof DesktopMatrixExchangeRefused &&
+          (error.problem === 'matrix_protocol' || error.problem === 'matrix_other_person')
+        )
+          return refuse()
         throw error
       }
     }
@@ -358,10 +435,31 @@ export async function signInToMatrixDesktop(
         refreshToken: 'desktop-host-owned',
         refresh: async (_token, options) => {
           const stamp = registrationStamp
-          const renewed = await hostSession(options?.hardUnknownToken !== true)
-          if (renewed === undefined) throw new MatrixSignInFailed('refused')
-          if (activeSession === session && registrationStamp === stamp)
-            session.accessToken = renewed.accessToken
+          const refuse = (): never => {
+            if (activeSession === session && registrationStamp === stamp) clearMatrixSession()
+            throw new RefreshRefused()
+          }
+          const originMatches = () => {
+            const current = exchangeTargets.get(exchangeTarget.serverName)
+            return (
+              current?.issuer === exchangeTarget.issuer &&
+              matrixExchangeOrigin(current.matrixSessionExchangeUrl, current.serverName) ===
+                session.baseUrl
+            )
+          }
+          if (!originMatches()) return refuse()
+          const renewed = await hostSession(options?.hardUnknownToken !== true, true)
+          if (
+            !originMatches() ||
+            renewed === undefined ||
+            renewed.baseUrl !== session.baseUrl ||
+            renewed.userId !== session.userId ||
+            renewed.deviceId !== session.deviceId ||
+            activeSession !== session ||
+            registrationStamp !== stamp
+          )
+            return refuse()
+          session.accessToken = renewed.accessToken
           return { accessToken: renewed.accessToken }
         },
       }

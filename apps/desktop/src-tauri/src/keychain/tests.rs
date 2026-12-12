@@ -2267,6 +2267,9 @@ fn ended_messaging_access_clears_only_the_refused_subject_on_the_same_server() {
     use crate::matrix_exchange::{exchange_with_gate, Request, Response, Runtime};
     struct Refused;
     impl Runtime for Refused {
+        fn clear_cooldown(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
         fn check_cooldown(&self) -> Result<(), &'static str> {
             Ok(())
         }
@@ -2345,6 +2348,9 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         ids: Cell<u8>,
     }
     impl Runtime for Replies {
+        fn clear_cooldown(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
         fn check_cooldown(&self) -> Result<(), &'static str> {
             Ok(())
         }
@@ -2380,7 +2386,7 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
             }
             Ok(Response {
                 status: self.statuses.borrow_mut().remove(0),
-                retry_after: None,
+                retry_after: Some(3600),
                 body: Zeroizing::new(self.bodies.borrow_mut().remove(0).into_bytes()),
                 oversized: false,
             })

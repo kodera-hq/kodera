@@ -1,6 +1,5 @@
 //! Host-owned messaging sessions. The release gate precedes all credential and storage work.
 use crate::keychain::{canonical_exchange_issuer, ExchangeMatrixSession, IssuerExchangeStore};
-use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -34,14 +33,26 @@ pub(crate) trait Runtime {
     fn current(&self) -> bool;
     fn check_cooldown(&self) -> Result<()>;
     fn hold(&self, seconds: u64, problem: &'static str) -> Result<()>;
+    fn clear_cooldown(&self) -> Result<()>;
 }
 
 pub(crate) trait Store {
     fn installation(&self, issuer: &str) -> Result<Zeroizing<String>>;
     fn persist(&self, issuer: &str, session: ExchangeMatrixSession) -> Result<()>;
+    fn existing_device(&self, issuer: &str, server: &str, user: &str) -> Result<Option<String>>;
     fn delete(&self, issuer: &str, server: &str, user: &str) -> Result<()>;
 }
 impl Store for IssuerExchangeStore {
+    fn existing_device(&self, issuer: &str, server: &str, user: &str) -> Result<Option<String>> {
+        Ok(self
+            .load(issuer)
+            .map_err(|_| "matrix_storage")?
+            .and_then(|entry| {
+                entry
+                    .session(server, user)
+                    .map(|session| session.device_id().to_owned())
+            }))
+    }
     fn installation(&self, issuer: &str) -> Result<Zeroizing<String>> {
         self.ensure_issuer(issuer)
             .map(|entry| Zeroizing::new(entry.installation_id().to_owned()))
@@ -69,53 +80,301 @@ pub(crate) struct Bootstrap {
     pub device_id: String,
     pub access_token: Zeroizing<String>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+// Credentials decode directly into a single preallocated, zeroizing destination. The input
+// and every decoded field remain zeroizing; no general JSON parser scratch sees secrets.
+fn string_end(body: &[u8], at: &mut usize) -> Option<(usize, usize)> {
+    if body.get(*at) != Some(&b'"') {
+        return None;
+    }
+    let start = *at + 1;
+    *at += 1;
+    while let Some(&byte) = body.get(*at) {
+        *at += 1;
+        match byte {
+            b'"' => return Some((start, *at - 1)),
+            b'\\' => {
+                body.get(*at)?;
+                *at += 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+fn json_string(body: &[u8], at: &mut usize) -> Option<Zeroizing<String>> {
+    let (start, end) = string_end(body, at)?;
+    let raw = body.get(start..end)?;
+    if raw.len() > MAX_RESPONSE {
+        return None;
+    }
+    let mut out = Zeroizing::new(String::with_capacity(raw.len()));
+    let mut pos = 0;
+    fn hex(raw: &[u8], pos: &mut usize) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..4 {
+            let byte = *raw.get(*pos)?;
+            *pos += 1;
+            value = value * 16 + (byte as char).to_digit(16)?;
+        }
+        Some(value)
+    }
+    while pos < raw.len() {
+        match raw[pos] {
+            0..=0x1f => return None,
+            b'\\' => {
+                pos += 1;
+                let escape = *raw.get(pos)?;
+                pos += 1;
+                out.push(match escape {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\x08',
+                    b'f' => '\x0c',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let first = hex(raw, &mut pos)?;
+                        let scalar = if (0xd800..=0xdbff).contains(&first) {
+                            if raw.get(pos..pos + 2)? != b"\\u" {
+                                return None;
+                            }
+                            pos += 2;
+                            let second = hex(raw, &mut pos)?;
+                            if !(0xdc00..=0xdfff).contains(&second) {
+                                return None;
+                            }
+                            0x10000 + ((first - 0xd800) << 10) + second - 0xdc00
+                        } else {
+                            first
+                        };
+                        char::from_u32(scalar)?
+                    }
+                    _ => return None,
+                });
+            }
+            _ => {
+                let start = pos;
+                while pos < raw.len() && raw[pos] != b'\\' && raw[pos] >= 0x20 {
+                    pos += 1;
+                }
+                out.push_str(std::str::from_utf8(&raw[start..pos]).ok()?);
+            }
+        }
+    }
+    Some(out)
+}
+#[derive(Default)]
+struct SessionFields {
+    user_id: Option<Zeroizing<String>>,
+    device_id: Option<Zeroizing<String>>,
+    access_token: Option<Zeroizing<String>>,
+    refresh_token: Option<Zeroizing<String>>,
+    expires_in_ms: Option<u64>,
+}
+impl SessionFields {
+    fn parse(body: &[u8], refresh: bool) -> Result<Self> {
+        fn whitespace(body: &[u8], at: &mut usize) {
+            while body
+                .get(*at)
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                *at += 1;
+            }
+        }
+        fn take(body: &[u8], at: &mut usize, byte: u8) -> Result<()> {
+            whitespace(body, at);
+            if body.get(*at) != Some(&byte) {
+                return Err("matrix_protocol");
+            }
+            *at += 1;
+            Ok(())
+        }
+        if body.len() > MAX_RESPONSE {
+            return Err("matrix_protocol");
+        }
+        let mut at = 0;
+        let mut fields = Self::default();
+        let mut seen = 0u8;
+        take(body, &mut at, b'{')?;
+        loop {
+            whitespace(body, &mut at);
+            let key = json_string(body, &mut at).ok_or("matrix_protocol")?;
+            take(body, &mut at, b':')?;
+            whitespace(body, &mut at);
+            let bit = match key.as_str() {
+                "user_id" if !refresh => 1,
+                "device_id" if !refresh => 2,
+                "access_token" => 4,
+                "refresh_token" => 8,
+                "expires_in_ms" => 16,
+                _ => return Err("matrix_protocol"),
+            };
+            if seen & bit != 0 {
+                return Err("matrix_protocol");
+            }
+            seen |= bit;
+            if bit == 16 {
+                let start = at;
+                while body.get(at).is_some_and(u8::is_ascii_digit) {
+                    at += 1;
+                }
+                if at == start || (at > start + 1 && body[start] == b'0') {
+                    return Err("matrix_protocol");
+                }
+                fields.expires_in_ms = Some(
+                    std::str::from_utf8(&body[start..at])
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or("matrix_protocol")?,
+                );
+            } else if refresh && bit == 8 && body.get(at..at + 4) == Some(b"null") {
+                at += 4;
+            } else {
+                let value = json_string(body, &mut at).ok_or("matrix_protocol")?;
+                match bit {
+                    1 => fields.user_id = Some(value),
+                    2 => fields.device_id = Some(value),
+                    4 => fields.access_token = Some(value),
+                    8 => fields.refresh_token = Some(value),
+                    _ => unreachable!(),
+                }
+            }
+            whitespace(body, &mut at);
+            match body.get(at) {
+                Some(b',') => at += 1,
+                Some(b'}') => {
+                    at += 1;
+                    break;
+                }
+                _ => return Err("matrix_protocol"),
+            }
+        }
+        whitespace(body, &mut at);
+        let required = if refresh { 20 } else { 31 };
+        if at != body.len() || seen & required != required {
+            return Err("matrix_protocol");
+        }
+        Ok(fields)
+    }
+}
 struct Session {
-    user_id: OwnedString,
-    device_id: OwnedString,
-    access_token: OwnedString,
-    refresh_token: OwnedString,
+    user_id: Zeroizing<String>,
+    device_id: Zeroizing<String>,
+    access_token: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
     expires_in_ms: u64,
 }
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct OwnedString(#[serde(deserialize_with = "decode_string")] Zeroizing<String>);
-fn decode_string<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Zeroizing<String>, D::Error> {
-    String::deserialize(d).map(Zeroizing::new)
-}
-impl std::ops::Deref for OwnedString {
-    type Target = str;
-    fn deref(&self) -> &str {
-        self.0.as_str()
+impl Session {
+    fn parse(body: &[u8]) -> Result<Self> {
+        let fields = SessionFields::parse(body, false)?;
+        Ok(Self {
+            user_id: fields.user_id.ok_or("matrix_protocol")?,
+            device_id: fields.device_id.ok_or("matrix_protocol")?,
+            access_token: fields.access_token.ok_or("matrix_protocol")?,
+            refresh_token: fields.refresh_token.ok_or("matrix_protocol")?,
+            expires_in_ms: fields.expires_in_ms.ok_or("matrix_protocol")?,
+        })
     }
 }
 
 pub(crate) type SessionKey = (String, String, String);
-type Cooldown = (Instant, (u64, u64), &'static str);
+pub(crate) type CooldownStamp = (u64, u64, u64);
+type Cooldown = (Instant, CooldownStamp, &'static str);
+#[derive(Default)]
+pub(crate) struct SessionSlot {
+    busy: std::sync::atomic::AtomicBool,
+}
+pub(crate) struct SessionSlotGuard {
+    slot: Arc<SessionSlot>,
+}
+impl SessionSlot {
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<SessionSlotGuard> {
+        self.busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .ok()
+            .map(|_| SessionSlotGuard { slot: self.clone() })
+    }
+}
+impl Drop for SessionSlotGuard {
+    fn drop(&mut self) {
+        self.slot
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 /// Locks are scoped to one account; cooldowns survive calls but never a retired epoch.
 #[derive(Default)]
 pub(crate) struct SessionCoordinator {
-    locks: Mutex<BTreeMap<SessionKey, Arc<Mutex<()>>>>,
+    locks: Mutex<BTreeMap<SessionKey, Arc<SessionSlot>>>,
     cooldowns: Mutex<BTreeMap<SessionKey, Cooldown>>,
+    issuer_generations: Mutex<BTreeMap<String, u64>>,
     pub(crate) generation: std::sync::atomic::AtomicU64,
 }
 impl SessionCoordinator {
     pub(crate) fn invalidate(&self) {
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut holds) = self.cooldowns.lock() {
-            holds.clear();
+        if let Ok(_generations) = self.issuer_generations.lock() {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut holds) = self.cooldowns.lock() {
+                holds.clear();
+            }
         }
     }
-    pub(crate) fn slot(&self, key: &SessionKey) -> Result<Arc<Mutex<()>>> {
+    pub(crate) fn stamp(&self, issuer: &str, clear_epoch: u64) -> Result<CooldownStamp> {
+        let generations = self
+            .issuer_generations
+            .lock()
+            .map_err(|_| "matrix_storage")?;
+        Ok((
+            self.generation.load(std::sync::atomic::Ordering::SeqCst),
+            *generations.get(issuer).unwrap_or(&0),
+            clear_epoch,
+        ))
+    }
+    pub(crate) fn invalidate_issuer(&self, issuer: &str) -> Result<()> {
+        let mut generations = self
+            .issuer_generations
+            .lock()
+            .map_err(|_| "matrix_storage")?;
+        let generation = generations.entry(issuer.to_owned()).or_default();
+        *generation = generation.wrapping_add(1);
+        self.cooldowns
+            .lock()
+            .map_err(|_| "matrix_storage")?
+            .retain(|key, _| key.0 != issuer);
+        Ok(())
+    }
+    pub(crate) fn clear(&self, key: &SessionKey, epoch: CooldownStamp) -> Result<()> {
+        let mut holds = self.cooldowns.lock().map_err(|_| "matrix_storage")?;
+        if holds.get(key).is_some_and(|(_, stamp, _)| *stamp == epoch) {
+            holds.remove(key);
+        }
+        Ok(())
+    }
+    pub(crate) fn slot(&self, key: &SessionKey) -> Result<Arc<SessionSlot>> {
         let mut locks = self.locks.lock().map_err(|_| "matrix_storage")?;
         locks.retain(|_, slot| Arc::strong_count(slot) > 1);
         Ok(locks.entry(key.clone()).or_default().clone())
     }
-    pub(crate) fn check(&self, key: &SessionKey, epoch: (u64, u64), now: Instant) -> Result<()> {
+    pub(crate) fn check(&self, key: &SessionKey, epoch: CooldownStamp, now: Instant) -> Result<()> {
+        // Keep invalidation and cooldown access ordered: a retired caller must never
+        // remove or replace a new call's hold for the same account.
+        let generations = self
+            .issuer_generations
+            .lock()
+            .map_err(|_| "matrix_storage")?;
+        if epoch.0 != self.generation.load(std::sync::atomic::Ordering::SeqCst)
+            || epoch.1 != *generations.get(&key.0).unwrap_or(&0)
+        {
+            return Err("matrix_cancelled");
+        }
         let mut holds = self.cooldowns.lock().map_err(|_| "matrix_storage")?;
         holds.retain(|_, (until, _, _)| *until > now);
         match holds.get(key) {
@@ -129,7 +388,7 @@ impl SessionCoordinator {
     pub(crate) fn hold(
         &self,
         key: &SessionKey,
-        epoch: (u64, u64),
+        epoch: CooldownStamp,
         now: Instant,
         seconds: u64,
         problem: &'static str,
@@ -138,6 +397,17 @@ impl SessionCoordinator {
         let until = now
             .checked_add(Duration::from_secs(seconds.min(315_360_000)))
             .ok_or("matrix_retry_later")?;
+        // Keep invalidation and cooldown access ordered: a retired caller must never
+        // remove or replace a new call's hold for the same account.
+        let generations = self
+            .issuer_generations
+            .lock()
+            .map_err(|_| "matrix_storage")?;
+        if epoch.0 != self.generation.load(std::sync::atomic::Ordering::SeqCst)
+            || epoch.1 != *generations.get(&key.0).unwrap_or(&0)
+        {
+            return Err("matrix_cancelled");
+        }
         let mut holds = self.cooldowns.lock().map_err(|_| "matrix_storage")?;
         holds.retain(|_, (until, _, _)| *until > now);
         holds.insert(key.clone(), (until, epoch, problem));
@@ -171,26 +441,6 @@ fn device_valid(raw: &str) -> bool {
 }
 // Read top-level strings from the bounded input, retaining access even if the tail is truncated.
 fn issued_access(body: &[u8]) -> Option<Zeroizing<String>> {
-    fn string(body: &[u8], at: &mut usize) -> Option<Zeroizing<String>> {
-        let start = *at;
-        *at += 1;
-        while let Some(&byte) = body.get(*at) {
-            *at += 1;
-            match byte {
-                b'"' => {
-                    return serde_json::from_slice::<String>(&body[start..*at])
-                        .ok()
-                        .map(Zeroizing::new)
-                }
-                b'\\' => {
-                    body.get(*at)?;
-                    *at += 1;
-                }
-                _ => {}
-            }
-        }
-        None
-    }
     let (mut depth, mut at) = (0usize, 0usize);
     let mut access = None;
     while let Some(&byte) = body.get(at) {
@@ -204,8 +454,8 @@ fn issued_access(body: &[u8]) -> Option<Zeroizing<String>> {
                 at += 1;
             }
             b'"' => {
-                let Some(value) = string(body, &mut at) else {
-                    break;
+                let Some(value) = json_string(body, &mut at) else {
+                    continue;
                 };
                 if depth == 1 && value.as_str() == "access_token" {
                     while body.get(at).is_some_and(u8::is_ascii_whitespace) {
@@ -221,8 +471,8 @@ fn issued_access(body: &[u8]) -> Option<Zeroizing<String>> {
                     if body.get(at) != Some(&b'"') {
                         continue;
                     }
-                    let Some(value) = string(body, &mut at) else {
-                        break;
+                    let Some(value) = json_string(body, &mut at) else {
+                        continue;
                     };
                     if secret_valid(&value) {
                         access = Some(value);
@@ -294,7 +544,10 @@ pub(crate) fn exchange_with_gate(
         let response = runtime.post(request.url.unwrap(), Some(&id), &body);
         drop(id);
         let response = response?;
-        if let Some(seconds) = response.retry_after.filter(|seconds| *seconds > 75) {
+        if let Some(seconds) = response
+            .retry_after
+            .filter(|seconds| response.status != 200 && *seconds > 75)
+        {
             runtime.hold(
                 seconds,
                 if response.status == 429 {
@@ -320,8 +573,7 @@ pub(crate) fn exchange_with_gate(
                     if response.oversized || response.body.len() > MAX_RESPONSE {
                         return Err("matrix_protocol");
                     }
-                    let session: Session =
-                        serde_json::from_slice(&response.body).map_err(|_| "matrix_protocol")?;
+                    let session = Session::parse(&response.body)?;
                     if *session.user_id != user {
                         return Err("matrix_other_person");
                     }
@@ -344,12 +596,19 @@ pub(crate) fn exchange_with_gate(
                         &session.refresh_token,
                     )
                     .map_err(|_| "matrix_protocol")?;
+                    if store
+                        .existing_device(&issuer, request.server, &session.user_id)?
+                        .is_some_and(|device| device != *session.device_id)
+                    {
+                        return Err("matrix_protocol");
+                    }
                     store.persist(&issuer, stored)?;
+                    runtime.clear_cooldown()?;
                     Ok(Outcome::Ready(Bootstrap {
                         base_url: origin.clone(),
                         user_id: user.clone(),
                         device_id: session.device_id.to_string(),
-                        access_token: session.access_token.0,
+                        access_token: session.access_token,
                     }))
                 })();
                 if validated.is_err() {
@@ -484,23 +743,17 @@ pub(crate) fn refresh_with_gate(
     }
     let access = issued_access(&response.body);
     let result = (|| {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Refreshed {
-            access_token: OwnedString,
-            refresh_token: Option<OwnedString>,
-            expires_in_ms: u64,
-        }
         if response.oversized || response.body.len() > MAX_RESPONSE {
             return Err("matrix_protocol");
         }
-        let next: Refreshed =
-            serde_json::from_slice(&response.body).map_err(|_| "matrix_protocol")?;
+        let next = SessionFields::parse(&response.body, true)?;
+        let access_token = next.access_token.ok_or("matrix_protocol")?;
         let refresh = next
             .refresh_token
-            .as_deref()
+            .as_ref()
+            .map(|value| value.as_str())
             .unwrap_or(session.refresh_token().expose_for_keychain_write());
-        if !secret_valid(&next.access_token) || !secret_valid(refresh) || next.expires_in_ms == 0 {
+        if !secret_valid(&access_token) || !secret_valid(refresh) || next.expires_in_ms == Some(0) {
             return Err("matrix_protocol");
         }
         if !runtime.current() {
@@ -511,16 +764,17 @@ pub(crate) fn refresh_with_gate(
             &user,
             session.device_id(),
             entry.installation_id(),
-            &next.access_token,
+            &access_token,
             refresh,
         )
         .map_err(|_| "matrix_protocol")?;
         store.persist(request.issuer, next_session)?;
+        runtime.clear_cooldown()?;
         Ok(Outcome::Ready(Bootstrap {
             base_url: origin.clone(),
             user_id: user,
             device_id: session.device_id().into(),
-            access_token: next.access_token.0,
+            access_token,
         }))
     })();
     if result.is_err() {
@@ -695,6 +949,14 @@ pub(crate) mod http {
         let response = parse_response(raw, overflow);
         if !success && !overflow {
             if let Ok(response) = &response {
+                if response.status == 429 {
+                    return Ok(Response {
+                        status: 429,
+                        retry_after: response.retry_after,
+                        body: Zeroizing::new(Vec::new()),
+                        oversized: true,
+                    });
+                }
                 if response.status == 200 {
                     if let Some(access) = issued_access(&response.body) {
                         cleanup(&access);
@@ -816,12 +1078,15 @@ mod tests {
         }
     }
     impl Runtime for Fake {
+        fn clear_cooldown(&self) -> Result<()> {
+            self.coordinator.clear(&self.key(), (0, 0, 0))
+        }
         fn check_cooldown(&self) -> Result<()> {
-            self.coordinator.check(&self.key(), (0, 0), self.now())
+            self.coordinator.check(&self.key(), (0, 0, 0), self.now())
         }
         fn hold(&self, seconds: u64, problem: &'static str) -> Result<()> {
             self.coordinator
-                .hold(&self.key(), (0, 0), self.now(), seconds, problem)
+                .hold(&self.key(), (0, 0, 0), self.now(), seconds, problem)
         }
         fn fresh_id(&self, sub: &str) -> Result<Zeroizing<String>> {
             assert_eq!(sub, SUBJECT);
@@ -853,6 +1118,15 @@ mod tests {
         }
     }
     impl Store for Fake {
+        fn existing_device(&self, _: &str, server: &str, user: &str) -> Result<Option<String>> {
+            Ok(self
+                .persisted
+                .borrow()
+                .iter()
+                .rev()
+                .find(|session| session.server_name() == server && session.user_id() == user)
+                .map(|session| session.device_id().to_owned()))
+        }
         fn installation(&self, issuer: &str) -> Result<Zeroizing<String>> {
             assert_eq!(issuer, ISSUER);
             self.installations.set(self.installations.get() + 1);
@@ -1038,15 +1312,42 @@ mod tests {
         let key = (ISSUER.into(), SERVER.into(), SUBJECT.into());
         let now = Instant::now();
         state
-            .hold(&key, (0, 0), now, 86400, "matrix_rate_limited")
+            .hold(&key, (0, 0, 0), now, 86400, "matrix_rate_limited")
             .unwrap();
-        assert_eq!(state.check(&key, (0, 0), now), Err("matrix_rate_limited"));
-        assert!(state.check(&key, (1, 0), now).is_ok());
-        state
-            .hold(&key, (1, 0), now, 86400, "matrix_retry_later")
-            .unwrap();
+        assert_eq!(
+            state.check(&key, (0, 0, 0), now),
+            Err("matrix_rate_limited")
+        );
         state.invalidate();
-        assert!(state.check(&key, (1, 0), now).is_ok());
+        assert_eq!(state.check(&key, (0, 0, 0), now), Err("matrix_cancelled"));
+        assert!(state.check(&key, (1, 0, 0), now).is_ok());
+        state
+            .hold(&key, (1, 0, 0), now, 86400, "matrix_rate_limited")
+            .unwrap();
+        assert_eq!(
+            state.hold(&key, (0, 0, 0), now, 3600, "matrix_retry_later"),
+            Err("matrix_cancelled")
+        );
+        assert_eq!(state.check(&key, (0, 0, 0), now), Err("matrix_cancelled"));
+        assert_eq!(
+            state.check(&key, (1, 0, 0), now),
+            Err("matrix_rate_limited")
+        );
+        state.invalidate_issuer(ISSUER).unwrap();
+        assert_eq!(state.check(&key, (1, 0, 0), now), Err("matrix_cancelled"));
+        assert!(state.check(&key, (1, 1, 0), now).is_ok());
+        state
+            .hold(&key, (1, 1, 0), now, 86400, "matrix_rate_limited")
+            .unwrap();
+        assert_eq!(
+            state.hold(&key, (1, 0, 0), now, 3600, "matrix_retry_later"),
+            Err("matrix_cancelled")
+        );
+        assert_eq!(state.check(&key, (1, 0, 0), now), Err("matrix_cancelled"));
+        assert_eq!(
+            state.check(&key, (1, 1, 0), now),
+            Err("matrix_rate_limited")
+        );
     }
     #[test]
     fn valid_json_escapes_are_decoded_before_validation() {
@@ -1075,6 +1376,119 @@ mod tests {
                 .expose_for_keychain_write(),
             "messaging_refresh_fixture"
         );
+    }
+    #[test]
+    fn direct_string_decoder_handles_unicode_and_rejects_malformed_literals() {
+        let raw = br#""a\"\\\/\b\f\n\r\t\u0061\uD83D\uDE00""#;
+        let mut at = 0;
+        let decoded: Zeroizing<String> = json_string(raw, &mut at).unwrap();
+        assert_eq!(decoded.as_str(), "a\"\\/\x08\x0c\n\r\ta😀");
+        assert_eq!(at, raw.len());
+        for raw in [
+            br#""\uD800""#.as_slice(),
+            br#""\uDC00""#,
+            br#""\uD800\u0041""#,
+            br#""\uZZZZ""#,
+            br#""\q""#,
+            b"\"bad\ncontrol\"",
+            b"\"\xff\"",
+        ] {
+            let mut at = 0;
+            assert!(json_string(raw, &mut at).is_none());
+            assert_eq!(at, raw.len(), "malformed closed literals must advance");
+        }
+        let body = success()
+            .replace(ACCESS, r"messaging_\u0061ccess\/\uD83D\uDE00")
+            .replace("messaging_refresh_fixture", r"refresh_\uD83D\uDE00");
+        let decoded = Session::parse(body.as_bytes()).unwrap();
+        assert_eq!(decoded.access_token.as_str(), "messaging_access/😀");
+        assert_eq!(decoded.refresh_token.as_str(), "refresh_😀");
+        // Unicode is valid JSON, while the credential policy still requires printable ASCII.
+        assert!(!secret_valid(&decoded.access_token));
+        for body in [
+            success().replace(ACCESS, r"\uD800"),
+            success().replace("messaging_refresh_fixture", r"\uDC00"),
+            success().replace("300000", "0300000"),
+            success().replace("300000", "18446744073709551616"),
+            success().replace("300000", "3e5"),
+            success().replace("300000", "300000,"),
+            success().replace("300000", "300000,\"access_token\":\"duplicate\""),
+            format!("{} trailing", success()),
+        ] {
+            assert!(Session::parse(body.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn malformed_string_before_access_does_not_prevent_best_effort_revocation() {
+        for prefix in [
+            br#"{"x":"\uD800","access_token":"#.as_slice(),
+            b"{\"x\":\"\xff\",\"access_token\":",
+        ] {
+            let fake = Fake::statuses(&[200]);
+            let mut body = Zeroizing::new(prefix.to_vec());
+            body.extend_from_slice(format!("\"{ACCESS}\"}}").as_bytes());
+            fake.responses.borrow_mut()[0].body = body;
+            assert!(matches!(fake.run(), Err("matrix_protocol")));
+            let posts = fake.posts.borrow();
+            assert_eq!(posts.len(), 2);
+            assert!(posts[1].0.ends_with("/logout"));
+            assert_eq!(posts[1].1.as_str(), ACCESS);
+            assert!(fake.persisted.borrow().is_empty());
+        }
+    }
+    #[test]
+    fn reexchange_refuses_and_revokes_a_different_device_without_replacing_the_old_one() {
+        let fake = Fake::statuses(&[200, 200]);
+        assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
+        fake.responses.borrow_mut()[0].body = Zeroizing::new(
+            success()
+                .replace(
+                    "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "KDRBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                )
+                .replace(ACCESS, "new_issued_access_fixture")
+                .into_bytes(),
+        );
+        assert!(matches!(fake.run(), Err("matrix_protocol")));
+        let sessions = fake.persisted.borrow();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].device_id(), "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(
+            sessions[0].access_token().expose_for_keychain_write(),
+            ACCESS
+        );
+        let posts = fake.posts.borrow();
+        assert_eq!(posts.len(), 3);
+        assert!(posts[2].0.ends_with("/logout"));
+        assert_eq!(posts[2].1.as_str(), "new_issued_access_fixture");
+    }
+    #[test]
+    fn partial_rate_limit_preserves_headers_and_blocks_the_next_exchange() {
+        let response = http::finish_transfer(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 9999\r\n\r\n{",
+            false,
+            false,
+            |_| panic!("no success credential"),
+        )
+        .unwrap();
+        assert_eq!(response.status, 429);
+        assert!(response.body.is_empty());
+        let fake = Fake::statuses(&[200]);
+        fake.responses.borrow_mut().push_front(response);
+        assert!(matches!(fake.run(), Err("matrix_rate_limited")));
+        assert!(matches!(fake.run(), Err("matrix_rate_limited")));
+        assert_eq!(fake.issued.get(), 1);
+        assert_eq!(fake.posts.borrow().len(), 1);
+    }
+    #[test]
+    fn successful_exchange_ignores_retry_after_and_clears_previous_holds() {
+        let fake = Fake::statuses(&[429, 200, 200]);
+        fake.responses.borrow_mut()[0].retry_after = Some(1);
+        fake.responses.borrow_mut()[1].retry_after = Some(3600);
+        assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
+        assert!(fake.coordinator.cooldowns.lock().unwrap().is_empty());
+        assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
+        assert_eq!(fake.issued.get(), 3);
     }
     #[test]
     fn partial_success_transport_failure_revokes_captured_access() {
@@ -1112,6 +1526,9 @@ mod tests {
             resume: mpsc::Receiver<()>,
         }
         impl Runtime for Waiting {
+            fn clear_cooldown(&self) -> Result<()> {
+                self.fake.clear_cooldown()
+            }
             fn check_cooldown(&self) -> Result<()> {
                 self.fake.check_cooldown()
             }
@@ -1141,7 +1558,7 @@ mod tests {
         let shared = sessions.clone();
         let worker = std::thread::spawn(move || {
             let chain = shared.slot(&a).unwrap();
-            let _guard = chain.lock().unwrap();
+            let _guard = chain.try_acquire().unwrap();
             let fake = Fake::statuses(&[429, 200]);
             fake.responses.borrow_mut()[0].retry_after = Some(1);
             let runtime = Waiting {
@@ -1157,7 +1574,7 @@ mod tests {
         observed.recv_timeout(Duration::from_secs(3)).unwrap();
         let chain = sessions.slot(&b).unwrap();
         let guard = chain
-            .try_lock()
+            .try_acquire()
             .expect("another workspace owns an independent lock");
         let fake = Fake::statuses(&[200]);
         fake.responses.borrow_mut()[0].body =

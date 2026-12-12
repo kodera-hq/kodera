@@ -189,6 +189,12 @@ impl ExchangeMatrixSession {
         }
         Ok(())
     }
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
     pub fn device_id(&self) -> &str {
         &self.device_id
     }
