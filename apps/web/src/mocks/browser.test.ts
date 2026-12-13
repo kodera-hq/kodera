@@ -145,6 +145,17 @@ describe('buildHandlers', () => {
     })
     expect(activated).toBe(true)
   })
+
+  it('answers Enterprise governance status outside the Community contract while letting catch-all overlays precede it', async () => {
+    server.use(...buildHandlers([]))
+    const ok = await fetch('https://example.test/api/v1/ee/status')
+    expect(ok.status).toBe(200)
+    await expect(ok.json()).resolves.toEqual({ enterprise_enabled: false })
+
+    server.use(...buildHandlers(['shell.session-expired']))
+    const expired = await fetch('https://example.test/api/v1/ee/status')
+    expect(expired.status).toBe(401)
+  })
 })
 
 describe('applyDemoParam', () => {

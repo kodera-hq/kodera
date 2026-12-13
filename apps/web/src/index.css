@@ -284,6 +284,7 @@
     #root
     :is(.material-bar, .material-panel, .material-popover, .material-dialog),
   .material-dialog :is(.material-bar, .material-panel),
+  [data-drawer] :is(.material-bar, .material-panel),
   [aria-hidden='true'] :is(.material-bar, .material-panel, .material-popover, .material-dialog),
   :is(.material-bar, .material-panel, .material-popover, .material-dialog)[aria-hidden='true'] {
     --material-bar-bg: var(--material-bar-fallback);
@@ -863,21 +864,17 @@
   }
   @keyframes drawer-slide-right {
     from {
-      opacity: 0;
       transform: translateX(24px);
     }
     to {
-      opacity: 1;
       transform: translateX(0);
     }
   }
   @keyframes drawer-slide-bottom {
     from {
-      opacity: 0;
       transform: translateY(24px);
     }
     to {
-      opacity: 1;
       transform: translateY(0);
     }
   }

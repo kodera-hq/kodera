@@ -297,7 +297,7 @@ export function UnifiedInboxModal({
                   <li
                     key={item.id}
                     data-testid={`unified-inbox-item-${item.id}`}
-                    className="flex items-center justify-between gap-2 px-3 py-2"
+                    className="flex shrink-0 items-center justify-between gap-2 px-3 py-2"
                   >
                     {canJump ? (
                       <button

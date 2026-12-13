@@ -102,6 +102,7 @@ export const Drawer = forwardRef<HTMLDivElement, DrawerProps>(function Drawer(
         <RadixDialog.Overlay className="scrim-fade fixed inset-0 z-40 bg-c-scrim" />
         <RadixDialog.Content
           ref={ref}
+          data-drawer=""
           className={cx(
             'fixed z-40 flex flex-col border-c-border bg-c-elevated shadow-pop shadow-c-shadow-2',
             // The edge only where the panel meets the page, not along the viewport.

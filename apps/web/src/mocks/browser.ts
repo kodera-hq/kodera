@@ -121,10 +121,15 @@ export function activeScenarios(): string[] {
  * after, as this list once did, made every overlay dead code the moment a
  * base handler already answered its path (docs/dev/TESTING.md §2).
  */
+/** Enterprise Edition governance status is served outside the Community Core API contract. */
+export function enterpriseStatusHandler(): HttpHandler {
+  return http.get('*/api/v1/ee/status', () => HttpResponse.json({ enterprise_enabled: false }))
+}
+
 export function buildHandlers(scenarioNames: readonly string[]): HttpHandler[] {
   const overlays = resolveOverlays(scenarioNames)
   const auth = authMode() === 'mock' ? authHandlers() : []
-  return [...overlays, ...auth, ...handlers]
+  return [...overlays, ...auth, enterpriseStatusHandler(), ...handlers]
 }
 
 /** Only the development server's own source assets bypass strict mock coverage. */
