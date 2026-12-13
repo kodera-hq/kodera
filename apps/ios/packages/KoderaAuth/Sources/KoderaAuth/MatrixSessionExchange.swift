@@ -200,10 +200,14 @@ public struct MatrixSessionExchangeClient: Sendable {
     private struct Counts {
         var serverErrors = 0
         var conflictRetried = false
+        var transientStatusRetries = 0
         var transportRetries = 0
         var rateRetries = 0
         var unauthenticatedRetried = false
     }
+    /// Upper bound on combined `409` and `502`/`503`/`504` retries in one attempt so alternating
+    /// statuses cannot reset each other indefinitely while preserving consecutive-reset rules.
+    private static let maxTransientStatusRetries = MatrixSessionExchangeBackoff.maxRetries * 2
 
     /// `shouldLogoutCancelled` is asked for a valid `200` session that arrived once the attempt was abandoned
     /// (`false`: a sibling's recovery of that device owns the account, and the session is dropped without a
@@ -323,12 +327,16 @@ public struct MatrixSessionExchangeClient: Sendable {
                 case 404, 405:
                     return .unavailable
                 case 409:
-                    guard !counts.conflictRetried else { return .unavailable }
+                    guard !counts.conflictRetried,
+                          counts.transientStatusRetries < Self.maxTransientStatusRetries else { return .unavailable }
                     counts.conflictRetried = true
+                    counts.transientStatusRetries += 1
                     try await pause(.seconds(retryAfter ?? 30), key: key, counts: counts, attempt: attempt)
                 case 502, 503, 504:
-                    guard counts.serverErrors < MatrixSessionExchangeBackoff.maxRetries else { return .unavailable }
+                    guard counts.serverErrors < MatrixSessionExchangeBackoff.maxRetries,
+                          counts.transientStatusRetries < Self.maxTransientStatusRetries else { return .unavailable }
                     counts.serverErrors += 1
+                    counts.transientStatusRetries += 1
                     try await pause(MatrixSessionExchangeBackoff.delay(retry: counts.serverErrors,
                                                                        retryAfter: retryAfter, unit: unit()),
                                     key: key, counts: counts, attempt: attempt)

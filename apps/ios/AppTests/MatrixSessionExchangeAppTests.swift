@@ -121,6 +121,7 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         XCTAssertEqual(harness.scenario.exchangeBodies.count, 1)
         XCTAssertEqual(harness.ssoPrompts.value, 0)
         XCTAssertTrue(harness.scenario.matrixHosts.allSatisfy { $0 == "atelier.kodera.test" })
+        harness.model.closeChannel()
     }
 
     func testAnAllDeletedFirstTenantPageIsFollowedToTheActiveTenant() async throws {
@@ -1241,18 +1242,21 @@ extension MatrixSessionExchangeAppTests {
         XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_exchanged")
         let accounts = harness.model.endedMatrixAccounts
 
-        // The re-exchange answers `403`; its removal is held inside the vault while the member switches to B.
+        // The re-exchange answers `403`; its cleanup is held before vault removal while the member switches to B.
         harness.scenario.revokeExchangedSession()
         let conversation = try openFirstChannel(harness)
-        store.atNextSave { items.holdNextLoad() }
+        store.holdNextSave()
         let boot = Task { await conversation.bootstrap() }
-        try await until("the removal is held") { items.isHolding }
+        try await until("the cleanup is held") { store.isHolding }
         harness.model.selectOrganisation(id: secondOrgId)
         try await until("B's workspace loads") {
             if case let .loaded(snapshot) = harness.model.workspace { snapshot.organisationId == secondOrgId } else { false }
         }
-        items.releaseHeldLoad()
+        XCTAssertTrue(store.isHolding, "A's `403` cleanup is still held when B takes ownership")
+        store.releaseHeldSave()
         do { let observed = await boot.value; XCTAssertFalse(observed) }
+        XCTAssertFalse(store.didTimeOut, "cleanup hold must be released explicitly, never by timeout")
+        try await settled(harness)
 
         guard case .signedIn = harness.model.phase else { return XCTFail("the Core session ended") }
         XCTAssertEqual(accounts.state(key), .ended, "A's `403` is the sign-in's, not the organisation's")
@@ -2221,7 +2225,7 @@ private final class FlakyVaultItem: TokenStore, @unchecked Sendable {
     }
 }
 
-/// A pending-removal record kept in memory, whose writes can be made to fail and can run a hook first.
+/// A pending-removal record kept in memory, whose writes can be made to fail, block, and run a hook first.
 private final class ScriptedEndedStore: MatrixAccessEndedStore, @unchecked Sendable {
     struct Unavailable: Error {}
     private let lock = NSLock()
@@ -2229,22 +2233,39 @@ private final class ScriptedEndedStore: MatrixAccessEndedStore, @unchecked Senda
     private var failing = false
     private var failuresLeft = 0
     private var onNextSave: (@Sendable () -> Void)?
+    private var armedHold = false
+    private var holding = false
+    private var timedOut = false
+    private let released = DispatchSemaphore(value: 0)
     /// Every write fails while this is set.
     var failsSaves: Bool {
         get { lock.withLock { failing } }
         set { lock.withLock { failing = newValue } }
     }
+    var isHolding: Bool { lock.withLock { holding } }
+    var didTimeOut: Bool { lock.withLock { timedOut } }
+    func holdNextSave() { lock.withLock { armedHold = true; timedOut = false } }
+    func releaseHeldSave() { released.signal() }
     /// The next `count` writes fail.
     func failNextSaves(_ count: Int) { lock.withLock { failuresLeft = count } }
     /// Runs `hook` as the next write starts.
     func atNextSave(_ hook: @escaping @Sendable () -> Void) { lock.withLock { onNextSave = hook } }
     func load() throws -> Set<String> { lock.withLock { keys } }
     func save(_ keys: Set<String>) throws {
-        let (hook, fails): ((@Sendable () -> Void)?, Bool) = lock.withLock {
+        let (hook, fails, shouldHold): ((@Sendable () -> Void)?, Bool, Bool) = lock.withLock {
             defer { onNextSave = nil }
             var fails = failing
             if failuresLeft > 0 { failuresLeft -= 1; fails = true }
-            return (onNextSave, fails)
+            let hold = armedHold
+            if hold { armedHold = false; holding = true }
+            return (onNextSave, fails, hold)
+        }
+        if shouldHold {
+            let result = released.wait(timeout: .now() + 5)
+            lock.withLock {
+                holding = false
+                if result == .timedOut { timedOut = true }
+            }
         }
         hook?()
         if fails { throw Unavailable() }
