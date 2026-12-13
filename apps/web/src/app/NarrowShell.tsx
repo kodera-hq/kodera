@@ -82,7 +82,7 @@ const GRID_COLUMNS: Record<number, string> = {
 // labels stay aligned. As in the sidebar, the shared base carries no colour and
 // no weight — the router joins it with the active or the inactive classes.
 const TAB =
-  'flex min-h-[52px] w-full min-w-0 flex-col items-center justify-center gap-1 border-t-2 pb-1 pt-2 text-xs leading-tight tracking-tight transition-colors duration-fast focus-visible:outline-hidden focus-visible:ring'
+  'flex min-h-[52px] w-full min-w-0 flex-col items-center justify-center gap-1 border-t-2 pb-1 pt-2 text-xs leading-tight tracking-tight transition-colors duration-fast focus-visible:outline-hidden focus-visible:ring focus-visible:ring-inset'
 const TAB_IDLE = 'border-transparent font-medium text-c-ink-3'
 const TAB_CURRENT = 'border-c-accent-ink font-semibold text-c-accent-ink'
 

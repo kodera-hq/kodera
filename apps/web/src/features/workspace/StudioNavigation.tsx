@@ -143,7 +143,7 @@ export function StudioNavigation({
     if (compact) target?.focus()
   }
   const itemClass =
-    'flex min-h-12 items-center gap-3 rounded-md border border-c-border px-3 py-2 text-left text-c-ink hover:bg-c-muted focus-visible:ring'
+    'flex min-h-12 shrink-0 items-center gap-3 rounded-md border border-c-border px-3 py-2 text-left text-c-ink hover:bg-c-muted focus-visible:ring'
   const panelContent = (
     <div
       id={panelId}

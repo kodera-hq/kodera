@@ -376,7 +376,7 @@ function MessageTimelineView({
       })}
       aria-busy={history === 'loading' ? true : undefined}
       // Conversation history begins under the header, matching the document canvas.
-      className="relative flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto py-2 [overflow-anchor:none]"
+      className="relative flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pt-3 pb-2 [overflow-anchor:none]"
     >
       {history === undefined || (history === 'start' && timeline.length === 0) ? null : (
         <HistoryEdge

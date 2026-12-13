@@ -421,15 +421,42 @@ export const handlers: HttpHandler[] = [
       Math.min(rows.length || 50, 200)
     )
   }),
-  http.get(`${BASE}/organisations/:organisation_id/memberships/count`, ({ params }) =>
-    HttpResponse.json(
+  http.get(`${BASE}/organisations/:organisation_id/memberships/count`, ({ params, request }) => {
+    const url = new URL(request.url)
+    const rawQuery = url.search.slice(1)
+    const q = url.searchParams
+    const countQueryKeys = new Set(['role', 'state'])
+    if (
+      rawQuery.length > 4096 ||
+      (rawQuery !== '' && rawQuery.split('&').some((part) => part === '' || !part.includes('='))) ||
+      [...q].some(
+        ([key, value]) => !countQueryKeys.has(key) || q.getAll(key).length !== 1 || value === ''
+      )
+    ) {
+      return problem('https://kodera.io/problems/malformed-request')
+    }
+    const role = q.get('role')
+    const state = q.get('state')
+    if (
+      (role !== null && !['org_owner', 'org_admin', 'org_billing', 'org_member'].includes(role)) ||
+      (state !== null && !['invited', 'active', 'suspended', 'removed'].includes(state))
+    ) {
+      return problem('https://kodera.io/problems/malformed-request')
+    }
+    const count = membershipsFor(params.organisation_id).filter(
+      (m) =>
+        m.state !== 'removed' &&
+        (role === null || m.role === role) &&
+        (state === null || m.state === state)
+    ).length
+    return HttpResponse.json(
       {
-        count: membershipsFor(params.organisation_id).length,
+        count,
         counted_at: new Date().toISOString(),
       },
       { headers: headers() }
     )
-  ),
+  }),
   // Empty on purpose: the demo's Home shows the invite CALL TO ACTION, not a
   // pending-invitation banner that links to a screen this build still renders
   // as "pas encore disponible".
@@ -746,7 +773,7 @@ export const handlers: HttpHandler[] = [
       if (isCommunityOrLocal(params.organisation_id))
         return mutateMember(
           organisationFor(params.organisation_id).id,
-          peopleFor(params.organisation_id),
+          () => peopleFor(params.organisation_id),
           String(params.membership_id),
           initialMembershipsFor(params.organisation_id)[0]!.id,
           request
@@ -770,7 +797,7 @@ export const handlers: HttpHandler[] = [
       if (isCommunityOrLocal(params.organisation_id))
         return mutateMember(
           organisationFor(params.organisation_id).id,
-          peopleFor(params.organisation_id),
+          () => peopleFor(params.organisation_id),
           String(params.membership_id),
           initialMembershipsFor(params.organisation_id)[0]!.id,
           request
@@ -788,7 +815,7 @@ export const handlers: HttpHandler[] = [
       return invitePeople(
         organisationFor(params.organisation_id).id,
         organisationFor(params.organisation_id).slug,
-        peopleFor(params.organisation_id),
+        () => peopleFor(params.organisation_id),
         initialMembershipsFor(params.organisation_id)[0]!.person_id!,
         request
       )

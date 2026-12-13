@@ -2138,7 +2138,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
             ref={channelColumn}
             onKeyDown={columnKeyDown}
             className={cx(
-              'messages-detail workspace-canvas flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto bg-c-surface px-6 py-5 narrow:gap-2 narrow:bg-transparent narrow:p-0',
+              'messages-detail workspace-canvas flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto bg-c-surface px-6 py-5 narrow:gap-2 narrow:bg-transparent narrow:px-0 narrow:pt-0 narrow:pb-2',
               narrow
                 ? ''
                 : inLiveCall && callPlacement === 'stage' && fullStage
