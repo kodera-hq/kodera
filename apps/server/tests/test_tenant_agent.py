@@ -284,6 +284,16 @@ def test_an_expired_command_is_not_started(tmp_path):
         ),
         (
             "engine_set_member_subjects",
+            member_set(1, inactive=(BOB,), released=(BOB,)),
+            "invalid_payload",
+        ),
+        (
+            "engine_set_member_subjects",
+            member_set(1, active=(ALICE,), inactive=(), released=(BOB,)),
+            "invalid_payload",
+        ),
+        (
+            "engine_set_member_subjects",
             {**member_set(1), "active_subjects": [f"s{i}" for i in range(10_001)]},
             "invalid_payload",
         ),
@@ -299,6 +309,29 @@ def test_malformed_or_unknown_commands_fail_with_their_code_and_touch_nothing(
 
     assert (outcome.status, outcome.error_code) == ("failed", code)
     assert runner.calls == [] and state.member_set() is None
+
+
+def test_handlers_refuse_inconsistent_stored_member_set_before_apply(tmp_path):
+    from tenant_agent.state import MemberSet
+
+    handlers, runner, state = build(tmp_path, FakeLiveKit({}))
+    state.keep(
+        MemberSet(
+            revision=5,
+            active=frozenset({ALICE}),
+            inactive=frozenset({BOB}),
+            released=frozenset({BOB}),
+            erased=frozenset(),
+        )
+    )
+
+    outcome = handlers.handle(
+        "engine_set_member_subjects",
+        member_set(4, active=(ALICE,), inactive=(), released=()),
+    )
+
+    assert (outcome.status, outcome.error_code) == ("failed", "internal_error")
+    assert runner.calls == []
 
 
 def test_an_engine_that_fails_reports_service_unhealthy(tmp_path):

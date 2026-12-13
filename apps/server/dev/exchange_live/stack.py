@@ -50,6 +50,27 @@ def expect(response: httpx.Response, status: int, proof: str) -> dict:
     return response.json() if response.content else {}
 
 
+_DOCKER_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "DOCKER_HOST",
+    "DOCKER_CONFIG",
+    "DOCKER_CONTEXT",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "XDG_RUNTIME_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
+
+
 class Stack:
     def __init__(self, runtime: Path, compose: str) -> None:
         self.runtime = runtime
@@ -66,8 +87,9 @@ class Stack:
         self.password = secrets.token_urlsafe(24)
         self.register_secret = secrets.token_urlsafe(24)
         self.admin_password = secrets.token_urlsafe(24)
+        base_env = {key: os.environ[key] for key in _DOCKER_ENV_KEYS if key in os.environ}
         self.env = {
-            **os.environ,
+            **base_env,
             "EXCHANGE_CONFIG_DIR": str(self.config),
             "EXCHANGE_SYNAPSE_PORT": str(matrix_port),
             "EXCHANGE_KEYCLOAK_PORT": str(keycloak_port),
