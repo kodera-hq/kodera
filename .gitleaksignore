@@ -154,3 +154,6 @@ aaa4457eef17e146c4dbb8e1d8f22f52a6f4d0ae:apps/server/tests/test_e2ee_relay_opera
 0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:229
 0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:460
 0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:467
+391417f97cfb308ca97a86368d648337e5cb20f3:apps/server/dev/exchange_live/fixtures/keycloak-tokens.json:jwt:2
+391417f97cfb308ca97a86368d648337e5cb20f3:apps/server/dev/exchange_live/fixtures/keycloak-tokens.json:jwt:3
+391417f97cfb308ca97a86368d648337e5cb20f3:apps/server/dev/exchange_live/fixtures/keycloak-tokens.json:jwt:4

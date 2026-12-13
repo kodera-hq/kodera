@@ -1,0 +1,54 @@
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:c68e286cacd87b942ac1939a0a1481461109d6acd3a57dc496969a319a76bbf0
+    command: [start-dev, --import-realm, --hostname, "http://127.0.0.1:${EXCHANGE_KEYCLOAK_PORT:?}"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: exchange-bootstrap
+      KC_BOOTSTRAP_ADMIN_PASSWORD: "${EXCHANGE_KC_ADMIN_PASSWORD:?}"
+    ports:
+      - "127.0.0.1:${EXCHANGE_KEYCLOAK_PORT:?}:8080"
+    volumes:
+      - "${EXCHANGE_CONFIG_DIR:?}/realm.json:/opt/keycloak/data/import/realm.json:ro"
+    tmpfs:
+      - /opt/keycloak/data/h2:uid=1000,gid=0,mode=0700
+
+  synapse:
+    image: &synapse-image matrixdotorg/synapse:v1.165.0@sha256:673b4223c81a7634fd07d832b939a58f97081cfdaae7cdd2d1664cdcf7611b62
+    entrypoint:
+      - sh
+      - -ec
+      - >-
+        test -n "$EXCHANGE_OIDC_CLIENT_SECRET" &&
+        test -n "$EXCHANGE_REG_SHARED_SECRET" &&
+        chown 991:991 /data &&
+        umask 077 &&
+        printf '%s' "$EXCHANGE_OIDC_CLIENT_SECRET" > /run/exchange/oidc-secret &&
+        printf '%s' "$EXCHANGE_REG_SHARED_SECRET" > /run/exchange/reg-secret &&
+        chown 991:991 /run/exchange/oidc-secret /run/exchange/reg-secret &&
+        unset EXCHANGE_OIDC_CLIENT_SECRET EXCHANGE_REG_SHARED_SECRET &&
+        exec /start.py
+    environment:
+      PYTHONPATH: /harness
+      SYNAPSE_CONFIG_PATH: /config/homeserver.json
+      EXCHANGE_OIDC_CLIENT_SECRET: "${EXCHANGE_OIDC_CLIENT_SECRET:-}"
+      EXCHANGE_REG_SHARED_SECRET: "${EXCHANGE_REG_SHARED_SECRET:?}"
+    ports:
+      - "127.0.0.1:${EXCHANGE_SYNAPSE_PORT:?}:8008"
+    volumes:
+      - "${EXCHANGE_CONFIG_DIR:?}/homeserver.json:/config/homeserver.json:ro"
+      - "${EXCHANGE_CONFIG_DIR:?}/jwt-public.pem:/config/jwt-public.pem:ro"
+      - "./overlap_gate.py:/harness/overlap_gate.py:ro"
+      - synapse-data:/data
+    tmpfs:
+      - /run/exchange:uid=991,gid=991,mode=0700
+
+  receiver:
+    image: *synapse-image
+    entrypoint: [python, /harness/receive.py]
+    volumes:
+      - "./receive.py:/harness/receive.py:ro"
+    tmpfs:
+      - /capture:mode=0700
+
+volumes:
+  synapse-data:
