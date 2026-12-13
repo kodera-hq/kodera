@@ -340,3 +340,23 @@ jobs:
           uv run python dev/accept_production_http.py
           uv run python dev/accept_bootstrap_http.py
           uv run python dev/accept_enterprise_http.py
+
+  exchange-live:
+    name: Matrix Session Exchange Live Proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+      - name: Install locked exchange harness dependencies
+        working-directory: apps/server
+        run: uv sync --locked
+      - name: Run live Synapse and Keycloak exchange proofs (I1 and I1b)
+        working-directory: apps/server
+        run: uv run --locked python -m dev.exchange_live.run --compose "docker compose"
