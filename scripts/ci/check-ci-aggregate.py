@@ -290,6 +290,25 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             for step in http_job.get("steps", [])
         ):
             problems.append("server HTTP image acceptance must run all three unmasked proofs")
+    exchange_job = server_jobs.get("exchange-live")
+    if not isinstance(exchange_job, dict):
+        problems.append("Matrix Session Exchange live proofs job is missing")
+    else:
+        if "if" in exchange_job or exchange_job.get("continue-on-error", False) is not False:
+            problems.append("Matrix Session Exchange live proofs job must be mandatory")
+        if "needs" in exchange_job:
+            problems.append("Matrix Session Exchange live proofs job must have no prerequisites")
+        required_exchange = ['uv run --locked python -m dev.exchange_live.run --compose "docker compose"']
+        if not any(
+            runs_with_bash(step, exchange_job, server_workflow)
+            and step.get("working-directory") == "apps/server"
+            and "if" not in step
+            and step.get("continue-on-error", False) is False
+            and [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+            == required_exchange
+            for step in exchange_job.get("steps", [])
+        ):
+            problems.append("Matrix Session Exchange live proofs job must run the unmasked live harness")
     server_unit = server_jobs.get("server-static-and-unit")
     if not isinstance(server_unit, dict):
         problems.append("server-static-and-unit job is missing")
@@ -615,6 +634,30 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
     def skipped_coldstart(o, a):
         a["ci-server.yml"]["jobs"]["community-coldstart"]["if"] = "false"
 
+    def missing_exchange_live(o, a):
+        a["ci-server.yml"]["jobs"].pop("exchange-live")
+
+    def soft_exchange_live(o, a):
+        a["ci-server.yml"]["jobs"]["exchange-live"]["continue-on-error"] = True
+
+    def skipped_exchange_live(o, a):
+        a["ci-server.yml"]["jobs"]["exchange-live"]["if"] = "false"
+
+    def masked_exchange_live(o, a):
+        a["ci-server.yml"]["jobs"]["exchange-live"]["steps"][-1]["run"] += " || true"
+
+    def needs_exchange_live(o, a):
+        a["ci-server.yml"]["jobs"]["exchange-live"]["needs"] = "server-static-and-unit"
+
+    def wrong_workdir_exchange_live(o, a):
+        a["ci-server.yml"]["jobs"]["exchange-live"]["steps"][-1]["working-directory"] = "."
+
+    def skipped_step_exchange_live(o, a):
+        a["ci-server.yml"]["jobs"]["exchange-live"]["steps"][-1]["if"] = "false"
+
+    def soft_step_exchange_live(o, a):
+        a["ci-server.yml"]["jobs"]["exchange-live"]["steps"][-1]["continue-on-error"] = True
+
     def masked_coldstart(o, a):
         a["ci-server.yml"]["jobs"]["community-coldstart"]["steps"][-1]["run"] += " || true"
 
@@ -740,6 +783,29 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         ),
         (soft_http_failure, "server HTTP image acceptance must be mandatory"),
         (skipped_http_job, "server HTTP image acceptance must be mandatory"),
+        (missing_exchange_live, "Matrix Session Exchange live proofs job is missing"),
+        (soft_exchange_live, "Matrix Session Exchange live proofs job must be mandatory"),
+        (skipped_exchange_live, "Matrix Session Exchange live proofs job must be mandatory"),
+        (
+            masked_exchange_live,
+            "Matrix Session Exchange live proofs job must run the unmasked live harness",
+        ),
+        (
+            needs_exchange_live,
+            "Matrix Session Exchange live proofs job must have no prerequisites",
+        ),
+        (
+            wrong_workdir_exchange_live,
+            "Matrix Session Exchange live proofs job must run the unmasked live harness",
+        ),
+        (
+            skipped_step_exchange_live,
+            "Matrix Session Exchange live proofs job must run the unmasked live harness",
+        ),
+        (
+            soft_step_exchange_live,
+            "Matrix Session Exchange live proofs job must run the unmasked live harness",
+        ),
         (drop_need, "job `web` is not in `ci-ok` needs"),
         (drop_always, "must run `if: always()`"),
         (add_job, "job `extra` is not in `ci-ok` needs"),
@@ -806,6 +872,7 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         ("ci-server.yml", "server-unit-shards", "select_pytest_shard.py"),
         ("ci-rust-desktop.yml", "rust-and-desktop", "check-cargo-advisories.py"),
         ("ci-server.yml", "community-coldstart", "accept_coldstart.py"),
+        ("ci-server.yml", "exchange-live", "dev.exchange_live.run"),
     )
     shell_mutations = 0
     for filename, job_name, marker in proof_steps:
