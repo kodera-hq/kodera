@@ -204,7 +204,8 @@ def test_configured_api_role_can_only_write_the_exchange_report(monkeypatch, org
 
     from apps.engine_intents.services import issue_credential
 
-    row = tenant(org.organisation, "alpine", matrix_session_exchange_disabled_at=timezone.now())
+    row = tenant(org.organisation, "alpine")
+    Tenant.objects.filter(pk=row.pk).update(matrix_session_exchange_disabled_at=timezone.now())
     cred_id, token = issue_credential(organisation_id=row.organisation_id, tenant_ref=row.pk)
     monkeypatch.setenv(
         "KODERA_API_DATABASE_URL", database_url("kodera_api", secrets.token_urlsafe(32))
@@ -287,8 +288,9 @@ def test_configured_api_role_voids_a_stop_override_through_the_definer_function(
 
     from apps.tenancy import matrix_exchange
 
-    row = tenant(org.organisation, "alpine", matrix_session_exchange_disabled_at=at(0))
+    row = tenant(org.organisation, "alpine")
     Tenant.objects.filter(pk=row.pk).update(
+        matrix_session_exchange_disabled_at=at(0),
         matrix_session_exchange_stop_override_at=at(1),
         matrix_session_exchange_stop_override_by=OPERATOR_ID,
         matrix_session_exchange_stop_override_reason="agent host lost",
@@ -319,8 +321,9 @@ def test_configured_api_role_voids_an_override_on_a_receipt_between_disable_and_
     from django.db import transaction
     from test_matrix_exchange_eligibility import OPERATOR_ID, at, override_fields, report, tenant
 
-    row = tenant(org.organisation, "alpine", matrix_session_exchange_disabled_at=at(0))
+    row = tenant(org.organisation, "alpine")
     Tenant.objects.filter(pk=row.pk).update(
+        matrix_session_exchange_disabled_at=at(0),
         matrix_session_exchange_stop_override_at=at(1),
         matrix_session_exchange_stop_override_by=OPERATOR_ID,
         matrix_session_exchange_stop_override_reason="agent host lost",
@@ -356,8 +359,9 @@ def test_a_standalone_definer_call_cannot_confirm_a_stop_from_before_the_overrid
 
     from apps.tenancy import matrix_exchange
 
-    row = tenant(org.organisation, "alpine", matrix_session_exchange_disabled_at=at(0))
+    row = tenant(org.organisation, "alpine")
     Tenant.objects.filter(pk=row.pk).update(
+        matrix_session_exchange_disabled_at=at(0),
         matrix_session_exchange_stopped_at=at(1),
         matrix_session_exchange_socket_serving=False,
         matrix_session_exchange_reported_at=at(14),
@@ -413,6 +417,38 @@ def test_configured_api_role_cannot_write_a_stop_override_directly(configured_ap
             plain = tenant(org.organisation, "summit")
         assert Tenant.objects.filter(pk=plain.pk).exists()
         assert not Tenant.objects.filter(slug="valley").exists()
+        transaction.set_rollback(True)
+
+
+def test_configured_api_role_cannot_insert_non_default_exchange_state(configured_api_role, org):
+    from django.db import IntegrityError, transaction
+    from test_matrix_exchange_eligibility import at, tenant
+
+    forbidden = [
+        {"matrix_session_exchange": True},
+        {"matrix_session_exchange": None},
+        {"matrix_session_exchange": True, "matrix_client_api_host": "api.valley.example.test"},
+        {"matrix_client_api_host": "api.valley.example.test"},
+        {"matrix_session_exchange_disabled_at": at(0)},
+        {"matrix_session_exchange_stopped_at": at(0)},
+        {"matrix_session_exchange_reported_at": at(0)},
+        {"matrix_session_exchange_socket_serving": False},
+        {"matrix_session_exchange_sweep_failing": True},
+        {"matrix_session_exchange_last_sweep_at": at(0)},
+    ]
+    with transaction.atomic():
+        configured_api_role()
+        with acting_as("kodera_api"):
+            for index, fields in enumerate(forbidden):
+                slug = f"valley-{index}"
+                with pytest.raises(IntegrityError) as created, transaction.atomic():
+                    tenant(org.organisation, slug, **fields)
+                assert created.value.__cause__.sqlstate == "23514", fields
+                assert (
+                    created.value.__cause__.diag.constraint_name
+                    == "tenancy_exchange_state_insert_default"
+                ), fields
+        assert not Tenant.objects.filter(slug__startswith="valley-").exists()
         transaction.set_rollback(True)
 
 

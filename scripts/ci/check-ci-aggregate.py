@@ -315,16 +315,8 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
     else:
         if "if" in server_unit or server_unit.get("continue-on-error", False) is not False:
             problems.append("server-static-and-unit must be mandatory")
-        unit_lines = [
-            line.strip()
-            for step in server_unit.get("steps", [])
-            if runs_with_bash(step, server_unit, server_workflow)
-            and step.get("working-directory") == "apps/server"
-            and "if" not in step
-            and step.get("continue-on-error", False) is False
-            for line in str(step.get("run", "")).splitlines()
-            if line.strip()
-        ]
+        if "needs" in server_unit:
+            problems.append("server-static-and-unit must have no prerequisites")
         ee_ruff_line = (
             'env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL"'
             ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run ruff check --config ../../ee/ruff.toml ../../ee'
@@ -338,11 +330,52 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" PYTHONPATH=".:../.." uv run pytest'
             " -c ../../ee/pytest.ini ../../ee/tests ../../ee/billing/tests"
         )
+        required_static_gate_lines = [
+            'env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL"'
+            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run ruff check .',
+            'env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL"'
+            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run mypy .',
+            ee_ruff_line,
+            ee_mypy_line,
+            "uv run bash scripts/ci/check-authz-matrix.selftest.sh",
+            'env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL"'
+            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run python scripts/ci/check-authz-matrix.py',
+            "uv run bash scripts/ci/check-migrations-complete.selftest.sh",
+            'env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL"'
+            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run python scripts/ci/check-migrations-complete.py --settings config.settings.job_queue',
+            "uv run bash scripts/ci/check-realm-topology.selftest.sh",
+            'env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL"'
+            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run python scripts/ci/check-realm-topology.py --root .',
+            "uv run bash scripts/ci/check-docs-index.selftest.sh",
+            'env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL"'
+            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run python scripts/ci/check-docs-index.py',
+            "uv run bash scripts/ci/check-alert-parity.selftest.sh",
+            'env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL"'
+            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run python scripts/ci/check-alert-parity.py .',
+            "bash scripts/ci/check-adr-status.selftest.sh",
+            'env -i PATH="$PATH" HOME="$HOME" GITHUB_REF_NAME="main" DATABASE_URL="$DATABASE_URL"'
+            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run python scripts/ci/check-adr-status.py .',
+            "bash scripts/ci/check-uv-lock.selftest.sh",
+            "bash scripts/ci/check-uv-lock.sh .",
+            "uv run bash scripts/ci/check-image-dependencies.selftest.sh",
+            "bash scripts/ci/check-image-dependencies.sh .",
+        ]
+        unit_steps = [
+            [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+            for step in server_unit.get("steps", [])
+            if runs_with_bash(step, server_unit, server_workflow)
+            and step.get("working-directory") == "apps/server"
+            and "if" not in step
+            and step.get("continue-on-error", False) is False
+        ]
+        unit_lines = [line for step_lines in unit_steps for line in step_lines]
         if ee_ruff_line not in unit_lines:
             problems.append("server-static-and-unit must run unmasked ruff check across ee/")
         if ee_mypy_line not in unit_lines:
             problems.append("server-static-and-unit must run unmasked mypy across ee/")
-        if ee_pytest_line not in unit_lines:
+        if required_static_gate_lines not in unit_steps:
+            problems.append("server-static-and-unit must run exact unmasked static and policy gates")
+        if [ee_pytest_line] not in unit_steps:
             problems.append("server-static-and-unit must run unmasked pytest across ee/")
     server_shards = server_jobs.get("server-unit-shards")
     if not isinstance(server_shards, dict):
@@ -350,6 +383,8 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
     else:
         if "if" in server_shards or server_shards.get("continue-on-error", False) is not False:
             problems.append("server-unit-shards must be mandatory")
+        if "needs" in server_shards:
+            problems.append("server-unit-shards must have no prerequisites")
         strategy = server_shards.get("strategy") or {}
         matrix_obj = strategy.get("matrix")
         if (
@@ -361,29 +396,23 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             problems.append(
                 "server-unit-shards must run fail-fast: false across exact matrix shards [0, 1, 2, 3] without include/exclude"
             )
-        shard_lines = [
-            line.strip()
+        shard_steps = [
+            [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
             for step in server_shards.get("steps", [])
             if runs_with_bash(step, server_shards, server_workflow)
             and step.get("working-directory") == "apps/server"
             and "if" not in step
             and step.get("continue-on-error", False) is False
-            for line in str(step.get("run", "")).splitlines()
-            if line.strip()
         ]
-        shard_mapfile_line = (
+        required_shard_lines = [
+            "uv run python scripts/ci/select_pytest_shard.py --selftest",
             "mapfile -t SHARD_TARGETS < <(uv run python scripts/ci/select_pytest_shard.py"
-            ' --shard "${{ matrix.shard }}" --total 4)'
-        )
-        shard_pytest_line = (
+            ' --shard "${{ matrix.shard }}" --total 4)',
+            '[ "${#SHARD_TARGETS[@]}" -gt 0 ]',
             'env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL"'
-            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run pytest "${SHARD_TARGETS[@]}"'
-        )
-        if (
-            "uv run python scripts/ci/select_pytest_shard.py --selftest" not in shard_lines
-            or shard_mapfile_line not in shard_lines
-            or shard_pytest_line not in shard_lines
-        ):
+            ' DJANGO_SECRET_KEY="$DJANGO_SECRET_KEY" uv run pytest "${SHARD_TARGETS[@]}"',
+        ]
+        if required_shard_lines not in shard_steps:
             problems.append(
                 "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest"
             )
@@ -392,19 +421,25 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
     if not isinstance(rust_job, dict):
         problems.append("rust-and-desktop job is missing")
     else:
-        rust_lines = [
-            line.strip()
+        if "if" in rust_job or rust_job.get("continue-on-error", False) is not False:
+            problems.append("rust-and-desktop must be mandatory")
+        if "needs" in rust_job:
+            problems.append("rust-and-desktop must have no prerequisites")
+        rust_steps = [
+            [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
             for step in rust_job.get("steps", [])
             if runs_with_bash(step, rust_job, rust_workflow)
+            and "working-directory" not in step
             and "if" not in step
             and step.get("continue-on-error", False) is False
-            for line in str(step.get("run", "")).splitlines()
-            if line.strip()
         ]
-        if (
-            "python3 scripts/ci/check-cargo-advisories.py --selftest" not in rust_lines
-            or "python3 scripts/ci/check-cargo-advisories.py" not in rust_lines
-        ):
+        required_rust_advisory_lines = [
+            "python3 security/backports/glib-0.18.5/verify.py --selftest",
+            "python3 scripts/ci/qualify-glib-iterator.py --selftest",
+            "python3 scripts/ci/check-cargo-advisories.py --selftest",
+            "python3 scripts/ci/check-cargo-advisories.py",
+        ]
+        if required_rust_advisory_lines not in rust_steps:
             problems.append(
                 "rust-and-desktop must run unmasked Cargo.lock advisory gate and selftest"
             )
@@ -578,6 +613,16 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
             if "../../ee/pytest.ini" in str(step.get("run", "")):
                 step["run"] = "echo skipped"
 
+    def injected_static_gate(o, a):
+        for step in a["ci-server.yml"]["jobs"]["server-static-and-unit"]["steps"]:
+            if "ruff check --config ../../ee" in str(step.get("run", "")):
+                step["run"] = "set +e\n" + step["run"]
+
+    def masked_ee_pytest(o, a):
+        for step in a["ci-server.yml"]["jobs"]["server-static-and-unit"]["steps"]:
+            if "../../ee/pytest.ini" in str(step.get("run", "")):
+                step["run"] = step["run"].rstrip() + "\ntrue\n"
+
     def missing_server_shards(o, a):
         a["ci-server.yml"]["jobs"].pop("server-unit-shards")
 
@@ -607,6 +652,10 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         step = a["ci-server.yml"]["jobs"]["server-unit-shards"]["steps"][-1]
         step["run"] = step["run"].rstrip() + " || true\n"
 
+    def injected_shard_prefix(o, a):
+        step = a["ci-server.yml"]["jobs"]["server-unit-shards"]["steps"][-1]
+        step["run"] = "set +e\n" + step["run"]
+
     def missing_plan_license_gate(o, a):
         for step in o["jobs"]["plan"]["steps"]:
             if "scripts/ci/check-licenses.py" in str(step.get("run", "")):
@@ -618,6 +667,26 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
                 step["run"] = step["run"].replace(
                     "python3 scripts/ci/check-cargo-advisories.py", "echo skipped"
                 )
+
+    def injected_cargo_advisory_line(o, a):
+        for step in a["ci-rust-desktop.yml"]["jobs"]["rust-and-desktop"]["steps"]:
+            if "scripts/ci/check-cargo-advisories.py" in str(step.get("run", "")):
+                step["run"] = "set +e\n" + step["run"]
+
+    def soft_cargo_advisory_job(o, a):
+        a["ci-rust-desktop.yml"]["jobs"]["rust-and-desktop"]["continue-on-error"] = True
+
+    def skipped_cargo_advisory_job(o, a):
+        a["ci-rust-desktop.yml"]["jobs"]["rust-and-desktop"]["if"] = "false"
+
+    def needs_server_static(o, a):
+        a["ci-server.yml"]["jobs"]["server-static-and-unit"]["needs"] = ["missing-gate"]
+
+    def needs_server_shards(o, a):
+        a["ci-server.yml"]["jobs"]["server-unit-shards"]["needs"] = ["missing-gate"]
+
+    def needs_rust_desktop(o, a):
+        a["ci-rust-desktop.yml"]["jobs"]["rust-and-desktop"]["needs"] = ["missing-gate"]
 
     def soft_http_failure(o, a):
         a["ci-server.yml"]["jobs"]["http-image-acceptance"]["continue-on-error"] = True
@@ -750,6 +819,11 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         (missing_ee_ruff, "server-static-and-unit must run unmasked ruff check across ee/"),
         (missing_ee_mypy, "server-static-and-unit must run unmasked mypy across ee/"),
         (missing_ee_pytest, "server-static-and-unit must run unmasked pytest across ee/"),
+        (
+            injected_static_gate,
+            "server-static-and-unit must run exact unmasked static and policy gates",
+        ),
+        (masked_ee_pytest, "server-static-and-unit must run unmasked pytest across ee/"),
         (missing_server_shards, "server-unit-shards job is missing"),
         (soft_server_shards, "server-unit-shards must be mandatory"),
         (skipped_server_shards, "server-unit-shards must be mandatory"),
@@ -774,6 +848,10 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
             "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest",
         ),
         (
+            injected_shard_prefix,
+            "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest",
+        ),
+        (
             missing_plan_license_gate,
             "external npm dependency licence gate must be mandatory in plan",
         ),
@@ -781,6 +859,15 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
             missing_cargo_advisory_gate,
             "rust-and-desktop must run unmasked Cargo.lock advisory gate and selftest",
         ),
+        (
+            injected_cargo_advisory_line,
+            "rust-and-desktop must run unmasked Cargo.lock advisory gate and selftest",
+        ),
+        (soft_cargo_advisory_job, "rust-and-desktop must be mandatory"),
+        (skipped_cargo_advisory_job, "rust-and-desktop must be mandatory"),
+        (needs_server_static, "server-static-and-unit must have no prerequisites"),
+        (needs_server_shards, "server-unit-shards must have no prerequisites"),
+        (needs_rust_desktop, "rust-and-desktop must have no prerequisites"),
         (soft_http_failure, "server HTTP image acceptance must be mandatory"),
         (skipped_http_job, "server HTTP image acceptance must be mandatory"),
         (missing_exchange_live, "Matrix Session Exchange live proofs job is missing"),

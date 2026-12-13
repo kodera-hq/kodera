@@ -54,6 +54,14 @@ def _subjects(payload: dict[str, Any], name: str) -> frozenset[str] | None:
     return frozenset(value)
 
 
+def _is_consistent_member_set(member_set: MemberSet) -> bool:
+    return (
+        not (member_set.active & member_set.inactive)
+        and member_set.released <= member_set.active
+        and member_set.erased <= member_set.inactive
+    )
+
+
 def parse(payload: dict[str, Any]) -> MemberSet | None:
     revision = payload.get("revision")
     if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
@@ -66,9 +74,10 @@ def parse(payload: dict[str, Any]) -> MemberSet | None:
         return None
     if len(active) + len(inactive) + len(released) + len(erased) > MAX_SUBJECTS:
         return None
-    if active & inactive or not erased <= inactive:
+    member_set = MemberSet(revision, active, inactive, released, erased)
+    if not _is_consistent_member_set(member_set):
         return None
-    return MemberSet(revision, active, inactive, released, erased)
+    return member_set
 
 
 class Handlers:
@@ -136,6 +145,8 @@ class Handlers:
             return _failed("invalid_payload", "the member set is missing, malformed or too large")
         try:
             kept = self._state.keep(candidate)
+            if not _is_consistent_member_set(kept.in_force):
+                return _failed("internal_error", "the stored member set is inconsistent")
             outcome = self.apply(kept.in_force, received=True)
             return replace(outcome, applied_new=kept.applied_new)
         except Exception:  # noqa: BLE001 - reported as internal_error, never a crash
@@ -147,7 +158,11 @@ class Handlers:
         neither the others nor the guard. A received set also reactivates, and re-runs the
         follow-up steps for every inactive user; the periodic re-application only deactivates."""
         inactive = sorted(member_set.inactive)
-        released = sorted(member_set.released) if received else []
+        released = (
+            sorted((member_set.released & member_set.active) - member_set.inactive)
+            if received
+            else []
+        )
         counts = {"deactivated": 0, "reactivated": 0, "documents_kicked": 0, "erased": 0}
         failed = []
         engines: list[tuple[str, Any]] = [
@@ -318,6 +333,8 @@ class Handlers:
             return conflict
         current = self._state.member_set()
         if current is not None:
+            if not _is_consistent_member_set(current):
+                return _failed("internal_error", "the stored member set is inconsistent")
             try:
                 outcome = self.apply(current, received=False)
             except Exception:  # noqa: BLE001 - as in handle

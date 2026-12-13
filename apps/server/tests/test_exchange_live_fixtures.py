@@ -12,6 +12,7 @@ import jwt
 import pytest
 
 from dev.exchange_live.identity import write_fixtures
+from dev.exchange_live.stack import Stack
 from matrix_session import jwks as jwks_module
 from matrix_session.id_token import IdTokenRefusedError, verify_id_token
 from matrix_session.jwks import JwksCache
@@ -119,3 +120,16 @@ def test_exchange_live_compose_matches_pinned_service_digests() -> None:
     assert keycloak_match is not None
     assert synapse_match.group(0) in live_compose
     assert keycloak_match.group(0) in live_compose
+
+
+def test_exchange_live_stack_env_excludes_unrelated_host_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SOPS_AGE_KEY_FILE", "/should/not/leak")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://should-not-leak")
+    monkeypatch.setenv("DJANGO_SECRET_KEY", "should-not-leak")
+    stack = Stack(tmp_path, "docker compose")
+    assert "SOPS_AGE_KEY_FILE" not in stack.env
+    assert "DATABASE_URL" not in stack.env
+    assert "DJANGO_SECRET_KEY" not in stack.env
+    assert stack.env["EXCHANGE_CONFIG_DIR"] == str(tmp_path / "config")

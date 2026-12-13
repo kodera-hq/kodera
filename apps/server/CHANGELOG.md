@@ -10,12 +10,15 @@ Status: Active
   `staff_operator` grant for the staff identity and is audited; `enable` validates
   `--client-api-host` against `KODERA_MATRIX_DOMAIN_SUFFIX`, now read by the operator and job-queue
   profiles, and `override-stop` records a `--reason`. The operator module is omitted from the API
-  runtime image. **Upgrade step:** apply tenancy migration `0010_exchange_stop_override` before
-  serving this release, since exchange status reports select the override column and call its
-  clear function. It adds the three nullable stop-override columns, a `BEFORE INSERT` trigger
-  refusing a tenant created already overridden, and the `SECURITY DEFINER` function
-  `public.tenancy_clear_exchange_stop_override`, executable only by `kodera_api`, which
-  `configure_api_role` grants; voiding an override through it also resets the recorded stop interval.
+  runtime image. **Upgrade step:** apply tenancy migrations `0010_exchange_stop_override`
+  and `0011_exchange_insert_guard` before serving this release, since exchange status reports
+  select the override column and call its clear function. Migration `0010` adds the three nullable
+  stop-override columns, a `BEFORE INSERT` trigger refusing a tenant created already overridden,
+  and the `SECURITY DEFINER` function `public.tenancy_clear_exchange_stop_override`, executable only
+  by `kodera_api`, which `configure_api_role` grants; voiding an override through it also resets
+  the recorded stop interval. Migration `0011` adds a companion `BEFORE INSERT` trigger refusing a
+  tenant created with non-default `matrix_session_exchange`, host, disablement, receipt, or sweep
+  status columns.
 
 - Core API 0.74.0 adds read-only `Tenant.matrix_session_exchange` and
   `Tenant.matrix_session_exchange_url` to both tenant reads. The boolean immediately reflects
