@@ -77,6 +77,9 @@ struct ProximityVoluntaryCheckInView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var stacksAccessibilityLayout: Bool { dynamicTypeSize.isAccessibilitySize }
 
     private var palette: KoderaTokens.Palette {
         KoderaTokens.activePalette(for: colorScheme)
@@ -145,13 +148,26 @@ struct ProximityVoluntaryCheckInView: View {
 
     private var radarHeader: some View {
         VStack(alignment: .leading, spacing: KoderaTokens.Space.s4) {
-            HStack(alignment: .center, spacing: KoderaTokens.Space.s3) {
-                Label("proximity.voluntary_title", systemImage: "dot.radiowaves.left.and.right")
-                    .font(NativeTypography.heading)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: KoderaTokens.Space.s2)
-                if let key = ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: session.isSessionActive) {
-                    liveBadge(key)
+            if stacksAccessibilityLayout {
+                VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+                    Label("proximity.voluntary_title", systemImage: "dot.radiowaves.left.and.right")
+                        .font(NativeTypography.heading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    if let key = ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: session.isSessionActive) {
+                        liveBadge(key)
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: KoderaTokens.Space.s3) {
+                    Label("proximity.voluntary_title", systemImage: "dot.radiowaves.left.and.right")
+                        .font(NativeTypography.heading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: KoderaTokens.Space.s2)
+                    if let key = ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: session.isSessionActive) {
+                        liveBadge(key)
+                    }
                 }
             }
             ProximityRadarBeacon(isActive: session.isSessionActive, peerCount: session.peers.count, palette: palette,
@@ -198,30 +214,51 @@ struct ProximityVoluntaryCheckInView: View {
     // MARK: Settings
 
     private var durationSelector: some View {
-        VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+        let presets = Array(ProximitySessionDuration.allCases)
+        return VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
             Text("proximity.voluntary_duration_label")
                 .font(NativeTypography.caption)
                 .foregroundStyle(palette.ink3)
-            HStack(spacing: KoderaTokens.Space.s2) {
-                ForEach(ProximitySessionDuration.allCases, id: \.rawValue) { preset in
-                    let isSelected = session.selectedDuration == preset
-                    Button {
-                        session.selectedDuration = preset
-                    } label: {
-                        Text(LocalizedStringKey(ProximityVoluntaryPresentation.durationKey(for: preset)))
-                            .font(NativeTypography.monoCaption)
-                            .foregroundStyle(isSelected ? palette.onInverse : palette.ink2)
-                            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s10)
-                            .background(isSelected ? palette.action : palette.sunken, in: Capsule())
-                            .overlay(Capsule().strokeBorder(isSelected ? palette.action : palette.borderSoft))
-                            .contentShape(Capsule())
+            if stacksAccessibilityLayout {
+                let rows = stride(from: 0, to: presets.count, by: 2).map { index in
+                    Array(presets[index..<min(index + 2, presets.count)])
+                }
+                VStack(spacing: KoderaTokens.Space.s2) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        HStack(spacing: KoderaTokens.Space.s2) {
+                            ForEach(row, id: \.rawValue) { preset in
+                                durationButton(for: preset)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(session.isSessionActive)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            } else {
+                HStack(spacing: KoderaTokens.Space.s2) {
+                    ForEach(presets, id: \.rawValue) { preset in
+                        durationButton(for: preset)
+                    }
                 }
             }
         }
+    }
+
+    private func durationButton(for preset: ProximitySessionDuration) -> some View {
+        let isSelected = session.selectedDuration == preset
+        return Button {
+            session.selectedDuration = preset
+        } label: {
+            Text(LocalizedStringKey(ProximityVoluntaryPresentation.durationKey(for: preset)))
+                .font(NativeTypography.monoCaption)
+                .foregroundStyle(isSelected ? palette.onInverse : palette.ink2)
+                .padding(.horizontal, stacksAccessibilityLayout ? KoderaTokens.Space.s2 : 0)
+                .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s10)
+                .background(isSelected ? palette.action : palette.sunken, in: Capsule())
+                .overlay(Capsule().strokeBorder(isSelected ? palette.action : palette.borderSoft))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(session.isSessionActive)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var statusNoteField: some View {
@@ -314,15 +351,18 @@ struct ProximityVoluntaryCheckInView: View {
 
     private var peerRadarList: some View {
         VStack(alignment: .leading, spacing: KoderaTokens.Space.s3) {
-            HStack {
+            HStack(alignment: stacksAccessibilityLayout ? .top : .center, spacing: KoderaTokens.Space.s2) {
                 Text("proximity.voluntary_peers_heading")
                     .font(NativeTypography.emphasis)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: KoderaTokens.Space.s2)
                 if !session.peers.isEmpty {
                     Text(verbatim: "\(session.peers.count)")
                         .font(NativeTypography.monoCaption)
                         .foregroundStyle(palette.accentInk)
+                        .fixedSize()
                         .padding(.horizontal, KoderaTokens.Space.s2)
                         .padding(.vertical, KoderaTokens.Space.s1)
                         .background(palette.accentSoft, in: Capsule())

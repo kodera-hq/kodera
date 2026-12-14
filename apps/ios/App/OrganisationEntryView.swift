@@ -197,24 +197,40 @@ struct OrganisationEntryView: View {
         model.endAttempt()
     }
 
+    private var communityIconTile: some View {
+        Image(systemName: "person.3.sequence")
+            .font(NativeTypography.heading)
+            .dynamicTypeSize(...DynamicTypeSize.large)
+            .foregroundStyle(palette.accentInk)
+            .frame(width: KoderaTokens.Space.s10, height: KoderaTokens.Space.s10)
+            .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
+            .accessibilityHidden(true)
+    }
+
+    private var communityTitleBlock: some View {
+        VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
+            Text("welcome.community_title")
+                .font(NativeTypography.heading)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            Text("welcome.community_subtitle")
+                .font(NativeTypography.caption)
+                .foregroundStyle(palette.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var communityCard: some View {
         VStack(alignment: .leading, spacing: KoderaTokens.Space.s4) {
-            HStack(alignment: .top, spacing: KoderaTokens.Space.s3) {
-                Image(systemName: "person.3.sequence")
-                    .font(NativeTypography.heading)
-                    .dynamicTypeSize(...DynamicTypeSize.large)
-                    .foregroundStyle(palette.accentInk)
-                    .frame(width: KoderaTokens.Space.s10, height: KoderaTokens.Space.s10)
-                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
-                    Text("welcome.community_title")
-                        .font(NativeTypography.heading)
-                        .accessibilityAddTraits(.isHeader)
-                    Text("welcome.community_subtitle")
-                        .font(NativeTypography.caption)
-                        .foregroundStyle(palette.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
+            if controlsStacked {
+                VStack(alignment: .leading, spacing: KoderaTokens.Space.s3) {
+                    communityIconTile
+                    communityTitleBlock
+                }
+            } else {
+                HStack(alignment: .top, spacing: KoderaTokens.Space.s3) {
+                    communityIconTile
+                    communityTitleBlock
                 }
             }
             quickEntryButton(.enter)
