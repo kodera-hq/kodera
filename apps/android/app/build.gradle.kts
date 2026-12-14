@@ -39,6 +39,10 @@ android {
     compileSdk = 37
     buildToolsVersion = "37.0.0"
 
+    androidResources {
+        localeFilters += listOf("en", "fr")
+    }
+
     defaultConfig {
         applicationId = "io.kodera.app"
         minSdk = 26

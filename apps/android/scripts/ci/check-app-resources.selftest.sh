@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
             dump(root / "App/Resources/InfoPlist.xcstrings", {"strings": {}})
         else:
             import xml.etree.ElementTree as ET
-            for folder, lang in (("values", "fr"), ("values-en", "en")):
+            for folder, lang in (("values", "en"), ("values-fr", "fr")):
                 doc = ET.Element("resources")
                 ET.SubElement(doc, "string", name=key).text = value if lang == language else "Welcome"
                 write(root / f"app/src/main/res/{folder}/strings.xml", ET.tostring(doc, encoding="unicode"))
@@ -451,7 +451,7 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
         write(root / "app/src/main/res/values/strings.xml", '<resources><plurals name="count"><item quantity="one">Matrix</item><item quantity="other">Matrix</item></plurals><string-array name="choices"><item>BLE</item></string-array></resources>')
         expect("plurals and array items deduplicate", 2, "[matrix]")
         for source_set in ("main", "release", "staging"):
-            for folder in ("values", "values-en", "values-fr", "values-night", "values-fr-rCA", "values-b+en+US"):
+            for folder in ("values", "values-en-rGB", "values-fr", "values-night", "values-fr-rCA", "values-b+en+US"):
                 for filename in ("strings.xml", "arrays.xml", "extra.xml"):
                     reset()
                     path = root / f"app/src/{source_set}/res/{folder}/{filename}"
@@ -562,6 +562,8 @@ fresh() {
 }
 
 M=app/src/main
+EN=$M/res/values/strings.xml
+FR=$M/res/values-fr/strings.xml
 
 # replace FILE OLD NEW — exactly once. A helper that silently matched nothing
 # would leave the copy clean; it fails instead.
@@ -642,19 +644,19 @@ expect_unreadable() {
 }
 
 # Prove the existing command invokes the policy, with all older guards active.
-for language in fr en; do
+for language in en fr; do
   fresh
-  for folder in values values-en; do
+  for folder in values values-fr; do
     copy=Welcome
-    if { [ "$language" = fr ] && [ "$folder" = values ]; } || { [ "$language" = en ] && [ "$folder" = values-en ]; }; then copy=Matrix; fi
+    if { [ "$language" = en ] && [ "$folder" = values ]; } || { [ "$language" = fr ] && [ "$folder" = values-fr ]; }; then copy=Matrix; fi
     replace "$M/res/$folder/strings.xml" '</resources>' "<string name=\"fixture_copy\">$copy</string></resources>"
   done
   printf 'val fixture = R.string.fixture_copy\n' > "$work/$M/kotlin/CopyFixture.kt"
-  folder=values; if [ "$language" = en ]; then folder=values-en; fi
+  folder=values; if [ "$language" = fr ]; then folder=values-fr; fi
   expect_refusal "release jargon integration ($language)" 1 "res/$folder/strings.xml: fixture_copy ($language) uses \"Matrix\" [matrix]: Protocol name"
 done
 fresh
-for folder in values values-en; do
+for folder in values values-fr; do
   replace "$M/res/$folder/strings.xml" '</resources>' '<string name="fixture_copy">Matrix</string></resources>'
 done
 mkdir -p "$work/app/src/debug/kotlin/io/kodera/android"
@@ -737,22 +739,25 @@ expect_refusal "an empty token source identity" 1 \
   "the token source checksum differs between tokens.json, its manifest and KoderaTokens.kt"
 
 # ── catalogues ─────────────────────────────────────────────────────────────
-fresh; replace $M/res/values-en/strings.xml '<string name="discovery_action">' '<!-- dropped --><string name="discovery_action_gone">'
-expect_refusal "an English catalogue missing a French key" 3 "res/values-en/strings.xml lacks discovery_action"
+fresh; replace "$EN" '<string name="discovery_action">Search</string>' ''
+expect_refusal "the English default catalogue missing a French key" 1 "res/values/strings.xml (English, the default) lacks discovery_action"
 
-fresh; replace $M/res/values-en/strings.xml '</resources>' '<string name="english_only">Only here</string></resources>'
-expect_refusal "an English key with no French default" 2 \
-  "res/values/strings.xml (French, the default) lacks english_only"
+fresh; replace "$FR" '<string name="discovery_action">Rechercher</string>' ''
+expect_refusal "the French catalogue missing an English key" 1 "res/values-fr/strings.xml lacks discovery_action"
 
-fresh; replace $M/res/values/strings.xml '<string name="discovery_action">Rechercher</string>' '<string name="discovery_action"></string>'
+fresh; replace "$EN" '</resources>' '<string name="english_only">Only here</string></resources>'
+expect_refusal "an English key with no French translation" 2 \
+  "res/values-fr/strings.xml lacks english_only"
+
+fresh; replace "$EN" '<string name="discovery_action">Search</string>' '<string name="discovery_action"></string>'
 expect_refusal "an empty string" 1 "res/values/strings.xml: discovery_action is empty"
 
-# input_clear is required copy AND present in English, so both guards speak.
-fresh; replace $M/res/values/strings.xml '<string name="input_clear">Effacer</string>' ''
+# input_clear is required copy AND present in French, so both guards speak.
+fresh; replace "$EN" '<string name="input_clear">Clear</string>' ''
 expect_refusal "missing required accessible copy" 2 \
   "res/values/strings.xml lacks required accessible copy input_clear"
 
-fresh; python3 - "$work/$M/res/values/strings.xml" <<'PY'
+fresh; python3 - "$work/$EN" <<'PY'
 import re, sys
 p = sys.argv[1]; t = open(p).read()
 t, n = re.subn(r'\s*<string name="session_sign_out_hint">[^<]*</string>', "", t)
@@ -762,15 +767,15 @@ expect_refusal "missing sign-out hint" 2 \
   "res/values/strings.xml lacks required accessible copy session_sign_out_hint"
 
 # The sign-out hint states the per-client sign-out rule: a hint that says "this device" again is refused, in each language.
-fresh; replace $M/res/values/strings.xml 'Vous déconnecte de l’application Kodera sur tous vos appareils Android.' 'Ferme la session sur cet appareil.'
+fresh; replace "$FR" 'Vous déconnecte de l’application Kodera sur tous vos appareils Android.' 'Ferme la session sur cet appareil.'
 expect_refusal "a French sign-out hint that no longer says every device" 1 \
-  "res/values/strings.xml: session_sign_out_hint must read \"Vous déconnecte de l’application Kodera sur tous vos appareils Android.\""
+  "res/values-fr/strings.xml: session_sign_out_hint must read \"Vous déconnecte de l’application Kodera sur tous vos appareils Android.\""
 
-fresh; replace $M/res/values-en/strings.xml 'Signs you out of the Kodera app on all your Android devices.' 'Ends the session on this device.'
+fresh; replace "$EN" 'Signs you out of the Kodera app on all your Android devices.' 'Ends the session on this device.'
 expect_refusal "an English sign-out hint that no longer says every device" 1 \
-  "res/values-en/strings.xml: session_sign_out_hint must read \"Signs you out of the Kodera app on all your Android devices.\""
+  "res/values/strings.xml: session_sign_out_hint must read \"Signs you out of the Kodera app on all your Android devices.\""
 
-fresh; replace $M/res/values/strings.xml '<string name="session_restoring">Ouverture de Kodera…</string>' ''
+fresh; replace "$EN" '<string name="session_restoring">Opening Kodera…</string>' ''
 expect_refusal "missing restoring label" 2 \
   "res/values/strings.xml lacks required accessible copy session_restoring"
 
@@ -823,6 +828,15 @@ expect_refusal "a network security configuration" 1 \
 fresh; replace $M/AndroidManifest.xml 'android:enableOnBackInvokedCallback="true"' 'android:enableOnBackInvokedCallback="false"'
 expect_refusal "predictive back disabled" 1 'AndroidManifest.xml does not set android:enableOnBackInvokedCallback="true"'
 
+fresh; replace $M/AndroidManifest.xml 'android:localeConfig="@xml/locales_config"' 'android:localeConfig="@xml/other_locales"'
+expect_refusal "the application names another locale config" 1 'AndroidManifest.xml does not set android:localeConfig="@xml/locales_config"'
+
+fresh; replace $M/AndroidManifest.xml 'android:localeConfig="@xml/locales_config"' 'localeConfig="@xml/locales_config"'
+expect_refusal "the locale config lacks the Android namespace" 2 'AndroidManifest.xml has unexpected <application> attribute localeConfig'
+
+fresh; replace $M/AndroidManifest.xml 'android:allowBackup="false"' 'android:allowBackup="false" android:largeHeap="true"'
+expect_refusal "an unexpected application attribute" 1 'AndroidManifest.xml has unexpected <application> attribute android:largeHeap'
+
 fresh; replace $M/AndroidManifest.xml 'android:icon="@mipmap/ic_launcher"' 'android:icon="@mipmap/other"'
 expect_refusal "an unapproved launcher icon reference" 1 'AndroidManifest.xml does not set android:icon="@mipmap/ic_launcher"'
 
@@ -830,7 +844,7 @@ fresh; replace $M/AndroidManifest.xml 'android:roundIcon="@mipmap/ic_launcher_ro
 expect_refusal "an unapproved round launcher icon reference" 1 'AndroidManifest.xml does not set android:roundIcon="@mipmap/ic_launcher_round"'
 
 fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET"/></manifest>\n' > "$work/$M/AndroidManifest.xml"
-expect_refusal "a manifest with no application element" 10 'AndroidManifest.xml does not set android:allowBackup="false"'
+expect_refusal "a manifest with no application element" 11 'AndroidManifest.xml does not set android:allowBackup="false"'
 
 fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.CAMERA"/><application'
 expect_refusal "an extra permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
@@ -1003,8 +1017,8 @@ expect_refusal "debug overrides" 1 "debug/res/xml/debug_loopback_cleartext.xml m
 
 # ── literals in app sources ────────────────────────────────────────────────
 K=$M/kotlin/io/kodera/android
-fresh; replace $M/res/values/strings.xml '<string name="discovery_action">Rechercher</string>' '<string name="discovery_action">Rechercher sur https://id.example</string>'
-expect_refusal "a URL in a catalogue" 1 "main/res/values/strings.xml carries an http(s):// literal"
+fresh; replace "$FR" '<string name="discovery_action">Rechercher</string>' '<string name="discovery_action">Rechercher sur https://id.example</string>'
+expect_refusal "a URL in a catalogue" 1 "main/res/values-fr/strings.xml carries an http(s):// literal"
 
 fresh; printf '\nprivate const val FALLBACK = "HTTPS://core.example"\n' >> "$work/$K/MainActivity.kt"
 expect_refusal "an upper-case URL in app Kotlin" 1 "main/kotlin/io/kodera/android/MainActivity.kt carries an http(s):// literal"
@@ -1125,36 +1139,34 @@ expect_refusal "an example that drops a setting" 1 "config/local.properties.exam
 # no billing address, and no page opened outside sign-in. Each reintroduction
 # is refused for its own reason.
 SOLD="; the app sells nothing and links to no billing page"
-EN=$M/res/values-en/strings.xml
-FR=$M/res/values/strings.xml
 OFFER=$M/kotlin/io/kodera/android/session/Offer.kt
 lines() { wc -l < "$root/$1" | tr -d ' '; }
 
 fresh; replace $EN 'Turning on…' 'Upgrade to try again.'
 expect_refusal "an upgrade prompt in the English copy" 1 \
-  "res/values-en/strings.xml: proximity_voluntary_preparing carries commercial wording (\"Upgrade\")$SOLD"
+  "res/values/strings.xml: proximity_voluntary_preparing carries commercial wording (\"Upgrade\")$SOLD"
 
 fresh; replace $FR 'Activation…' 'Passez à un abonnement.'
 expect_refusal "commercial wording in the French copy" 1 \
-  "res/values/strings.xml: proximity_voluntary_preparing carries commercial wording (\"abonnement\")$SOLD"
+  "res/values-fr/strings.xml: proximity_voluntary_preparing carries commercial wording (\"abonnement\")$SOLD"
 
 fresh; replace $EN 'finish on the web, then come back here.' 'see pricing on the web.'
 expect_refusal "a pricing pointer in the no-organisation copy" 1 \
-  "res/values-en/strings.xml: session_no_organisation carries commercial wording (\"pricing\")$SOLD"
+  "res/values/strings.xml: session_no_organisation carries commercial wording (\"pricing\")$SOLD"
 
 fresh; replace $EN 'Turning on…' 'Choose a plan to continue.'
 expect_refusal "plan wording in the copy" 1 \
-  "res/values-en/strings.xml: proximity_voluntary_preparing carries commercial wording (\"plan\")$SOLD"
+  "res/values/strings.xml: proximity_voluntary_preparing carries commercial wording (\"plan\")$SOLD"
 
 fresh; replace $EN 'Turning on…' 'Manage your subscription.'
 expect_refusal "subscription wording in the copy" 1 \
-  "res/values-en/strings.xml: proximity_voluntary_preparing carries commercial wording (\"subscription\")$SOLD"
+  "res/values/strings.xml: proximity_voluntary_preparing carries commercial wording (\"subscription\")$SOLD"
 
 fresh; replace $FR 'Activation…' 'Seulement 9 € par appareil.'
-expect_refusal "a price in the copy" 1 "res/values/strings.xml: proximity_voluntary_preparing states a price (\"9 €\")$SOLD"
+expect_refusal "a price in the copy" 1 "res/values-fr/strings.xml: proximity_voluntary_preparing states a price (\"9 €\")$SOLD"
 
 fresh; replace $EN 'Turning on…' 'Only $4 each.'
-expect_refusal "a dollar price in the copy" 1 "res/values-en/strings.xml: proximity_voluntary_preparing states a price (\"\$4\")$SOLD"
+expect_refusal "a dollar price in the copy" 1 "res/values/strings.xml: proximity_voluntary_preparing states a price (\"\$4\")$SOLD"
 
 fresh
 replace $EN '<string name="proximity_voluntary_preparing">' '<string name="offer_checkout">Continue</string>
@@ -1428,9 +1440,16 @@ merged_fresh; replace $F 'android:roundIcon="@mipmap/ic_launcher_round"' 'androi
 expect_merged_refusal "round launcher icon replaced in merged manifest" 1 \
   'merged manifest does not set android:roundIcon="@mipmap/ic_launcher_round"'
 
+merged_fresh; replace $F '        android:localeConfig="@xml/locales_config"
+' ''
+expect_merged_refusal "locale config dropped during merge" 1 'merged manifest does not set android:localeConfig="@xml/locales_config"'
+
+release_fresh; replace $F 'android:allowBackup="false"' 'android:allowBackup="false" android:largeHeap="true"'
+expect_merged_refusal "an unexpected merged application attribute" 1 'merged manifest has unexpected <application> attribute android:largeHeap'
+
 # Every application guard speaks; there are no components to read.
 merged_fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET" /></manifest>\n' > "$work/merged.xml"
-expect_merged_refusal "a manifest with no application element" 7 'merged manifest does not set android:allowBackup="false"'
+expect_merged_refusal "a manifest with no application element" 8 'merged manifest does not set android:allowBackup="false"'
 
 # AppAuth's redirect receiver: exactly VIEW + DEFAULT + BROWSABLE and the one scheme.
 RA="net.openid.appauth.RedirectUriReceiverActivity"
@@ -1596,6 +1615,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=223
+expected_cases=229
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"
