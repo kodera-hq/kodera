@@ -13,6 +13,7 @@ import { useRouter } from '@tanstack/react-router'
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useNarrowViewport } from '../../app/useNarrowViewport'
 import { useOnlineStatus } from '../../app/useOnlineStatus'
 import type { MessageKey } from '../../i18n'
 import { Avatar } from '../../ui/Avatar/Avatar'
@@ -37,6 +38,8 @@ import {
 } from '../../ui/Table/Table'
 import { TextField } from '../../ui/TextField/TextField'
 import { useToast } from '../../ui/Toast/Toast'
+import { cx } from '../../ui/cx'
+import { TOUCH_TARGET_HEIGHT } from '../../ui/touchTarget'
 import { useLocale } from '../invoices/useLocale'
 import { trackMemberRemoved, trackRoleChanged } from './analytics'
 import {
@@ -109,6 +112,7 @@ export function MembersPanel({
   const { t } = useTranslation()
   const locale = useLocale()
   const notify = useToast()
+  const narrow = useNarrowViewport()
   const online = useOnlineStatus()
   /** The directory, for a caller who manages people; their colleagues, for any other. */
   const directory = managesPeople(callerRole)
@@ -313,8 +317,7 @@ export function MembersPanel({
 
   const canInvite = directory
   const searchLabel = t(SEARCH_LABEL[directory ? 'directory' : 'colleagues'])
-  // The directory has five columns; the colleagues' list has three: no address, no row menu.
-  const columns = directory ? 5 : 3
+  const columns = directory ? (narrow ? 3 : 5) : narrow ? 2 : 3
   const inviteItems: DropdownMenuEntry[] = [
     {
       label: t('console.people.list.action-invite-email'),
@@ -398,12 +401,18 @@ export function MembersPanel({
         <Table caption={t('console.people.list.title')}>
           <TableHead>
             <TableRow>
-              <TableHeaderCell>{t('console.people.list.label-column-name')}</TableHeaderCell>
+              <TableHeaderCell className="narrow:px-3">
+                {t('console.people.list.label-column-name')}
+              </TableHeaderCell>
               {directory ? (
-                <TableHeaderCell>{t('console.people.list.label-column-email')}</TableHeaderCell>
+                <TableHeaderCell className="narrow:hidden">
+                  {t('console.people.list.label-column-email')}
+                </TableHeaderCell>
               ) : null}
-              <TableHeaderCell>{t('console.people.list.label-column-role')}</TableHeaderCell>
-              <TableHeaderCell status>
+              <TableHeaderCell className="narrow:px-3">
+                {t('console.people.list.label-column-role')}
+              </TableHeaderCell>
+              <TableHeaderCell status className="narrow:hidden">
                 {t(
                   directory
                     ? 'console.people.list.label-column-last-sign-in'
@@ -411,7 +420,7 @@ export function MembersPanel({
                 )}
               </TableHeaderCell>
               {directory ? (
-                <TableHeaderCell>
+                <TableHeaderCell className="narrow:px-3">
                   <span className="sr-only">{t('console.people.list.label-column-actions')}</span>
                 </TableHeaderCell>
               ) : null}
@@ -420,7 +429,7 @@ export function MembersPanel({
           <TableBody aria-busy={memberships.isLoading ? true : undefined}>
             {memberships.isLoading ? (
               <TableRow>
-                <TableCell colSpan={columns}>
+                <TableCell colSpan={columns} className="narrow:px-3">
                   <span role="status" className="sr-only">
                     {t('console.common.a11y-loading')}
                   </span>
@@ -432,7 +441,7 @@ export function MembersPanel({
               </TableRow>
             ) : rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={columns} className="py-8 text-center">
+                <TableCell colSpan={columns} className="py-8 text-center narrow:px-3">
                   <div className="flex flex-col items-center gap-3">
                     <p>{t('console.people.list.empty-search', { query: search.trim() })}</p>
                     <Button variant="secondary" onClick={() => setSearch('')}>
@@ -450,7 +459,7 @@ export function MembersPanel({
                   <TableRow key={member.id}>
                     <TableHeaderCell
                       scope="row"
-                      className="text-md font-regular text-c-ink normal-case"
+                      className="text-md font-regular text-c-ink normal-case narrow:px-3"
                     >
                       <span className="flex items-center gap-3">
                         <Avatar
@@ -470,7 +479,11 @@ export function MembersPanel({
                         <button
                           type="button"
                           data-member-id={member.id}
-                          className="text-left font-medium text-c-ink"
+                          className={cx(
+                            'rounded-sm text-left font-medium text-c-ink focus-visible:ring focus-visible:outline-hidden',
+                            'narrow:inline-flex narrow:items-center narrow:wrap-anywhere',
+                            TOUCH_TARGET_HEIGHT
+                          )}
                           onClick={() => onNavigate({ to: 'member', memberId: member.id })}
                         >
                           {name}
@@ -478,7 +491,7 @@ export function MembersPanel({
                       </span>
                     </TableHeaderCell>
                     {directory ? (
-                      <TableCell className="max-w-[240px] truncate">
+                      <TableCell className="max-w-[240px] truncate narrow:hidden">
                         {/* A manager is told every address Core holds: none here is an account
                             with no address (an on-site access). A dash for the eye, and the
                             words for a screen reader, which would otherwise read an empty cell. */}
@@ -490,10 +503,10 @@ export function MembersPanel({
                         )}
                       </TableCell>
                     ) : null}
-                    <TableCell>
+                    <TableCell className="narrow:px-3">
                       <Badge>{t(ROLE_LABEL[member.role])}</Badge>
                     </TableCell>
-                    <TableStatusCell>
+                    <TableStatusCell className="narrow:hidden">
                       {!directory ? (
                         // A colleague's sign-in and kind of account are withheld: the row says
                         // the membership's state, which Core says of everyone, and nothing a
@@ -518,7 +531,7 @@ export function MembersPanel({
                       )}
                     </TableStatusCell>
                     {directory ? (
-                      <TableRowActions>
+                      <TableRowActions className="narrow:px-3">
                         {menu.length === 0 ? null : (
                           <DropdownMenu
                             label={t('console.people.list.a11y-row-actions', { person: name })}

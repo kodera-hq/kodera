@@ -36,7 +36,8 @@ JOB_SELECTORS = {
     "rust-desktop": "rust",
     "native-crypto-bridge": "rust",
     "wasm-browser-check": "rust",
-    "mobile": "mobile",
+    "ios": "ios",
+    "android": "android",
 }
 AREAS = set(JOB_SELECTORS.values())
 JOB_WORKFLOWS = {
@@ -44,7 +45,8 @@ JOB_WORKFLOWS = {
     "web": "ci-web.yml",
     "rust-desktop": "ci-rust-desktop.yml",
     "native-crypto-bridge": "ci-native-crypto-bridge.yml",
-    "mobile": "ci-mobile.yml",
+    "ios": "ci-ios.yml",
+    "android": "ci-android.yml",
 }
 
 
@@ -486,6 +488,84 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             }
             if not commands & admitted:
                 problems.append(f"Community regression discovery requires unmasked suite {suite}")
+    web_workflow = area_docs.get("ci-web.yml") or {}
+    web_jobs = web_workflow.get("jobs") or {}
+    web_e2e = web_jobs.get("web-e2e")
+    if not isinstance(web_e2e, dict):
+        problems.append("web-e2e job is missing")
+    else:
+        if "if" in web_e2e or web_e2e.get("continue-on-error", False) is not False:
+            problems.append("web-e2e must be mandatory")
+        if web_e2e.get("needs") not in ("web", ["web"]):
+            problems.append("web-e2e must depend directly on web")
+        strategy = web_e2e.get("strategy") or {}
+        matrix_obj = strategy.get("matrix")
+        if (
+            strategy.get("fail-fast") is not False
+            or not isinstance(matrix_obj, dict)
+            or set(matrix_obj) != {"shard"}
+            or matrix_obj.get("shard") != [1, 2, 3]
+        ):
+            problems.append(
+                "web-e2e must run fail-fast: false across exact matrix shards [1, 2, 3] without include/exclude"
+            )
+        e2e_steps = [
+            [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+            for step in web_e2e.get("steps", [])
+            if runs_with_bash(step, web_e2e, web_workflow)
+            and step.get("working-directory") == "apps/web"
+            and "if" not in step
+            and step.get("continue-on-error", False) is False
+        ]
+        required_e2e_lines = [
+            "rm -f e2e-report/report.json",
+            "KODERA_SKIP_PRECOMPRESS=1 npm run test:e2e -- --shard=${{ matrix.shard }}/3",
+            "python3 ../../scripts/ci/check-web-e2e-shard-report.py --selftest",
+            'python3 ../../scripts/ci/check-web-e2e-shard-report.py --report e2e-report/report.json --shard "${{ matrix.shard }}" --total 3',
+        ]
+        if required_e2e_lines not in e2e_steps:
+            problems.append(
+                "web-e2e must run unmasked 3-shard Playwright suite with fresh shard-report verification"
+            )
+    web_layout = web_jobs.get("web-layout")
+    if not isinstance(web_layout, dict):
+        problems.append("web-layout job is missing")
+    else:
+        if "if" in web_layout or web_layout.get("continue-on-error", False) is not False:
+            problems.append("web-layout must be mandatory")
+        if web_layout.get("needs") not in ("web", ["web"]):
+            problems.append("web-layout must depend directly on web to stay parallel with web-e2e")
+        layout_steps = [
+            [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+            for step in web_layout.get("steps", [])
+            if runs_with_bash(step, web_layout, web_workflow)
+            and step.get("working-directory") == "apps/web"
+            and "if" not in step
+            and step.get("continue-on-error", False) is False
+        ]
+        if ["npm run test:layout"] not in layout_steps:
+            problems.append("web-layout must run unmasked call-stage layout Playwright suite")
+    required_native_token_cmd = [
+        "python3 scripts/ci/check-native-tokens.py --selftest && python3 scripts/ci/check-native-tokens.py"
+    ]
+    for workflow_name, job_name in (("ci-ios.yml", "ios-checks"), ("ci-android.yml", "android-checks")):
+        mobile_workflow = area_docs.get(workflow_name) or {}
+        mobile_job = (mobile_workflow.get("jobs") or {}).get(job_name)
+        if not isinstance(mobile_job, dict):
+            problems.append(f"{workflow_name} job `{job_name}` is missing")
+            continue
+        if "if" in mobile_job or mobile_job.get("continue-on-error", False) is not False:
+            problems.append(f"{workflow_name} job `{job_name}` must be mandatory")
+        token_steps = [
+            [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+            for step in mobile_job.get("steps", [])
+            if runs_with_bash(step, mobile_job, mobile_workflow)
+            and "working-directory" not in step
+            and "if" not in step
+            and step.get("continue-on-error", False) is False
+        ]
+        if required_native_token_cmd not in token_steps:
+            problems.append(f"{workflow_name} job `{job_name}` must run unmasked check-native-tokens.py")
     return problems
 
 
@@ -524,8 +604,8 @@ def selftest(root: Path) -> None:
         a["ci-web.yml"].pop(True, None)
 
     def uncalled(o, a):
-        o["jobs"].pop("mobile")
-        o["jobs"][AGGREGATE]["needs"].remove("mobile")
+        o["jobs"].pop("ios")
+        o["jobs"][AGGREGATE]["needs"].remove("ios")
 
     def missing_target(o, a):
         o["jobs"]["web"]["uses"] = "./.github/workflows/ci-webz.yml"
@@ -548,7 +628,7 @@ def selftest(root: Path) -> None:
         o["jobs"][AGGREGATE]["needs"].remove("native-crypto-bridge")
 
     def crosswired_native_bridge(o, a):
-        o["jobs"]["native-crypto-bridge"]["if"] = "needs.plan.outputs.mobile == 'true'"
+        o["jobs"]["native-crypto-bridge"]["if"] = "needs.plan.outputs.ios == 'true'"
 
     def wrong_native_workflow(o, a):
         o["jobs"]["native-crypto-bridge"]["uses"] = "./.github/workflows/ci-rust-desktop.yml"
@@ -768,6 +848,34 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
             "run": {"shell": "bash -n {0}"}
         }
 
+    def missing_web_e2e(o, a):
+        a["ci-web.yml"]["jobs"].pop("web-e2e")
+
+    def incomplete_web_e2e_shards(o, a):
+        a["ci-web.yml"]["jobs"]["web-e2e"]["strategy"]["matrix"]["shard"] = [1, 2]
+
+    def masked_web_e2e(o, a):
+        step = a["ci-web.yml"]["jobs"]["web-e2e"]["steps"][-1]
+        step["run"] = step["run"].replace("--shard=${{ matrix.shard }}/3", "--shard=1/3")
+
+    def missing_web_layout(o, a):
+        a["ci-web.yml"]["jobs"].pop("web-layout")
+
+    def serialized_web_layout(o, a):
+        a["ci-web.yml"]["jobs"]["web-layout"]["needs"] = "web-e2e"
+
+    def dropped_android_token_check(o, a):
+        steps = a["ci-android.yml"]["jobs"]["android-checks"]["steps"]
+        a["ci-android.yml"]["jobs"]["android-checks"]["steps"] = [
+            s for s in steps if "check-native-tokens.py" not in str(s.get("run", ""))
+        ]
+
+    def dropped_ios_token_check(o, a):
+        steps = a["ci-ios.yml"]["jobs"]["ios-checks"]["steps"]
+        a["ci-ios.yml"]["jobs"]["ios-checks"]["steps"] = [
+            s for s in steps if "check-native-tokens.py" not in str(s.get("run", ""))
+        ]
+
     def syntax_only_workflow_defaults(o, a):
         a["ci-server.yml"]["defaults"] = {"run": {"shell": "bash -n {0}"}}
 
@@ -897,7 +1005,14 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         (drop_always, "must run `if: always()`"),
         (add_job, "job `extra` is not in `ci-ok` needs"),
         (area_push, "ci-web.yml must trigger only on workflow_call"),
-        (uncalled, "ci-mobile.yml is a CI area that ci.yml never calls"),
+        (uncalled, "ci-ios.yml is a CI area that ci.yml never calls"),
+        (missing_web_e2e, "web-e2e job is missing"),
+        (incomplete_web_e2e_shards, "web-e2e must run fail-fast: false across exact matrix shards [1, 2, 3] without include/exclude"),
+        (masked_web_e2e, "web-e2e must run unmasked 3-shard Playwright suite with fresh shard-report verification"),
+        (missing_web_layout, "web-layout job is missing"),
+        (serialized_web_layout, "web-layout must depend directly on web to stay parallel with web-e2e"),
+        (dropped_android_token_check, "ci-android.yml job `android-checks` must run unmasked check-native-tokens.py"),
+        (dropped_ios_token_check, "ci-ios.yml job `ios-checks` must run unmasked check-native-tokens.py"),
         (missing_target, "calls ./.github/workflows/ci-webz.yml, which does not exist"),
         (ungated, "job `server` is not gated by the plan"),
         (lax_judge, "ci-ok must execute its Python results judge directly"),
@@ -960,6 +1075,10 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         ("ci-rust-desktop.yml", "rust-and-desktop", "check-cargo-advisories.py"),
         ("ci-server.yml", "community-coldstart", "accept_coldstart.py"),
         ("ci-server.yml", "exchange-live", "dev.exchange_live.run"),
+        ("ci-web.yml", "web-e2e", "check-web-e2e-shard-report.py"),
+        ("ci-web.yml", "web-layout", "npm run test:layout"),
+        ("ci-ios.yml", "ios-checks", "check-native-tokens.py"),
+        ("ci-android.yml", "android-checks", "check-native-tokens.py"),
     )
     shell_mutations = 0
     for filename, job_name, marker in proof_steps:

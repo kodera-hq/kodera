@@ -91,10 +91,14 @@ jobs:
           node scripts/check-bundle-budget.mjs --profile staging
 
   web-e2e:
-    name: Web End-to-End Suite
+    name: Web End-to-End Suite (${{ matrix.shard }}/3)
     needs: web
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,9 +113,33 @@ jobs:
         run: |
           npx playwright install chromium
           npx playwright screenshot --browser chromium --timeout 10000 about:blank "$RUNNER_TEMP/chromium-runtime.png"
-      - name: Run full Playwright E2E suite
+      - name: Run Playwright E2E shard ${{ matrix.shard }}/3
         working-directory: apps/web
-        run: KODERA_SKIP_PRECOMPRESS=1 npm run test:e2e
+        run: |
+          rm -f e2e-report/report.json
+          KODERA_SKIP_PRECOMPRESS=1 npm run test:e2e -- --shard=${{ matrix.shard }}/3
+          python3 ../../scripts/ci/check-web-e2e-shard-report.py --selftest
+          python3 ../../scripts/ci/check-web-e2e-shard-report.py --report e2e-report/report.json --shard "${{ matrix.shard }}" --total 3
+
+  web-layout:
+    name: Web Call-Stage Layout Suite
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Install locked workspace dependencies
+        run: npm ci --ignore-scripts
+      - name: Install Playwright browsers
+        working-directory: apps/web
+        run: |
+          npx playwright install chromium
+          npx playwright screenshot --browser chromium --timeout 10000 about:blank "$RUNNER_TEMP/chromium-runtime.png"
       - name: Run call-stage layout Playwright suite
         working-directory: apps/web
         run: npm run test:layout
