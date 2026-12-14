@@ -45,4 +45,22 @@ internal object NativeTypography {
         labelMedium = emphasis.copy(fontSize = KoderaTokens.FontSize.md),
         labelSmall = caption,
     )
+
+    val mobile: Mobile
+        get() = Mobile
+
+    object Mobile {
+        val largeTitle = KoderaTokens.TextStyle.largeTitle.copy(fontFamily = sans)
+        val title = KoderaTokens.TextStyle.title.copy(fontFamily = sans)
+        val headline = KoderaTokens.TextStyle.headline.copy(fontFamily = sans)
+        val body = KoderaTokens.TextStyle.body.copy(fontFamily = sans)
+        val bodyCompact = KoderaTokens.TextStyle.bodyCompact.copy(fontFamily = sans)
+        val author = KoderaTokens.TextStyle.author.copy(fontFamily = sans)
+        val callout = KoderaTokens.TextStyle.callout.copy(fontFamily = sans)
+        val footnote = KoderaTokens.TextStyle.footnote.copy(fontFamily = sans)
+        val caption = KoderaTokens.TextStyle.caption.copy(fontFamily = sans)
+        val sectionLabel = KoderaTokens.TextStyle.sectionLabel.copy(fontFamily = sans)
+        val mono = KoderaTokens.TextStyle.mono.copy(fontFamily = NativeTypography.mono)
+        val monoCaption = KoderaTokens.TextStyle.monoCaption.copy(fontFamily = NativeTypography.mono)
+    }
 }
