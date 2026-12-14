@@ -357,4 +357,14 @@
     <string name="sign_out_finishing">Déconnexion en cours. Réessayez pour continuer.</string>
     <string name="workspace_sign_out">Se déconnecter de cet espace</string>
     <string name="workspace_sign_out_shared">Un autre espace partage cette connexion. Pour vous déconnecter de tous les espaces, choisissez Se déconnecter.</string>
+    <string name="kit_section_expanded">Dépliée</string>
+    <string name="kit_section_collapsed">Repliée</string>
+    <string name="kit_channel_unread">Non lu</string>
+    <string name="kit_channel_muted">En sourdine</string>
+    <string name="kit_channel_private">Salon privé</string>
+    <string name="kit_channel_read_only">Lecture seule</string>
+    <string name="kit_channel_voice">Salon vocal</string>
+    <string name="kit_channel_mention_one">1 mention</string>
+    <string name="kit_channel_mentions_many">%1$d mentions</string>
+    <string name="kit_channel_mentions_overflow">99+ mentions</string>
 </resources>

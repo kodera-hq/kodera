@@ -357,4 +357,14 @@
     <string name="sign_out_finishing">Sign-out is finishing. Retry to continue.</string>
     <string name="workspace_sign_out">Sign out of this workspace</string>
     <string name="workspace_sign_out_shared">Another workspace shares this sign-in. To sign out of all workspaces, choose Sign out.</string>
+    <string name="kit_section_expanded">Expanded</string>
+    <string name="kit_section_collapsed">Collapsed</string>
+    <string name="kit_channel_unread">Unread</string>
+    <string name="kit_channel_muted">Muted</string>
+    <string name="kit_channel_private">Private channel</string>
+    <string name="kit_channel_read_only">Read-only</string>
+    <string name="kit_channel_voice">Voice channel</string>
+    <string name="kit_channel_mention_one">1 mention</string>
+    <string name="kit_channel_mentions_many">%1$d mentions</string>
+    <string name="kit_channel_mentions_overflow">99+ mentions</string>
 </resources>
