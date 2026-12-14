@@ -6,7 +6,7 @@ Gradle and AGP do not fail a build on any of these, and each ships silently:
 - generated tokens edited by hand, or regenerated from an unqualified producer;
 - a French string with no English counterpart, or an English string with no
   French default (which crashes on a French device), an empty string, or
-  missing accessible copy;
+  missing accessible copy, or a strings.xml key with no release or DEBUG reference;
 - a font file that drifted from its source hash, one that is not bound, or a
   binding to another face; a font licence notice that is missing or drifted;
 - an AndroidManifest.xml that allows backup or cleartext traffic, lacks the
@@ -97,20 +97,14 @@ PINNED_COPY = {
     ('values', 'conversation_load_error'): 'Impossible de charger les messages.',
     ('values', 'conversation_status_refresh_failed'): 'Connexion perdue. Nouvel essai en cours…',
     ('values', 'conversation_empty_timeline'): "Aucun message dans ce salon pour l’instant.",
-    ('values', 'conversation_delivery_failed'): "Échec de l’envoi. Touchez pour réessayer.",
     ('values', 'conversation_retry_send'): 'Réessayer',
-    ('values', 'workspace_open_channel_hint'): 'Touchez un salon actif pour ouvrir sa discussion.',
-    ('values', 'conversation_companion_audio_badge'): 'Salon écrit associé au salon audio',
-    ('values', 'conversation_status_secure_transport_required'): 'L’envoi est désactivé tant qu’un salon public n’est pas vérifié. Les salons confidentiels et chiffrés nécessitent la messagerie sécurisée.',
+    ('values', 'conversation_status_secure_transport_required'): 'L’envoi n’est pas encore possible ici sur mobile.',
     ('values-en', 'conversation_status_connecting'): 'Loading messages…',
     ('values-en', 'conversation_load_error'): "Couldn\\'t load messages.",
     ('values-en', 'conversation_status_refresh_failed'): 'Connection lost. Retrying…',
     ('values-en', 'conversation_empty_timeline'): 'No messages in this channel yet.',
-    ('values-en', 'conversation_delivery_failed'): 'Not sent. Tap to retry.',
     ('values-en', 'conversation_retry_send'): 'Try again',
-    ('values-en', 'workspace_open_channel_hint'): 'Tap an active channel to open its conversation.',
-    ('values-en', 'conversation_companion_audio_badge'): 'Companion text chat for audio channel',
-    ('values-en', 'conversation_status_secure_transport_required'): 'Sending is disabled until a public channel is verified. Confidential and encrypted channels require secure messaging support.',
+    ('values-en', 'conversation_status_secure_transport_required'): 'You can’t send messages here on mobile yet.',
 }
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"
@@ -539,6 +533,7 @@ def findings(root):
 
     errors += build_findings(root)
     errors += commercial_findings(root)
+    errors += dead_key_findings(root)
     errors += jargon_findings(root)
     return errors
 
@@ -951,6 +946,25 @@ def jargon_findings(root):
         debug_only = {key for key, uses in references.items() if uses == {True}}
         hits = jargon_matches(values, debug_only, terms)
         return jargon_allowlist(root, keys, terms, hits)
+    except JargonInvalid as exc:
+        return [str(exc)]
+
+
+def dead_key_findings(root):
+    """Every strings.xml key needs a release or DEBUG use; tests never keep it alive."""
+    try:
+        references = jargon_references(root)
+        errors = []
+        src = root / "app/src"
+        for path in sorted(src.glob("*/res/values*/strings.xml")):
+            source_set = path.relative_to(src).parts[0]
+            if source_set.startswith(("test", "androidTest")):
+                continue
+            for entry in read_xml(path):
+                key = entry.get("name")
+                if key and key not in references:
+                    errors.append(f"{path.relative_to(src)}: {key} has no release or DEBUG reference")
+        return errors
     except JargonInvalid as exc:
         return [str(exc)]
 

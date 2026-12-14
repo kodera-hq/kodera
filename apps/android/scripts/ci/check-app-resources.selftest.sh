@@ -482,6 +482,27 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
             expect(label, count, "approved Cobalt x Givre launcher palette" if count else None,
                    gate=lambda r: g["launcher_icon_findings"](r / "app/src/main"))
 
+    # Dead keys are checked independently of jargon: even ordinary prose needs a use.
+    key = reset()
+    expect("unreferenced bilingual strings", 2, "has no release or DEBUG reference", gate=g["dead_key_findings"])
+    reference(key, debug=True)
+    expect("DEBUG reference keeps a key", gate=g["dead_key_findings"])
+    reference(key)
+    expect("release reference keeps a key", gate=g["dead_key_findings"])
+    reset()
+    reference(key, text=f"// R.string.{key}\n/* R.string.{key} */")
+    expect("comments do not keep a key", 2, "has no release or DEBUG reference", gate=g["dead_key_findings"])
+    reference(key, source_set="test")
+    expect("tests do not keep a key", 2, "has no release or DEBUG reference", gate=g["dead_key_findings"])
+    reset()
+    reference(key, debug=True)
+    write(root / "app/src/main/res/values-en-rGB/strings.xml",
+          '<resources><string name="unused_regional">Welcome</string></resources>')
+    expect("regional dead key", 1, "unused_regional has no release or DEBUG reference", gate=g["dead_key_findings"])
+    reset()
+    reference(key)
+    expect("empty allowance passes without jargon")
+
     # Every seed is necessary, independently: removing any one exposes exactly
     # its own key/language/term finding, with the public main's exit and summary.
     keys, values = g["jargon_catalogues"](source)
@@ -495,7 +516,7 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
         identity = (e["key"], e["language"], e["term"])
         expect("remove seed " + str(identity), 1, hits[identity],
                gate=lambda r: g["jargon_allowlist"](r, keys, terms, hits))
-    assert cases == (254 if platform == "ios" else 427) + len(seed), ("jargon case coverage changed", cases)
+    assert cases == (254 if platform == "ios" else 434) + len(seed), ("jargon case coverage changed", cases)
     print(f"jargon self-test passed: {cases} cases; 35 term pairs; {len(seed)} independent seed removals")
 JARGON_TESTS
 }
@@ -628,6 +649,7 @@ for language in fr en; do
     if { [ "$language" = fr ] && [ "$folder" = values ]; } || { [ "$language" = en ] && [ "$folder" = values-en ]; }; then copy=Matrix; fi
     replace "$M/res/$folder/strings.xml" '</resources>' "<string name=\"fixture_copy\">$copy</string></resources>"
   done
+  printf 'val fixture = R.string.fixture_copy\n' > "$work/$M/kotlin/CopyFixture.kt"
   folder=values; if [ "$language" = en ]; then folder=values-en; fi
   expect_refusal "release jargon integration ($language)" 1 "res/$folder/strings.xml: fixture_copy ($language) uses \"Matrix\" [matrix]: Protocol name"
 done
@@ -641,6 +663,9 @@ expect_clean "DEBUG-only jargon integration"
 
 fresh
 expect_clean "the real app/src passes"
+fresh
+replace "$M/res/values/strings.xml" '</resources>' '<string name="unused_copy">Welcome</string></resources>'
+expect_refusal "a dead strings.xml key" 2 "main/res/values/strings.xml: unused_copy has no release or DEBUG reference"
 
 # Each forbidden metadata chunk is independently refused, with a valid CRC.
 for case in tEXt iTXt zTXt eXIf caBX dSIG uppercase; do
@@ -713,10 +738,10 @@ expect_refusal "an empty token source identity" 1 \
 
 # ── catalogues ─────────────────────────────────────────────────────────────
 fresh; replace $M/res/values-en/strings.xml '<string name="discovery_action">' '<!-- dropped --><string name="discovery_action_gone">'
-expect_refusal "an English catalogue missing a French key" 2 "res/values-en/strings.xml lacks discovery_action"
+expect_refusal "an English catalogue missing a French key" 3 "res/values-en/strings.xml lacks discovery_action"
 
 fresh; replace $M/res/values-en/strings.xml '</resources>' '<string name="english_only">Only here</string></resources>'
-expect_refusal "an English key with no French default" 1 \
+expect_refusal "an English key with no French default" 2 \
   "res/values/strings.xml (French, the default) lacks english_only"
 
 fresh; replace $M/res/values/strings.xml '<string name="discovery_action">Rechercher</string>' '<string name="discovery_action"></string>'
@@ -745,7 +770,7 @@ fresh; replace $M/res/values-en/strings.xml 'Signs you out of the Kodera app on 
 expect_refusal "an English sign-out hint that no longer says every device" 1 \
   "res/values-en/strings.xml: session_sign_out_hint must read \"Signs you out of the Kodera app on all your Android devices.\""
 
-fresh; replace $M/res/values/strings.xml '<string name="session_restoring">Ouverture de votre session…</string>' ''
+fresh; replace $M/res/values/strings.xml '<string name="session_restoring">Ouverture de Kodera…</string>' ''
 expect_refusal "missing restoring label" 2 \
   "res/values/strings.xml lacks required accessible copy session_restoring"
 
@@ -1105,38 +1130,39 @@ FR=$M/res/values/strings.xml
 OFFER=$M/kotlin/io/kodera/android/session/Offer.kt
 lines() { wc -l < "$root/$1" | tr -d ' '; }
 
-fresh; replace $EN 'The check-in could not be prepared. Try again.' 'The check-in could not be prepared. Upgrade to try again.'
+fresh; replace $EN 'Turning on…' 'Upgrade to try again.'
 expect_refusal "an upgrade prompt in the English copy" 1 \
-  "res/values-en/strings.xml: proximity_failed carries commercial wording (\"Upgrade\")$SOLD"
+  "res/values-en/strings.xml: proximity_voluntary_preparing carries commercial wording (\"Upgrade\")$SOLD"
 
-fresh; replace $FR 'Le pointage n’a pas pu être préparé. Réessayez.' 'Le pointage n’a pas pu être préparé. Passez à un abonnement.'
+fresh; replace $FR 'Activation…' 'Passez à un abonnement.'
 expect_refusal "commercial wording in the French copy" 1 \
-  "res/values/strings.xml: proximity_failed carries commercial wording (\"abonnement\")$SOLD"
+  "res/values/strings.xml: proximity_voluntary_preparing carries commercial wording (\"abonnement\")$SOLD"
 
-fresh; replace $EN 'finish on the web, then check again here.' 'see pricing on the web.'
+fresh; replace $EN 'finish on the web, then come back here.' 'see pricing on the web.'
 expect_refusal "a pricing pointer in the no-organisation copy" 1 \
   "res/values-en/strings.xml: session_no_organisation carries commercial wording (\"pricing\")$SOLD"
 
-fresh; replace $EN 'The check-in could not be prepared. Try again.' 'Choose a plan to continue.'
+fresh; replace $EN 'Turning on…' 'Choose a plan to continue.'
 expect_refusal "plan wording in the copy" 1 \
-  "res/values-en/strings.xml: proximity_failed carries commercial wording (\"plan\")$SOLD"
+  "res/values-en/strings.xml: proximity_voluntary_preparing carries commercial wording (\"plan\")$SOLD"
 
-fresh; replace $EN 'The check-in could not be prepared. Try again.' 'Manage your subscription.'
+fresh; replace $EN 'Turning on…' 'Manage your subscription.'
 expect_refusal "subscription wording in the copy" 1 \
-  "res/values-en/strings.xml: proximity_failed carries commercial wording (\"subscription\")$SOLD"
+  "res/values-en/strings.xml: proximity_voluntary_preparing carries commercial wording (\"subscription\")$SOLD"
 
-fresh; replace $FR 'Le pointage n’a pas pu être préparé. Réessayez.' 'Seulement 9 € par appareil.'
-expect_refusal "a price in the copy" 1 "res/values/strings.xml: proximity_failed states a price (\"9 €\")$SOLD"
+fresh; replace $FR 'Activation…' 'Seulement 9 € par appareil.'
+expect_refusal "a price in the copy" 1 "res/values/strings.xml: proximity_voluntary_preparing states a price (\"9 €\")$SOLD"
 
-fresh; replace $EN 'The check-in could not be prepared. Try again.' 'Only $4 each.'
-expect_refusal "a dollar price in the copy" 1 "res/values-en/strings.xml: proximity_failed states a price (\"\$4\")$SOLD"
+fresh; replace $EN 'Turning on…' 'Only $4 each.'
+expect_refusal "a dollar price in the copy" 1 "res/values-en/strings.xml: proximity_voluntary_preparing states a price (\"\$4\")$SOLD"
 
 fresh
-replace $EN '<string name="proximity_failed">' '<string name="offer_checkout">Continue</string>
-    <string name="proximity_failed">'
-replace $FR '<string name="proximity_failed">' '<string name="offer_checkout">Continuer</string>
-    <string name="proximity_failed">'
-expect_refusal "a checkout string name, in both catalogues" 2 \
+replace $EN '<string name="proximity_voluntary_preparing">' '<string name="offer_checkout">Continue</string>
+    <string name="proximity_voluntary_preparing">'
+replace $FR '<string name="proximity_voluntary_preparing">' '<string name="offer_checkout">Continuer</string>
+    <string name="proximity_voluntary_preparing">'
+printf 'val fixture = R.string.offer_checkout\n' > "$work/$M/kotlin/CopyFixture.kt"
+expect_refusal "a checkout string name, in both catalogues" 3 \
   "res/values/strings.xml: offer_checkout carries commercial wording (\"checkout\")$SOLD"
 
 fresh; printf '// Shows the paywall when the trial ends.\npackage io.kodera.android.session\n' > "$work/$OFFER"
@@ -1570,6 +1596,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=228
+expected_cases=223
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"
