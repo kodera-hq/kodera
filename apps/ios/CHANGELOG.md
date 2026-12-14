@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add Phase 1 list and settings UI kit primitives (`KSectionHeader`, `KChannelRow`, `KListGroup`, `KListDivider`, and `KSettingsRow`) bound to the mobile row and hairline tokens across Dark, Black, and Light themes with AX3 reflow.
+
 - Add Phase 1 identity and feedback UI kit primitives (`KAvatar` with Web-identical `memberTone` hashing, `KPresenceDot`, `KUnreadDot`, `KMentionBadge`, `KBanner`, `KEmptyState`, and Reduce-Motion-aware `KSkeleton`).
 
 - Add Phase 1 base UI kit controls (`KButton`, `KIconButton`, `KTextField`, `KMarkTile`, and `KCard`) bound to the `0.9.0` design tokens and `kodera` environment theme.
