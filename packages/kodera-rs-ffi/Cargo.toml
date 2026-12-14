@@ -24,4 +24,4 @@ kodera-rs = { path = "../kodera-rs", features = ["native-crypto"] }
 uniffi = { version = "=0.31.1", default-features = false }
 
 [package.metadata.kodera.android]
-jna = "net.java.dev.jna:jna:5.18.1@aar"
+jna = "net.java.dev.jna:jna:5.19.1@aar"
