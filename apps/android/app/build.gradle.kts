@@ -67,7 +67,9 @@ android {
             buildConfigField("String", "KODERA_DEV_ISSUER", buildConfigString("kodera.devIssuer"))
         }
         getByName("release") {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
     compileOptions {
