@@ -178,6 +178,26 @@ export function isMockIdentityNavigation(
   )
 }
 
+/** Let the host serve the HTML shell, including on reloads of client-side routes. */
+export function isSpaDocumentNavigation(
+  request: Pick<Request, 'url' | 'method' | 'mode'>,
+  origin: string
+): boolean {
+  if (request.method !== 'GET' || request.mode !== 'navigate') return false
+  const url = new URL(request.url)
+  if (url.origin !== origin || url.username || url.password) return false
+  let pathname: string
+  try {
+    pathname = decodeURIComponent(url.pathname)
+  } catch {
+    return false
+  }
+  return (
+    !/^\/+(?:api|auth|__mock-idp|assets|\.well-known|_matrix|realms)(?:\/|$)/i.test(pathname) &&
+    !/\.[^/]+\/?$/.test(pathname)
+  )
+}
+
 function registerDemoRuntime(): void {
   // The demo organisation's own mark, registered from inside the mock tree so
   // it can only ever exist where this module does (`src/app/demoBranding.ts`
@@ -255,7 +275,8 @@ export async function startMockWorker(): Promise<void> {
       if (
         frame instanceof HttpNetworkFrame &&
         (isDevelopmentAsset(frame.data.request, window.location.origin, true) ||
-          isMockIdentityNavigation(frame.data.request, window.location.origin))
+          isMockIdentityNavigation(frame.data.request, window.location.origin) ||
+          isSpaDocumentNavigation(frame.data.request, window.location.origin))
       )
         return
       defaults.error()

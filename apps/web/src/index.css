@@ -1008,6 +1008,50 @@
   }
 }
 
+@layer utilities {
+  /* Keep this media query in sync with NARROW_LAYOUT_QUERY in src/app/layoutQuery.ts. */
+  @media (width < 48rem), (pointer: coarse) and (max-height: 500px) {
+    .workspace-canvas form:has(> .composer-frame-focus) {
+      row-gap: var(--sp-1);
+      padding-top: var(--sp-1);
+    }
+
+    .workspace-canvas p[aria-live='polite']:empty:has(+ form > .composer-frame-focus) {
+      @apply sr-only;
+    }
+
+    .workspace-canvas form:has(> .composer-frame-focus) > p[id] {
+      margin-bottom: 0;
+    }
+
+    .workspace-canvas .composer-frame-focus > div {
+      row-gap: var(--sp-1);
+      padding-block: var(--sp-1);
+    }
+
+    .workspace-canvas
+      .composer-frame-focus:not(:focus-within):not(
+        :has([aria-expanded='true'], [data-state='open'])
+      )
+      textarea:placeholder-shown {
+      display: block;
+      height: var(--sp-12);
+      resize: none;
+    }
+
+    .workspace-canvas
+      .composer-frame-focus:not(:has([aria-expanded='true'], [data-state='open']))
+      [role='toolbar'] {
+      display: none;
+    }
+
+    .workspace-canvas .composer-frame-focus:focus-within [role='toolbar'],
+    .workspace-canvas .composer-frame-focus [role='toolbar']:has([data-state='open']) {
+      display: flex;
+    }
+  }
+}
+
 /* Roving-focus containers pass keyboard focus to their children. */
 .csp-toast-empty {
   pointer-events: none;

@@ -1,21 +1,19 @@
 /** Shared copy for browser-local simulations. */
 export const demoMessages = {
   en: {
-    title: 'Interactive browser-local simulation',
-    body: 'Local session only — nothing is sent to a server or seen by others.',
+    title: 'Local simulation',
+    body: 'Only you can see your changes.',
     support: 'Real support:',
-    composer:
-      'Simulated message · saved only in this browser session (sessionStorage). No support ticket is created.',
+    composer: 'This browser session only. No support ticket is created.',
     placeholder: 'Try a local simulated message…',
     presence: 'Simulated presence',
     roster: 'Demo members · simulated presence',
   },
   fr: {
-    title: 'Simulation interactive locale au navigateur',
-    body: 'Session locale uniquement — rien n’est envoyé au serveur ni vu par d’autres.',
+    title: 'Simulation locale',
+    body: 'Vous seul voyez vos modifications.',
     support: 'Support réel :',
-    composer:
-      'Message simulé · conservé uniquement dans cette session du navigateur (sessionStorage). Aucun ticket de support n’est créé.',
+    composer: 'Session du navigateur uniquement. Aucun ticket créé.',
     placeholder: 'Essayez un message simulé local…',
     presence: 'Présence simulée',
     roster: 'Membres de démonstration · présence simulée',
