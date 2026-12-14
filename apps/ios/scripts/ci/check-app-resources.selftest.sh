@@ -702,9 +702,9 @@ expect_refusal "an empty token source identity" 1 \
   "KoderaTokens.swift does not carry the sourceSha256 recorded in TokenProvenance.json"
 
 # ── catalogue ──────────────────────────────────────────────────────────────
-fresh; edit_json Resources/Localizable.xcstrings 'd["sourceLanguage"] = "en"'
-expect_refusal "a catalogue whose development language is not French" 1 \
-  "Localizable.xcstrings sourceLanguage is not fr"
+fresh; edit_json Resources/Localizable.xcstrings 'd["sourceLanguage"] = "fr"'
+expect_refusal "a catalogue whose development language is not English" 1 \
+  "Localizable.xcstrings sourceLanguage is not en"
 
 fresh; edit_json Resources/Localizable.xcstrings \
   'd["strings"]["brand.name"]["localizations"]["en"]["stringUnit"]["state"] = "new"'
@@ -817,6 +817,18 @@ expect_refusal "a missing licence notice" 1 \
 fresh; edit_plist Info.plist 'del d["NSBluetoothAlwaysUsageDescription"]'
 expect_refusal "missing Bluetooth consent description" 1 \
   "Info.plist lacks the foreground proximity permission description NSBluetoothAlwaysUsageDescription"
+
+fresh; edit_plist Info.plist 'd["CFBundleDevelopmentRegion"] = "fr"'
+expect_refusal "CFBundleDevelopmentRegion set to fr with English-source catalogues" 1 \
+  "Info.plist CFBundleDevelopmentRegion must be en"
+
+fresh; edit_plist Info.plist 'del d["CFBundleDevelopmentRegion"]'
+expect_refusal "missing CFBundleDevelopmentRegion" 1 \
+  "Info.plist CFBundleDevelopmentRegion must be en"
+
+fresh; edit_json Resources/InfoPlist.xcstrings 'd["sourceLanguage"] = "fr"'
+expect_refusal "InfoPlist.xcstrings whose sourceLanguage is not English" 1 \
+  "InfoPlist.xcstrings must contain exactly the English-source proximity permission descriptions"
 
 fresh; edit_json Resources/InfoPlist.xcstrings 'del d["strings"]["NSLocalNetworkUsageDescription"]["localizations"]["fr"]'
 expect_refusal "missing local-network consent translation" 1 \
@@ -1449,6 +1461,6 @@ fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=169
+expected_cases=172
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"
