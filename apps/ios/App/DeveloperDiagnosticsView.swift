@@ -43,6 +43,18 @@ struct DeveloperDiagnosticsView: View {
                         .font(NativeTypography.caption)
                         .foregroundStyle(palette.ink2)
                         .fixedSize(horizontal: false, vertical: true)
+                    NavigationLink {
+                        KitGalleryView(initialTheme: kodera.theme)
+                    } label: {
+                        KListGroup {
+                            KSettingsRow(
+                                title: KitGalleryCopy.navigationTitle,
+                                icon: .settings,
+                                accessory: .chevron
+                            )
+                        }
+                    }
+                    .buttonStyle(.plain)
                     ForEach(Self.cards, id: \.self) { card in
                         cardView(card)
                     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Complete Phase 1 iOS UI kit with `KSheetContainer` / `kSheetChrome`, `KToast`, and the `#if DEBUG` `KitGalleryView` reachable from Developer Diagnostics across Dark, Black (OLED), and Light themes.
+
 - Add Phase 1 list and settings UI kit primitives (`KSectionHeader`, `KChannelRow`, `KListGroup`, `KListDivider`, and `KSettingsRow`) bound to the mobile row and hairline tokens across Dark, Black, and Light themes with AX3 reflow.
 
 - Add Phase 1 identity and feedback UI kit primitives (`KAvatar` with Web-identical `memberTone` hashing, `KPresenceDot`, `KUnreadDot`, `KMentionBadge`, `KBanner`, `KEmptyState`, and Reduce-Motion-aware `KSkeleton`).
