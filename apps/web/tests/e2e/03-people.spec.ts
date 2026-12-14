@@ -3,7 +3,7 @@
 // Then = assertions on the rendered French (docs/dev/TESTING.md).
 
 import AxeBuilder from '@axe-core/playwright'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { signIn } from './support/signIn'
 import { useScenario, useScenario as applyScenario } from './support/useScenario'
 import { SUPPORT_EMAIL } from '../../src/app/supportContact'
@@ -25,6 +25,117 @@ test('people/list: offers two ways to add the first colleagues', async ({ page }
   expect(
     results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(' | ')}`)
   ).toEqual([])
+})
+
+test.describe('people list on a phone', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
+
+  for (const [language, continueLabel, title, memberRole, adminRole, actions, lastSignIn] of [
+    [
+      'fr',
+      'Continuer',
+      'Personnes',
+      'Membre',
+      'Administrateur',
+      'Actions pour',
+      'Dernière connexion il y a 31 jours',
+    ],
+    [
+      'en',
+      'Continue',
+      'People',
+      'Member',
+      'Administrator',
+      'Actions for',
+      'Last signed in 31 days ago',
+    ],
+  ] as const) {
+    test(`people/list: keeps identity, role and actions in view in ${language}`, async ({
+      page,
+      colorScheme,
+    }, info) => {
+      await page.addInitScript(
+        (value) => sessionStorage.setItem('console:language', value),
+        language
+      )
+      await page.clock.setFixedTime(new Date('2027-03-04T09:12:00Z'))
+      await useScenario(page, ['shell.single-organisation', 'people.default'])
+      await page.goto(`/${ORG}/people`)
+      await page.getByRole('button', { name: continueLabel, exact: true }).click()
+      await expect(page.locator('html')).toHaveAttribute(
+        'data-theme',
+        colorScheme === 'dark' ? 'dark' : 'light'
+      )
+
+      const region = page.getByRole('region', { name: title, exact: true })
+      const table = region.getByRole('table', { name: title })
+      await expect(table.getByRole('columnheader')).toHaveCount(3)
+      await page.evaluate(() => document.fonts.ready.then(() => undefined))
+
+      const bounds = (control: Locator) =>
+        control.evaluate((node) => {
+          const { left, right, top, bottom, height } = node.getBoundingClientRect()
+          return { left, right, top, bottom, height }
+        })
+      for (const [person, role] of [
+        ['Marc Petit', memberRole],
+        ['paul.girard@acme.fr', adminRole],
+      ] as const) {
+        const row = table.getByRole('row').filter({
+          has: page.getByRole('button', { name: person, exact: true }),
+        })
+        const name = row.getByRole('button', { name: person, exact: true })
+        const badge = row.getByText(role, { exact: true })
+        const menu = row.getByRole('button', { name: `${actions} ${person}`, exact: true })
+        await expect(name).toBeVisible()
+        await expect(badge).toBeVisible()
+        await expect(menu).toBeVisible()
+        await name.scrollIntoViewIfNeeded()
+        const boxes = await Promise.all([bounds(name), bounds(badge), bounds(menu)])
+        await info.attach(`people-mobile-row-${person}`, {
+          body: JSON.stringify(boxes),
+          contentType: 'application/json',
+        })
+        for (const { left, right, top, bottom } of boxes) {
+          expect(left).toBeGreaterThanOrEqual(0)
+          expect(right).toBeLessThanOrEqual(390)
+          expect(top).toBeGreaterThanOrEqual(0)
+          expect(bottom).toBeLessThanOrEqual(844)
+        }
+        const [nameBox, badgeBox, menuBox] = boxes
+        expect(nameBox.height).toBeGreaterThanOrEqual(44)
+        expect(menuBox.height).toBeGreaterThanOrEqual(44)
+        expect(nameBox.right).toBeLessThanOrEqual(badgeBox.left)
+        expect(badgeBox.right).toBeLessThanOrEqual(menuBox.left)
+      }
+
+      const widths = await region.evaluate((node) => ({
+        tableScroll: node.scrollWidth,
+        tableClient: node.clientWidth,
+        documentScroll: document.documentElement.scrollWidth,
+        viewport: innerWidth,
+      }))
+      await info.attach('people-mobile-layout', {
+        body: JSON.stringify(widths),
+        contentType: 'application/json',
+      })
+      expect(widths.tableScroll).toBeLessThanOrEqual(widths.tableClient)
+      expect(widths.documentScroll).toBeLessThanOrEqual(widths.viewport)
+      const email = 'marc.petit@acme.fr'
+      await expect(table.getByText(email, { exact: true })).toBeHidden()
+      const results = await new AxeBuilder({ page }).analyze()
+      expect(results.violations).toEqual([])
+
+      await table.getByRole('button', { name: `${actions} Marc Petit`, exact: true }).tap()
+      await expect(page.getByRole('menu')).toBeVisible()
+      await page.keyboard.press('Escape')
+      await expect(page.getByRole('menu')).toBeHidden()
+      await table.getByRole('button', { name: 'Marc Petit', exact: true }).tap()
+      const drawer = page.getByRole('dialog', { name: 'Marc Petit' })
+      await expect(drawer.getByText(email, { exact: true })).toBeVisible()
+      await expect(drawer.getByText(lastSignIn)).toBeVisible()
+    })
+  }
 })
 
 test('people/invite: accepts a spreadsheet paste as separate addresses', async ({ page }) => {
