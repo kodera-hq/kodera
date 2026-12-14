@@ -46,7 +46,8 @@ its feature must stay off in shipped libraries. Use the same UniFFI pin for
 scaffolding and foreign bindings. Do not commit generated sources or binaries.
 
 For subsequent Android integration, the exact approved coordinate is
-`net.java.dev.jna:jna:5.18.1@aar` (also recorded in Cargo package metadata).
-Use a strict Gradle constraint on 5.18.1 so a transitive dependency cannot upgrade
+`net.java.dev.jna:jna:5.19.1@aar` (also recorded in Cargo package metadata, aligned
+with `io.livekit:livekit-android:2.31.0` / `livekit-ffi-android:0.13.2`).
+Use a strict Gradle constraint on 5.19.1 so a transitive dependency cannot upgrade
 it silently. JNA is dual licensed; select Apache-2.0 and retain its licence notices.
 No Gradle dependency or mobile application is changed in this spike.

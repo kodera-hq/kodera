@@ -21,9 +21,11 @@ Keep all first-party native FFI exports and generated unsafe conversions in
 weaken its lint, move cryptography into adapters or enable its empty binding
 feature. Pin UniFFI to `=0.31.1` (MPL-2.0). Generate Swift and Kotlin together
 using that version. Swift uses the C ABI directly; Kotlin uses exactly
-`net.java.dev.jna:jna:5.18.1@aar`, with a strict version constraint when integrated.
+`net.java.dev.jna:jna:5.19.1@aar`, with a strict version constraint when integrated
+(aligned with `io.livekit:livekit-android:2.31.0` / `livekit-ffi-android:0.13.2` so
+both native bridges share one pinned JNA runtime without transitive conflict).
 JNA offers Apache-2.0 OR LGPL-2.1-or-later; select Apache-2.0 and preserve notices
-([upstream licence](https://github.com/java-native-access/jna/blob/5.18.1/LICENSE)).
+([upstream licence](https://github.com/java-native-access/jna/blob/5.19.1/LICENSE)).
 
 The spike exports only an ephemeral probe: create software MLS credentials,
 encrypt/decrypt one Megolm message with a synthetic scope, return public data and
@@ -144,6 +146,30 @@ for the mixed rlib/staticlib/cdylib build. Linking a minimal probe can discard c
 API will retain. These are round-1 measurements; round-2 plaintext protection
 changes have not been remeasured. G-03 must measure the final combined app
 delta and cannot treat this spike as proof of the complete 20 MB budget.
+
+### Addendum (2026-12-14 — JNA 5.19.1 pin alignment)
+
+Authorised by `zôÖma` on 2026-12-14: the approved Android JNA coordinate moved from
+`5.18.1@aar` to `5.19.1@aar` to match the transitive dependency pulled by
+`io.livekit:livekit-android:2.31.0` (`livekit-ffi-android:0.13.2` ->
+`net.java.dev.jna:jna:5.19.1`) and avoid a Gradle version conflict when both bridges
+are integrated. Licence terms remain Apache-2.0 OR LGPL-2.1-or-later (Apache-2.0
+selected).
+
+Verified Maven Central artifact
+([`jna-5.19.1.aar`](https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.19.1/jna-5.19.1.aar)):
+
+| Artifact | Raw bytes | Notes |
+| --- | ---: | --- |
+| JNA 5.19.1 entire downloaded AAR (ZIP, all bundled ABIs) | 525,093 | +2,416 bytes vs 5.18.1 |
+| JNA 5.19.1 `classes.jar`, uncompressed from AAR | 223,133 | Compressed 205,779 bytes |
+| JNA 5.19.1 `arm64-v8a` `libjnidispatch.so`, uncompressed | 176,520 | Unchanged vs 5.18.1 (compressed 43,204 bytes) |
+| JNA 5.19.1 `armeabi-v7a` `libjnidispatch.so`, uncompressed | 126,496 | Compressed 45,283 bytes |
+| JNA 5.19.1 `x86_64` `libjnidispatch.so`, uncompressed | 126,912 | Compressed 45,050 bytes |
+
+```text
+JNA 5.19.1 AAR SHA-256: b57125cb7d16253f0d65a80f7d3a4c3664effa711b8bdbb7f87fb572ce1624ed
+```
 
 ## Consequences
 
