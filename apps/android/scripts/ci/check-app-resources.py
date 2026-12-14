@@ -4,13 +4,14 @@
 Gradle and AGP do not fail a build on any of these, and each ships silently:
 
 - generated tokens edited by hand, or regenerated from an unqualified producer;
-- a French string with no English counterpart, or an English string with no
-  French default (which crashes on a French device), an empty string, or
+- a French string with no English default, or an English string with no
+  French translation, an empty string, or
   missing accessible copy, or a strings.xml key with no release or DEBUG reference;
 - a font file that drifted from its source hash, one that is not bound, or a
   binding to another face; a font licence notice that is missing or drifted;
 - an AndroidManifest.xml that allows backup or cleartext traffic, lacks the
-  adaptive launcher icons or predictive-back callback opt-in, names a
+  adaptive launcher icons, predictive-back callback opt-in or locale config,
+  carries an unexpected application attribute, names a
   network security configuration, asks for a permission outside the reviewed foreground radio allowlist,
   declares an intent filter other than MAIN/LAUNCHER and the exact verified SSO
   App Link (the PKCE redirect filter arrives through the merger), or
@@ -80,8 +81,8 @@ TOKEN_FORMAT = "kodera-native-tokens/1"
 PRODUCER_COMMIT_PIN = "17ea28a38ae3ed23a9d670d063e0992f8196e4d4"
 SOURCE_SHA256_PIN = "a295a7bea9919b0bb2d41e3221f4073792c0f5d447eacaa283e26dac3177a1fb"
 
-# values/ is French, the default; values-en/ is English.
-CATALOGUES = ("values", "values-en")
+CATALOGUES = ("values", "values-fr")
+CATALOGUE_LANGUAGES = {"values": "en", "values-fr": "fr"}
 # Copy that assistive technologies depend on; its absence is not a style issue.
 REQUIRED_KEYS = ("organisation_label", "organisation_hint", "input_clear", "login_unavailable",
                  "signin_hint", "signin_in_progress", "session_loading", "session_restoring", "session_sign_out_hint")
@@ -90,21 +91,21 @@ LICENCE_NOTICES = 2
 # its sessions on every device of the member, and only this app's: the iOS app is another client
 # (per OIDC client). The hint must say exactly that in each language. Changing it is a deliberate act: update this pin in the same change.
 PINNED_COPY = {
-    ("values", "session_sign_out_hint"): "Vous déconnecte de l’application Kodera sur tous vos appareils Android.",
-    ("values-en", "session_sign_out_hint"): "Signs you out of the Kodera app on all your Android devices.",
+    ("values-fr", "session_sign_out_hint"): "Vous déconnecte de l’application Kodera sur tous vos appareils Android.",
+    ("values", "session_sign_out_hint"): "Signs you out of the Kodera app on all your Android devices.",
     # Shared conversation-state wording and channel glossary.
-    ('values', 'conversation_status_connecting'): 'Chargement des messages…',
-    ('values', 'conversation_load_error'): 'Impossible de charger les messages.',
-    ('values', 'conversation_status_refresh_failed'): 'Connexion perdue. Nouvel essai en cours…',
-    ('values', 'conversation_empty_timeline'): "Aucun message dans ce salon pour l’instant.",
-    ('values', 'conversation_retry_send'): 'Réessayer',
-    ('values', 'conversation_status_secure_transport_required'): 'L’envoi n’est pas encore possible ici sur mobile.',
-    ('values-en', 'conversation_status_connecting'): 'Loading messages…',
-    ('values-en', 'conversation_load_error'): "Couldn\\'t load messages.",
-    ('values-en', 'conversation_status_refresh_failed'): 'Connection lost. Retrying…',
-    ('values-en', 'conversation_empty_timeline'): 'No messages in this channel yet.',
-    ('values-en', 'conversation_retry_send'): 'Try again',
-    ('values-en', 'conversation_status_secure_transport_required'): 'You can’t send messages here on mobile yet.',
+    ('values-fr', 'conversation_status_connecting'): 'Chargement des messages…',
+    ('values-fr', 'conversation_load_error'): 'Impossible de charger les messages.',
+    ('values-fr', 'conversation_status_refresh_failed'): 'Connexion perdue. Nouvel essai en cours…',
+    ('values-fr', 'conversation_empty_timeline'): "Aucun message dans ce salon pour l’instant.",
+    ('values-fr', 'conversation_retry_send'): 'Réessayer',
+    ('values-fr', 'conversation_status_secure_transport_required'): 'L’envoi n’est pas encore possible ici sur mobile.',
+    ('values', 'conversation_status_connecting'): 'Loading messages…',
+    ('values', 'conversation_load_error'): "Couldn\\'t load messages.",
+    ('values', 'conversation_status_refresh_failed'): 'Connection lost. Retrying…',
+    ('values', 'conversation_empty_timeline'): 'No messages in this channel yet.',
+    ('values', 'conversation_retry_send'): 'Try again',
+    ('values', 'conversation_status_secure_transport_required'): 'You can’t send messages here on mobile yet.',
 }
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"
@@ -127,7 +128,15 @@ BACKUP_RULES = {"dataExtractionRules": "@xml/data_extraction_rules", "fullBackup
 APPLICATION_ATTRIBUTES = {
     "enableOnBackInvokedCallback": "true",
     "icon": "@mipmap/ic_launcher",
+    "localeConfig": "@xml/locales_config",
     "roundIcon": "@mipmap/ic_launcher_round",
+}
+SOURCE_APPLICATION_ATTRIBUTES = {
+    *BACKUP_RULES, *APPLICATION_ATTRIBUTES, "allowBackup", "label", "networkSecurityConfig",
+    "supportsRtl", "theme", "usesCleartextTraffic",
+}
+MERGED_APPLICATION_ATTRIBUTES = SOURCE_APPLICATION_ATTRIBUTES | {
+    "appComponentFactory", "debuggable", "extractNativeLibs", "testOnly",
 }
 LAUNCHER_COLORS = {
     "ic_launcher_background": "#08090A",
@@ -335,6 +344,14 @@ def sha256(path):
     return hashlib.sha256(read_bytes(path)).hexdigest()
 
 
+def unexpected_application_attributes(application, allowed, where):
+    if application is None:
+        return []
+    unexpected = application.attrib.keys() - {ANDROID + name for name in allowed}
+    return [f"{where} has unexpected <application> attribute {name.replace(ANDROID, 'android:', 1)}"
+            for name in sorted(unexpected)]
+
+
 # Keep this list identical to the repository attribution guard.
 FORBIDDEN_PNG_CHUNKS = {b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"caBX", b"dSIG"}
 
@@ -410,10 +427,10 @@ def findings(root):
         errors += [f"res/{folder}/strings.xml: {key} must read \"{want}\""
                    for (pinned, key), want in PINNED_COPY.items()
                    if pinned == folder and key in catalogue and catalogue[key] != want]
-    french, english = catalogues
-    errors += [f"res/values-en/strings.xml lacks {k}" for k in sorted(set(french) - set(english))]
-    errors += [f"res/values/strings.xml (French, the default) lacks {k}" for k in sorted(set(english) - set(french))]
-    errors += [f"res/values/strings.xml lacks required accessible copy {k}" for k in REQUIRED_KEYS if k not in french]
+    english, french = catalogues
+    errors += [f"res/values/strings.xml (English, the default) lacks {k}" for k in sorted(set(french) - set(english))]
+    errors += [f"res/values-fr/strings.xml lacks {k}" for k in sorted(set(english) - set(french))]
+    errors += [f"res/values/strings.xml lacks required accessible copy {k}" for k in REQUIRED_KEYS if k not in english]
 
     fonts = read_json(provenance / "font-assets-source.json")
     originals = {f["file"]: f for f in fonts.get("fonts", [])}
@@ -453,6 +470,7 @@ def findings(root):
     for attribute, value in {**BACKUP_RULES, **APPLICATION_ATTRIBUTES}.items():
         if application is None or application.get(ANDROID + attribute) != value:
             errors.append(f'AndroidManifest.xml does not set android:{attribute}="{value}"')
+    errors += unexpected_application_attributes(application, SOURCE_APPLICATION_ATTRIBUTES, "AndroidManifest.xml")
     permissions = [p.get(ANDROID + "name") for tag in ("uses-permission", "uses-permission-sdk-23")
                    for p in manifest.findall(tag)]
     if permissions != ALLOWED_PERMISSIONS:
@@ -761,6 +779,7 @@ def merged_findings(path, release=False):
     for attribute, value in {**BACKUP_RULES, **APPLICATION_ATTRIBUTES}.items():
         if application is None or application.get(ANDROID + attribute) != value:
             errors.append(f'merged manifest does not set android:{attribute}="{value}"')
+    errors += unexpected_application_attributes(application, MERGED_APPLICATION_ATTRIBUTES, "merged manifest")
     if release and application is not None:
         # A release build is never debuggable or test-only: anything but an
         # explicit "false" (or nothing) is refused, a @bool/ resource included.
@@ -979,12 +998,15 @@ def jargon_catalogues(root):
         if source_set == "debug" or source_set.startswith(("test", "androidTest")):
             continue
         folder = path.parent.name
-        locale = re.search(r"(?:^|-)(en|fr)(?:-|$)|(?:^|-)b\+(en|fr)(?:\+|$)", folder)
-        language = next((part for part in locale.groups() if part), None) if locale else None
-        # Unrecognised locales are checked against both policies, rather than
-        # silently dropping their text. Unqualified values are French defaults.
-        qualified = re.search(r"-(?:[a-z]{2,3}(?:-|$)|b\+)", folder)
-        languages = (language,) if language else (("en", "fr") if qualified else ("fr",))
+        language = CATALOGUE_LANGUAGES.get(folder)
+        if language is None:
+            locale = re.search(r"-(?:b\+([a-z]{2,3})(?:\+|$)|([a-z]{2,3})(?:-|$))", folder)
+            if locale is None:
+                language = CATALOGUE_LANGUAGES["values"]
+            else:
+                language = locale.group(1) or locale.group(2)
+        # Unrecognised locales are checked against both language policies.
+        languages = (language,) if language in CATALOGUE_LANGUAGES.values() else ("en", "fr")
         relative = path.relative_to(src / source_set)
         where = str(relative) if source_set == "main" else f"{source_set}/{relative}"
         for entry in read_xml(path):
