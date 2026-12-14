@@ -1,6 +1,10 @@
 package io.kodera.android.diagnostics
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import io.kodera.android.client.ChannelPollSession
 import io.kodera.android.client.DocsWorkspaceSession
 import io.kodera.android.client.SoundPreferencesSession
@@ -33,6 +37,9 @@ import io.kodera.android.R
 import io.kodera.android.client.WorkspaceChannelLifecycle
 import io.kodera.android.client.WorkspacePreferencesScope
 import io.kodera.android.domain.ChannelKind
+import io.kodera.android.ui.kit.KListGroup
+import io.kodera.android.ui.kit.KSettingsRow
+import io.kodera.android.ui.kit.KSettingsRowAccessory
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
@@ -63,6 +70,12 @@ internal object DeveloperDiagnostics {
         passkeyCoordinator: PasskeySessionCoordinator?,
         onBack: () -> Unit,
     ) {
+        var showGallery by remember { mutableStateOf(false) }
+        if (showGallery) {
+            KitGalleryScreen(onBack = { showGallery = false })
+            return
+        }
+
         Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
             contentAlignment = Alignment.TopCenter) {
             Column(
@@ -78,6 +91,13 @@ internal object DeveloperDiagnostics {
                     modifier = Modifier.semantics { heading() })
                 Text(stringResource(R.string.diagnostics_notice), style = NativeTypography.caption,
                     color = LocalKoderaPalette.current.ink2)
+                KListGroup {
+                    KSettingsRow(
+                        title = galleryText("Interface preview", "Aperçu de l’interface"),
+                        accessory = KSettingsRowAccessory.Chevron,
+                        onClick = { showGallery = true },
+                    )
+                }
                 for (entry in entries) when (entry) {
                     Entry.VOICE -> VoiceCallDockCard(
                         session = voiceCallSession?.takeIf { session ->
