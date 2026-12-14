@@ -33,7 +33,7 @@ export const workspaceDemoMessages = {
       ],
       support: [
         `Exemple simulé de support produit : aucun ticket n’est créé ni transmis. Pour une demande réelle, écrivez à ${SUPPORT_EMAIL}.`,
-        'Exemple de parcours de triage, sans automatisation active : les messages restent dans cette session du navigateur (sessionStorage), sans être vus par une équipe de support.',
+        'Les messages restent dans cette session du navigateur et ne sont pas transmis à une équipe de support.',
       ],
       extensions: [
         'Bienvenue dans le salon SDK TypeScript, webhooks signés et connecteurs Frame.io, GitHub et Qonto.',
@@ -104,7 +104,7 @@ export const workspaceDemoMessages = {
       ],
       support: [
         `Simulated product support example: no ticket is created or sent. For a real request, email ${SUPPORT_EMAIL}.`,
-        'Example triage workflow, with no active automation: messages stay in this browser session (sessionStorage) and are not seen by a support team.',
+        'Messages stay in this browser session and are never sent to a support team.',
       ],
       extensions: [
         'Welcome to TypeScript SDK, signed webhooks and Frame.io, GitHub and Qonto connectors.',

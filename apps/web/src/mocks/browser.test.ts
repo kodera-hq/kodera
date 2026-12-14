@@ -7,6 +7,7 @@ import {
   prepareDemoScenarios,
   communityDiscoveryHandler,
   isMockIdentityNavigation,
+  isSpaDocumentNavigation,
 } from '@/mocks/browser'
 import { DEMO_SCENARIO, ORGANISATION_NAME } from '@/mocks/demo/seed'
 
@@ -329,5 +330,65 @@ describe('mock identity document navigation', () => {
     '/assets/application.js',
   ])('keeps unknown navigation strict at %s', (path) => {
     expect(isMockIdentityNavigation(navigation(path), origin, 'mock')).toBe(false)
+  })
+})
+
+describe('SPA document navigation', () => {
+  const origin = 'https://console.test'
+  const navigation = (url: string): Pick<Request, 'url' | 'method' | 'mode'> => ({
+    url,
+    method: 'GET',
+    mode: 'navigate',
+  })
+
+  it.each(['/', '/community/home', '/community/workspace/room-id', '/community/people?tab=all'])(
+    'lets the host serve the HTML document at %s',
+    (path) => {
+      expect(isSpaDocumentNavigation(navigation(`${origin}${path}`), origin)).toBe(true)
+    }
+  )
+
+  it.each([
+    '/api',
+    '/api/v1/unknown',
+    '//api/v1/unknown',
+    '/API/v1/unknown',
+    '/api%2Fv1/unknown',
+    '/auth/realms/community/unknown',
+    '/__mock-idp/unknown',
+    '/assets/missing.js',
+    '/.well-known/matrix/client',
+    '/_matrix/client/v3/sync',
+    '/realms/community/account',
+    '/community/bad%encoding',
+    '/missing.js',
+  ])('keeps strict handling for navigation to %s', (path) => {
+    expect(isSpaDocumentNavigation(navigation(`${origin}${path}`), origin)).toBe(false)
+  })
+
+  it('keeps strict handling for cross-origin navigation', () => {
+    expect(
+      isSpaDocumentNavigation(navigation('https://external.test/community/people'), origin)
+    ).toBe(false)
+  })
+
+  it.each(['cors', 'same-origin', 'no-cors'] as const)(
+    'keeps strict handling for %s fetches that accept HTML',
+    (mode) => {
+      const request = new Request(`${origin}/community/people`, {
+        mode,
+        headers: { Accept: 'text/html' },
+      })
+      expect(isSpaDocumentNavigation(request, origin)).toBe(false)
+    }
+  )
+
+  it('keeps strict handling for writes to a SPA route', () => {
+    expect(
+      isSpaDocumentNavigation(
+        { ...navigation(`${origin}/community/people`), method: 'POST' },
+        origin
+      )
+    ).toBe(false)
   })
 })

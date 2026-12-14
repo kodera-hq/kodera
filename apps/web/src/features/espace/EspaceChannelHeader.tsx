@@ -172,9 +172,9 @@ export function EspaceChannelHeader({
         effectiveCanvasMode === 'integrations' ||
         effectiveCanvasMode === 'calendar'
       }
-      className="flex items-center gap-3 border-b border-c-border-soft pb-4 narrow:flex-wrap narrow:gap-2 narrow:pb-2"
+      className="flex items-center gap-3 border-b border-c-border-soft pb-4 narrow:shrink-0 narrow:flex-wrap narrow:gap-x-2 narrow:gap-y-1 narrow:pb-1"
     >
-      <div className="flex min-w-0 flex-1 flex-col gap-1 narrow:basis-full">
+      <div className="flex min-w-0 flex-1 flex-col gap-1 narrow:basis-full narrow:gap-0">
         {activeChannel === null || activeChannel === undefined ? (
           <h1
             ref={headingRef}
@@ -229,13 +229,13 @@ export function EspaceChannelHeader({
           </h1>
         )}
         {roomBoundary === undefined ? null : (
-          <p role="status" className="text-xs text-c-ink-3">
+          <p role="status" className="text-xs text-c-ink-3 narrow:leading-snug">
             {protectionCopy[roomBoundary]}
           </p>
         )}
         {headerLine.length > 0 ? (
           <div className="flex min-w-0 items-center gap-2">
-            <p className="min-w-0 text-sm text-c-ink-3">
+            <p className="min-w-0 text-sm text-c-ink-3 narrow:flex narrow:gap-1 narrow:text-xs narrow:leading-snug">
               {headerLine.map((part, index) => (
                 <Fragment key={part.key}>
                   {index > 0 ? (
@@ -244,7 +244,13 @@ export function EspaceChannelHeader({
                       <span aria-hidden="true">·</span>{' '}
                     </>
                   ) : null}
-                  <span>{part.text}</span>
+                  {part.key === 'topic' ? (
+                    <span className="min-w-0 narrow:truncate" title={part.text}>
+                      {part.text}
+                    </span>
+                  ) : (
+                    <span className="narrow:shrink-0">{part.text}</span>
+                  )}
                 </Fragment>
               ))}
             </p>

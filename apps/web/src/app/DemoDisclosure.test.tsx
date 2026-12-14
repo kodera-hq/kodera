@@ -61,7 +61,13 @@ it.each(['fr', 'en'] as const)(
       const messages = store.getTimeline(room.roomId).map((message) => message.body)
       expect(messages[0]).toMatch(/simul/i)
       expect(messages.join(' ')).toContain('support@kodera.io')
-      if (name === 'support') expect(messages.join(' ')).toContain('sessionStorage')
+      if (name === 'support') {
+        expect(messages.join(' ')).toContain(
+          locale === 'fr' ? 'cette session du navigateur' : 'this browser session'
+        )
+        expect(messages.join(' ')).toMatch(locale === 'fr' ? /aucun ticket/ : /no ticket/)
+        expect(messages.join(' ')).not.toContain('sessionStorage')
+      }
     }
   }
 )
