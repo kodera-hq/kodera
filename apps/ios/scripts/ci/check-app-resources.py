@@ -74,7 +74,7 @@ PRODUCER_COMMIT_PIN = "17ea28a38ae3ed23a9d670d063e0992f8196e4d4"
 SOURCE_SHA256_PIN = "a295a7bea9919b0bb2d41e3221f4073792c0f5d447eacaa283e26dac3177a1fb"
 
 LANGUAGES = ("fr", "en")
-SOURCE_LANGUAGE = "fr"
+SOURCE_LANGUAGE = "en"
 # Copy that assistive technologies depend on; its absence is not a style issue.
 REQUIRED_KEYS = ("organisation.label", "discovery.unavailable", "login.unavailable", "input.clear")
 LICENCE_NOTICES = 2
@@ -754,10 +754,12 @@ def findings(root):
     for key in info:
         if key.startswith("NSLocation"):
             errors.append("Info.plist requests location access; proximity uses no location permission")
+    if info.get("CFBundleDevelopmentRegion") != SOURCE_LANGUAGE:
+        errors.append(f"Info.plist CFBundleDevelopmentRegion must be {SOURCE_LANGUAGE}")
     privacy = read_json(app / "Resources/InfoPlist.xcstrings")
     privacy_keys = {"NSBluetoothAlwaysUsageDescription", "NSLocalNetworkUsageDescription", "NSMicrophoneUsageDescription"}
     if privacy.get("sourceLanguage") != SOURCE_LANGUAGE or set(privacy.get("strings", {})) != privacy_keys:
-        errors.append("InfoPlist.xcstrings must contain exactly the French-source proximity permission descriptions")
+        errors.append("InfoPlist.xcstrings must contain exactly the English-source proximity permission descriptions")
     for key in sorted(privacy_keys):
         if not isinstance(info.get(key), str) or not info[key].strip():
             errors.append(f"Info.plist lacks the foreground proximity permission description {key}")
