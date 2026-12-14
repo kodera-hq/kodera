@@ -33,7 +33,7 @@ AREAS: dict[str, str] = {
     r"|\.github/workflows/(ci-server|publish-images)\.yml$|\.nvmrc$",
     "web": r"\.nvmrc$|package\.json$|package-lock\.json$|apps/web/|apps/server/|packages/design-tokens/"
     r"|packages/api-contract/|packages/create-kodera/|packages/create-kodera-extension/|packages/extension-sdk/|packages/kodera-rs/vectors/"
-    r"|extensions/|\.github/workflows/ci-web\.yml$",
+    r"|extensions/|scripts/ci/check-web-e2e-shard-report\.py$|\.github/workflows/ci-web\.yml$",
     "rust": r"Cargo\.toml$|Cargo\.lock$|rust-toolchain(\.toml)?$|packages/kodera-rs/|packages/kodera-rs-ffi/|apps/desktop/"
     r"|apps/web/server/static\.mjs$|deploy/community/docker-compose\.yml$"
     r"|packages/create-kodera/assets/docker-compose\.yml$"
@@ -46,10 +46,14 @@ AREAS: dict[str, str] = {
     r"|scripts/ci/build-wasm-browser-proof(-selftest)?\.py$|package(-lock)?\.json$|apps/web/package\.json$"
     r"|scripts/ci/(check-release-workflow\.py|assemble-release-sbom\.py|package-desktop-release\.mjs)$"
     r"|\.nvmrc$|\.github/workflows/(ci-rust-desktop|ci-native-crypto-bridge|release-binaries)\.yml$",
-    "mobile": r"apps/ios/|apps/android/|packages/kodera-rs/|packages/design-tokens/"
+    "ios": r"apps/ios/|packages/kodera-rs/|packages/design-tokens/"
+    r"|scripts/ci/(check-native-tokens|check-release-workflow|assemble-release-sbom)\.py$"
+    r"|\.github/workflows/(ci-ios|release-binaries)\.yml$",
+    "android": r"apps/android/|packages/kodera-rs/|packages/design-tokens/"
     r"|scripts/ci/(check-native-tokens|check-release-workflow|package-android-release|assemble-release-sbom)\.py$"
     r"|scripts/ci/export-android-runtime\.init\.gradle\.kts$"
-    r"|\.github/workflows/(ci-mobile|release-binaries)\.yml$",
+    r"|scripts/release/upload-play-internal\.py$"
+    r"|\.github/workflows/(ci-android|release-binaries)\.yml$",
 }
 
 
@@ -157,107 +161,95 @@ def selftest() -> None:
     if not paths or os.fsencode(paths[0]) != raw or not plan(paths)["server"]:
         raise SystemExit("ci-plan raw path fixture failed")
 
+    def expect(**overrides: bool) -> dict[str, bool]:
+        out = dict.fromkeys(AREAS, False)
+        out.update(overrides)
+        return out
+
     cases: list[tuple[str, list[str] | None, dict[str, bool]]] = [
         ("ingress smoke reaches server", ["scripts/ci/smoke-community-ingress.py"],
-         {"server": True, "web": False, "rust": False, "mobile": False}),
+         expect(server=True)),
         ("self-hosting CLI examples reach server", ["docs/self-hosting/kodera-ctl-and-webrtc-probe.md"],
-         {"server": True, "web": False, "rust": False, "mobile": False}),
+         expect(server=True)),
         ("scaffolder reaches web", ["packages/create-kodera/index.mjs"],
-         {"server": False, "web": True, "rust": False, "mobile": False}),
+         expect(web=True)),
         ("extension scaffolder reaches web", ["packages/create-kodera-extension/src/cli.ts"],
-         {"server": False, "web": True, "rust": False, "mobile": False}),
+         expect(web=True)),
         ("canonical contract reaches server and web", ["packages/api-contract/core-api.openapi.yaml"],
-         {"server": True, "web": True, "rust": False, "mobile": False}),
+         expect(server=True, web=True)),
         ("contract checker reaches server and consumer", ["apps/server/contracts/check-contract-change.sh"],
-         {"server": True, "web": True, "rust": False, "mobile": False}),
+         expect(server=True, web=True)),
         ("static server reaches desktop CSP tests", ["apps/web/server/static.mjs"],
-         {"server": False, "web": True, "rust": True, "mobile": False}),
+         expect(web=True, rust=True)),
         ("Community Compose reaches desktop policy tests", ["deploy/community/docker-compose.yml"],
-         {"server": True, "web": False, "rust": True, "mobile": False}),
+         expect(server=True, rust=True)),
         ("scaffolder Compose reaches desktop policy tests", ["packages/create-kodera/assets/docker-compose.yml"],
-         {"server": False, "web": True, "rust": True, "mobile": False}),
+         expect(web=True, rust=True)),
         ("unknown base runs all", None, dict.fromkeys(AREAS, True)),
         ("orchestrator runs all", [".github/workflows/ci.yml"], dict.fromkeys(AREAS, True)),
         ("plan runs all", ["scripts/ci/ci-plan.py"], dict.fromkeys(AREAS, True)),
         ("license checker runs all", ["scripts/ci/check-licenses.py"], dict.fromkeys(AREAS, True)),
         ("native bridge source runs Rust", ["packages/kodera-rs-ffi/src/lib.rs"],
-         {"server": False, "web": False, "rust": True, "mobile": False}),
+         expect(rust=True)),
         ("native bridge workflow runs Rust", [".github/workflows/ci-native-crypto-bridge.yml"],
-         {"server": False, "web": False, "rust": True, "mobile": False}),
+         expect(rust=True)),
         ("native bridge workflow lookalike runs none", [".github/workflows/ci-native-crypto-bridge-other.yml"],
          dict.fromkeys(AREAS, False)),
         ("native bridge lookalike does not run Rust", ["packages/kodera-rs-ffi-other/src/lib.rs"],
-         {"server": False, "web": False, "rust": False, "mobile": False}),
+         expect()),
         ("Cargo advisory checker runs Rust", ["scripts/ci/check-cargo-advisories.py"],
-         {"server": False, "web": False, "rust": True, "mobile": False}),
+         expect(rust=True)),
         ("Cargo advisory allowlist runs Rust", ["security/cargo-advisory-allowlist.json"],
-         {"server": False, "web": False, "rust": True, "mobile": False}),
+         expect(rust=True)),
         ("EE tree runs server", ["ee/billing/api.py"],
-         {"server": True, "web": False, "rust": False, "mobile": False}),
+         expect(server=True)),
         ("GLib backport-only change runs Rust", ["security/backports/glib-0.18.5/src/variant_iter.rs"],
-         {"server": False, "web": False, "rust": True, "mobile": False}),
+         expect(rust=True)),
         ("new security backport runs Rust", ["security/backports/future-crate/verify.py"],
-         {"server": False, "web": False, "rust": True, "mobile": False}),
+         expect(rust=True)),
         ("GLib qualifier-only change runs Rust", ["scripts/ci/qualify-glib-iterator.py"],
-         {"server": False, "web": False, "rust": True, "mobile": False}),
+         expect(rust=True)),
         ("generated browser fixture reaches web and Rust", ["apps/web/tests/wasm/fixtures/host-adapter.mjs"],
-         {"server": False, "web": True, "rust": True, "mobile": False}),
+         expect(web=True, rust=True)),
         ("generated build owner reaches Rust", ["scripts/ci/build-wasm-browser-proof.py"],
-         {"server": False, "web": False, "rust": True, "mobile": False}),
+         expect(rust=True)),
         ("generated owner tests reach Rust", ["scripts/ci/build-wasm-browser-proof-selftest.py"],
-         {"server": False, "web": False, "rust": True, "mobile": False}),
+         expect(rust=True)),
         ("real device store reaches the generated consumer", ["apps/web/src/features/confidential/local-state.ts"],
-         {"server": False, "web": True, "rust": True, "mobile": False}),
+         expect(web=True, rust=True)),
         ("device HTTP record codec reaches the generated consumer", ["apps/web/src/features/confidential/device-http-record.ts"],
-         {"server": False, "web": True, "rust": True, "mobile": False}),
+         expect(web=True, rust=True)),
         ("device CAS host reaches the generated consumer", ["apps/web/src/features/confidential/device-cas-host.ts"],
-         {"server": False, "web": True, "rust": True, "mobile": False}),
+         expect(web=True, rust=True)),
         ("unrelated confidential spec does not run Rust", ["apps/web/src/features/confidential/device-http.spec.md"],
-         {"server": False, "web": True, "rust": False, "mobile": False}),
-        ("shared Rust vectors reach web, Rust and mobile", ["packages/kodera-rs/vectors/device-http-v1.json"],
-         {"server": False, "web": True, "rust": True, "mobile": True}),
+         expect(web=True)),
+        ("shared Rust vectors reach web, Rust, iOS and Android", ["packages/kodera-rs/vectors/device-http-v1.json"],
+         expect(web=True, rust=True, ios=True, android=True)),
         ("browser dependency lock reaches the generated consumer", ["package-lock.json"],
-         {"server": False, "web": True, "rust": True, "mobile": False}),
+         expect(web=True, rust=True)),
         ("browser workspace metadata reaches the generated consumer", ["apps/web/package.json"],
-         {"server": False, "web": True, "rust": True, "mobile": False}),
+         expect(web=True, rust=True)),
         ("lookalike fixture path does not run Rust", ["apps/web/tests/wasm-other/file.mjs"],
-         {"server": False, "web": True, "rust": False, "mobile": False}),
+         expect(web=True)),
         ("docs only runs none", ["README.md", "docs/x.md"], dict.fromkeys(AREAS, False)),
-        (
-            "web only",
-            ["apps/web/src/main.tsx"],
-            {"server": False, "web": True, "rust": False, "mobile": False},
-        ),
-        (
-            "server touches web (contract consumer)",
-            ["apps/server/core/models.py"],
-            {"server": True, "web": True, "rust": False, "mobile": False},
-        ),
-        (
-            "rust core touches desktop and mobile",
-            ["packages/kodera-rs/src/lib.rs"],
-            {"server": False, "web": False, "rust": True, "mobile": True},
-        ),
-        (
-            "ios only",
-            ["apps/ios/App/KoderaApp.swift"],
-            {"server": False, "web": False, "rust": False, "mobile": True},
-        ),
-        (
-            "tokens reach web and mobile",
-            ["packages/design-tokens/tokens.json"],
-            {"server": False, "web": True, "rust": False, "mobile": True},
-        ),
-        (
-            "release workflow reaches rust and mobile",
-            [".github/workflows/release-binaries.yml"],
-            {"server": False, "web": False, "rust": True, "mobile": True},
-        ),
-        (
-            "a lookalike prefix does not match",
-            ["apps/webhooks/x", "apps/serverless/y"],
-            dict.fromkeys(AREAS, False),
-        ),
+        ("web only", ["apps/web/src/main.tsx"], expect(web=True)),
+        ("web workflow triggers web only", [".github/workflows/ci-web.yml"], expect(web=True)),
+        ("web E2E shard checker triggers web only", ["scripts/ci/check-web-e2e-shard-report.py"], expect(web=True)),
+        ("server touches web (contract consumer)", ["apps/server/core/models.py"], expect(server=True, web=True)),
+        ("rust core touches desktop, iOS and Android", ["packages/kodera-rs/src/lib.rs"],
+         expect(rust=True, ios=True, android=True)),
+        ("ios only does not trigger android", ["apps/ios/App/KoderaApp.swift"], expect(ios=True)),
+        ("android only does not trigger ios", ["apps/android/app/src/main/AndroidManifest.xml"], expect(android=True)),
+        ("ios workflow triggers ios only", [".github/workflows/ci-ios.yml"], expect(ios=True)),
+        ("android workflow triggers android only", [".github/workflows/ci-android.yml"], expect(android=True)),
+        ("play uploader reaches android only", ["scripts/release/upload-play-internal.py"], expect(android=True)),
+        ("native token checker reaches ios and android", ["scripts/ci/check-native-tokens.py"],
+         expect(ios=True, android=True)),
+        ("tokens reach web, iOS and Android", ["packages/design-tokens/tokens.json"],
+         expect(web=True, ios=True, android=True)),
+        ("release workflow reaches rust, iOS and Android", [".github/workflows/release-binaries.yml"],
+         expect(rust=True, ios=True, android=True)),
+        ("a lookalike prefix does not match", ["apps/webhooks/x", "apps/serverless/y"], dict.fromkeys(AREAS, False)),
     ]
     # These changed paths include deletion-only changes: absent generated inputs
     # still require verification rather than making the qualification disappear.
@@ -265,8 +257,7 @@ def selftest() -> None:
         "security/backports/openmls_basic_credential-0.6.0/src/lib.rs",
         "security/backports/openmls_rust_crypto-0.6.0/src/lib.rs",
     ]:
-        cases.append((f"native backport reaches Rust: {path}", [path],
-                      {"server": False, "web": False, "rust": True, "mobile": False}))
+        cases.append((f"native backport reaches Rust: {path}", [path], expect(rust=True)))
     for path in [
         "apps/web/src/features/confidential/native/kodera_rs_bg.wasm",
         "apps/web/src/features/confidential/native/snippets/kodera-rs-0123/inline0.js",
@@ -281,8 +272,7 @@ def selftest() -> None:
         "apps/web/src/features/confidential/device.worker.ts",
         "apps/web/tests/worker-device/client.ts",
     ]:
-        cases.append((f"checked native consumer reaches web and Rust: {path}", [path],
-                      {"server": False, "web": True, "rust": True, "mobile": False}))
+        cases.append((f"checked native consumer reaches web and Rust: {path}", [path], expect(web=True, rust=True)))
     for path in [
         "apps/web/src/features/confidential/native-other/file.js",
         "apps/web/native-generated-other/manifest.json",
@@ -290,8 +280,7 @@ def selftest() -> None:
         "apps/web/src/features/confidential/device.worker.ts.backup",
         "apps/web/tests/worker-device-other/client.ts",
     ]:
-        cases.append((f"native consumer lookalike stays web only: {path}", [path],
-                      {"server": False, "web": True, "rust": False, "mobile": False}))
+        cases.append((f"native consumer lookalike stays web only: {path}", [path], expect(web=True)))
     failures = [name for name, paths, want in cases if plan(paths) != want]
     if changed_paths("0" * 40, "HEAD") is not None:
         failures.append("an all-zero base must be unknown")
