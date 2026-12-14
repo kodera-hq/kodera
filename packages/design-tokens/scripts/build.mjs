@@ -128,10 +128,12 @@ const CSS_PREFIX = {
   'font.weight': 'weight',
   'font.tracking': 'tracking',
   'font.lineHeight': 'leading',
+  'font.leading': 'leading',
   space: 'sp',
   radius: 'r',
   shadow: 'shadow',
   'motion.duration': 'dur',
+  'motion.interval': 'interval',
   'motion.easing': 'ease',
   'motion.spring': 'spring',
   breakpoint: 'breakpoint',
@@ -150,6 +152,7 @@ function mechanicalName(path) {
   const seg = path.split('.');
 
   if (seg[0] === 'color') return seg.slice(1).map(kebab).join('-');
+  if (path.startsWith('component.mobile.')) return seg.map(kebab).join('-');
   if (seg[0] === 'component') return seg.slice(1).map(kebab).join('-');
 
   if (seg[0] === 'semantic') {
@@ -403,13 +406,14 @@ function buildCss() {
     ['semantic — text', pick('semantic.text').map(declare)],
     ['semantic — actions', pick('semantic.action').map(declare)],
     ['semantic — controls', pick('semantic.control').map(declare)],
-    ['type', pick('font').map(declare)],
-    ['space (4px base)', pick('space').map(declare)],
+    ['type', pick('font').filter((t) => t.type !== 'typography').map(declare)],
+    ['space (4px base)', pick('space').filter((t) => t.segments.length === 2).map(declare)],
     ['radius', pick('radius').map(declare)],
     ['elevation', pick('shadow').map(declare)],
     ['motion', [...pick('motion').filter((t) => t.type !== 'spring').map(declare), ...springDeclarations()]],
     ['breakpoints (min-width, mobile-first; not usable inside a media query)', pick('breakpoint').map(declare)],
     ['shell geometry', [...pick('semantic.layout'), ...pick('component.shell')].map(declare)],
+    ['mobile components', [...pick('space.mobile'), ...pick('semantic.mobile'), ...pick('component.mobile')].map(declare)],
   ];
 
   const body = sections
@@ -449,11 +453,11 @@ const PRESET_RENAMES = { fontSize: { md: 'base' } };
 
 const js = (v) => JSON.stringify(v);
 
-function scaleObject(prefix, transform = (t) => resolveValue(t.value, index)) {
+function scaleObject(prefix, include = () => true) {
   const out = {};
   for (const t of pick(prefix)) {
-    if (t.path === prefix) continue;
-    out[t.path.slice(prefix.length + 1)] = transform(t);
+    if (t.path === prefix || !include(t)) continue;
+    out[t.path.slice(prefix.length + 1)] = resolveValue(t.value, index);
   }
   return out;
 }
@@ -539,7 +543,7 @@ function buildPreset() {
   const theme = {
     colors,
     spacing: {
-      ...scaleObject('space'),
+      ...scaleObject('space', (t) => t.segments.length === 2),
       ...Object.fromEntries(pick('component.shell').map((t) => [mechanicalName(t.path), `var(--${cssName(t.path)})`])),
     },
     fontFamily: scaleObject('font.family'),
@@ -623,8 +627,8 @@ function buildTypes() {
     ...RING_VARIABLES,
     ...MATERIAL_VARIABLES,
     ...SPRING_VARIABLES,
-    // A material is emitted as its parts above, never as one property.
-    ...tokens.filter((t) => t.type !== 'material').map((t) => `--${cssName(t.path)}`),
+    // Material parts and native typography composites have no single CSS property.
+    ...tokens.filter((t) => t.type !== 'material' && t.type !== 'typography').map((t) => `--${cssName(t.path)}`),
   ])].sort();
   const paths = tokens.map((t) => t.path).sort();
 

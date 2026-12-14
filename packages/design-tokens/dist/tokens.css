@@ -470,6 +470,7 @@
   --text-xs: 12px;
   --text-sm: 13px;
   --text-md: 14px;
+  --text-md-plus: 15px;
   --text-lg: 16px;
   --text-xl: 20px;
   --text-2xl: 24px;
@@ -480,11 +481,20 @@
   --weight-semibold: 600;
   --weight-bold: 700;
   --weight-extrabold: 800;
+  --tracking-normal: 0em;
+  --tracking-section-label: 0.04em;
   --tracking-tight: -0.045em;
   --tracking-snug: -0.02em;
   --leading-tight: 1.1;
   --leading-snug: 1.25;
   --leading-body: 1.55;
+  --leading-mobile-title: 1.1333333333333333; /* 34 px line height at 30 px. */
+  --leading-mobile-headline: 1.3125; /* 21 px line height at 16 px. */
+  --leading-mobile-body: 1.5; /* 24 px line height at 16 px. */
+  --leading-mobile-compact: 1.3333333333333333; /* 20 px line height at 15 px. */
+  --leading-mobile-callout: 1.3571428571428572; /* 19 px line height at 14 px. */
+  --leading-mobile-footnote: 1.3846153846153846; /* 18 px line height at 13 px. */
+  --leading-mobile-caption: 1.3333333333333333; /* 16 px line height at 12 px. */
 
   /* space (4px base) */
   --sp-1: 4px;
@@ -542,6 +552,7 @@
   --dur-base: 200ms;
   --dur-slow: 320ms;
   --dur-intro: 2200ms; /* The landing intro sequence, played once. Not for interface feedback; a consumer skips it under reduced motion. */
+  --interval-message-group-window: 300000ms;
   --ease-out: cubic-bezier(0.2, 0.7, 0.3, 1);
   --ease-curtain: cubic-bezier(0.32, 0.72, 0, 1); /* The landing intro curtain: a long, decelerating reveal paired with motion.duration.intro. */
   --spring-snappy: var(--ease-out);
@@ -575,6 +586,103 @@
   --shell-document-min-width: 360px;
   --shell-dock-width: 340px;
   --shell-dock-offset: 24px;
+
+  /* mobile components */
+  --sp-mobile-avatar-xs: 20px;
+  --sp-mobile-avatar-sm: 24px;
+  --sp-mobile-avatar-md: 32px;
+  --sp-mobile-avatar-lg: 36px;
+  --sp-mobile-avatar-xl: 64px;
+  --sp-mobile-icon-sm: 16px;
+  --sp-mobile-icon-md: 20px;
+  --sp-mobile-icon-lg: 24px;
+  --sp-mobile-icon-xl: 28px;
+  --sp-mobile-row-channel: 40px;
+  --sp-mobile-row-list: 52px;
+  --sp-mobile-row-member: 44px;
+  --sp-mobile-row-section-header: 32px;
+  --sp-mobile-message-avatar-column: 36px;
+  --sp-mobile-message-gutter: 12px;
+  --sp-mobile-message-cozy-pad-top: 8px;
+  --sp-mobile-message-cozy-pad-bottom: 4px;
+  --sp-mobile-message-compact-pad-y: 2px;
+  --sp-mobile-badge-dot: 8px;
+  --sp-mobile-badge-min-size: 18px;
+  --sp-mobile-badge-pad-x: 5px;
+  --sp-mobile-presence-dot-sm: 10px;
+  --sp-mobile-presence-dot-lg: 14px;
+  --sp-mobile-presence-ring-width: 2px;
+  --sp-mobile-composer-min-height: 40px;
+  --sp-mobile-composer-max-lines: 6;
+  --sp-mobile-composer-send-size: 32px;
+  --sp-mobile-composer-attach-size: 36px;
+  --sp-mobile-hit-target-ios: 44px;
+  --sp-mobile-hit-target-android: 48px;
+  --sp-mobile-border-hairline: 1px;
+  --mobile-avatar-xs: 20px;
+  --mobile-avatar-sm: 24px;
+  --mobile-avatar-md: 32px;
+  --mobile-avatar-lg: 36px;
+  --mobile-avatar-xl: 64px;
+  --mobile-icon-sm: 16px;
+  --mobile-icon-md: 20px;
+  --mobile-icon-lg: 24px;
+  --mobile-icon-xl: 28px;
+  --mobile-row-channel: 40px;
+  --mobile-row-list: 52px;
+  --mobile-row-member: 44px;
+  --mobile-row-section-header: 32px;
+  --mobile-message-avatar-column: 36px;
+  --mobile-message-gutter: 12px;
+  --mobile-message-cozy-pad-top: 8px;
+  --mobile-message-cozy-pad-bottom: 4px;
+  --mobile-message-compact-pad-y: 2px;
+  --mobile-message-group-window: 300000ms;
+  --mobile-badge-dot: 8px;
+  --mobile-badge-min-size: 18px;
+  --mobile-badge-pad-x: 5px;
+  --mobile-presence-dot-sm: 10px;
+  --mobile-presence-dot-lg: 14px;
+  --mobile-presence-ring-width: 2px;
+  --mobile-composer-min-height: 40px;
+  --mobile-composer-max-lines: 6;
+  --mobile-composer-send-size: 32px;
+  --mobile-composer-attach-size: 36px;
+  --mobile-hit-target-ios: 44px;
+  --mobile-hit-target-android: 48px;
+  --mobile-border-hairline: 1px;
+  --component-mobile-avatar-xs: 20px;
+  --component-mobile-avatar-sm: 24px;
+  --component-mobile-avatar-md: 32px;
+  --component-mobile-avatar-lg: 36px;
+  --component-mobile-avatar-xl: 64px;
+  --component-mobile-icon-sm: 16px;
+  --component-mobile-icon-md: 20px;
+  --component-mobile-icon-lg: 24px;
+  --component-mobile-icon-xl: 28px;
+  --component-mobile-row-channel: 40px;
+  --component-mobile-row-list: 52px;
+  --component-mobile-row-member: 44px;
+  --component-mobile-row-section-header: 32px;
+  --component-mobile-message-avatar-column: 36px;
+  --component-mobile-message-gutter: 12px;
+  --component-mobile-message-cozy-pad-top: 8px;
+  --component-mobile-message-cozy-pad-bottom: 4px;
+  --component-mobile-message-compact-pad-y: 2px;
+  --component-mobile-message-group-window: 300000ms;
+  --component-mobile-badge-dot: 8px;
+  --component-mobile-badge-min-size: 18px;
+  --component-mobile-badge-pad-x: 5px;
+  --component-mobile-presence-dot-sm: 10px;
+  --component-mobile-presence-dot-lg: 14px;
+  --component-mobile-presence-ring-width: 2px;
+  --component-mobile-composer-min-height: 40px;
+  --component-mobile-composer-max-lines: 6;
+  --component-mobile-composer-send-size: 32px;
+  --component-mobile-composer-attach-size: 36px;
+  --component-mobile-hit-target-ios: 44px;
+  --component-mobile-hit-target-android: 48px;
+  --component-mobile-border-hairline: 1px;
 }
 
 /* Complete shell themes, and the focus ring, which follows them; the legacy

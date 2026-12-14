@@ -1,6 +1,6 @@
 // GENERATED FILE — DO NOT EDIT. kodera-native-tokens/1
 // Public source checksum (SHA-256)
-// a295a7bea9919b0bb2d41e3221f4073792c0f5d447eacaa283e26dac3177a1fb
+// 3a11550f7cc3c73d364e2f263945d39d4bc4355adcd6edf0a8d12f5a0cb37eeb
 // Source file: tokens.json
 
 package io.kodera.tokens
@@ -9,6 +9,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight as ComposeFontWeight
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.ui.text.TextStyle as ComposeTextStyle
+import androidx.compose.ui.text.font.FontFamily as ComposeFontFamily
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.em
 
 public object KoderaTokens {
     public data class Palette(
@@ -588,6 +594,7 @@ public object KoderaTokens {
         public val xs = 12.sp
         public val sm = 13.sp
         public val md = 14.sp
+        public val mdPlus = 15.sp
         public val lg = 16.sp
         public val xl = 20.sp
         public val s2xl = 24.sp
@@ -605,5 +612,133 @@ public object KoderaTokens {
         public val sans = Family(primary = "Inter Variable", fallbacks = listOf("Inter", "system-ui", "-apple-system", "Segoe UI", "sans-serif"))
         public val mono = Family(primary = "IBM Plex Mono", fallbacks = listOf("ui-monospace", "SF Mono", "Menlo", "monospace"))
         public val display = Family(primary = "Inter Variable", fallbacks = listOf("Inter", "system-ui", "-apple-system", "Segoe UI", "sans-serif"))
+    }
+    public data class ShadowLayer(public val color: Color, public val offsetX: Dp, public val offsetY: Dp, public val blur: Dp, public val spread: Dp)
+    public object Tracking {
+        public val normal = (0.0f).em
+        public val sectionLabel = (0.04f).em
+        public val tight = (-0.045f).em
+        public val snug = (-0.02f).em
+    }
+    public object LineHeight {
+        public val tight = 1.1f.em
+        public val snug = 1.25f.em
+        public val body = 1.55f.em
+        public val mobileTitle = 1.1333333333333333f.em
+        public val mobileHeadline = 1.3125f.em
+        public val mobileBody = 1.5f.em
+        public val mobileCompact = 1.3333333333333333f.em
+        public val mobileCallout = 1.3571428571428572f.em
+        public val mobileFootnote = 1.3846153846153846f.em
+        public val mobileCaption = 1.3333333333333333f.em
+    }
+    public object TextStyle {
+        public val largeTitle = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.s3xl, fontWeight = FontWeight.semibold, lineHeight = LineHeight.mobileTitle, letterSpacing = Tracking.tight, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val title = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.xl, fontWeight = FontWeight.semibold, lineHeight = LineHeight.snug, letterSpacing = Tracking.snug, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val headline = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.lg, fontWeight = FontWeight.semibold, lineHeight = LineHeight.mobileHeadline, letterSpacing = Tracking.normal, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val body = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.lg, fontWeight = FontWeight.regular, lineHeight = LineHeight.mobileBody, letterSpacing = Tracking.normal, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val bodyCompact = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.mdPlus, fontWeight = FontWeight.regular, lineHeight = LineHeight.mobileCompact, letterSpacing = Tracking.normal, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val author = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.mdPlus, fontWeight = FontWeight.semibold, lineHeight = LineHeight.mobileCompact, letterSpacing = Tracking.normal, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val callout = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.md, fontWeight = FontWeight.medium, lineHeight = LineHeight.mobileCallout, letterSpacing = Tracking.normal, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val footnote = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.sm, fontWeight = FontWeight.regular, lineHeight = LineHeight.mobileFootnote, letterSpacing = Tracking.normal, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val caption = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.xs, fontWeight = FontWeight.medium, lineHeight = LineHeight.mobileCaption, letterSpacing = Tracking.normal, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val sectionLabel = ComposeTextStyle(fontFamily = ComposeFontFamily.SansSerif, fontSize = FontSize.xs, fontWeight = FontWeight.semibold, lineHeight = LineHeight.mobileCaption, letterSpacing = Tracking.sectionLabel, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val mono = ComposeTextStyle(fontFamily = ComposeFontFamily.Monospace, fontSize = FontSize.sm, fontWeight = FontWeight.regular, lineHeight = LineHeight.mobileFootnote, letterSpacing = Tracking.normal, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+        public val monoCaption = ComposeTextStyle(fontFamily = ComposeFontFamily.Monospace, fontSize = FontSize.xs, fontWeight = FontWeight.regular, lineHeight = LineHeight.mobileCaption, letterSpacing = Tracking.normal, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+    }
+    public object Duration {
+        public val fast = 120
+        public val base = 200
+        public val slow = 320
+        public val intro = 2200
+    }
+    public object Easing {
+        public val out = CubicBezierEasing(0.2f, 0.7f, 0.3f, 1.0f)
+        public val curtain = CubicBezierEasing(0.32f, 0.72f, 0.0f, 1.0f)
+    }
+    public object Mobile {
+        public object Avatar {
+            public val xs = 20.dp
+            public val sm = 24.dp
+            public val md = 32.dp
+            public val lg = 36.dp
+            public val xl = 64.dp
+        }
+        public object Icon {
+            public val sm = 16.dp
+            public val md = 20.dp
+            public val lg = 24.dp
+            public val xl = 28.dp
+        }
+        public object Row {
+            public val channel = 40.dp
+            public val list = 52.dp
+            public val member = 44.dp
+            public val sectionHeader = 32.dp
+        }
+        public object Message {
+            public val avatarColumn = 36.dp
+            public val gutter = 12.dp
+            public val cozyPadTop = 8.dp
+            public val cozyPadBottom = 4.dp
+            public val compactPadY = 2.dp
+            public val groupWindow = 300000
+        }
+        public object Badge {
+            public val dot = 8.dp
+            public val minSize = 18.dp
+            public val padX = 5.dp
+        }
+        public object Presence {
+            public val dotSm = 10.dp
+            public val dotLg = 14.dp
+            public val ringWidth = 2.dp
+        }
+        public object Composer {
+            public val minHeight = 40.dp
+            public val maxLines = 6
+            public val sendSize = 32.dp
+            public val attachSize = 36.dp
+        }
+        public object HitTarget {
+            public val ios = 44.dp
+            public val android = 48.dp
+            public val minimum = android
+        }
+        public object Border {
+            public val hairline = Dp.Hairline
+        }
+    }
+    public object ElevationSet {
+        public object light {
+            public val raised = listOf(ShadowLayer(color = Color(red = 0.1843137254901961f, green = 0.22745098039215686f, blue = 0.27058823529411763f, alpha = 0.25f), offsetX = 0.dp, offsetY = 8.dp, blur = 24.dp, spread = -16.dp))
+            public val overlay = listOf(ShadowLayer(color = Color(red = 0.1843137254901961f, green = 0.22745098039215686f, blue = 0.27058823529411763f, alpha = 0.35f), offsetX = 0.dp, offsetY = 20.dp, blur = 50.dp, spread = -20.dp))
+            public val drawer = listOf(ShadowLayer(color = Color(red = 0.1843137254901961f, green = 0.22745098039215686f, blue = 0.27058823529411763f, alpha = 0.35f), offsetX = 0.dp, offsetY = 0.dp, blur = 64.dp, spread = -8.dp))
+            public val dialog = listOf(ShadowLayer(color = Color(red = 0.1843137254901961f, green = 0.22745098039215686f, blue = 0.27058823529411763f, alpha = 0.35f), offsetX = 0.dp, offsetY = 32.dp, blur = 80.dp, spread = -24.dp))
+        }
+        public object dark {
+            public val raised = listOf(ShadowLayer(color = Color(red = 0.0f, green = 0.0f, blue = 0.0f, alpha = 0.5f), offsetX = 0.dp, offsetY = 8.dp, blur = 24.dp, spread = -16.dp))
+            public val overlay = listOf(ShadowLayer(color = Color(red = 0.0f, green = 0.0f, blue = 0.0f, alpha = 0.62f), offsetX = 0.dp, offsetY = 20.dp, blur = 50.dp, spread = -20.dp))
+            public val drawer = listOf(ShadowLayer(color = Color(red = 0.0f, green = 0.0f, blue = 0.0f, alpha = 0.62f), offsetX = 0.dp, offsetY = 0.dp, blur = 64.dp, spread = -8.dp))
+            public val dialog = listOf(ShadowLayer(color = Color(red = 0.0f, green = 0.0f, blue = 0.0f, alpha = 0.62f), offsetX = 0.dp, offsetY = 32.dp, blur = 80.dp, spread = -24.dp))
+        }
+        public object black {
+            public val raised = listOf(ShadowLayer(color = Color(red = 0.0f, green = 0.0f, blue = 0.0f, alpha = 0.7f), offsetX = 0.dp, offsetY = 8.dp, blur = 24.dp, spread = -16.dp))
+            public val overlay = listOf(ShadowLayer(color = Color(red = 0.0f, green = 0.0f, blue = 0.0f, alpha = 0.82f), offsetX = 0.dp, offsetY = 20.dp, blur = 50.dp, spread = -20.dp))
+            public val drawer = listOf(ShadowLayer(color = Color(red = 0.0f, green = 0.0f, blue = 0.0f, alpha = 0.82f), offsetX = 0.dp, offsetY = 0.dp, blur = 64.dp, spread = -8.dp))
+            public val dialog = listOf(ShadowLayer(color = Color(red = 0.0f, green = 0.0f, blue = 0.0f, alpha = 0.82f), offsetX = 0.dp, offsetY = 32.dp, blur = 80.dp, spread = -24.dp))
+        }
+        public object ciel {
+            public val raised = listOf(ShadowLayer(color = Color(red = 0.11764705882352941f, green = 0.25098039215686274f, blue = 0.40784313725490196f, alpha = 0.22f), offsetX = 0.dp, offsetY = 8.dp, blur = 24.dp, spread = -16.dp))
+            public val overlay = listOf(ShadowLayer(color = Color(red = 0.11764705882352941f, green = 0.25098039215686274f, blue = 0.40784313725490196f, alpha = 0.32f), offsetX = 0.dp, offsetY = 20.dp, blur = 50.dp, spread = -20.dp))
+            public val drawer = listOf(ShadowLayer(color = Color(red = 0.11764705882352941f, green = 0.25098039215686274f, blue = 0.40784313725490196f, alpha = 0.32f), offsetX = 0.dp, offsetY = 0.dp, blur = 64.dp, spread = -8.dp))
+            public val dialog = listOf(ShadowLayer(color = Color(red = 0.11764705882352941f, green = 0.25098039215686274f, blue = 0.40784313725490196f, alpha = 0.32f), offsetX = 0.dp, offsetY = 32.dp, blur = 80.dp, spread = -24.dp))
+        }
+        public object cielNuit {
+            public val raised = listOf(ShadowLayer(color = Color(red = 0.00784313725490196f, green = 0.01568627450980392f, blue = 0.06274509803921569f, alpha = 0.5f), offsetX = 0.dp, offsetY = 8.dp, blur = 24.dp, spread = -16.dp))
+            public val overlay = listOf(ShadowLayer(color = Color(red = 0.00784313725490196f, green = 0.01568627450980392f, blue = 0.06274509803921569f, alpha = 0.62f), offsetX = 0.dp, offsetY = 20.dp, blur = 50.dp, spread = -20.dp))
+            public val drawer = listOf(ShadowLayer(color = Color(red = 0.00784313725490196f, green = 0.01568627450980392f, blue = 0.06274509803921569f, alpha = 0.62f), offsetX = 0.dp, offsetY = 0.dp, blur = 64.dp, spread = -8.dp))
+            public val dialog = listOf(ShadowLayer(color = Color(red = 0.00784313725490196f, green = 0.01568627450980392f, blue = 0.06274509803921569f, alpha = 0.62f), offsetX = 0.dp, offsetY = 32.dp, blur = 80.dp, spread = -24.dp))
+        }
     }
 }

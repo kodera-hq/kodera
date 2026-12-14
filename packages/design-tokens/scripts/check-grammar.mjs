@@ -21,6 +21,7 @@ import { ROOT, RESERVED, loadTokens, walkTokens, aliasTarget, indexTokens, resol
 import { isMaterialToken, materialProblems } from './lib/material.mjs';
 import { isSpringToken, springProblems } from './lib/spring.mjs';
 import { gradientProblems } from './lib/gradient.mjs';
+import { isTypographyToken, typographyProblems } from './lib/typography.mjs';
 
 // Closed list, per DESIGN_HANDOFF A3. `component` is the third tier (ADR-0004).
 // It was empty until the shell geometry aliases landed; it is declared here so
@@ -144,10 +145,8 @@ for (const token of tokens) {
   // not a colour, would reach the CSS as a literal "{…}" string or a length
   // where a colour belongs, which a browser drops silently.
   //
-  // A material is the one composite with references of its own — a tint, a
-  // border, a shadow, a canvas — and scripts/lib/material.mjs holds each of them
-  // to its type below, field by field, instead of this rule.
-  if (!isMaterialToken(token) && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+  // Materials and typography have their own field-by-field reference checks.
+  if (!isMaterialToken(token) && !isTypographyToken(token) && value !== null && typeof value === 'object' && !Array.isArray(value)) {
     for (const [field, inner] of Object.entries(value)) {
       const innerTarget = aliasTarget(inner);
       if (innerTarget === null) continue;
@@ -173,6 +172,7 @@ for (const token of tokens) {
   // build does not read is a field a designer believes is doing something.
   if (isMaterialToken(token)) for (const detail of materialProblems(token, index)) fail(path, 'material', detail);
   if (isSpringToken(token)) for (const detail of springProblems(token)) fail(path, 'spring', detail);
+  if (isTypographyToken(token)) for (const detail of typographyProblems(token, index)) fail(path, 'typography', detail);
   // A gradient is held to its family: one colour everywhere, except under the
   // controlled grammar of a glass family (scripts/lib/gradient.mjs).
   if (type === 'gradient' && value !== undefined) for (const detail of gradientProblems(token, index)) fail(path, 'gradient', detail);

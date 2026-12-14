@@ -50,7 +50,7 @@
     "@radix-ui/react-tabs": "^1.2.1",
     "@radix-ui/react-toast": "^1.3.1",
     "@radix-ui/react-tooltip": "^1.4.1",
-    "@kodera/design-tokens": "0.8.0",
+    "@kodera/design-tokens": "0.9.0",
     "@tanstack/react-query": "^5.108.2",
     "@tanstack/react-router": "^1.170.46",
     "@tiptap/core": "3.35.1",

@@ -1,11 +1,11 @@
 # Releasing `@kodera/design-tokens`
 
-Status: Active (`@kodera/design-tokens` `0.8.0` in `kodera-hq/kodera`)
+Status: Active (`@kodera/design-tokens` `0.9.0` in `kodera-hq/kodera`)
 
 There is no external npm registry publication: `package.json` is `private: true`, and `@kodera/design-tokens` lives inside `packages/design-tokens/` of the `kodera-hq/kodera` monorepo (because the repository root `package.json` is the `kodera-monorepo` workspace root, consumers do not install a root git-URL dependency).
 
 Consumers adopt each version in two ways:
-1. **In-monorepo consumers (`apps/web`, `apps/ios`, `apps/android`)**: Workspace packages declare `"@kodera/design-tokens": "0.8.0"` in `package.json` (`check:drift` verifies `packages/design-tokens/dist/`). Native targets copy the generated SwiftUI/Compose bindings (`apps/ios/App/Generated/KoderaTokens.swift` and `apps/android/app/src/main/kotlin/io/kodera/tokens/KoderaTokens.kt`) and update their `producerCommit` + SHA-256 provenance manifests (`apps/ios/App/Generated/TokenProvenance.json` and `apps/android/app/src/main/assets/provenance/tokens.json`), verified in CI by `python3 scripts/ci/check-native-tokens.py`.
+1. **In-monorepo consumers (`apps/web`, `apps/ios`, `apps/android`)**: Workspace packages declare `"@kodera/design-tokens": "0.9.0"` in `package.json` (`check:drift` verifies `packages/design-tokens/dist/`). Native targets copy the generated SwiftUI/Compose bindings (`apps/ios/App/Generated/KoderaTokens.swift` and `apps/android/app/src/main/kotlin/io/kodera/tokens/KoderaTokens.kt`) and update their `producerCommit` + SHA-256 provenance manifests (`apps/ios/App/Generated/TokenProvenance.json` and `apps/android/app/src/main/assets/provenance/tokens.json`), verified in CI by `python3 scripts/ci/check-native-tokens.py`.
 2. **Operations monorepo (`kodera-hq/kodera-ops` — `landing`, `staff-admin`, `keycloak-ops`)**: `kodera-ops` syncs the `packages/design-tokens/` directory from a merged `kodera-hq/kodera` `main` commit (`file:../packages/design-tokens`) and pins the exact upstream commit SHA, git tree SHA, and per-file SHA-256 digest manifest in `scripts/ci/design-tokens.lock.json` (`python3 scripts/ci/check-design-tokens-sync.py`).
 
 ## Before merging a version bump

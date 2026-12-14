@@ -217,6 +217,7 @@ export default {
         sm: "13px",
         md: "14px",
         base: "14px",
+        "md-plus": "15px",
         lg: "16px",
         xl: "20px",
         "2xl": "24px",
@@ -237,6 +238,8 @@ export default {
         body: "1.55",
       },
       letterSpacing: {
+        normal: "0em",
+        "section-label": "0.04em",
         tight: "-0.045em",
         snug: "-0.02em",
       },

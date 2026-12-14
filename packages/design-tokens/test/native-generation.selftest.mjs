@@ -78,7 +78,7 @@ test('all themes have the same native roles and exact sRGB/alpha provenance', as
   const alpha = manifest.entries.find(e => e.path === 'semantic.theme.light.scrim');
   assert.ok(alpha.value.a > 0 && alpha.value.a < 1);
   assert.ok(manifest.excluded.some(e => e.path === 'semantic.theme.light.page-grad' && /gradient/.test(e.reason)));
-  assert.ok(manifest.excluded.some(e => e.path === 'semantic.elevation.light.raised' && /elevation/.test(e.reason)));
+  assert.ok(!manifest.excluded.some(e => e.path.startsWith('semantic.elevation.')));
 });
 
 test('native dimensions, weights and family fallbacks have explicit mapping', async () => {
@@ -193,6 +193,18 @@ test('native refuses wrong types, non-px dimensions and invalid colors', async (
 test('native refuses identifier collisions and alias type laundering', async () => {
   await mutation(t => { t.space['shellRailWidth'] = { $value: '1px' }; }, /native: identifier collision/);
   await mutation(t => { t.space['4'].$value = '{font.weight.regular}'; }, /native: type font.weight.regular/);
+});
+
+test('native refuses unsupported mobile, typography, motion and elevation data', async () => {
+  await mutation(t => { t.motion.duration.fast.$value = '0ms'; }, /native: duration motion\.duration\.fast/);
+  await mutation(t => { t.motion.easing.out.$value[2] = 1.1; }, /native: cubic Bézier motion\.easing\.out/);
+  await mutation(t => { t.shadow['theme-light'].raised.$value.spread = '-1e300px'; }, /native: elevation semantic\.elevation\.light\.raised\[0\]\.spread/);
+  await mutation(t => { t.space.mobile.avatar.xs.$value = '1em'; }, /native: px dimension component\.mobile\.avatar\.xs/);
+  await mutation(t => { t.space.mobile.composer['max-lines'].$value = 1.5; }, /native: mobile positive integer/);
+  await mutation(t => { t.font.tracking.snug.$value = '-0.02px'; }, /native: em tracking font\.tracking\.snug/);
+  await mutation(t => { t.font.lineHeight.body.$value = -1; }, /native: line height ratio font\.lineHeight\.body/);
+  await mutation(t => { t.font.style.body.$value.lineHeight = '{font.weight.regular}'; }, /native: typography font\.style\.body: lineHeight/);
+  await mutation(t => { t.font.style.body.$value.relativeTo = 'unknown'; }, /native: typography font\.style\.body: relativeTo/);
 });
 
 test('integrated build preserves web bytes and drift refuses missing or edited native output', () => {
