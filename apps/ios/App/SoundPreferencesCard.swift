@@ -7,11 +7,12 @@ import KoderaDomain
 struct SoundPreferencesCard: View {
     let scope: SoundPreferencesScope?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @State private var coordinator = SoundPreferencesCoordinator()
     @State private var context: SoundPreferencesContext?
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
     private var preview: Bool {
         scope != nil && coordinator.state.scope == scope

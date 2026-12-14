@@ -14,6 +14,7 @@ struct SignedInView: View {
     }
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @State private var lastAnnouncement: String? = nil
     @State private var selectedTab: WorkspaceTab = .channels
 #if DEBUG
@@ -22,7 +23,7 @@ struct SignedInView: View {
     @ObservedObject var session: AppSessionModel
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
 
     var body: some View {

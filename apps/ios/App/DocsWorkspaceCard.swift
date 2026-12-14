@@ -7,10 +7,11 @@ import KoderaDomain
 struct DocsWorkspaceCard: View {
     let scope: DocsWorkspaceScope?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @State private var coordinator = DocsWorkspaceCoordinator()
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
     // Hide obsolete metadata synchronously before onChange clears the previous reducer state.
     private var preview: Bool {

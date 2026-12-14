@@ -58,6 +58,12 @@ struct KoderaApp: App {
 @MainActor
 struct RootView: View {
     @ObservedObject var session: AppSessionModel
+    @Environment(\.colorScheme) private var systemColorScheme
+    @AppStorage(ThemePreference.storageKey) private var themePreference: ThemePreference = .defaultPreference
+
+    private var resolvedTheme: KoderaTheme {
+        KoderaTheme(theme: themePreference.resolveTheme(systemColorScheme: systemColorScheme))
+    }
 
     var body: some View {
         ZStack {
@@ -68,7 +74,8 @@ struct RootView: View {
             case .signedOut, .signingIn: OrganisationEntryView(session: session)
             }
         }
-        .preferredColorScheme(RootAppearance.colorScheme)
+        .preferredColorScheme(themePreference.preferredColorScheme)
+        .koderaTheme(resolvedTheme)
         .modifier(SceneLifecycleBridge(session: session))
         .task { await session.start() }
     }
@@ -96,10 +103,10 @@ struct SceneLifecycleBridge: ViewModifier {
 /// Shown while the stored session is resumed at launch, instead of an entry screen that would flash.
 @MainActor
 struct RestoringView: View {
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.palette
     }
 
     var body: some View {

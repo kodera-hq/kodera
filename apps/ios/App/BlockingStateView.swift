@@ -138,10 +138,11 @@ struct BlockingStateView: View {
     /// Read-only layout evidence for the fixed footer, in viewport coordinates.
     var onSignOutLayout: ((CGRect) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @AccessibilityFocusState private var focusedTitle: BlockingViewState?
 
     var body: some View {
-        let palette = KoderaTokens.activePalette(for: colorScheme)
+        let palette = kodera.resolvedPalette(for: colorScheme)
         ScrollView {
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s5) {
                 KoderaMonogram()

@@ -131,6 +131,7 @@ final class RootAppearancePresentationTests: XCTestCase {
         // System presentations use the same window policy as the app.
         window.overrideUserInterfaceStyle = style == .light ? .unspecified : style
         let view = AppearanceRoot(fixture: fixture, presentation: presentation)
+            .defaultAppStorage(fixture.defaults)
             .environment(\.locale, Locale(identifier: "en"))
             .environment(\.dynamicTypeSize, size == .accessibilityExtraLarge ? .accessibility3 : .large)
         let controller = UIHostingController(rootView: view)
