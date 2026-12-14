@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add accessible sheets and toast notifications, plus a debug preview of the Android UI kit.
+
 - Add shared Android section headers, channel rows, and settings groups with layouts that adapt to larger text. Keep titles readable alongside long values, announce unread and disabled states in TalkBack, and point collapsed chevrons in the reading direction.
 
 - Add shared Android avatars, presence and unread indicators, mention badges, banners, empty states, and loading placeholders. At large text sizes, banner actions move below the message, avatar initials fit their circles, and mention counts stay on one line. Loading placeholders pulse more slowly.
