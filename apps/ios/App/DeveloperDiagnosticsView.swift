@@ -29,9 +29,10 @@ struct DeveloperDiagnosticsView: View {
     let onBack: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
 
     var body: some View {

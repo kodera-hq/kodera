@@ -76,13 +76,14 @@ struct ProximityVoluntaryCheckInView: View {
     var reduceMotionOverride: Bool? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var stacksAccessibilityLayout: Bool { dynamicTypeSize.isAccessibilitySize }
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
 
     var body: some View {

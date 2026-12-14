@@ -15,10 +15,11 @@ struct ChannelInviteSheet: View {
     let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @State private var recipientInput = ""
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
 
     var body: some View {

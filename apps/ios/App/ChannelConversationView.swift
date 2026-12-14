@@ -982,6 +982,7 @@ struct ChannelConversationView: View {
     let onBack: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedPhotos: [PhotosPickerItem] = []
     /// VoiceOver focus on the timeline state, moved there after "Try again" so focus is not lost when the
@@ -998,7 +999,7 @@ struct ChannelConversationView: View {
     }
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
 
     var body: some View {

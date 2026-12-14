@@ -9,6 +9,7 @@ struct OrganisationEntryView: View {
     typealias StartButton = OrganisationEntryModel.StartButton
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -28,7 +29,7 @@ struct OrganisationEntryView: View {
     }
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
 
     /// The hero's entrance; none at all when the member asked for reduced motion.
@@ -678,10 +679,11 @@ struct StartButtonStyle: ButtonStyle {
 struct SignOutFinishingBanner: View {
     @ObservedObject var session: AppSessionModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
 
     var body: some View {
         if session.signOutFinishing {
-            let palette = KoderaTokens.activePalette(for: colorScheme)
+            let palette = kodera.resolvedPalette(for: colorScheme)
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
                 Text("session.sign_out_finishing")
                     .font(NativeTypography.body)

@@ -34,11 +34,12 @@ enum CallSessionPhasePresentation {
 struct VoiceCallDockCard: View {
     let scope: VoiceCallScope?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @State private var coordinator = VoiceCallCoordinator()
     @StateObject private var callKitCoordinator = CallKitPushCoordinator()
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
     // Hide old metadata synchronously, before onChange clears the previous scope's reducer.
     private var preview: Bool {

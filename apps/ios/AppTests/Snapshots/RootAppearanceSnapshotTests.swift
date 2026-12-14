@@ -30,6 +30,7 @@ final class RootAppearanceSnapshotTests: XCTestCase {
             let window = UIWindow(windowScene: scene)
             window.overrideUserInterfaceStyle = variant.1
             let controller = UIHostingController(rootView: RootView(session: fixture.session)
+                .defaultAppStorage(fixture.defaults)
                 .environment(\.scenePhase, .active)
                 .environment(\.locale, Locale(identifier: "en"))
                 .environment(\.dynamicTypeSize, variant.2 == .accessibilityExtraLarge ? .accessibility3 : .large))

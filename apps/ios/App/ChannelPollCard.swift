@@ -7,11 +7,12 @@ import KoderaDomain
 struct ChannelPollCard: View {
     let scope: ChannelPollScope?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.kodera) private var kodera
     @State private var coordinator = ChannelPollCoordinator()
     @State private var context: ChannelPollContext?
 
     private var palette: KoderaTokens.Palette {
-        KoderaTokens.activePalette(for: colorScheme)
+        kodera.resolvedPalette(for: colorScheme)
     }
     // Old scope data is hidden synchronously, before the lifecycle callback clears its reducer.
     private var preview: Bool {
