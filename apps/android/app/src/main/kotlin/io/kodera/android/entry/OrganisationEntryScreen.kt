@@ -531,7 +531,7 @@ private fun EntryNotice(state: OrganisationEntryState, signIn: SignInPanel) {
     val notice = entryNoticeId(state, signIn)
     notice?.let {
         val neutral = state.quickEntryError == null &&
-            (it == R.string.signin_cancelled || it == R.string.session_ended)
+            (it == R.string.signin_cancelled || it == R.string.session_ended || it == R.string.login_unavailable)
         Surface(color = if (neutral) palette.surface else palette.badSoft,
             contentColor = if (neutral) palette.ink2 else palette.badInk,
             shape = RoundedCornerShape(KoderaTokens.Radius.md), modifier = Modifier.fillMaxWidth()) {

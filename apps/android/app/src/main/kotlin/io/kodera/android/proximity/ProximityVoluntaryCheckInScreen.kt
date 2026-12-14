@@ -332,11 +332,11 @@ fun ProximityVoluntaryCheckInScreen(
             HorizontalDivider(color = palette.borderSoft)
 
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween) {
+                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
                 Text(
                     text = stringResource(R.string.proximity_voluntary_peers_heading),
                     style = NativeTypography.emphasis,
-                    modifier = Modifier.semantics { heading() },
+                    modifier = Modifier.weight(1f).semantics { heading() },
                 )
                 if (controller.peers.isNotEmpty()) {
                     CielBadgePill(label = controller.peers.size.toString(), containerColor = palette.accentSoft,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- At large text sizes, keep the workspace name readable above Refresh in Channels and prevent the Around me nearby-people count badge from clipping; display unconfigured sign-in availability in neutral styling rather than an error banner.
+
 - Use plain, consistent French and English across entry, channels, conversations and Around me; remove obsolete labels and refuse unreferenced catalogue keys.
 
 - Return to your signed-in account when a retry finishes signing out of a different account.

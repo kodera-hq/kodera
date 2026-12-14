@@ -66,7 +66,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
@@ -367,23 +369,14 @@ internal fun SignOutBlock(onSignOut: () -> Unit) {
 @Composable
 private fun WorkspaceHeader(member: MemberState.Loaded, workspace: WorkspaceViewState, onRefresh: () -> Unit) {
     val palette = LocalKoderaPalette.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
-    ) {
-        KoderaMonogramTile(tileSize = KoderaTokens.Space.s10)
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-            Text(member.organisation ?: stringResource(R.string.brand_name), style = NativeTypography.heading, maxLines = 1,
-                modifier = Modifier.semantics { heading() })
-            Text(stringResource(R.string.workspace_title), style = NativeTypography.caption, color = palette.ink2, maxLines = 1)
-        }
-        val refreshing = workspace == WorkspaceViewState.Loading || workspace is WorkspaceViewState.Rereading
+    val refreshing = workspace == WorkspaceViewState.Loading || workspace is WorkspaceViewState.Rereading
+    val stackedForLargeText = LocalDensity.current.fontScale >= 1.5f
+    val refreshButton: @Composable (Modifier) -> Unit = { buttonModifier ->
         OutlinedButton(
             onClick = onRefresh,
             enabled = !refreshing,
             contentPadding = PaddingValues(horizontal = KoderaTokens.Space.s3),
-            modifier = Modifier.heightIn(min = KoderaTokens.Space.s10),
+            modifier = buttonModifier.heightIn(min = KoderaTokens.Space.s10),
         ) {
             if (refreshing) {
                 CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s4).clearAndSetSemantics {},
@@ -391,6 +384,38 @@ private fun WorkspaceHeader(member: MemberState.Loaded, workspace: WorkspaceView
             } else {
                 Text(stringResource(R.string.workspace_refresh), style = NativeTypography.caption, color = palette.accentInk)
             }
+        }
+    }
+    if (stackedForLargeText) {
+        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
+            ) {
+                KoderaMonogramTile(tileSize = KoderaTokens.Space.s10)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
+                    Text(member.organisation ?: stringResource(R.string.brand_name), style = NativeTypography.heading,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
+                    Text(stringResource(R.string.workspace_title), style = NativeTypography.caption, color = palette.ink2,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            refreshButton(Modifier.fillMaxWidth())
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
+        ) {
+            KoderaMonogramTile(tileSize = KoderaTokens.Space.s10)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
+                Text(member.organisation ?: stringResource(R.string.brand_name), style = NativeTypography.heading,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
+                Text(stringResource(R.string.workspace_title), style = NativeTypography.caption, color = palette.ink2, maxLines = 1)
+            }
+            refreshButton(Modifier)
         }
     }
 }
