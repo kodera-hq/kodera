@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add shared Android avatars, presence and unread indicators, mention badges, banners, empty states, and loading placeholders. At large text sizes, banner actions move below the message, avatar initials fit their circles, and mention counts stay on one line. Loading placeholders pulse more slowly.
+
 - Add shared Android buttons, text fields, monogram tiles, and cards.
 
 - Add persistent Android theme preferences and shared mobile typography, elevation, motion, and icons.
