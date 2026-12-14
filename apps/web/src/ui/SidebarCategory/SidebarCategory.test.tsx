@@ -153,7 +153,7 @@ describe('SidebarCategory', () => {
     const root = await compiled(ACTIONS_TOUCH_TARGET.split(' '))
     const found: string[] = []
     root.walkDecls((declaration) => {
-      if (declaration.value !== '44px') return
+      if (declaration.prop.startsWith('--') || declaration.value !== '44px') return
       const rule = declaration.parent as { selector?: string; parent?: { params?: string } }
       found.push(`${declaration.prop} ${rule.selector ?? ''} @ ${rule.parent?.params ?? ''}`)
     })

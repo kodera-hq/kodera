@@ -70,8 +70,8 @@ from xml.parsers.expat import ExpatError
 # The qualified token producer. Regenerating the tokens from another revision
 # is a deliberate act: update this pin in the same change.
 TOKEN_FORMAT = "kodera-native-tokens/1"
-PRODUCER_COMMIT_PIN = "17ea28a38ae3ed23a9d670d063e0992f8196e4d4"
-SOURCE_SHA256_PIN = "a295a7bea9919b0bb2d41e3221f4073792c0f5d447eacaa283e26dac3177a1fb"
+PRODUCER_COMMIT_PIN = "7ad616d0d7f4ca0121d0fcaa52be79bd54820916"
+SOURCE_SHA256_PIN = "3a11550f7cc3c73d364e2f263945d39d4bc4355adcd6edf0a8d12f5a0cb37eeb"
 
 LANGUAGES = ("fr", "en")
 SOURCE_LANGUAGE = "en"

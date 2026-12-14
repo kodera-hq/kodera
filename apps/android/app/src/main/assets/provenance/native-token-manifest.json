@@ -2,7 +2,7 @@
   "format": "kodera-native-tokens/1",
   "source": {
     "path": "tokens.json",
-    "sha256": "a295a7bea9919b0bb2d41e3221f4073792c0f5d447eacaa283e26dac3177a1fb"
+    "sha256": "3a11550f7cc3c73d364e2f263945d39d4bc4355adcd6edf0a8d12f5a0cb37eeb"
   },
   "themes": [
     {
@@ -53,7 +53,15 @@
     "numericIdentifiers": "s prefix, including Space.s4 and FontSize.s2xl",
     "themes": "Theme lists the registry; identifiers are camel-cased ids (ciel-nuit is cielNuit), the raw value is the id",
     "materials": "tint is opaque and alpha is the material alpha; blur maps to points and dp; fallback is the tint at alpha over the canvas, for reduced transparency and increased contrast; the shadow has no native approximation",
-    "springs": "stiffness, damping and mass are the source; dampingRatio and response (seconds) follow from them, settlingMs is when the curve stays within 0.2 % of its target"
+    "springs": "stiffness, damping and mass are the source; dampingRatio and response (seconds) follow from them, settlingMs is when the curve stays within 0.2 % of its target",
+    "lineHeights": "Ratios of resolved font size; Compose uses em",
+    "tracking": "em; Swift points(for:) multiplies by the resolved font size",
+    "durations": "Source milliseconds; Swift TimeInterval in seconds and Compose Int in milliseconds",
+    "easings": "Cubic Bézier control points; Swift data and Compose CubicBezierEasing",
+    "elevation": "Ordered sRGB shadow layers; lengths map to points/dp. Compose can apply signed spread; SwiftUI View.shadow omits spread",
+    "hairline": "CSS fallback in px; Swift one physical pixel via displayScale and Compose Dp.Hairline",
+    "hitTarget": "Mobile.HitTarget.minimum selects the iOS point or Android dp token at generation time",
+    "typography": "Token references plus Swift Dynamic Type and Compose em line height/spacing; consumers may bind their bundled font"
   },
   "entries": [
     {
@@ -6661,6 +6669,20 @@
       }
     },
     {
+      "path": "font.size.md-plus",
+      "aliases": [
+        "font.size.md-plus"
+      ],
+      "api": "KoderaTokens.FontSize.mdPlus",
+      "type": "dimension",
+      "value": 15,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "sp"
+      }
+    },
+    {
       "path": "font.size.lg",
       "aliases": [
         "font.size.lg"
@@ -7686,6 +7708,1565 @@
       "units": {
         "response": "seconds",
         "settlingMs": "milliseconds"
+      }
+    },
+    {
+      "path": "font.tracking.normal",
+      "aliases": [
+        "font.tracking.normal"
+      ],
+      "api": "KoderaTokens.Tracking.normal",
+      "type": "dimension",
+      "value": 0,
+      "units": {
+        "source": "em",
+        "swift": "em",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.tracking.section-label",
+      "aliases": [
+        "font.tracking.section-label"
+      ],
+      "api": "KoderaTokens.Tracking.sectionLabel",
+      "type": "dimension",
+      "value": 0.04,
+      "units": {
+        "source": "em",
+        "swift": "em",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.tracking.tight",
+      "aliases": [
+        "font.tracking.tight"
+      ],
+      "api": "KoderaTokens.Tracking.tight",
+      "type": "dimension",
+      "value": -0.045,
+      "units": {
+        "source": "em",
+        "swift": "em",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.tracking.snug",
+      "aliases": [
+        "font.tracking.snug"
+      ],
+      "api": "KoderaTokens.Tracking.snug",
+      "type": "dimension",
+      "value": -0.02,
+      "units": {
+        "source": "em",
+        "swift": "em",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.lineHeight.tight",
+      "aliases": [
+        "font.lineHeight.tight"
+      ],
+      "api": "KoderaTokens.LineHeight.tight",
+      "type": "number",
+      "value": 1.1,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.lineHeight.snug",
+      "aliases": [
+        "font.lineHeight.snug"
+      ],
+      "api": "KoderaTokens.LineHeight.snug",
+      "type": "number",
+      "value": 1.25,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.lineHeight.body",
+      "aliases": [
+        "font.lineHeight.body"
+      ],
+      "api": "KoderaTokens.LineHeight.body",
+      "type": "number",
+      "value": 1.55,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.leading.mobile-title",
+      "aliases": [
+        "font.leading.mobile-title"
+      ],
+      "api": "KoderaTokens.LineHeight.mobileTitle",
+      "type": "number",
+      "value": 1.1333333333333333,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.leading.mobile-headline",
+      "aliases": [
+        "font.leading.mobile-headline"
+      ],
+      "api": "KoderaTokens.LineHeight.mobileHeadline",
+      "type": "number",
+      "value": 1.3125,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.leading.mobile-body",
+      "aliases": [
+        "font.leading.mobile-body"
+      ],
+      "api": "KoderaTokens.LineHeight.mobileBody",
+      "type": "number",
+      "value": 1.5,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.leading.mobile-compact",
+      "aliases": [
+        "font.leading.mobile-compact"
+      ],
+      "api": "KoderaTokens.LineHeight.mobileCompact",
+      "type": "number",
+      "value": 1.3333333333333333,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.leading.mobile-callout",
+      "aliases": [
+        "font.leading.mobile-callout"
+      ],
+      "api": "KoderaTokens.LineHeight.mobileCallout",
+      "type": "number",
+      "value": 1.3571428571428572,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.leading.mobile-footnote",
+      "aliases": [
+        "font.leading.mobile-footnote"
+      ],
+      "api": "KoderaTokens.LineHeight.mobileFootnote",
+      "type": "number",
+      "value": 1.3846153846153846,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.leading.mobile-caption",
+      "aliases": [
+        "font.leading.mobile-caption"
+      ],
+      "api": "KoderaTokens.LineHeight.mobileCaption",
+      "type": "number",
+      "value": 1.3333333333333333,
+      "units": {
+        "source": "ratio",
+        "swift": "ratio",
+        "compose": "em"
+      }
+    },
+    {
+      "path": "font.style.large-title",
+      "aliases": [
+        "font.style.large-title"
+      ],
+      "api": "KoderaTokens.TextStyle.largeTitle",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.3xl}",
+        "fontWeight": "{font.weight.semibold}",
+        "lineHeight": "{font.leading.mobile-title}",
+        "letterSpacing": "{font.tracking.tight}",
+        "relativeTo": "largeTitle"
+      }
+    },
+    {
+      "path": "font.style.title",
+      "aliases": [
+        "font.style.title"
+      ],
+      "api": "KoderaTokens.TextStyle.title",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.xl}",
+        "fontWeight": "{font.weight.semibold}",
+        "lineHeight": "{font.lineHeight.snug}",
+        "letterSpacing": "{font.tracking.snug}",
+        "relativeTo": "title2"
+      }
+    },
+    {
+      "path": "font.style.headline",
+      "aliases": [
+        "font.style.headline"
+      ],
+      "api": "KoderaTokens.TextStyle.headline",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.lg}",
+        "fontWeight": "{font.weight.semibold}",
+        "lineHeight": "{font.leading.mobile-headline}",
+        "letterSpacing": "{font.tracking.normal}",
+        "relativeTo": "headline"
+      }
+    },
+    {
+      "path": "font.style.body",
+      "aliases": [
+        "font.style.body"
+      ],
+      "api": "KoderaTokens.TextStyle.body",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.lg}",
+        "fontWeight": "{font.weight.regular}",
+        "lineHeight": "{font.leading.mobile-body}",
+        "letterSpacing": "{font.tracking.normal}",
+        "relativeTo": "body"
+      }
+    },
+    {
+      "path": "font.style.body-compact",
+      "aliases": [
+        "font.style.body-compact"
+      ],
+      "api": "KoderaTokens.TextStyle.bodyCompact",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.md-plus}",
+        "fontWeight": "{font.weight.regular}",
+        "lineHeight": "{font.leading.mobile-compact}",
+        "letterSpacing": "{font.tracking.normal}",
+        "relativeTo": "body"
+      }
+    },
+    {
+      "path": "font.style.author",
+      "aliases": [
+        "font.style.author"
+      ],
+      "api": "KoderaTokens.TextStyle.author",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.md-plus}",
+        "fontWeight": "{font.weight.semibold}",
+        "lineHeight": "{font.leading.mobile-compact}",
+        "letterSpacing": "{font.tracking.normal}",
+        "relativeTo": "body"
+      }
+    },
+    {
+      "path": "font.style.callout",
+      "aliases": [
+        "font.style.callout"
+      ],
+      "api": "KoderaTokens.TextStyle.callout",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.md}",
+        "fontWeight": "{font.weight.medium}",
+        "lineHeight": "{font.leading.mobile-callout}",
+        "letterSpacing": "{font.tracking.normal}",
+        "relativeTo": "callout"
+      }
+    },
+    {
+      "path": "font.style.footnote",
+      "aliases": [
+        "font.style.footnote"
+      ],
+      "api": "KoderaTokens.TextStyle.footnote",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.sm}",
+        "fontWeight": "{font.weight.regular}",
+        "lineHeight": "{font.leading.mobile-footnote}",
+        "letterSpacing": "{font.tracking.normal}",
+        "relativeTo": "footnote"
+      }
+    },
+    {
+      "path": "font.style.caption",
+      "aliases": [
+        "font.style.caption"
+      ],
+      "api": "KoderaTokens.TextStyle.caption",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.xs}",
+        "fontWeight": "{font.weight.medium}",
+        "lineHeight": "{font.leading.mobile-caption}",
+        "letterSpacing": "{font.tracking.normal}",
+        "relativeTo": "caption"
+      }
+    },
+    {
+      "path": "font.style.section-label",
+      "aliases": [
+        "font.style.section-label"
+      ],
+      "api": "KoderaTokens.TextStyle.sectionLabel",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.sans}",
+        "fontSize": "{font.size.xs}",
+        "fontWeight": "{font.weight.semibold}",
+        "lineHeight": "{font.leading.mobile-caption}",
+        "letterSpacing": "{font.tracking.section-label}",
+        "relativeTo": "caption"
+      }
+    },
+    {
+      "path": "font.style.mono",
+      "aliases": [
+        "font.style.mono"
+      ],
+      "api": "KoderaTokens.TextStyle.mono",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.mono}",
+        "fontSize": "{font.size.sm}",
+        "fontWeight": "{font.weight.regular}",
+        "lineHeight": "{font.leading.mobile-footnote}",
+        "letterSpacing": "{font.tracking.normal}",
+        "relativeTo": "footnote"
+      }
+    },
+    {
+      "path": "font.style.mono-caption",
+      "aliases": [
+        "font.style.mono-caption"
+      ],
+      "api": "KoderaTokens.TextStyle.monoCaption",
+      "type": "typography",
+      "value": {
+        "fontFamily": "{font.family.mono}",
+        "fontSize": "{font.size.xs}",
+        "fontWeight": "{font.weight.regular}",
+        "lineHeight": "{font.leading.mobile-caption}",
+        "letterSpacing": "{font.tracking.normal}",
+        "relativeTo": "caption2"
+      }
+    },
+    {
+      "path": "motion.duration.fast",
+      "aliases": [
+        "motion.duration.fast"
+      ],
+      "api": "KoderaTokens.Duration.fast",
+      "type": "duration",
+      "value": 120,
+      "units": {
+        "source": "ms",
+        "swift": "s",
+        "compose": "ms"
+      }
+    },
+    {
+      "path": "motion.duration.base",
+      "aliases": [
+        "motion.duration.base"
+      ],
+      "api": "KoderaTokens.Duration.base",
+      "type": "duration",
+      "value": 200,
+      "units": {
+        "source": "ms",
+        "swift": "s",
+        "compose": "ms"
+      }
+    },
+    {
+      "path": "motion.duration.slow",
+      "aliases": [
+        "motion.duration.slow"
+      ],
+      "api": "KoderaTokens.Duration.slow",
+      "type": "duration",
+      "value": 320,
+      "units": {
+        "source": "ms",
+        "swift": "s",
+        "compose": "ms"
+      }
+    },
+    {
+      "path": "motion.duration.intro",
+      "aliases": [
+        "motion.duration.intro"
+      ],
+      "api": "KoderaTokens.Duration.intro",
+      "type": "duration",
+      "value": 2200,
+      "units": {
+        "source": "ms",
+        "swift": "s",
+        "compose": "ms"
+      }
+    },
+    {
+      "path": "motion.easing.out",
+      "aliases": [
+        "motion.easing.out"
+      ],
+      "api": "KoderaTokens.Easing.out",
+      "type": "cubicBezier",
+      "value": [
+        0.2,
+        0.7,
+        0.3,
+        1
+      ]
+    },
+    {
+      "path": "motion.easing.curtain",
+      "aliases": [
+        "motion.easing.curtain"
+      ],
+      "api": "KoderaTokens.Easing.curtain",
+      "type": "cubicBezier",
+      "value": [
+        0.32,
+        0.72,
+        0,
+        1
+      ]
+    },
+    {
+      "path": "component.mobile.avatar.xs",
+      "aliases": [
+        "component.mobile.avatar.xs",
+        "semantic.mobile.avatar.xs",
+        "space.mobile.avatar.xs"
+      ],
+      "api": "KoderaTokens.Mobile.Avatar.xs",
+      "type": "dimension",
+      "value": 20,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.avatar.sm",
+      "aliases": [
+        "component.mobile.avatar.sm",
+        "semantic.mobile.avatar.sm",
+        "space.mobile.avatar.sm"
+      ],
+      "api": "KoderaTokens.Mobile.Avatar.sm",
+      "type": "dimension",
+      "value": 24,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.avatar.md",
+      "aliases": [
+        "component.mobile.avatar.md",
+        "semantic.mobile.avatar.md",
+        "space.mobile.avatar.md"
+      ],
+      "api": "KoderaTokens.Mobile.Avatar.md",
+      "type": "dimension",
+      "value": 32,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.avatar.lg",
+      "aliases": [
+        "component.mobile.avatar.lg",
+        "semantic.mobile.avatar.lg",
+        "space.mobile.avatar.lg"
+      ],
+      "api": "KoderaTokens.Mobile.Avatar.lg",
+      "type": "dimension",
+      "value": 36,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.avatar.xl",
+      "aliases": [
+        "component.mobile.avatar.xl",
+        "semantic.mobile.avatar.xl",
+        "space.mobile.avatar.xl"
+      ],
+      "api": "KoderaTokens.Mobile.Avatar.xl",
+      "type": "dimension",
+      "value": 64,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.icon.sm",
+      "aliases": [
+        "component.mobile.icon.sm",
+        "semantic.mobile.icon.sm",
+        "space.mobile.icon.sm"
+      ],
+      "api": "KoderaTokens.Mobile.Icon.sm",
+      "type": "dimension",
+      "value": 16,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.icon.md",
+      "aliases": [
+        "component.mobile.icon.md",
+        "semantic.mobile.icon.md",
+        "space.mobile.icon.md"
+      ],
+      "api": "KoderaTokens.Mobile.Icon.md",
+      "type": "dimension",
+      "value": 20,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.icon.lg",
+      "aliases": [
+        "component.mobile.icon.lg",
+        "semantic.mobile.icon.lg",
+        "space.mobile.icon.lg"
+      ],
+      "api": "KoderaTokens.Mobile.Icon.lg",
+      "type": "dimension",
+      "value": 24,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.icon.xl",
+      "aliases": [
+        "component.mobile.icon.xl",
+        "semantic.mobile.icon.xl",
+        "space.mobile.icon.xl"
+      ],
+      "api": "KoderaTokens.Mobile.Icon.xl",
+      "type": "dimension",
+      "value": 28,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.row.channel",
+      "aliases": [
+        "component.mobile.row.channel",
+        "semantic.mobile.row.channel",
+        "space.mobile.row.channel"
+      ],
+      "api": "KoderaTokens.Mobile.Row.channel",
+      "type": "dimension",
+      "value": 40,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.row.list",
+      "aliases": [
+        "component.mobile.row.list",
+        "semantic.mobile.row.list",
+        "space.mobile.row.list"
+      ],
+      "api": "KoderaTokens.Mobile.Row.list",
+      "type": "dimension",
+      "value": 52,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.row.member",
+      "aliases": [
+        "component.mobile.row.member",
+        "semantic.mobile.row.member",
+        "space.mobile.row.member"
+      ],
+      "api": "KoderaTokens.Mobile.Row.member",
+      "type": "dimension",
+      "value": 44,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.row.section-header",
+      "aliases": [
+        "component.mobile.row.section-header",
+        "semantic.mobile.row.section-header",
+        "space.mobile.row.section-header"
+      ],
+      "api": "KoderaTokens.Mobile.Row.sectionHeader",
+      "type": "dimension",
+      "value": 32,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.message.avatar-column",
+      "aliases": [
+        "component.mobile.message.avatar-column",
+        "semantic.mobile.message.avatar-column",
+        "space.mobile.message.avatar-column"
+      ],
+      "api": "KoderaTokens.Mobile.Message.avatarColumn",
+      "type": "dimension",
+      "value": 36,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.message.gutter",
+      "aliases": [
+        "component.mobile.message.gutter",
+        "semantic.mobile.message.gutter",
+        "space.mobile.message.gutter"
+      ],
+      "api": "KoderaTokens.Mobile.Message.gutter",
+      "type": "dimension",
+      "value": 12,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.message.cozy-pad-top",
+      "aliases": [
+        "component.mobile.message.cozy-pad-top",
+        "semantic.mobile.message.cozy-pad-top",
+        "space.mobile.message.cozy-pad-top"
+      ],
+      "api": "KoderaTokens.Mobile.Message.cozyPadTop",
+      "type": "dimension",
+      "value": 8,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.message.cozy-pad-bottom",
+      "aliases": [
+        "component.mobile.message.cozy-pad-bottom",
+        "semantic.mobile.message.cozy-pad-bottom",
+        "space.mobile.message.cozy-pad-bottom"
+      ],
+      "api": "KoderaTokens.Mobile.Message.cozyPadBottom",
+      "type": "dimension",
+      "value": 4,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.message.compact-pad-y",
+      "aliases": [
+        "component.mobile.message.compact-pad-y",
+        "semantic.mobile.message.compact-pad-y",
+        "space.mobile.message.compact-pad-y"
+      ],
+      "api": "KoderaTokens.Mobile.Message.compactPadY",
+      "type": "dimension",
+      "value": 2,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.message.group-window",
+      "aliases": [
+        "component.mobile.message.group-window",
+        "semantic.mobile.message.group-window",
+        "motion.interval.message-group-window"
+      ],
+      "api": "KoderaTokens.Mobile.Message.groupWindow",
+      "type": "duration",
+      "value": 300000,
+      "units": {
+        "source": "ms",
+        "swift": "s",
+        "compose": "ms"
+      }
+    },
+    {
+      "path": "component.mobile.badge.dot",
+      "aliases": [
+        "component.mobile.badge.dot",
+        "semantic.mobile.badge.dot",
+        "space.mobile.badge.dot"
+      ],
+      "api": "KoderaTokens.Mobile.Badge.dot",
+      "type": "dimension",
+      "value": 8,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.badge.min-size",
+      "aliases": [
+        "component.mobile.badge.min-size",
+        "semantic.mobile.badge.min-size",
+        "space.mobile.badge.min-size"
+      ],
+      "api": "KoderaTokens.Mobile.Badge.minSize",
+      "type": "dimension",
+      "value": 18,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.badge.pad-x",
+      "aliases": [
+        "component.mobile.badge.pad-x",
+        "semantic.mobile.badge.pad-x",
+        "space.mobile.badge.pad-x"
+      ],
+      "api": "KoderaTokens.Mobile.Badge.padX",
+      "type": "dimension",
+      "value": 5,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.presence.dot-sm",
+      "aliases": [
+        "component.mobile.presence.dot-sm",
+        "semantic.mobile.presence.dot-sm",
+        "space.mobile.presence.dot-sm"
+      ],
+      "api": "KoderaTokens.Mobile.Presence.dotSm",
+      "type": "dimension",
+      "value": 10,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.presence.dot-lg",
+      "aliases": [
+        "component.mobile.presence.dot-lg",
+        "semantic.mobile.presence.dot-lg",
+        "space.mobile.presence.dot-lg"
+      ],
+      "api": "KoderaTokens.Mobile.Presence.dotLg",
+      "type": "dimension",
+      "value": 14,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.presence.ring-width",
+      "aliases": [
+        "component.mobile.presence.ring-width",
+        "semantic.mobile.presence.ring-width",
+        "space.mobile.presence.ring-width"
+      ],
+      "api": "KoderaTokens.Mobile.Presence.ringWidth",
+      "type": "dimension",
+      "value": 2,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.composer.min-height",
+      "aliases": [
+        "component.mobile.composer.min-height",
+        "semantic.mobile.composer.min-height",
+        "space.mobile.composer.min-height"
+      ],
+      "api": "KoderaTokens.Mobile.Composer.minHeight",
+      "type": "dimension",
+      "value": 40,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.composer.max-lines",
+      "aliases": [
+        "component.mobile.composer.max-lines",
+        "semantic.mobile.composer.max-lines",
+        "space.mobile.composer.max-lines"
+      ],
+      "api": "KoderaTokens.Mobile.Composer.maxLines",
+      "type": "number",
+      "value": 6
+    },
+    {
+      "path": "component.mobile.composer.send-size",
+      "aliases": [
+        "component.mobile.composer.send-size",
+        "semantic.mobile.composer.send-size",
+        "space.mobile.composer.send-size"
+      ],
+      "api": "KoderaTokens.Mobile.Composer.sendSize",
+      "type": "dimension",
+      "value": 32,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.composer.attach-size",
+      "aliases": [
+        "component.mobile.composer.attach-size",
+        "semantic.mobile.composer.attach-size",
+        "space.mobile.composer.attach-size"
+      ],
+      "api": "KoderaTokens.Mobile.Composer.attachSize",
+      "type": "dimension",
+      "value": 36,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.hit-target.ios",
+      "aliases": [
+        "component.mobile.hit-target.ios",
+        "semantic.mobile.hit-target.ios",
+        "space.mobile.hit-target.ios"
+      ],
+      "api": "KoderaTokens.Mobile.HitTarget.ios",
+      "type": "dimension",
+      "value": 44,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.hit-target.android",
+      "aliases": [
+        "component.mobile.hit-target.android",
+        "semantic.mobile.hit-target.android",
+        "space.mobile.hit-target.android"
+      ],
+      "api": "KoderaTokens.Mobile.HitTarget.android",
+      "type": "dimension",
+      "value": 48,
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "component.mobile.border.hairline",
+      "aliases": [
+        "component.mobile.border.hairline",
+        "semantic.mobile.border.hairline",
+        "space.mobile.border.hairline"
+      ],
+      "api": "KoderaTokens.Mobile.Border.hairline",
+      "type": "dimension",
+      "value": 1,
+      "units": {
+        "source": "px",
+        "swift": "physical pixel via displayScale",
+        "compose": "Dp.Hairline"
+      }
+    },
+    {
+      "path": "semantic.elevation.light.raised",
+      "aliases": [
+        "semantic.elevation.light.raised",
+        "shadow.theme-light.raised"
+      ],
+      "api": "KoderaTokens.ElevationSet.light.raised",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 47,
+            "g": 58,
+            "b": 69,
+            "a": 0.25
+          },
+          "offsetX": 0,
+          "offsetY": 8,
+          "blur": 24,
+          "spread": -16
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.light.overlay",
+      "aliases": [
+        "semantic.elevation.light.overlay",
+        "shadow.theme-light.overlay"
+      ],
+      "api": "KoderaTokens.ElevationSet.light.overlay",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 47,
+            "g": 58,
+            "b": 69,
+            "a": 0.35
+          },
+          "offsetX": 0,
+          "offsetY": 20,
+          "blur": 50,
+          "spread": -20
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.light.drawer",
+      "aliases": [
+        "semantic.elevation.light.drawer",
+        "shadow.theme-light.drawer"
+      ],
+      "api": "KoderaTokens.ElevationSet.light.drawer",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 47,
+            "g": 58,
+            "b": 69,
+            "a": 0.35
+          },
+          "offsetX": 0,
+          "offsetY": 0,
+          "blur": 64,
+          "spread": -8
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.light.dialog",
+      "aliases": [
+        "semantic.elevation.light.dialog",
+        "shadow.theme-light.dialog"
+      ],
+      "api": "KoderaTokens.ElevationSet.light.dialog",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 47,
+            "g": 58,
+            "b": 69,
+            "a": 0.35
+          },
+          "offsetX": 0,
+          "offsetY": 32,
+          "blur": 80,
+          "spread": -24
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.dark.raised",
+      "aliases": [
+        "semantic.elevation.dark.raised",
+        "shadow.theme-dark.raised"
+      ],
+      "api": "KoderaTokens.ElevationSet.dark.raised",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 0,
+            "g": 0,
+            "b": 0,
+            "a": 0.5
+          },
+          "offsetX": 0,
+          "offsetY": 8,
+          "blur": 24,
+          "spread": -16
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.dark.overlay",
+      "aliases": [
+        "semantic.elevation.dark.overlay",
+        "shadow.theme-dark.overlay"
+      ],
+      "api": "KoderaTokens.ElevationSet.dark.overlay",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 0,
+            "g": 0,
+            "b": 0,
+            "a": 0.62
+          },
+          "offsetX": 0,
+          "offsetY": 20,
+          "blur": 50,
+          "spread": -20
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.dark.drawer",
+      "aliases": [
+        "semantic.elevation.dark.drawer",
+        "shadow.theme-dark.drawer"
+      ],
+      "api": "KoderaTokens.ElevationSet.dark.drawer",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 0,
+            "g": 0,
+            "b": 0,
+            "a": 0.62
+          },
+          "offsetX": 0,
+          "offsetY": 0,
+          "blur": 64,
+          "spread": -8
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.dark.dialog",
+      "aliases": [
+        "semantic.elevation.dark.dialog",
+        "shadow.theme-dark.dialog"
+      ],
+      "api": "KoderaTokens.ElevationSet.dark.dialog",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 0,
+            "g": 0,
+            "b": 0,
+            "a": 0.62
+          },
+          "offsetX": 0,
+          "offsetY": 32,
+          "blur": 80,
+          "spread": -24
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.black.raised",
+      "aliases": [
+        "semantic.elevation.black.raised",
+        "shadow.theme-black.raised"
+      ],
+      "api": "KoderaTokens.ElevationSet.black.raised",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 0,
+            "g": 0,
+            "b": 0,
+            "a": 0.7
+          },
+          "offsetX": 0,
+          "offsetY": 8,
+          "blur": 24,
+          "spread": -16
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.black.overlay",
+      "aliases": [
+        "semantic.elevation.black.overlay",
+        "shadow.theme-black.overlay"
+      ],
+      "api": "KoderaTokens.ElevationSet.black.overlay",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 0,
+            "g": 0,
+            "b": 0,
+            "a": 0.82
+          },
+          "offsetX": 0,
+          "offsetY": 20,
+          "blur": 50,
+          "spread": -20
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.black.drawer",
+      "aliases": [
+        "semantic.elevation.black.drawer",
+        "shadow.theme-black.drawer"
+      ],
+      "api": "KoderaTokens.ElevationSet.black.drawer",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 0,
+            "g": 0,
+            "b": 0,
+            "a": 0.82
+          },
+          "offsetX": 0,
+          "offsetY": 0,
+          "blur": 64,
+          "spread": -8
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.black.dialog",
+      "aliases": [
+        "semantic.elevation.black.dialog",
+        "shadow.theme-black.dialog"
+      ],
+      "api": "KoderaTokens.ElevationSet.black.dialog",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 0,
+            "g": 0,
+            "b": 0,
+            "a": 0.82
+          },
+          "offsetX": 0,
+          "offsetY": 32,
+          "blur": 80,
+          "spread": -24
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.ciel.raised",
+      "aliases": [
+        "semantic.elevation.ciel.raised",
+        "shadow.theme-ciel.raised"
+      ],
+      "api": "KoderaTokens.ElevationSet.ciel.raised",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 30,
+            "g": 64,
+            "b": 104,
+            "a": 0.22
+          },
+          "offsetX": 0,
+          "offsetY": 8,
+          "blur": 24,
+          "spread": -16
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.ciel.overlay",
+      "aliases": [
+        "semantic.elevation.ciel.overlay",
+        "shadow.theme-ciel.overlay"
+      ],
+      "api": "KoderaTokens.ElevationSet.ciel.overlay",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 30,
+            "g": 64,
+            "b": 104,
+            "a": 0.32
+          },
+          "offsetX": 0,
+          "offsetY": 20,
+          "blur": 50,
+          "spread": -20
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.ciel.drawer",
+      "aliases": [
+        "semantic.elevation.ciel.drawer",
+        "shadow.theme-ciel.drawer"
+      ],
+      "api": "KoderaTokens.ElevationSet.ciel.drawer",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 30,
+            "g": 64,
+            "b": 104,
+            "a": 0.32
+          },
+          "offsetX": 0,
+          "offsetY": 0,
+          "blur": 64,
+          "spread": -8
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.ciel.dialog",
+      "aliases": [
+        "semantic.elevation.ciel.dialog",
+        "shadow.theme-ciel.dialog"
+      ],
+      "api": "KoderaTokens.ElevationSet.ciel.dialog",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 30,
+            "g": 64,
+            "b": 104,
+            "a": 0.32
+          },
+          "offsetX": 0,
+          "offsetY": 32,
+          "blur": 80,
+          "spread": -24
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.ciel-nuit.raised",
+      "aliases": [
+        "semantic.elevation.ciel-nuit.raised",
+        "shadow.theme-ciel-nuit.raised"
+      ],
+      "api": "KoderaTokens.ElevationSet.cielNuit.raised",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 2,
+            "g": 4,
+            "b": 16,
+            "a": 0.5
+          },
+          "offsetX": 0,
+          "offsetY": 8,
+          "blur": 24,
+          "spread": -16
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.ciel-nuit.overlay",
+      "aliases": [
+        "semantic.elevation.ciel-nuit.overlay",
+        "shadow.theme-ciel-nuit.overlay"
+      ],
+      "api": "KoderaTokens.ElevationSet.cielNuit.overlay",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 2,
+            "g": 4,
+            "b": 16,
+            "a": 0.62
+          },
+          "offsetX": 0,
+          "offsetY": 20,
+          "blur": 50,
+          "spread": -20
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.ciel-nuit.drawer",
+      "aliases": [
+        "semantic.elevation.ciel-nuit.drawer",
+        "shadow.theme-ciel-nuit.drawer"
+      ],
+      "api": "KoderaTokens.ElevationSet.cielNuit.drawer",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 2,
+            "g": 4,
+            "b": 16,
+            "a": 0.62
+          },
+          "offsetX": 0,
+          "offsetY": 0,
+          "blur": 64,
+          "spread": -8
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
+      }
+    },
+    {
+      "path": "semantic.elevation.ciel-nuit.dialog",
+      "aliases": [
+        "semantic.elevation.ciel-nuit.dialog",
+        "shadow.theme-ciel-nuit.dialog"
+      ],
+      "api": "KoderaTokens.ElevationSet.cielNuit.dialog",
+      "type": "shadow",
+      "value": [
+        {
+          "color": {
+            "r": 2,
+            "g": 4,
+            "b": 16,
+            "a": 0.62
+          },
+          "offsetX": 0,
+          "offsetY": 32,
+          "blur": 80,
+          "spread": -24
+        }
+      ],
+      "colorSpace": "sRGB",
+      "units": {
+        "source": "px",
+        "swift": "pt",
+        "compose": "dp"
       }
     }
   ],
@@ -9503,86 +11084,6 @@
       "reason": "gradient: no native approximation"
     },
     {
-      "path": "semantic.elevation.light.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.light.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.light.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.light.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.dark.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.dark.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.dark.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.dark.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.black.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.black.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.black.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.black.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.ciel.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.ciel.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.ciel.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.ciel.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.ciel-nuit.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.ciel-nuit.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.ciel-nuit.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "semantic.elevation.ciel-nuit.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
       "path": "semantic.layout.rail-width",
       "reason": "outside the native format 1 surface"
     },
@@ -9615,139 +11116,271 @@
       "reason": "outside the native format 1 surface"
     },
     {
+      "path": "semantic.mobile.avatar.xs",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.avatar.sm",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.avatar.md",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.avatar.lg",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.avatar.xl",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.icon.sm",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.icon.md",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.icon.lg",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.icon.xl",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.row.channel",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.row.list",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.row.member",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.row.section-header",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.message.avatar-column",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.message.gutter",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.message.cozy-pad-top",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.message.cozy-pad-bottom",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.message.compact-pad-y",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.message.group-window",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.badge.dot",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.badge.min-size",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.badge.pad-x",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.presence.dot-sm",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.presence.dot-lg",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.presence.ring-width",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.composer.min-height",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.composer.max-lines",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.composer.send-size",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.composer.attach-size",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.hit-target.ios",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.hit-target.android",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "semantic.mobile.border.hairline",
+      "reason": "outside the native format 1 surface"
+    },
+    {
       "path": "semantic.control.selection-ring-width",
       "reason": "outside the native format 1 surface"
     },
     {
-      "path": "font.tracking.tight",
+      "path": "space.mobile.avatar.xs",
       "reason": "outside the native format 1 surface"
     },
     {
-      "path": "font.tracking.snug",
+      "path": "space.mobile.avatar.sm",
       "reason": "outside the native format 1 surface"
     },
     {
-      "path": "font.lineHeight.tight",
+      "path": "space.mobile.avatar.md",
       "reason": "outside the native format 1 surface"
     },
     {
-      "path": "font.lineHeight.snug",
+      "path": "space.mobile.avatar.lg",
       "reason": "outside the native format 1 surface"
     },
     {
-      "path": "font.lineHeight.body",
+      "path": "space.mobile.avatar.xl",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.icon.sm",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.icon.md",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.icon.lg",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.icon.xl",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.row.channel",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.row.list",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.row.member",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.row.section-header",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.message.avatar-column",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.message.gutter",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.message.cozy-pad-top",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.message.cozy-pad-bottom",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.message.compact-pad-y",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.badge.dot",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.badge.min-size",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.badge.pad-x",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.presence.dot-sm",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.presence.dot-lg",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.presence.ring-width",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.composer.min-height",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.composer.max-lines",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.composer.send-size",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.composer.attach-size",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.hit-target.ios",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.hit-target.android",
+      "reason": "outside the native format 1 surface"
+    },
+    {
+      "path": "space.mobile.border.hairline",
       "reason": "outside the native format 1 surface"
     },
     {
       "path": "shadow.card",
-      "reason": "elevation: no native approximation"
+      "reason": "shadow: no native member"
     },
     {
       "path": "shadow.pop",
-      "reason": "elevation: no native approximation"
+      "reason": "shadow: no native member"
     },
     {
-      "path": "shadow.theme-light.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-light.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-light.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-light.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-dark.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-dark.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-dark.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-dark.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-black.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-black.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-black.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-black.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-ciel.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-ciel.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-ciel.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-ciel.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-ciel-nuit.raised",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-ciel-nuit.overlay",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-ciel-nuit.drawer",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "shadow.theme-ciel-nuit.dialog",
-      "reason": "elevation: no native approximation"
-    },
-    {
-      "path": "motion.duration.fast",
-      "reason": "outside the native format 1 surface"
-    },
-    {
-      "path": "motion.duration.base",
-      "reason": "outside the native format 1 surface"
-    },
-    {
-      "path": "motion.duration.slow",
-      "reason": "outside the native format 1 surface"
-    },
-    {
-      "path": "motion.duration.intro",
-      "reason": "outside the native format 1 surface"
-    },
-    {
-      "path": "motion.easing.out",
-      "reason": "outside the native format 1 surface"
-    },
-    {
-      "path": "motion.easing.curtain",
+      "path": "motion.interval.message-group-window",
       "reason": "outside the native format 1 surface"
     },
     {
