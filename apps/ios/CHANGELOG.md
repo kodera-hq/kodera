@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- At accessibility text sizes, keep the Kodera Community card heading, Around me headers, and visibility duration choices readable without mid-word breaks or truncation.
+
 - The app speaks the member's language instead of the engineers': French and English copy now says "Salons" / "Channels", "Espace" / "Workspace", "Autour de moi" / "Around me" and "Vous" / "You" everywhere, and no longer shows words such as Matrix, BLE, LAN, peers, room or token. The channel list drops the "Tap an active channel…" line, the "Open" label (the whole row opens the channel), "Text channel" under every channel, "Room linked" and the "Organisation information updated." status; a voice channel still says "Voice channel". A conversation no longer shows the companion-audio badge. Around me no longer shows the "Ready" badge or the "BLE" and "Workspace" badges on each person; "Same network" stays. The Bluetooth and local network permission prompts explain the feature in plain words. Unused copy was removed from the catalogue, and the resource check now refuses any catalogue key that no code uses and any technical word in member copy, with no exception left in its allowlist.
 
 - Automatic messaging sign-in now stops retrying promptly when the server alternates temporary errors, and keeps the fallback sign-out credential in memory if secure storage refuses a write before sign-out.
