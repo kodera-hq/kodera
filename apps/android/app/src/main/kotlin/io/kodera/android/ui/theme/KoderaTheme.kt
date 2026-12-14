@@ -15,6 +15,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -23,8 +24,43 @@ import io.kodera.tokens.KoderaTokens
 
 internal val LocalKoderaPalette = staticCompositionLocalOf { KoderaTokens.dark }
 internal val LocalKoderaMaterials = staticCompositionLocalOf { KoderaTokens.MaterialSet.dark }
+internal val LocalKoderaTheme = staticCompositionLocalOf { KoderaTokens.Theme.Dark }
+internal val LocalKoderaElevation = staticCompositionLocalOf { KoderaTokens.Theme.Dark.elevation }
 
-/** The theme the app root renders with, whatever the system setting; dark is the token default. */
+@Immutable
+internal data class KoderaElevation(
+    val raised: List<KoderaTokens.ShadowLayer>,
+    val overlay: List<KoderaTokens.ShadowLayer>,
+    val drawer: List<KoderaTokens.ShadowLayer>,
+    val dialog: List<KoderaTokens.ShadowLayer>,
+)
+
+private val LightElevation = with(KoderaTokens.ElevationSet.light) {
+    KoderaElevation(raised, overlay, drawer, dialog)
+}
+private val DarkElevation = with(KoderaTokens.ElevationSet.dark) {
+    KoderaElevation(raised, overlay, drawer, dialog)
+}
+private val BlackElevation = with(KoderaTokens.ElevationSet.black) {
+    KoderaElevation(raised, overlay, drawer, dialog)
+}
+private val CielElevation = with(KoderaTokens.ElevationSet.ciel) {
+    KoderaElevation(raised, overlay, drawer, dialog)
+}
+private val CielNuitElevation = with(KoderaTokens.ElevationSet.cielNuit) {
+    KoderaElevation(raised, overlay, drawer, dialog)
+}
+
+internal val KoderaTokens.Theme.elevation: KoderaElevation
+    get() = when (this) {
+        KoderaTokens.Theme.Light -> LightElevation
+        KoderaTokens.Theme.Dark -> DarkElevation
+        KoderaTokens.Theme.Black -> BlackElevation
+        KoderaTokens.Theme.Ciel -> CielElevation
+        KoderaTokens.Theme.CielNuit -> CielNuitElevation
+    }
+
+/** The app root's default theme when no preference has been set. */
 internal val RootTheme: KoderaTokens.Theme = KoderaTokens.Theme.Dark
 
 internal fun resolveActiveTheme(darkTheme: Boolean): KoderaTokens.Theme =
@@ -34,6 +70,12 @@ internal fun resolveCielTheme(darkTheme: Boolean): KoderaTokens.Theme =
     if (darkTheme) KoderaTokens.Theme.CielNuit else KoderaTokens.Theme.Ciel
 
 internal object KoderaMotion {
+    val fast = KoderaTokens.Duration.fast
+    val base = KoderaTokens.Duration.base
+    val slow = KoderaTokens.Duration.slow
+    val out = KoderaTokens.Easing.out
+    val curtain = KoderaTokens.Easing.curtain
+
     fun shouldAnimate(animatorDurationScale: Float): Boolean = animatorDurationScale > 0.0f
 
     fun <T> snappySpring(): SpringSpec<T> = spring(
@@ -98,6 +140,8 @@ fun KoderaTheme(
     CompositionLocalProvider(
         LocalKoderaPalette provides palette,
         LocalKoderaMaterials provides materials,
+        LocalKoderaTheme provides activeTheme,
+        LocalKoderaElevation provides activeTheme.elevation,
     ) {
         MaterialTheme(
             colorScheme = colors,

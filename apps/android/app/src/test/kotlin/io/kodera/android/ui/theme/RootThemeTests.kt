@@ -1,5 +1,6 @@
 package io.kodera.android.ui.theme
 
+import io.kodera.android.settings.ThemePreference
 import io.kodera.tokens.KoderaTokens
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -7,7 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The app root is dark whatever the system setting (p0-theme R1, R3). */
+/** The app root defaults to dark and applies the saved appearance preference explicitly. */
 class RootThemeTests {
     private val activity = File("src/main/kotlin/io/kodera/android/MainActivity.kt")
 
@@ -16,23 +17,29 @@ class RootThemeTests {
         assertEquals(KoderaTokens.Theme.Dark, RootTheme)
         assertTrue(RootTheme.isDark)
         assertEquals(KoderaTokens.dark, RootTheme.palette)
+        assertEquals(RootTheme, ThemePreference.Default.resolveTheme(false))
+        assertEquals(RootTheme, ThemePreference.Default.resolveTheme(true))
     }
 
     @Test
-    fun mainActivityRendersTheRootThemeInsteadOfTheSystemSetting() {
+    fun mainActivityRendersTheThemeResolvedFromUiPreferences() {
         val source = activity.readText()
-        assertTrue(source.contains("KoderaTheme(themeOverride = RootTheme)"))
-        assertFalse("MainActivity must not follow the system setting", source.contains("isSystemInDarkTheme"))
-        assertFalse("every KoderaTheme call at the root passes RootTheme", Regex("""KoderaTheme\s*\{""").containsMatchIn(source))
+        assertTrue(source.contains("uiPreferences = UiPreferencesRepository(this)"))
+        assertTrue(source.contains("val themePreference by uiPreferences.themePreference.collectAsState()"))
+        assertTrue(source.contains("val activeTheme = themePreference.resolveTheme(isSystemInDarkTheme())"))
+        assertTrue(source.contains("KoderaTheme(themeOverride = activeTheme)"))
+        assertFalse(
+            "Every root KoderaTheme call must pass an explicit themeOverride",
+            Regex("""\bKoderaTheme\s*(?!\(\s*themeOverride\s*=)[({]""").containsMatchIn(source),
+        )
     }
 
     @Test
-    fun mainActivityKeepsSystemBarIconsLight() {
+    fun mainActivitySetsSystemBarStylesExplicitly() {
         val source = activity.readText()
-        val call = Regex("""enableEdgeToEdge\(([^)]*\([^)]*\)[^)]*)*\)""").find(source)?.value
-            ?: error("MainActivity does not call enableEdgeToEdge")
-        assertTrue(call, call.contains("statusBarStyle = SystemBarStyle.dark("))
-        assertTrue(call, call.contains("navigationBarStyle = SystemBarStyle.dark("))
-        assertFalse(call, call.contains("SystemBarStyle.auto") || call.contains("SystemBarStyle.light"))
+        assertTrue(source.contains("SystemBarStyle.dark(Color.TRANSPARENT)"))
+        assertTrue(source.contains("SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)"))
+        assertTrue(source.contains("enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)"))
+        assertFalse(source.contains("SystemBarStyle.auto"))
     }
 }

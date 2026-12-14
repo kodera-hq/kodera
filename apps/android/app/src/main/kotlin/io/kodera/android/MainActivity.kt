@@ -1,13 +1,17 @@
 package io.kodera.android
 
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
-import androidx.activity.SystemBarStyle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import io.kodera.android.auth.AuthorizationPresenter
@@ -19,12 +23,13 @@ import io.kodera.android.session.RestoringScreen
 import io.kodera.android.session.SessionController
 import io.kodera.android.session.SessionPhase
 import io.kodera.android.session.SignedInScreen
+import io.kodera.android.settings.UiPreferencesRepository
 import io.kodera.android.ui.theme.KoderaTheme
-import io.kodera.android.ui.theme.RootTheme
 
 class MainActivity : ComponentActivity() {
     private lateinit var model: OrganisationEntryViewModel
     private lateinit var session: SessionController
+    private lateinit var uiPreferences: UiPreferencesRepository
     private val lifecycleToken = Any()
     private val proximityPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         session.onProximityPermissionResult()
@@ -66,8 +71,18 @@ class MainActivity : ComponentActivity() {
         else { authorization.launch(intent); true }
     }
 
+    private fun applyEdgeToEdge(isDark: Boolean) {
+        val barStyle = if (isDark) {
+            SystemBarStyle.dark(Color.TRANSPARENT)
+        } else {
+            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+        }
+        enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        uiPreferences = UiPreferencesRepository(this)
         model = ViewModelProvider(this)[OrganisationEntryViewModel::class.java]
         session = SessionController.get(this)
         session.attachPresenter(presenter)
@@ -75,14 +90,18 @@ class MainActivity : ComponentActivity() {
         // was removed, say): that sign-in is cancelled rather than left waiting.
         session.onActivityCreated(fresh = savedInstanceState == null, carriesResult = carriesAuthorizationResult(intent))
         session.start()
-        // RootTheme is dark whatever the system setting, so the bar icons stay light.
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-        )
+        val systemDarkTheme = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        applyEdgeToEdge(uiPreferences.themePreference.value.resolveTheme(systemDarkTheme).isDark)
         setContent {
+            val themePreference by uiPreferences.themePreference.collectAsState()
+            val activeTheme = themePreference.resolveTheme(isSystemInDarkTheme())
+            DisposableEffect(activeTheme.isDark) {
+                applyEdgeToEdge(activeTheme.isDark)
+                onDispose {}
+            }
             DisposableEffect(model) { onDispose { model.deactivate(lifecycleToken) } }
-            KoderaTheme(themeOverride = RootTheme) {
+            KoderaTheme(themeOverride = activeTheme) {
                 when (session.phase) {
                     SessionPhase.Restoring -> RestoringScreen()
                     is SessionPhase.SignedIn -> {
