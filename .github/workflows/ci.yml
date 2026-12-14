@@ -32,7 +32,8 @@ jobs:
       server: ${{ steps.plan.outputs.server }}
       web: ${{ steps.plan.outputs.web }}
       rust: ${{ steps.plan.outputs.rust }}
-      mobile: ${{ steps.plan.outputs.mobile }}
+      ios: ${{ steps.plan.outputs.ios }}
+      android: ${{ steps.plan.outputs.android }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,10 +109,15 @@ jobs:
     if: needs.plan.outputs.rust == 'true'
     uses: ./.github/workflows/ci-native-crypto-bridge.yml
 
-  mobile:
+  ios:
     needs: plan
-    if: needs.plan.outputs.mobile == 'true'
-    uses: ./.github/workflows/ci-mobile.yml
+    if: needs.plan.outputs.ios == 'true'
+    uses: ./.github/workflows/ci-ios.yml
+
+  android:
+    needs: plan
+    if: needs.plan.outputs.android == 'true'
+    uses: ./.github/workflows/ci-android.yml
 
   wasm-browser-check:
     name: WASM browser bindings (Rust 1.100.0)
@@ -165,7 +171,7 @@ jobs:
 
   ci-ok:
     name: ci-ok
-    needs: [plan, server, web, rust-desktop, native-crypto-bridge, wasm-browser-check, mobile]
+    needs: [plan, server, web, rust-desktop, native-crypto-bridge, wasm-browser-check, ios, android]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -178,7 +184,8 @@ jobs:
           import json, sys
           needs = json.load(sys.stdin)
           expected = {"server": "server", "web": "web", "rust-desktop": "rust",
-                      "native-crypto-bridge": "rust", "wasm-browser-check": "rust", "mobile": "mobile"}
+                      "native-crypto-bridge": "rust", "wasm-browser-check": "rust",
+                      "ios": "ios", "android": "android"}
           bad = {}
           plan = needs.get("plan", {})
           if plan.get("result") != "success":
