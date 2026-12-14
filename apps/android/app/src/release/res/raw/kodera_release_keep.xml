@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The release archive carries the license text even when no screen reads it. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@raw/third_party_notices" />

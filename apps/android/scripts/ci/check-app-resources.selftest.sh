@@ -1084,15 +1084,15 @@ expect_refusal "a build field fed by another property" 1 "app/build.gradle.kts g
 fresh; replace $G 'buildConfigField("String", "KODERA_CONSOLE_ORIGIN", buildConfigString("kodera.consoleOrigin"))' 'buildConfigField("String", "KODERA_CONSOLE_ORIGIN", buildConfigString("kodera.coreOrigin"))'
 expect_refusal "a Console origin fed by another property" 1 "app/build.gradle.kts gives KODERA_CONSOLE_ORIGIN a value other than"
 
-fresh; replace $G '            isMinifyEnabled = false' '            isMinifyEnabled = false
+fresh; replace $G '        getByName("release") {' '        getByName("release") {
             buildConfigField("String", "KODERA_CORE_ORIGIN", buildConfigString("kodera.coreOrigin"))'
 expect_refusal "a build-type override of a deployment field" 1 "app/build.gradle.kts declares KODERA_CORE_ORIGIN 2 times, not once"
 
-fresh; replace $G '            isMinifyEnabled = false' '            isMinifyEnabled = false
+fresh; replace $G '        getByName("release") {' '        getByName("release") {
             manifestPlaceholders["KODERA_ORIGIN"] = "core"'
 expect_refusal "a deployment value outside a build field" 1 "app/build.gradle.kts sets a KODERA_ value outside a buildConfigField"
 
-fresh; replace $G '            isMinifyEnabled = false' '            isMinifyEnabled = false
+fresh; replace $G '        getByName("release") {' '        getByName("release") {
             resValue("string", "core", "core")'
 expect_refusal "a resource value" 1 "app/build.gradle.kts uses resValue"
 

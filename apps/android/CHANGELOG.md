@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reduce the Android release download size by shrinking code and resources.
+
 - At large text sizes, keep the workspace name readable above Refresh in Channels and prevent the Around me nearby-people count badge from clipping; display unconfigured sign-in availability in neutral styling rather than an error banner.
 
 - Use plain, consistent French and English across entry, channels, conversations and Around me; remove obsolete labels and refuse unreferenced catalogue keys.
