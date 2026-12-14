@@ -79,11 +79,14 @@ struct SignOutIntentStore: Sendable {
 
     let key: any TokenStore
     let sealed: any TokenStore
+    let scopeID: UUID
 
     init(key: any TokenStore = KeychainTokenStore(service: Self.service, account: "key"),
-         sealed: any TokenStore = KeychainTokenStore(service: Self.service, account: "journal")) {
+         sealed: any TokenStore = KeychainTokenStore(service: Self.service, account: "journal"),
+         scopeID: UUID = UUID()) {
         self.key = key
         self.sealed = sealed
+        self.scopeID = scopeID
     }
 
     func read() throws -> Journal {

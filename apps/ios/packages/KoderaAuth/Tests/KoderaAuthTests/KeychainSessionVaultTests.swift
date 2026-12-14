@@ -377,26 +377,79 @@ private struct FileFixtureStore: TokenStore {
     }
 }
 
-/// Accessed synchronously by the failure-injection test.
+/// Accessed by failure-injection tests (including detached receipt writers).
 private final class FaultStore: TokenStore, @unchecked Sendable {
-    private var data: Data?
-    var failRead = false, failWrite = false, failDelete = false
-    var onNextSave: (() -> Void)?
-    init(_ data: Data? = nil) { self.data = data }
+    private let lock = NSLock()
+    private var _data: Data?
+    private var _failRead = false
+    private var _failWrite = false
+    private var _failDelete = false
+    private var _onNextSave: (@Sendable () -> Void)?
+    private var _onFailedRead: (@Sendable () -> Void)?
+    private var _onFailedWrite: (@Sendable () -> Void)?
+    var failRead: Bool {
+        get { lock.withLock { _failRead } }
+        set { lock.withLock { _failRead = newValue } }
+    }
+    var failWrite: Bool {
+        get { lock.withLock { _failWrite } }
+        set { lock.withLock { _failWrite = newValue } }
+    }
+    var failDelete: Bool {
+        get { lock.withLock { _failDelete } }
+        set { lock.withLock { _failDelete = newValue } }
+    }
+    var onNextSave: (@Sendable () -> Void)? {
+        get { lock.withLock { _onNextSave } }
+        set { lock.withLock { _onNextSave = newValue } }
+    }
+    var onFailedRead: (@Sendable () -> Void)? {
+        get { lock.withLock { _onFailedRead } }
+        set { lock.withLock { _onFailedRead = newValue } }
+    }
+    var onFailedWrite: (@Sendable () -> Void)? {
+        get { lock.withLock { _onFailedWrite } }
+        set { lock.withLock { _onFailedWrite = newValue } }
+    }
+    init(_ data: Data? = nil) { self._data = data }
     func load() throws(TokenStoreFailure) -> Data? {
-        guard !failRead else { throw .keychain(errSecInteractionNotAllowed) }
-        return data
+        let (fail, value, failedHook): (Bool, Data?, (@Sendable () -> Void)?) = lock.withLock {
+            (_failRead, _data, _failRead ? _onFailedRead : nil)
+        }
+        if fail {
+            failedHook?()
+            throw .keychain(errSecInteractionNotAllowed)
+        }
+        return value
     }
     func save(_ data: Data) throws(TokenStoreFailure) {
-        guard !failWrite else { throw .keychain(errSecInteractionNotAllowed) }
-        self.data = data
-        let hook = onNextSave
-        onNextSave = nil
+        let (fail, failedHook): (Bool, (@Sendable () -> Void)?) = lock.withLock {
+            if _failWrite {
+                let hook = _onFailedWrite
+                _onFailedWrite = nil
+                return (true, hook)
+            }
+            return (false, nil)
+        }
+        if fail {
+            failedHook?()
+            throw .keychain(errSecInteractionNotAllowed)
+        }
+        let hook: (@Sendable () -> Void)? = lock.withLock {
+            _data = data
+            let next = _onNextSave
+            _onNextSave = nil
+            return next
+        }
         hook?()
     }
     func wipe() throws(TokenStoreFailure) {
-        guard !failDelete else { throw .keychain(errSecInteractionNotAllowed) }
-        data = nil
+        let fail = lock.withLock {
+            if _failDelete { return true }
+            _data = nil
+            return false
+        }
+        guard !fail else { throw .keychain(errSecInteractionNotAllowed) }
     }
 }
 
@@ -488,5 +541,322 @@ extension KeychainSessionVaultTests {
         try vault.retireSessions(issuer: nil, legacy: c) {}
         XCTAssertNil(try legacy.load())
         XCTAssertEqual(Set(try vault.pendingSignOuts().compactMap(\.accessToken)), ["token-b", "legacy-c"])
+    }
+
+    func testFailedReceiptJournalSaveKeepsInMemoryIssuedTokenForRetirement() throws {
+        let scope = try binding()
+        let endpoint = try XCTUnwrap(MatrixSessionExchangeEndpoint.validate(
+            "https://\(scope.account.serverName)/_kodera/matrix/session", serverName: scope.account.serverName))
+        let journalBytes = FaultStore()
+        let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: journalBytes)
+        let entry = InMemoryTokenStore(), key = InMemoryTokenStore()
+        let vault = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { $0.hasPrefix("key-") ? key : entry },
+            wipeItems: {},
+            retirement: journal
+        )
+        let installation = try vault.open(scope).installationId
+        let attempt = UUID()
+        let fence = SessionFence()
+        try vault.submitExchange(attempt, binding: scope, endpoint: endpoint, installationId: installation, fence: fence) {}
+
+        // Synchronously wait until the detached writer actually hits the injected save failure.
+        let writeFailed = DispatchSemaphore(value: 0)
+        journalBytes.onFailedWrite = { writeFailed.signal() }
+        journalBytes.failWrite = true
+        vault.recordIssuedExchange(attempt, token: "mat_fallback_kept")
+        XCTAssertEqual(writeFailed.wait(timeout: .now() + 2), .success, "detached receipt write must hit injected failure")
+
+        // Journal recovers before retirement: retirement itself persists the retained token.
+        journalBytes.failWrite = false
+        try vault.retireSessions(issuer: scope.issuer) {}
+        // Verify durability directly from the persisted journal BEFORE calling pendingSignOuts().
+        XCTAssertEqual(try journal.read().intents.map(\.accessToken), ["mat_fallback_kept"])
+        let intents = try vault.pendingSignOuts()
+        XCTAssertEqual(intents.count, 1)
+        XCTAssertEqual(intents.first?.accessToken, "mat_fallback_kept")
+    }
+
+    func testLateFailedReceiptAfterTokenlessRetirementIsReconciledByPendingSignOuts() throws {
+        let scope = try binding()
+        let endpoint = try XCTUnwrap(MatrixSessionExchangeEndpoint.validate(
+            "https://\(scope.account.serverName)/_kodera/matrix/session", serverName: scope.account.serverName))
+        let journalBytes = FaultStore()
+        let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: journalBytes)
+        let entry = InMemoryTokenStore(), key = InMemoryTokenStore()
+        let vault = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { $0.hasPrefix("key-") ? key : entry },
+            wipeItems: {},
+            retirement: journal
+        )
+        let installation = try vault.open(scope).installationId
+        let attempt = UUID()
+        let fence = SessionFence()
+        try vault.submitExchange(attempt, binding: scope, endpoint: endpoint, installationId: installation, fence: fence) {}
+
+        // Retirement runs first and persists a tokenless intent.
+        try vault.retireSessions(issuer: scope.issuer) {}
+        XCTAssertEqual(try vault.pendingSignOuts().map(\.accessToken), [nil])
+
+        // Late HTTP success arrives while journal writes fail; wait deterministically for the failed write.
+        let writeFailed = DispatchSemaphore(value: 0)
+        journalBytes.onFailedWrite = { writeFailed.signal() }
+        journalBytes.failWrite = true
+        vault.recordIssuedExchange(attempt, token: "mat_late_fallback")
+        XCTAssertEqual(writeFailed.wait(timeout: .now() + 2), .success, "detached late receipt write must hit injected failure")
+
+        // While journal writes still fail, pendingSignOuts() must return the persisted tokenless
+        // snapshot (never exposing an unsaved token) while keeping the in-memory receipt intact.
+        XCTAssertEqual(try vault.pendingSignOuts().map(\.accessToken), [nil])
+        XCTAssertEqual(try journal.read().intents.map(\.accessToken), [nil])
+
+        // Once storage recovers, pendingSignOuts() reconciles the retained receipt into the persisted intent.
+        journalBytes.failWrite = false
+        let reconciled = try vault.pendingSignOuts()
+        XCTAssertEqual(reconciled.count, 1)
+        XCTAssertEqual(reconciled.first?.accessToken, "mat_late_fallback")
+        // Verify durability directly from the underlying store (independent of in-memory receipts).
+        XCTAssertEqual(try journal.read().intents.first?.accessToken, "mat_late_fallback")
+    }
+
+    func testChangeSignOutRemovalReleasesRetainedReceiptFromMemory() throws {
+        let scope = try binding()
+        let endpoint = try XCTUnwrap(MatrixSessionExchangeEndpoint.validate(
+            "https://\(scope.account.serverName)/_kodera/matrix/session", serverName: scope.account.serverName))
+        let journalBytes = FaultStore()
+        let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: journalBytes)
+        let entry = InMemoryTokenStore(), key = InMemoryTokenStore()
+        let vault = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { $0.hasPrefix("key-") ? key : entry },
+            wipeItems: {},
+            retirement: journal
+        )
+        let installation = try vault.open(scope).installationId
+        let attempt = UUID()
+        let fence = SessionFence()
+        try vault.submitExchange(attempt, binding: scope, endpoint: endpoint, installationId: installation, fence: fence) {}
+
+        // Retirement persists a tokenless intent; late receipt arrives while journal writes fail.
+        try vault.retireSessions(issuer: scope.issuer) {}
+        let tokenlessIntent = try XCTUnwrap(try vault.pendingSignOuts().first)
+        XCTAssertNil(tokenlessIntent.accessToken)
+
+        let writeFailed = DispatchSemaphore(value: 0)
+        journalBytes.onFailedWrite = { writeFailed.signal() }
+        journalBytes.failWrite = true
+        vault.recordIssuedExchange(attempt, token: "mat_cleared_on_removal")
+        XCTAssertEqual(writeFailed.wait(timeout: .now() + 2), .success, "detached late receipt write must hit injected failure")
+
+        // Reconciliation fails while writes are still failing, so the tokenless intent is claimed.
+        XCTAssertEqual(try vault.pendingSignOuts().map(\.accessToken), [nil])
+
+        // Storage recovers while sign-out succeeds: durable removal must also evict the retained receipt.
+        journalBytes.failWrite = false
+        XCTAssertTrue(try vault.changeSignOut(tokenlessIntent, to: nil, installationEnded: true))
+        XCTAssertTrue(try journal.read().intents.isEmpty)
+
+        // Re-inserting the same tokenless intent ID must NOT resurrect the evicted bearer from memory.
+        var checkJournal = try journal.read()
+        checkJournal.intents = [tokenlessIntent]
+        try journal.save(checkJournal)
+        XCTAssertEqual(try vault.pendingSignOuts().map(\.accessToken), [nil])
+    }
+
+    func testLateReceiptAfterSignOutRemovalAndTransientReadFailureIsPrunedOnRecovery() throws {
+        let scope = try binding()
+        let endpoint = try XCTUnwrap(MatrixSessionExchangeEndpoint.validate(
+            "https://\(scope.account.serverName)/_kodera/matrix/session", serverName: scope.account.serverName))
+        let journalBytes = FaultStore()
+        let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: journalBytes)
+        let entry = InMemoryTokenStore(), key = InMemoryTokenStore()
+        let vault = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { $0.hasPrefix("key-") ? key : entry },
+            wipeItems: {},
+            retirement: journal
+        )
+        let installation = try vault.open(scope).installationId
+        let attempt = UUID()
+        let fence = SessionFence()
+        try vault.submitExchange(attempt, binding: scope, endpoint: endpoint, installationId: installation, fence: fence) {}
+
+        // Retirement persists a tokenless intent and sign-out durably removes it BEFORE the late receipt arrives.
+        try vault.retireSessions(issuer: scope.issuer) {}
+        let tokenlessIntent = try XCTUnwrap(try vault.pendingSignOuts().first)
+        XCTAssertTrue(try vault.changeSignOut(tokenlessIntent, to: nil, installationEnded: true))
+        XCTAssertTrue(try journal.read().intents.isEmpty)
+
+        // Late exchange receipt arrives while journal reads fail transiently.
+        let readFailed = DispatchSemaphore(value: 0)
+        journalBytes.onFailedRead = { readFailed.signal() }
+        journalBytes.failRead = true
+        vault.recordIssuedExchange(attempt, token: "fixture-orphan")
+        XCTAssertEqual(readFailed.wait(timeout: .now() + 2), .success, "detached receipt read must hit injected failure")
+
+        // Once storage recovers, pendingSignOuts() must prune the orphaned receipt even with zero intents.
+        journalBytes.failRead = false
+        journalBytes.onFailedRead = nil
+        XCTAssertTrue(try vault.pendingSignOuts().isEmpty)
+
+        // Re-inserting the same intent ID must NOT resurrect the pruned orphan bearer.
+        var checkJournal = try journal.read()
+        checkJournal.intents = [tokenlessIntent]
+        try journal.save(checkJournal)
+        XCTAssertEqual(try vault.pendingSignOuts().map(\.accessToken), [nil])
+    }
+
+    func testLateReceiptAfterSignOutRemovalAndTransientReadFailureIsPrunedByRetireSessionsAndScopedPerJournal() throws {
+        let scope = try binding()
+        let endpoint = try XCTUnwrap(MatrixSessionExchangeEndpoint.validate(
+            "https://\(scope.account.serverName)/_kodera/matrix/session", serverName: scope.account.serverName))
+        let journalBytes = FaultStore()
+        let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: journalBytes)
+        let entry = InMemoryTokenStore(), key = InMemoryTokenStore()
+        let vault = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { $0.hasPrefix("key-") ? key : entry },
+            wipeItems: {},
+            retirement: journal
+        )
+        let installation = try vault.open(scope).installationId
+        let attempt = UUID()
+        let fence = SessionFence()
+        try vault.submitExchange(attempt, binding: scope, endpoint: endpoint, installationId: installation, fence: fence) {}
+
+        // Independent vault B backed by a separate journal must NOT prune vault A's live receipt.
+        let otherVault = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { _ in InMemoryTokenStore() },
+            wipeItems: {},
+            retirement: SignOutIntentStore(key: InMemoryTokenStore(), sealed: InMemoryTokenStore())
+        )
+        let writeFailed = DispatchSemaphore(value: 0)
+        journalBytes.onFailedWrite = { writeFailed.signal() }
+        journalBytes.failWrite = true
+        vault.recordIssuedExchange(attempt, token: "fixture-scoped")
+        XCTAssertEqual(writeFailed.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(try otherVault.pendingSignOuts().isEmpty)
+        journalBytes.failWrite = false
+        journalBytes.onFailedWrite = nil
+        try vault.retireSessions(issuer: scope.issuer) {}
+        let scopedIntent = try XCTUnwrap(try journal.read().intents.first)
+        XCTAssertEqual(scopedIntent.accessToken, "fixture-scoped")
+        XCTAssertTrue(try vault.changeSignOut(scopedIntent, to: nil, installationEnded: true))
+
+        // Now test orphan pruning via retireSessions() alone (without calling pendingSignOuts() first).
+        let attempt2 = UUID()
+        let installation2 = try vault.open(scope).installationId
+        try vault.submitExchange(attempt2, binding: scope, endpoint: endpoint, installationId: installation2, fence: SessionFence()) {}
+        try vault.retireSessions(issuer: scope.issuer) {}
+        let tokenlessIntent2 = try XCTUnwrap(try journal.read().intents.first(where: { $0.id == attempt2 }))
+        XCTAssertNil(tokenlessIntent2.accessToken)
+        XCTAssertTrue(try vault.changeSignOut(tokenlessIntent2, to: nil, installationEnded: true))
+
+        let readFailed = DispatchSemaphore(value: 0)
+        journalBytes.onFailedRead = { readFailed.signal() }
+        journalBytes.failRead = true
+        vault.recordIssuedExchange(attempt2, token: "fixture-retired")
+        XCTAssertEqual(readFailed.wait(timeout: .now() + 2), .success)
+
+        // Storage recovers and retireSessions() runs directly (before any pendingSignOuts() call).
+        journalBytes.failRead = false
+        journalBytes.onFailedRead = nil
+        try vault.retireSessions(issuer: scope.issuer) {}
+
+        // Re-inserting attempt2's tokenless intent must NOT resurrect the bearer pruned by retireSessions().
+        var checkJournal = try journal.read()
+        checkJournal.intents = [tokenlessIntent2]
+        try journal.save(checkJournal)
+        XCTAssertEqual(try vault.pendingSignOuts().map(\.accessToken), [nil])
+    }
+
+    func testReceiptScopeDistinguishesKeychainPairsValueStoresAndSameIntentUUIDAcrossJournals() throws {
+        // 1. Structured Keychain pairs with colons in service vs account must not collide.
+        let kcA = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { _ in InMemoryTokenStore() },
+            wipeItems: {},
+            retirement: SignOutIntentStore(
+                key: KeychainTokenStore(service: "a:b", account: "k"),
+                sealed: KeychainTokenStore(service: "a:b", account: "c")
+            )
+        )
+        let kcB = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { _ in InMemoryTokenStore() },
+            wipeItems: {},
+            retirement: SignOutIntentStore(
+                key: KeychainTokenStore(service: "a", account: "k"),
+                sealed: KeychainTokenStore(service: "a", account: "b:c")
+            )
+        )
+        XCTAssertNotEqual(kcA.receiptScope, kcB.receiptScope)
+
+        // 2. Two value-type TokenStore structs must get distinct stable scopes and isolate lookups.
+        struct ValueTokenStore: TokenStore {
+            let box: FaultStore
+            func load() throws(TokenStoreFailure) -> Data? { try box.load() }
+            func save(_ data: Data) throws(TokenStoreFailure) { try box.save(data) }
+            func wipe() throws(TokenStoreFailure) { try box.wipe() }
+        }
+
+        let scope = try binding()
+        let endpoint = try XCTUnwrap(MatrixSessionExchangeEndpoint.validate(
+            "https://\(scope.account.serverName)/_kodera/matrix/session", serverName: scope.account.serverName))
+        let boxA = FaultStore()
+        let journalA = SignOutIntentStore(key: InMemoryTokenStore(), sealed: ValueTokenStore(box: boxA))
+        let entryA = InMemoryTokenStore(), keyA = InMemoryTokenStore()
+        let vaultA = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { $0.hasPrefix("key-") ? keyA : entryA },
+            wipeItems: {},
+            retirement: journalA
+        )
+
+        let boxB = FaultStore()
+        let journalB = SignOutIntentStore(key: InMemoryTokenStore(), sealed: ValueTokenStore(box: boxB))
+        let vaultB = KeychainSessionVault(
+            keyStore: InMemoryTokenStore(),
+            sealedStore: InMemoryTokenStore(),
+            item: { _ in InMemoryTokenStore() },
+            wipeItems: {},
+            retirement: journalB
+        )
+        XCTAssertNotEqual(vaultA.receiptScope, vaultB.receiptScope)
+
+        let installation = try vaultA.open(scope).installationId
+        let attempt = UUID()
+        try vaultA.submitExchange(attempt, binding: scope, endpoint: endpoint, installationId: installation, fence: SessionFence()) {}
+        try vaultA.retireSessions(issuer: scope.issuer) {}
+        let tokenlessIntent = try XCTUnwrap(try journalA.read().intents.first)
+
+        // Copy the exact same tokenless intent UUID into journalB before vaultA receives its failed receipt.
+        var copyB = try journalB.read()
+        copyB.intents = [tokenlessIntent]
+        try journalB.save(copyB)
+
+        let writeFailed = DispatchSemaphore(value: 0)
+        boxA.onFailedWrite = { writeFailed.signal() }
+        boxA.failWrite = true
+        vaultA.recordIssuedExchange(attempt, token: "fixture-isolated")
+        XCTAssertEqual(writeFailed.wait(timeout: .now() + 2), .success)
+
+        // Reconciling vaultB with the copied intent UUID must NOT steal or prune vaultA's bearer.
+        XCTAssertEqual(try vaultB.pendingSignOuts().map(\.accessToken), [nil])
+        boxA.failWrite = false
+        boxA.onFailedWrite = nil
+        XCTAssertEqual(try vaultA.pendingSignOuts().map(\.accessToken), ["fixture-isolated"])
     }
 }

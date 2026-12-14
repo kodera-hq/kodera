@@ -74,7 +74,7 @@ enum MatrixExchangeAppFixture {
             matrixAccessEndedStore: endedStore, matrixPusher: pusher
         )
         test.addTeardownBlock {
-            await model.stopObservingSessionEnds()
+            await model.stopForTeardown()
             ExchangeAppProtocol.install(nil)
             UserDefaults().removePersistentDomain(forName: defaultsName)
         }

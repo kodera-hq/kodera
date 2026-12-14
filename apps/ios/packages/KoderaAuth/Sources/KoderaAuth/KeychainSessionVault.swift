@@ -189,9 +189,10 @@ public struct KeychainSessionVault: Sendable {
             guard !journal.refuses(binding) else { return false }
             var (entry, key) = try prepare(binding)
             let target = Self.signOutTarget(binding.issuer, binding.account, record.homeserverOrigin)
+            let scope = receiptScope
             let exchanged = journal.admissions.contains {
                 $0.target == target && $0.installationId == entry.installationId
-                    && (KeychainSessionVault.exchangeReceipts.token(for: $0.id) ?? $0.issuedToken) == record.accessToken
+                    && (KeychainSessionVault.exchangeReceipts.token(for: $0.id, in: scope) ?? $0.issuedToken) == record.accessToken
             }
             if let prior = entry.sessions[binding.account].flatMap({ try? Self.record($0, binding, key) }),
                prior.deviceId == record.deviceId {
@@ -280,8 +281,39 @@ public struct KeychainSessionVault: Sendable {
         }
     }
 
+    var receiptScope: ReceiptScope {
+        if let keychain = retirement.sealed as? KeychainTokenStore {
+            return .keychain(service: keychain.service, account: keychain.account)
+        }
+        return .injected(retirement.scopeID)
+    }
+
+    private func reconcileRetainedReceipts(in journal: inout SignOutIntentStore.Journal) {
+        let scope = receiptScope
+        let liveIDs = Set(journal.admissions.map(\.id)).union(journal.intents.map(\.id))
+        KeychainSessionVault.exchangeReceipts.pruneOrphans(in: scope, keeping: liveIDs)
+        var updated = journal
+        var reconciledIDs: [UUID] = []
+        for index in updated.intents.indices where updated.intents[index].accessToken == nil {
+            let id = updated.intents[index].id
+            if let token = KeychainSessionVault.exchangeReceipts.token(for: id, in: scope) {
+                updated.intents[index].accessToken = token
+                reconciledIDs.append(id)
+            }
+        }
+        guard !reconciledIDs.isEmpty else { return }
+        if (try? retirement.save(updated)) != nil {
+            journal = updated
+            for id in reconciledIDs { KeychainSessionVault.exchangeReceipts.remove(id, in: scope) }
+        }
+    }
+
     public func pendingSignOuts() throws -> [MatrixSignOutIntent] {
-        try Self.gate.withLock { try retirement.read().intents }
+        try Self.gate.withLock {
+            var journal = try retirement.read()
+            reconcileRetainedReceipts(in: &journal)
+            return journal.intents
+        }
     }
 
     func claimSignOut(_ intent: MatrixSignOutIntent) -> Bool {
@@ -303,14 +335,24 @@ public struct KeychainSessionVault: Sendable {
         try Self.gate.withLock {
             var journal = try retirement.read()
             guard let index = journal.intents.firstIndex(of: old) else { return false }
+            let removedIDs: [UUID]
             if let updated {
                 journal.intents[index] = updated
+                removedIDs = []
             } else if installationEnded {
+                removedIDs = journal.intents
+                    .filter { $0.target == old.target && $0.installationId == old.installationId }
+                    .map(\.id)
                 journal.intents.removeAll { $0.target == old.target && $0.installationId == old.installationId }
             } else {
+                removedIDs = [old.id]
                 journal.intents.remove(at: index)
             }
             try retirement.save(journal)
+            let scope = receiptScope
+            for id in removedIDs {
+                KeychainSessionVault.exchangeReceipts.remove(id, in: scope)
+            }
             return true
         }
     }
@@ -368,40 +410,54 @@ public struct KeychainSessionVault: Sendable {
     /// Success can reach the caller while a different vault operation owns the storage gate.
     /// The pending admission survives a crash before either the receipt or the session is sealed.
     func recordIssuedExchange(_ id: UUID, token: String) {
-        KeychainSessionVault.exchangeReceipts.keep(token, for: id)
+        KeychainSessionVault.exchangeReceipts.keep(token, for: id, in: receiptScope)
         Task.detached {
-            self.recordExchangeAnswer(id, nonIssuing: false, issuedToken: token)
-            KeychainSessionVault.exchangeReceipts.remove(id)
+            _ = self.recordExchangeAnswer(id, nonIssuing: false, issuedToken: token)
         }
     }
 
-    func recordExchangeAnswer(_ id: UUID, nonIssuing: Bool, issuedToken: String? = nil) {
-        try? Self.gate.withLock {
-            var journal = try retirement.read()
-            if let index = journal.admissions.firstIndex(where: { $0.id == id }) {
-                if nonIssuing { journal.admissions.remove(at: index) }
-                else if let issuedToken { journal.admissions[index].issuedToken = issuedToken }
-                else { return }
-            } else if let index = journal.intents.firstIndex(where: { $0.id == id }) {
-                // Retirement won the race with the HTTP receipt. Keep the receipt on its own
-                // intent, where it can be used if the realm route is no longer available.
-                if nonIssuing { journal.intents.remove(at: index) }
-                else if let issuedToken { journal.intents[index].accessToken = issuedToken }
-                else { return }
-            } else { return }
-            try retirement.save(journal)
+    @discardableResult
+    func recordExchangeAnswer(_ id: UUID, nonIssuing: Bool, issuedToken: String? = nil) -> Bool {
+        let scope = receiptScope
+        do {
+            try Self.gate.withLock {
+                var journal = try retirement.read()
+                if let index = journal.admissions.firstIndex(where: { $0.id == id }) {
+                    if nonIssuing { journal.admissions.remove(at: index) }
+                    else if let issuedToken { journal.admissions[index].issuedToken = issuedToken }
+                    else { return }
+                } else if let index = journal.intents.firstIndex(where: { $0.id == id }) {
+                    // Retirement won the race with the HTTP receipt. Keep the receipt on its own
+                    // intent, where it can be used if the realm route is no longer available.
+                    if nonIssuing { journal.intents.remove(at: index) }
+                    else if let issuedToken { journal.intents[index].accessToken = issuedToken }
+                    else { return }
+                } else {
+                    KeychainSessionVault.exchangeReceipts.remove(id, in: scope)
+                    return
+                }
+                try retirement.save(journal)
+                KeychainSessionVault.exchangeReceipts.remove(id, in: scope)
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
     private func clearSealedAdmission(_ binding: SessionVaultBinding, record: MatrixSessionRecord, installationId: String?) throws {
+        let scope = receiptScope
         var journal = try retirement.read()
-        let count = journal.admissions.count
         let target = Self.signOutTarget(binding.issuer, binding.account, record.homeserverOrigin)
-        journal.admissions.removeAll {
+        let clearedIDs = journal.admissions.filter {
             $0.target == target && $0.installationId == installationId
-                && (KeychainSessionVault.exchangeReceipts.token(for: $0.id) ?? $0.issuedToken) == record.accessToken
-        }
-        if journal.admissions.count != count { try retirement.save(journal) }
+                && (KeychainSessionVault.exchangeReceipts.token(for: $0.id, in: scope) ?? $0.issuedToken) == record.accessToken
+        }.map(\.id)
+        guard !clearedIDs.isEmpty else { return }
+        let clearedSet = Set(clearedIDs)
+        journal.admissions.removeAll { clearedSet.contains($0.id) }
+        try retirement.save(journal)
+        for id in clearedSet { KeychainSessionVault.exchangeReceipts.remove(id, in: scope) }
     }
 
     /// Seals every recoverable session and in-flight admission before deleting any row. A failed
@@ -479,12 +535,26 @@ public struct KeychainSessionVault: Sendable {
             }
             let retiringIDs = Set(retiringAdmissions.map(\.id))
             journal.admissions.removeAll { retiringIDs.contains($0.id) }
+            let scope = receiptScope
+            var consumedReceiptIDs: [UUID] = []
+            for index in journal.intents.indices where journal.intents[index].accessToken == nil {
+                let id = journal.intents[index].id
+                if let token = KeychainSessionVault.exchangeReceipts.token(for: id, in: scope) {
+                    journal.intents[index].accessToken = token
+                    consumedReceiptIDs.append(id)
+                }
+            }
             for admission in retiringAdmissions {
+                let retainedToken = KeychainSessionVault.exchangeReceipts.token(for: admission.id, in: scope)
+                if retainedToken != nil { consumedReceiptIDs.append(admission.id) }
                 journal.keep(MatrixSignOutIntent(id: admission.id, target: admission.target, organisationId: admission.organisationId,
                     installationId: admission.installationId,
-                    accessToken: KeychainSessionVault.exchangeReceipts.token(for: admission.id) ?? admission.issuedToken))
+                    accessToken: retainedToken ?? admission.issuedToken))
             }
             try retirement.save(journal)
+            for id in consumedReceiptIDs { KeychainSessionVault.exchangeReceipts.remove(id, in: scope) }
+            let liveIDs = Set(journal.admissions.map(\.id)).union(journal.intents.map(\.id))
+            KeychainSessionVault.exchangeReceipts.pruneOrphans(in: scope, keeping: liveIDs)
             if let workspace {
                 for (name, entry) in removals where entry.issuer == workspace.issuer {
                     try item(name).save(entry.encoded())
@@ -597,11 +667,32 @@ private final class SignOutClaims: @unchecked Sendable {
 }
 
 
+enum ReceiptScope: Hashable, Sendable {
+    case keychain(service: String, account: String)
+    case injected(UUID)
+}
+
+private struct ReceiptKey: Hashable, Sendable {
+    let scope: ReceiptScope
+    let id: UUID
+}
+
 /// A response can reach its seal callback without first waiting for the vault's storage gate.
 private final class IssuedExchangeReceipts: @unchecked Sendable {
     private let lock = NSLock()
-    private var tokens: [UUID: String] = [:]
-    func keep(_ token: String, for id: UUID) { lock.withLock { tokens[id] = token } }
-    func token(for id: UUID) -> String? { lock.withLock { tokens[id] } }
-    func remove(_ id: UUID) { lock.withLock { _ = tokens.removeValue(forKey: id) } }
+    private var entries: [ReceiptKey: String] = [:]
+    func keep(_ token: String, for id: UUID, in scope: ReceiptScope) {
+        lock.withLock { entries[ReceiptKey(scope: scope, id: id)] = token }
+    }
+    func token(for id: UUID, in scope: ReceiptScope) -> String? {
+        lock.withLock { entries[ReceiptKey(scope: scope, id: id)] }
+    }
+    func remove(_ id: UUID, in scope: ReceiptScope) {
+        lock.withLock { _ = entries.removeValue(forKey: ReceiptKey(scope: scope, id: id)) }
+    }
+    func pruneOrphans(in scope: ReceiptScope, keeping liveIDs: Set<UUID>) {
+        lock.withLock {
+            entries = entries.filter { $0.key.scope != scope || liveIDs.contains($0.key.id) }
+        }
+    }
 }

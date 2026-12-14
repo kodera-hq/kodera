@@ -474,11 +474,11 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), KeychainError> {
         return Err(KeychainError::BackendFailure);
     };
     fs::create_dir_all(parent).map_err(|_| KeychainError::BackendFailure)?;
-    if path.exists() {
-        let meta = fs::symlink_metadata(path).map_err(|_| KeychainError::BackendFailure)?;
-        if !meta.file_type().is_file() {
-            return Err(KeychainError::BackendFailure);
-        }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => return Err(KeychainError::BackendFailure),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(KeychainError::BackendFailure),
     }
     let file_name = path
         .file_name()
@@ -522,10 +522,11 @@ fn read_bounded_regular_file(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<Zeroizing<String>>, KeychainError> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let meta = fs::symlink_metadata(path).map_err(|_| KeychainError::BackendFailure)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(KeychainError::BackendFailure),
+    };
     if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
         return Err(KeychainError::BackendFailure);
     }
@@ -644,7 +645,7 @@ impl OsNativeKeychainBackend {
         Ok(out)
     }
 
-    fn save_index_map(&self, path: &Path, map: &MetadataIndexMap) -> Result<(), KeychainError> {
+    fn serialize_index_map(map: &MetadataIndexMap) -> Result<Vec<u8>, KeychainError> {
         let index = PersistedMetadataIndex {
             version: 1,
             entries: map
@@ -660,6 +661,14 @@ impl OsNativeKeychainBackend {
                 .collect(),
         };
         let serialized = serde_json::to_vec(&index).map_err(|_| KeychainError::BackendFailure)?;
+        if serialized.len() > MAX_KEYCHAIN_INDEX_BYTES {
+            return Err(KeychainError::CapacityExceeded);
+        }
+        Ok(serialized)
+    }
+
+    fn save_index_map(&self, path: &Path, map: &MetadataIndexMap) -> Result<(), KeychainError> {
+        let serialized = Self::serialize_index_map(map)?;
         write_atomic_0600(path, &serialized)
     }
 
@@ -853,13 +862,22 @@ impl KeychainBackend for OsNativeKeychainBackend {
             .map_err(|_| KeychainError::BackendFailure)?;
         let now = self.now_unix_secs();
         let mut index_map = self.load_index_map(index_path)?;
-        self.purge_expired_entries(index_path, &mut index_map, now)?;
 
         let key = (
             metadata.slot.service_name.clone(),
             metadata.slot.account_name.clone(),
         );
-        if !index_map.contains_key(&key) {
+        // Pre-validate post-purge index size before purging expired OS entries so an oversized
+        // store never mutates the OS keychain by deleting expired entries before failing closed.
+        let mut pre_purge_preview = index_map.clone();
+        pre_purge_preview.retain(|_, m| !m.is_expired(now));
+        pre_purge_preview.insert(key.clone(), metadata.clone());
+        let _ = Self::serialize_index_map(&pre_purge_preview)?;
+
+        self.purge_expired_entries(index_path, &mut index_map, now)?;
+
+        let is_new_slot = !index_map.contains_key(&key);
+        if is_new_slot {
             let org_count = index_map
                 .values()
                 .filter(|m| m.organisation_id == metadata.organisation_id)
@@ -869,14 +887,34 @@ impl KeychainBackend for OsNativeKeychainBackend {
             }
         }
 
+        // Re-validate against the actual post-purge map (in case an expired OS delete failed)
+        // before calling store_in_os.
+        let mut next_index_map = index_map;
+        next_index_map.insert(key, metadata.clone());
+        let serialized_index = Self::serialize_index_map(&next_index_map)?;
+
         match self.store_in_os(&metadata.slot, secret)? {
             OsStoreAttempt::NativeStored => {
+                if let Err(err) = write_atomic_0600(index_path, &serialized_index) {
+                    // Best-effort compensation ONLY for a brand-new native slot; never delete an
+                    // existing native credential, and leave any fallback secret intact until index
+                    // persistence succeeds.
+                    if is_new_slot {
+                        let _ = self.delete_from_os(&metadata.slot);
+                    }
+                    return Err(err);
+                }
                 let _ = self.fallback.delete(&metadata.slot);
-                index_map.insert(key, metadata.clone());
-                self.save_index_map(index_path, &index_map)?;
                 Ok(KeychainPersistence::NativeOsKeychain)
             }
-            OsStoreAttempt::HeadlessFallback => self.fallback.store(metadata, secret),
+            OsStoreAttempt::HeadlessFallback => {
+                if !is_new_slot {
+                    // An existing native index entry would shadow ephemeral storage on load_secret:
+                    // fail closed rather than reporting an unreadable fallback credential.
+                    return Err(KeychainError::BackendUnavailable);
+                }
+                self.fallback.store(metadata, secret)
+            }
         }
     }
 

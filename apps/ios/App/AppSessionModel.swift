@@ -384,6 +384,21 @@ final class AppSessionModel: ObservableObject {
         await sessionEndObservation?.value
     }
 
+    /// Cancels and drains all session, workspace, channel and foreground maintenance tasks for test teardown.
+    func stopForTeardown() async {
+        closeChannel()
+        handleScenePhase(.background)
+        let startTask = workspaceMatrixStart?.task
+        let maintenanceTask = foregroundMaintenance
+        _ = rotateSessionFence()
+        rotateSignInFence()
+        startTask?.cancel()
+        maintenanceTask?.cancel()
+        _ = await startTask?.value
+        await maintenanceTask?.value
+        await stopObservingSessionEnds()
+    }
+
     /// Listens, once, to every session end the service decides, whichever request met it: a refused renewal or
     /// Core's second refusal during a channel's own load, as much as the paths the coordinator hears of. Awaited
     /// before anything is restored or signed in, so no session can end unheard. The listener runs on the service,

@@ -845,6 +845,7 @@ impl Audience {
 struct IdentityClaims {
     iss: String,
     sub: String,
+    typ: Option<String>,
     nonce: Option<String>,
     aud: Option<Audience>,
     azp: Option<String>,
@@ -1184,14 +1185,16 @@ impl NativeOidcServices {
         // only into access tokens (id.token.claim=false). azp never substitutes for
         // aud: only this client is trusted; any supplied azp must match too.
         if token.id_token.is_some()
-            && (!claims.exp.is_some_and(|expiry| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .is_ok_and(|now| expiry > now.as_secs())
-            }) || !claims
-                .aud
-                .as_ref()
-                .is_some_and(|aud| aud.trusts_only(&args.client_id))
+            && (claims.typ.as_deref().is_some_and(|typ| typ != "ID")
+                || !claims.exp.is_some_and(|expiry| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .is_ok_and(|now| expiry > now.as_secs())
+                })
+                || !claims
+                    .aud
+                    .as_ref()
+                    .is_some_and(|aud| aud.trusts_only(&args.client_id))
                 || claims
                     .azp
                     .as_deref()
@@ -1786,6 +1789,54 @@ fn forced_refresh_id_token_is_exact_and_consumed_once() {
     assert_eq!(consumed.as_str(), id);
     drop(consumed);
     assert!(response.take().is_none());
+}
+
+#[test]
+fn forced_refresh_rejects_non_id_typ_claim_and_accepts_id_typ() {
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let bearer_jwt = format!(
+        "e30.{}.c2ln",
+        base64url(
+            json!({
+                "iss": "https://auth.kodera.io/realms/community",
+                "sub": "member",
+                "typ": "Bearer",
+                "aud": "kodera-desktop",
+                "azp": "kodera-desktop",
+                "exp": exp
+            })
+            .to_string()
+            .as_bytes()
+        )
+    );
+    let err = one_shot_test_services(Some(json!(bearer_jwt)))
+        .force_refresh_for_exchange("https://auth.kodera.io", "community", 0)
+        .unwrap_err();
+    assert_eq!(err, "oidc_invalid_identity");
+
+    let id_jwt = format!(
+        "e30.{}.c2ln",
+        base64url(
+            json!({
+                "iss": "https://auth.kodera.io/realms/community",
+                "sub": "member",
+                "typ": "ID",
+                "aud": "kodera-desktop",
+                "azp": "kodera-desktop",
+                "exp": exp
+            })
+            .to_string()
+            .as_bytes()
+        )
+    );
+    let mut ok = one_shot_test_services(Some(json!(id_jwt)))
+        .force_refresh_for_exchange("https://auth.kodera.io", "community", 0)
+        .unwrap();
+    assert_eq!(ok.take().unwrap().as_str(), id_jwt);
 }
 #[test]
 fn forced_refresh_missing_and_malformed_id_tokens_are_safe() {

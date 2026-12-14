@@ -759,6 +759,496 @@ fn failed_os_deletion_preserves_index_entries_and_succeeds_on_retry() {
     }
 }
 
+fn block_atomic_index_temp_file(index_dir: &std::path::Path) -> PathBuf {
+    // A non-empty directory at the atomic temp path forces OpenOptions::create_new to fail on all
+    // platforms and even when tests run as a privileged Unix user.
+    let blocker = index_dir.join(format!(".keychain-index.json.tmp.{}", std::process::id()));
+    fs::create_dir_all(&blocker).unwrap();
+    fs::write(blocker.join("keep"), b"x").unwrap();
+    blocker
+}
+
+fn classify_recorded_os_op(
+    platform: OsKeychainPlatform,
+    args: &[String],
+    stdin: &str,
+) -> &'static str {
+    match platform {
+        OsKeychainPlatform::MacOsSecurity => {
+            if args == ["-i"] {
+                "store"
+            } else if args.first().is_some_and(|a| a == "delete-generic-password") {
+                "delete"
+            } else {
+                "other"
+            }
+        }
+        OsKeychainPlatform::LinuxSecretTool => {
+            if args.first().is_some_and(|a| a == "store") {
+                "store"
+            } else if args.first().is_some_and(|a| a == "clear") {
+                "delete"
+            } else {
+                "other"
+            }
+        }
+        OsKeychainPlatform::WindowsPasswordVault => {
+            if stdin.starts_with("store\t") {
+                "store"
+            } else if stdin.starts_with("delete\t") {
+                "delete"
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_index_save_compensates_new_native_slot_without_leaving_unindexed_secret() {
+    for platform in [
+        OsKeychainPlatform::MacOsSecurity,
+        OsKeychainPlatform::LinuxSecretTool,
+        OsKeychainPlatform::WindowsPasswordVault,
+    ] {
+        let dir = fresh_keychain_test_dir("index-save-compensate");
+        let index_path = dir.join("keychain-index.json");
+        let blocker = block_atomic_index_temp_file(&dir);
+
+        let runner = RecordedOsKeychainRunner::for_platform(platform);
+        let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+            platform,
+            Some(index_path.clone()),
+            runner.clone(),
+            Arc::new(|| 1_762_520_100),
+            true,
+        ));
+        let mut store = KeychainCredentialStore::with_backend(backend);
+
+        let res = store.store_credential(
+            KeychainSecretKind::MatrixSession,
+            ORG,
+            "@alice:kodera.io",
+            "UNINDEXED_01",
+            1_762_520_000,
+            None,
+            SAMPLE_OPAQUE_PAYLOAD,
+        );
+        let _ = fs::remove_dir_all(&blocker);
+
+        assert!(matches!(res, Err(KeychainError::BackendFailure)));
+        assert!(
+            runner.vault.lock().unwrap().is_empty(),
+            "compensating delete must remove a newly stored native secret when index save fails"
+        );
+        let ops: Vec<&'static str> = runner
+            .invocations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, args, stdin)| classify_recorded_os_op(platform, args, stdin))
+            .collect();
+        assert_eq!(
+            ops,
+            vec!["store", "delete"],
+            "new-slot index save failure must invoke native store followed by compensating delete"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn failed_index_save_on_existing_slot_preserves_existing_native_secret() {
+    for platform in [
+        OsKeychainPlatform::MacOsSecurity,
+        OsKeychainPlatform::LinuxSecretTool,
+        OsKeychainPlatform::WindowsPasswordVault,
+    ] {
+        let dir = fresh_keychain_test_dir("index-save-existing-keep");
+        let index_path = dir.join("keychain-index.json");
+
+        let runner = RecordedOsKeychainRunner::for_platform(platform);
+        let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+            platform,
+            Some(index_path.clone()),
+            runner.clone(),
+            Arc::new(|| 1_762_520_100),
+            true,
+        ));
+        let mut store = KeychainCredentialStore::with_backend(backend);
+
+        store
+            .store_credential(
+                KeychainSecretKind::MatrixSession,
+                ORG,
+                "@alice:kodera.io",
+                "EXISTING_01",
+                1_762_520_000,
+                None,
+                SAMPLE_OPAQUE_PAYLOAD,
+            )
+            .unwrap();
+        runner.invocations.lock().unwrap().clear();
+
+        // Force atomic index write failure on an existing indexed slot update (root-safe).
+        let blocker = block_atomic_index_temp_file(&dir);
+        let update = store.store_credential(
+            KeychainSecretKind::MatrixSession,
+            ORG,
+            "@alice:kodera.io",
+            "EXISTING_02",
+            1_762_520_050,
+            None,
+            "{\"updated\":\"secret_payload_0123456789\"}",
+        );
+        let _ = fs::remove_dir_all(&blocker);
+
+        assert!(matches!(update, Err(KeychainError::BackendFailure)));
+        assert_eq!(
+            runner.vault.lock().unwrap().len(),
+            1,
+            "failed index save on an existing slot must NOT delete the native credential"
+        );
+        let ops: Vec<&'static str> = runner
+            .invocations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, args, stdin)| classify_recorded_os_op(platform, args, stdin))
+            .collect();
+        assert_eq!(
+            ops,
+            vec!["store"],
+            "existing-slot index save failure must only invoke store, never compensating delete"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn store_rejects_index_exceeding_max_bytes_before_touching_os_keychain() {
+    let dir = fresh_keychain_test_dir("index-size-precheck");
+    let index_path = dir.join("keychain-index.json");
+
+    // Construct a valid near-limit index (<= 262,144 bytes, <= 32 slots per org) with one short
+    // expired entry so removing it frees ~205 bytes while adding a valid longer entry (~290 bytes)
+    // still pushes the post-purge serialized index over MAX_KEYCHAIN_INDEX_BYTES.
+    let mut entries = vec![serde_json::json!({
+        "secret_kind": "matrix-session",
+        "organisation_id": "019a5e62-6ca0-7303-8303-000000000000",
+        "matrix_user_id": "@a:kodera.io",
+        "device_id": "D1",
+        "issued_at_unix_secs": 1_762_520_000u64,
+        "expires_at_unix_secs": 1_762_520_050u64
+    })];
+    let filler = "a".repeat(50);
+    'outer: for org_idx in 1u32..80 {
+        let org_id = format!("019a5e62-6ca0-7303-8303-{org_idx:012}");
+        for user_idx in 0u32..32 {
+            let user_id = format!("@u{org_idx:02}_{user_idx:02}_{filler}:kodera.io");
+            let record = serde_json::json!({
+                "secret_kind": "matrix-session",
+                "organisation_id": org_id,
+                "matrix_user_id": user_id,
+                "device_id": format!("DEV_{org_idx:02}_{user_idx:02}_PADDING"),
+                "issued_at_unix_secs": 1_762_520_000u64,
+                "expires_at_unix_secs": null
+            });
+            entries.push(record);
+            let candidate_len = serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": entries
+            }))
+            .unwrap()
+            .len();
+            if candidate_len > MAX_KEYCHAIN_INDEX_BYTES {
+                entries.pop();
+                break 'outer;
+            }
+        }
+    }
+    // Top up remaining headroom with one short valid entry so seeded_bytes sits within ~60 bytes
+    // of MAX_KEYCHAIN_INDEX_BYTES.
+    let mut seeded_bytes = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "entries": entries
+    }))
+    .unwrap();
+    let remaining = MAX_KEYCHAIN_INDEX_BYTES.saturating_sub(seeded_bytes.len());
+    if remaining > 205 {
+        let pad_len = (remaining - 205).min(60);
+        entries.push(serde_json::json!({
+            "secret_kind": "matrix-session",
+            "organisation_id": "019a5e62-6ca0-7303-8303-000000000999",
+            "matrix_user_id": format!("@p{}:kodera.io", "b".repeat(pad_len)),
+            "device_id": "P1",
+            "issued_at_unix_secs": 1_762_520_000u64,
+            "expires_at_unix_secs": null
+        }));
+        seeded_bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "entries": entries
+        }))
+        .unwrap();
+    }
+    assert!(seeded_bytes.len() <= MAX_KEYCHAIN_INDEX_BYTES);
+    assert!(seeded_bytes.len() > MAX_KEYCHAIN_INDEX_BYTES - 210);
+    fs::write(&index_path, &seeded_bytes).unwrap();
+
+    let runner = RecordedOsKeychainRunner::for_platform(OsKeychainPlatform::MacOsSecurity);
+    let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+        OsKeychainPlatform::MacOsSecurity,
+        Some(index_path),
+        runner.clone(),
+        Arc::new(|| 1_762_520_100),
+        true,
+    ));
+    let mut store = KeychainCredentialStore::with_backend(backend);
+
+    // Valid Matrix user ID (localpart <= 64, total <= 192) + valid device ID whose serialized
+    // record exceeds the headroom freed by expiring the short entry above.
+    let overflow_user = format!(
+        "@overflow_{}:long-homeserver-subdomain-for-size-check.kodera.io",
+        "z".repeat(54)
+    );
+    let res = store.store_credential(
+        KeychainSecretKind::MatrixSession,
+        ORG,
+        &overflow_user,
+        "OVERFLOW_DEVICE_PADDING_0123456789_EXTRA_BYTES",
+        1_762_520_000,
+        None,
+        SAMPLE_OPAQUE_PAYLOAD,
+    );
+    assert!(
+        matches!(res, Err(KeychainError::CapacityExceeded)),
+        "expected CapacityExceeded, got {res:?}"
+    );
+    assert!(
+        runner.invocations.lock().unwrap().is_empty(),
+        "oversized index update must fail closed before calling OS store or purging expired slots"
+    );
+    assert!(runner.vault.lock().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn index_permission_error_fails_closed_without_deleting_existing_native_slot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for platform in [
+        OsKeychainPlatform::MacOsSecurity,
+        OsKeychainPlatform::LinuxSecretTool,
+        OsKeychainPlatform::WindowsPasswordVault,
+    ] {
+        let dir = fresh_keychain_test_dir("index-perm-fail-closed");
+        let index_dir = dir.join("private");
+        fs::create_dir_all(&index_dir).unwrap();
+        let index_path = index_dir.join("keychain-index.json");
+
+        let runner = RecordedOsKeychainRunner::for_platform(platform);
+        let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+            platform,
+            Some(index_path.clone()),
+            runner.clone(),
+            Arc::new(|| 1_762_520_100),
+            true,
+        ));
+        let mut store = KeychainCredentialStore::with_backend(backend);
+
+        store
+            .store_credential(
+                KeychainSecretKind::MatrixSession,
+                ORG,
+                "@alice:kodera.io",
+                "EXISTING_01",
+                1_762_520_000,
+                None,
+                SAMPLE_OPAQUE_PAYLOAD,
+            )
+            .unwrap();
+        assert_eq!(runner.vault.lock().unwrap().len(), 1);
+
+        // Remove directory traversal permission: symlink_metadata returns PermissionDenied
+        // for unprivileged processes. Guard against root/CAP_DAC_OVERRIDE runners so privileged
+        // test environments do not fail spuriously on discretionary chmod semantics.
+        fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let metadata_blocked = fs::symlink_metadata(&index_path).is_err();
+        if metadata_blocked {
+            let status_res = store.load_credential_status(
+                KeychainSecretKind::MatrixSession,
+                ORG,
+                "@alice:kodera.io",
+            );
+            let update_res = store.store_credential(
+                KeychainSecretKind::MatrixSession,
+                ORG,
+                "@alice:kodera.io",
+                "EXISTING_02",
+                1_762_520_050,
+                None,
+                "{\"updated\":\"secret_payload_0123456789\"}",
+            );
+            fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(
+                matches!(status_res, Err(KeychainError::BackendFailure)),
+                "read-only status lookup must fail closed on index permission error"
+            );
+            assert!(matches!(update_res, Err(KeychainError::BackendFailure)));
+        } else {
+            fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(
+            runner.vault.lock().unwrap().len(),
+            1,
+            "existing native slot must not be deleted or overwritten when index read fails"
+        );
+        store.clear_ram_cache();
+        let reloaded = store
+            .load_credential_secret(KeychainSecretKind::MatrixSession, ORG, "@alice:kodera.io")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reloaded.1.expose_for_keychain_write(),
+            SAMPLE_OPAQUE_PAYLOAD
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn failed_index_save_during_fallback_to_native_promotion_preserves_fallback_secret() {
+    let dir = fresh_keychain_test_dir("fallback-promote-fail");
+    let index_path = dir.join("keychain-index.json");
+
+    let runner = Arc::new(RecordedOsKeychainRunner {
+        platform: Some(OsKeychainPlatform::LinuxSecretTool),
+        missing: AtomicBool::new(false),
+        fail_all: AtomicBool::new(true),
+        fail_delete: AtomicBool::new(false),
+        timeout_all: AtomicBool::new(false),
+        vault: Mutex::new(BTreeMap::new()),
+        invocations: Mutex::new(Vec::new()),
+    });
+    let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+        OsKeychainPlatform::LinuxSecretTool,
+        Some(index_path),
+        runner.clone(),
+        Arc::new(|| 1_762_520_100),
+        true,
+    ));
+    let mut store = KeychainCredentialStore::with_backend(backend);
+
+    // Initial write falls back to in-memory headless storage while secret-tool is unavailable.
+    let stored = store
+        .store_credential(
+            KeychainSecretKind::MatrixSession,
+            ORG,
+            "@alice:kodera.io",
+            "FALLBACK_01",
+            1_762_520_000,
+            None,
+            SAMPLE_OPAQUE_PAYLOAD,
+        )
+        .unwrap();
+    assert_eq!(stored.persistence, KeychainPersistence::EphemeralFallback);
+
+    // Secret Service recovers, but atomic index persistence fails (root-safe temp blocker):
+    // promotion fails closed, cleans up the unindexed native copy, and keeps fallback usable.
+    runner.fail_all.store(false, Ordering::SeqCst);
+    runner.invocations.lock().unwrap().clear();
+    let blocker = block_atomic_index_temp_file(&dir);
+    let promote = store.store_credential(
+        KeychainSecretKind::MatrixSession,
+        ORG,
+        "@alice:kodera.io",
+        "PROMOTED_02",
+        1_762_520_050,
+        None,
+        "{\"promoted\":\"secret_payload_0123456789\"}",
+    );
+    let _ = fs::remove_dir_all(&blocker);
+
+    assert!(matches!(promote, Err(KeychainError::BackendFailure)));
+    let ops: Vec<&'static str> = runner
+        .invocations
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, args, stdin)| {
+            classify_recorded_os_op(OsKeychainPlatform::LinuxSecretTool, args, stdin)
+        })
+        .collect();
+    assert_eq!(
+        ops,
+        vec!["store", "delete"],
+        "failed fallback-to-native promotion must record native store followed by compensating delete"
+    );
+    assert!(runner.vault.lock().unwrap().is_empty());
+    let preserved = store
+        .load_credential_secret(KeychainSecretKind::MatrixSession, ORG, "@alice:kodera.io")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preserved.1.expose_for_keychain_write(),
+        SAMPLE_OPAQUE_PAYLOAD
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_fallback_fails_closed_when_native_slot_already_indexed() {
+    let dir = fresh_keychain_test_dir("linux-indexed-shadow");
+    let index_path = dir.join("keychain-index.json");
+    let runner = RecordedOsKeychainRunner::for_platform(OsKeychainPlatform::LinuxSecretTool);
+    let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+        OsKeychainPlatform::LinuxSecretTool,
+        Some(index_path),
+        runner.clone(),
+        Arc::new(|| 1_762_520_100),
+        true,
+    ));
+    let mut store = KeychainCredentialStore::with_backend(backend);
+
+    store
+        .store_credential(
+            KeychainSecretKind::MatrixSession,
+            ORG,
+            "@alice:kodera.io",
+            "NATIVE_01",
+            1_762_520_000,
+            None,
+            SAMPLE_OPAQUE_PAYLOAD,
+        )
+        .unwrap();
+
+    // Helper disappears while slot is already indexed natively: store must fail closed rather
+    // than reporting EphemeralFallback that load_credential_secret cannot read.
+    runner.missing.store(true, Ordering::SeqCst);
+    let update = store.store_credential(
+        KeychainSecretKind::MatrixSession,
+        ORG,
+        "@alice:kodera.io",
+        "NATIVE_02",
+        1_762_520_050,
+        None,
+        SAMPLE_OPAQUE_PAYLOAD,
+    );
+    assert!(matches!(update, Err(KeychainError::BackendUnavailable)));
+    let loaded =
+        store.load_credential_secret(KeychainSecretKind::MatrixSession, ORG, "@alice:kodera.io");
+    assert!(matches!(loaded, Err(KeychainError::BackendUnavailable)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn linux_temporary_outage_retains_index_entries_unlike_confirmed_absence() {
     let dir = fresh_keychain_test_dir("linux-outage");

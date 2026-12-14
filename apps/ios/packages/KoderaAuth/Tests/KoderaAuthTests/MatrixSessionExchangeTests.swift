@@ -185,6 +185,20 @@ final class MatrixSessionExchangeTests: XCTestCase {
         guard case .success(.session) = await run(try exchanger(second)) else { return XCTFail() }
     }
 
+    func testAlternatingConflictAndServerErrorsStopWithinCombinedRetryCap() async throws {
+        let tokens = FakeIDTokens(), sleeps = SleepLog()
+        let alternating = (0..<12).map { index in
+            index.isMultiple(of: 2) ? Self.json(409, retryAfter: 5) : Self.json(503, retryAfter: 5)
+        }
+        ExchangeFixture.install(alternating)
+        do {
+            let observed = await run(try exchanger(tokens, sleeps: sleeps))
+            XCTAssertEqual(observed, .success(.unavailable))
+        }
+        XCTAssertEqual(ExchangeFixture.requests.count, MatrixSessionExchangeBackoff.maxRetries * 2 + 1)
+        XCTAssertEqual(sleeps.seconds.count, MatrixSessionExchangeBackoff.maxRetries * 2)
+    }
+
     func testUnauthenticatedIsRetriedOnceWithAFreshIDToken() async throws {
         let tokens = FakeIDTokens(), sleeps = SleepLog()
         ExchangeFixture.install([Self.json(401), Self.json(200, Self.sessionJSON)])
