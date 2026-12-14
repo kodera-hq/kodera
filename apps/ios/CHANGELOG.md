@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add Phase 1 identity and feedback UI kit primitives (`KAvatar` with Web-identical `memberTone` hashing, `KPresenceDot`, `KUnreadDot`, `KMentionBadge`, `KBanner`, `KEmptyState`, and Reduce-Motion-aware `KSkeleton`).
+
 - Add Phase 1 base UI kit controls (`KButton`, `KIconButton`, `KTextField`, `KMarkTile`, and `KCard`) bound to the `0.9.0` design tokens and `kodera` environment theme.
 
 - Add Phase 1 UI foundations: persisted theme preference (dark, black, light, system) injected through the `kodera` environment theme, the semantic `KIcon` registry and hit-target helper, and mobile typography styles bound to generated design tokens.
