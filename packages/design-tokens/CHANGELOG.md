@@ -8,6 +8,22 @@ One section per tag, newest first, no dates: the tag and the commit it points at
 
 Nothing yet.
 
+## v0.9.0
+
+### Decided by
+
+- zôÖma approved the mobile component tier and typography in ADR-0004. In `ciel-nuit`, the selected `ReactionChip` uses `accent-ink` on `accent-soft` (8.29:1, up from 2.99:1 with `action`). All palette values are preserved.
+
+### Added
+
+- 32 `component.mobile.*` tokens for mobile geometry, hit targets, composer limits, and message grouping. CSS emits `--component-mobile-*`; the Tailwind font-size scale gains `md-plus` (15 px).
+- SwiftUI and Compose bindings in native format `kodera-native-tokens/1` gain `Mobile`, `LineHeight`, `Tracking`, twelve `TextStyle` roles, `Duration`, `Easing`, and `ElevationSet` with signed spread.
+- All 70 gated mobile contrast pairs pass across five themes. Five additional measurements record decorative card edges.
+
+### Consumers
+
+- The web workspace pins 0.9.0. The iOS and Android bindings pin the producer commit and SHA-256 digests.
+
 ## v0.8.0
 
 App-wide "Dark Precision" alignment and typography unification, decided by zôÖma: `dark` becomes the default product theme on the neutral `color.noir` carbon ramp (`#08090A` / `#0F1011` / `#141516` / `#191A1C`), `font.family.sans` unifies on `Inter Variable` alongside `IBM Plex Mono`, and `ciel` / `ciel-nuit` remain registered in the token and contract vocabulary for backward compatibility while leaving primary user pickers.

@@ -1,6 +1,6 @@
 // GENERATED FILE — DO NOT EDIT. kodera-native-tokens/1
 // Public source checksum (SHA-256)
-// a295a7bea9919b0bb2d41e3221f4073792c0f5d447eacaa283e26dac3177a1fb
+// 3a11550f7cc3c73d364e2f263945d39d4bc4355adcd6edf0a8d12f5a0cb37eeb
 // Source file: tokens.json
 
 import SwiftUI
@@ -635,6 +635,7 @@ public enum KoderaTokens {
         public static let xs: CGFloat = 12.0
         public static let sm: CGFloat = 13.0
         public static let md: CGFloat = 14.0
+        public static let mdPlus: CGFloat = 15.0
         public static let lg: CGFloat = 16.0
         public static let xl: CGFloat = 20.0
         public static let s2xl: CGFloat = 24.0
@@ -652,5 +653,157 @@ public enum KoderaTokens {
         public static let sans = Family(primary: "Inter Variable", fallbacks: ["Inter", "system-ui", "-apple-system", "Segoe UI", "sans-serif"])
         public static let mono = Family(primary: "IBM Plex Mono", fallbacks: ["ui-monospace", "SF Mono", "Menlo", "monospace"])
         public static let display = Family(primary: "Inter Variable", fallbacks: ["Inter", "system-ui", "-apple-system", "Segoe UI", "sans-serif"])
+    }
+    public struct LetterSpacing: Sendable {
+        public let em: CGFloat
+        public func points(for fontSize: CGFloat) -> CGFloat { em * fontSize }
+    }
+    public struct CubicBezier: Sendable {
+        public let x1: Double
+        public let y1: Double
+        public let x2: Double
+        public let y2: Double
+    }
+    public struct Typography: Sendable {
+        public let family: Family
+        public let size: CGFloat
+        public let weight: Font.Weight
+        public let lineHeight: CGFloat
+        public let tracking: LetterSpacing
+        public let relativeTo: Font.TextStyle
+    }
+    public struct ShadowLayer: Sendable {
+        public let color: Color
+        public let offsetX: CGFloat
+        public let offsetY: CGFloat
+        public let blur: CGFloat
+        public let spread: CGFloat
+    }
+    public enum Tracking {
+        public static let normal = LetterSpacing(em: 0.0)
+        public static let sectionLabel = LetterSpacing(em: 0.04)
+        public static let tight = LetterSpacing(em: -0.045)
+        public static let snug = LetterSpacing(em: -0.02)
+    }
+    public enum LineHeight {
+        public static let tight: CGFloat = 1.1
+        public static let snug: CGFloat = 1.25
+        public static let body: CGFloat = 1.55
+        public static let mobileTitle: CGFloat = 1.1333333333333333
+        public static let mobileHeadline: CGFloat = 1.3125
+        public static let mobileBody: CGFloat = 1.5
+        public static let mobileCompact: CGFloat = 1.3333333333333333
+        public static let mobileCallout: CGFloat = 1.3571428571428572
+        public static let mobileFootnote: CGFloat = 1.3846153846153846
+        public static let mobileCaption: CGFloat = 1.3333333333333333
+    }
+    public enum TextStyle {
+        public static let largeTitle = Typography(family: FontFamily.sans, size: FontSize.s3xl, weight: FontWeight.semibold, lineHeight: LineHeight.mobileTitle, tracking: Tracking.tight, relativeTo: .largeTitle)
+        public static let title = Typography(family: FontFamily.sans, size: FontSize.xl, weight: FontWeight.semibold, lineHeight: LineHeight.snug, tracking: Tracking.snug, relativeTo: .title2)
+        public static let headline = Typography(family: FontFamily.sans, size: FontSize.lg, weight: FontWeight.semibold, lineHeight: LineHeight.mobileHeadline, tracking: Tracking.normal, relativeTo: .headline)
+        public static let body = Typography(family: FontFamily.sans, size: FontSize.lg, weight: FontWeight.regular, lineHeight: LineHeight.mobileBody, tracking: Tracking.normal, relativeTo: .body)
+        public static let bodyCompact = Typography(family: FontFamily.sans, size: FontSize.mdPlus, weight: FontWeight.regular, lineHeight: LineHeight.mobileCompact, tracking: Tracking.normal, relativeTo: .body)
+        public static let author = Typography(family: FontFamily.sans, size: FontSize.mdPlus, weight: FontWeight.semibold, lineHeight: LineHeight.mobileCompact, tracking: Tracking.normal, relativeTo: .body)
+        public static let callout = Typography(family: FontFamily.sans, size: FontSize.md, weight: FontWeight.medium, lineHeight: LineHeight.mobileCallout, tracking: Tracking.normal, relativeTo: .callout)
+        public static let footnote = Typography(family: FontFamily.sans, size: FontSize.sm, weight: FontWeight.regular, lineHeight: LineHeight.mobileFootnote, tracking: Tracking.normal, relativeTo: .footnote)
+        public static let caption = Typography(family: FontFamily.sans, size: FontSize.xs, weight: FontWeight.medium, lineHeight: LineHeight.mobileCaption, tracking: Tracking.normal, relativeTo: .caption)
+        public static let sectionLabel = Typography(family: FontFamily.sans, size: FontSize.xs, weight: FontWeight.semibold, lineHeight: LineHeight.mobileCaption, tracking: Tracking.sectionLabel, relativeTo: .caption)
+        public static let mono = Typography(family: FontFamily.mono, size: FontSize.sm, weight: FontWeight.regular, lineHeight: LineHeight.mobileFootnote, tracking: Tracking.normal, relativeTo: .footnote)
+        public static let monoCaption = Typography(family: FontFamily.mono, size: FontSize.xs, weight: FontWeight.regular, lineHeight: LineHeight.mobileCaption, tracking: Tracking.normal, relativeTo: .caption2)
+    }
+    public enum Duration {
+        public static let fast: TimeInterval = 0.12
+        public static let base: TimeInterval = 0.2
+        public static let slow: TimeInterval = 0.32
+        public static let intro: TimeInterval = 2.2
+    }
+    public enum Easing {
+        public static let out = CubicBezier(x1: 0.2, y1: 0.7, x2: 0.3, y2: 1.0)
+        public static let curtain = CubicBezier(x1: 0.32, y1: 0.72, x2: 0.0, y2: 1.0)
+    }
+    public enum Mobile {
+        public enum Avatar {
+            public static let xs: CGFloat = 20.0
+            public static let sm: CGFloat = 24.0
+            public static let md: CGFloat = 32.0
+            public static let lg: CGFloat = 36.0
+            public static let xl: CGFloat = 64.0
+        }
+        public enum Icon {
+            public static let sm: CGFloat = 16.0
+            public static let md: CGFloat = 20.0
+            public static let lg: CGFloat = 24.0
+            public static let xl: CGFloat = 28.0
+        }
+        public enum Row {
+            public static let channel: CGFloat = 40.0
+            public static let list: CGFloat = 52.0
+            public static let member: CGFloat = 44.0
+            public static let sectionHeader: CGFloat = 32.0
+        }
+        public enum Message {
+            public static let avatarColumn: CGFloat = 36.0
+            public static let gutter: CGFloat = 12.0
+            public static let cozyPadTop: CGFloat = 8.0
+            public static let cozyPadBottom: CGFloat = 4.0
+            public static let compactPadY: CGFloat = 2.0
+            public static let groupWindow: TimeInterval = 300.0
+        }
+        public enum Badge {
+            public static let dot: CGFloat = 8.0
+            public static let minSize: CGFloat = 18.0
+            public static let padX: CGFloat = 5.0
+        }
+        public enum Presence {
+            public static let dotSm: CGFloat = 10.0
+            public static let dotLg: CGFloat = 14.0
+            public static let ringWidth: CGFloat = 2.0
+        }
+        public enum Composer {
+            public static let minHeight: CGFloat = 40.0
+            public static let maxLines: Int = 6
+            public static let sendSize: CGFloat = 32.0
+            public static let attachSize: CGFloat = 36.0
+        }
+        public enum HitTarget {
+            public static let ios: CGFloat = 44.0
+            public static let android: CGFloat = 48.0
+            public static let minimum = ios
+        }
+        public enum Border {
+            public static func hairline(displayScale: CGFloat) -> CGFloat { 1 / displayScale }
+        }
+    }
+    public enum ElevationSet {
+        public enum light {
+            public static let raised = [ShadowLayer(color: Color(.sRGB, red: 0.1843137254901961, green: 0.22745098039215686, blue: 0.27058823529411763, opacity: 0.25), offsetX: 0.0, offsetY: 8.0, blur: 24.0, spread: -16.0)]
+            public static let overlay = [ShadowLayer(color: Color(.sRGB, red: 0.1843137254901961, green: 0.22745098039215686, blue: 0.27058823529411763, opacity: 0.35), offsetX: 0.0, offsetY: 20.0, blur: 50.0, spread: -20.0)]
+            public static let drawer = [ShadowLayer(color: Color(.sRGB, red: 0.1843137254901961, green: 0.22745098039215686, blue: 0.27058823529411763, opacity: 0.35), offsetX: 0.0, offsetY: 0.0, blur: 64.0, spread: -8.0)]
+            public static let dialog = [ShadowLayer(color: Color(.sRGB, red: 0.1843137254901961, green: 0.22745098039215686, blue: 0.27058823529411763, opacity: 0.35), offsetX: 0.0, offsetY: 32.0, blur: 80.0, spread: -24.0)]
+        }
+        public enum dark {
+            public static let raised = [ShadowLayer(color: Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 0.5), offsetX: 0.0, offsetY: 8.0, blur: 24.0, spread: -16.0)]
+            public static let overlay = [ShadowLayer(color: Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 0.62), offsetX: 0.0, offsetY: 20.0, blur: 50.0, spread: -20.0)]
+            public static let drawer = [ShadowLayer(color: Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 0.62), offsetX: 0.0, offsetY: 0.0, blur: 64.0, spread: -8.0)]
+            public static let dialog = [ShadowLayer(color: Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 0.62), offsetX: 0.0, offsetY: 32.0, blur: 80.0, spread: -24.0)]
+        }
+        public enum black {
+            public static let raised = [ShadowLayer(color: Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 0.7), offsetX: 0.0, offsetY: 8.0, blur: 24.0, spread: -16.0)]
+            public static let overlay = [ShadowLayer(color: Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 0.82), offsetX: 0.0, offsetY: 20.0, blur: 50.0, spread: -20.0)]
+            public static let drawer = [ShadowLayer(color: Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 0.82), offsetX: 0.0, offsetY: 0.0, blur: 64.0, spread: -8.0)]
+            public static let dialog = [ShadowLayer(color: Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 0.82), offsetX: 0.0, offsetY: 32.0, blur: 80.0, spread: -24.0)]
+        }
+        public enum ciel {
+            public static let raised = [ShadowLayer(color: Color(.sRGB, red: 0.11764705882352941, green: 0.25098039215686274, blue: 0.40784313725490196, opacity: 0.22), offsetX: 0.0, offsetY: 8.0, blur: 24.0, spread: -16.0)]
+            public static let overlay = [ShadowLayer(color: Color(.sRGB, red: 0.11764705882352941, green: 0.25098039215686274, blue: 0.40784313725490196, opacity: 0.32), offsetX: 0.0, offsetY: 20.0, blur: 50.0, spread: -20.0)]
+            public static let drawer = [ShadowLayer(color: Color(.sRGB, red: 0.11764705882352941, green: 0.25098039215686274, blue: 0.40784313725490196, opacity: 0.32), offsetX: 0.0, offsetY: 0.0, blur: 64.0, spread: -8.0)]
+            public static let dialog = [ShadowLayer(color: Color(.sRGB, red: 0.11764705882352941, green: 0.25098039215686274, blue: 0.40784313725490196, opacity: 0.32), offsetX: 0.0, offsetY: 32.0, blur: 80.0, spread: -24.0)]
+        }
+        public enum cielNuit {
+            public static let raised = [ShadowLayer(color: Color(.sRGB, red: 0.00784313725490196, green: 0.01568627450980392, blue: 0.06274509803921569, opacity: 0.5), offsetX: 0.0, offsetY: 8.0, blur: 24.0, spread: -16.0)]
+            public static let overlay = [ShadowLayer(color: Color(.sRGB, red: 0.00784313725490196, green: 0.01568627450980392, blue: 0.06274509803921569, opacity: 0.62), offsetX: 0.0, offsetY: 20.0, blur: 50.0, spread: -20.0)]
+            public static let drawer = [ShadowLayer(color: Color(.sRGB, red: 0.00784313725490196, green: 0.01568627450980392, blue: 0.06274509803921569, opacity: 0.62), offsetX: 0.0, offsetY: 0.0, blur: 64.0, spread: -8.0)]
+            public static let dialog = [ShadowLayer(color: Color(.sRGB, red: 0.00784313725490196, green: 0.01568627450980392, blue: 0.06274509803921569, opacity: 0.62), offsetX: 0.0, offsetY: 32.0, blur: 80.0, spread: -24.0)]
+        }
     }
 }

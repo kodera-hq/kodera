@@ -44,6 +44,7 @@ const gates = [
       'test/elevation-breakpoints.selftest.mjs',
       'test/cursor-and-tag-palettes.selftest.mjs',
       'test/native-generation.selftest.mjs',
+      'test/mobile-component-tier.selftest.mjs',
       'test/givre-nuit.selftest.mjs',
       'test/sky-glass.selftest.mjs',
       'test/spring-motion.selftest.mjs',

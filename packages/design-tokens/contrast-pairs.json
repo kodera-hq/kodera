@@ -6865,6 +6865,496 @@
       "bg": "color.noir.800",
       "label": "noir: release timeline indicator on the landing raised surface (non-text, 1.4.11)",
       "min": 3
+    },
+    {
+      "id": "mobile.light/warn-ink/page",
+      "fg": "semantic.theme.light.warn-ink",
+      "bg": "semantic.theme.light.page",
+      "label": "mobile: warning text on the page (light)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.light/warn-ink/surface",
+      "fg": "semantic.theme.light.warn-ink",
+      "bg": "semantic.theme.light.surface",
+      "label": "mobile: warning text on a surface (light)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.light/bad-ink/page",
+      "fg": "semantic.theme.light.bad-ink",
+      "bg": "semantic.theme.light.page",
+      "label": "mobile: error text on the page (light)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.light/bad-ink/surface",
+      "fg": "semantic.theme.light.bad-ink",
+      "bg": "semantic.theme.light.surface",
+      "label": "mobile: error text on a surface (light)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.light/page/ink",
+      "fg": "semantic.theme.light.page",
+      "bg": "semantic.theme.light.ink",
+      "label": "mobile: D2 monochrome action label (light)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.light/ok-ink/page",
+      "fg": "semantic.theme.light.ok-ink",
+      "bg": "semantic.theme.light.page",
+      "label": "mobile: Around me counter on the page (light)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.light/ink-3/disabled",
+      "fg": "semantic.theme.light.ink-3",
+      "bg": "semantic.theme.light.disabled",
+      "label": "mobile: disabled control label (light)",
+      "min": 3
+    },
+    {
+      "id": "mobile.light/ok/page",
+      "fg": "semantic.theme.light.ok",
+      "bg": "semantic.theme.light.page",
+      "label": "mobile: available presence dot on the page (light)",
+      "min": 3
+    },
+    {
+      "id": "mobile.light/warn/page",
+      "fg": "semantic.theme.light.warn",
+      "bg": "semantic.theme.light.page",
+      "label": "mobile: away presence dot on the page (light)",
+      "min": 3
+    },
+    {
+      "id": "mobile.light/bad/page",
+      "fg": "semantic.theme.light.bad",
+      "bg": "semantic.theme.light.page",
+      "label": "mobile: busy presence dot on the page (light)",
+      "min": 3
+    },
+    {
+      "id": "mobile.light/ink-4/page",
+      "fg": "semantic.theme.light.ink-4",
+      "bg": "semantic.theme.light.page",
+      "label": "mobile: offline presence dot on the page (light)",
+      "min": 3
+    },
+    {
+      "id": "mobile.light/action/sunken",
+      "fg": "semantic.theme.light.action",
+      "bg": "semantic.theme.light.sunken",
+      "label": "mobile: composer and text field focus on the sunken fill (light)",
+      "min": 3
+    },
+    {
+      "id": "mobile.light/border-input/page",
+      "fg": "semantic.theme.light.border-input",
+      "bg": "semantic.theme.light.page",
+      "label": "mobile: text field boundary on the page (light)",
+      "min": 3
+    },
+    {
+      "id": "mobile.light/action/accent-soft",
+      "fg": "semantic.theme.light.action",
+      "bg": "semantic.theme.light.accent-soft",
+      "label": "mobile: selected reaction indicator on the accent fill (light)",
+      "min": 3
+    },
+    {
+      "id": "mobile.dark/warn-ink/page",
+      "fg": "semantic.theme.dark.warn-ink",
+      "bg": "semantic.theme.dark.page",
+      "label": "mobile: warning text on the page (dark)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.dark/warn-ink/surface",
+      "fg": "semantic.theme.dark.warn-ink",
+      "bg": "semantic.theme.dark.surface",
+      "label": "mobile: warning text on a surface (dark)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.dark/bad-ink/page",
+      "fg": "semantic.theme.dark.bad-ink",
+      "bg": "semantic.theme.dark.page",
+      "label": "mobile: error text on the page (dark)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.dark/bad-ink/surface",
+      "fg": "semantic.theme.dark.bad-ink",
+      "bg": "semantic.theme.dark.surface",
+      "label": "mobile: error text on a surface (dark)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.dark/page/ink",
+      "fg": "semantic.theme.dark.page",
+      "bg": "semantic.theme.dark.ink",
+      "label": "mobile: D2 monochrome action label (dark)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.dark/ok-ink/page",
+      "fg": "semantic.theme.dark.ok-ink",
+      "bg": "semantic.theme.dark.page",
+      "label": "mobile: Around me counter on the page (dark)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.dark/ink-3/disabled",
+      "fg": "semantic.theme.dark.ink-3",
+      "bg": "semantic.theme.dark.disabled",
+      "label": "mobile: disabled control label (dark)",
+      "min": 3
+    },
+    {
+      "id": "mobile.dark/ok/page",
+      "fg": "semantic.theme.dark.ok",
+      "bg": "semantic.theme.dark.page",
+      "label": "mobile: available presence dot on the page (dark)",
+      "min": 3
+    },
+    {
+      "id": "mobile.dark/warn/page",
+      "fg": "semantic.theme.dark.warn",
+      "bg": "semantic.theme.dark.page",
+      "label": "mobile: away presence dot on the page (dark)",
+      "min": 3
+    },
+    {
+      "id": "mobile.dark/bad/page",
+      "fg": "semantic.theme.dark.bad",
+      "bg": "semantic.theme.dark.page",
+      "label": "mobile: busy presence dot on the page (dark)",
+      "min": 3
+    },
+    {
+      "id": "mobile.dark/ink-4/page",
+      "fg": "semantic.theme.dark.ink-4",
+      "bg": "semantic.theme.dark.page",
+      "label": "mobile: offline presence dot on the page (dark)",
+      "min": 3
+    },
+    {
+      "id": "mobile.dark/action/sunken",
+      "fg": "semantic.theme.dark.action",
+      "bg": "semantic.theme.dark.sunken",
+      "label": "mobile: composer and text field focus on the sunken fill (dark)",
+      "min": 3
+    },
+    {
+      "id": "mobile.dark/border-input/page",
+      "fg": "semantic.theme.dark.border-input",
+      "bg": "semantic.theme.dark.page",
+      "label": "mobile: text field boundary on the page (dark)",
+      "min": 3
+    },
+    {
+      "id": "mobile.dark/action/accent-soft",
+      "fg": "semantic.theme.dark.action",
+      "bg": "semantic.theme.dark.accent-soft",
+      "label": "mobile: selected reaction indicator on the accent fill (dark)",
+      "min": 3
+    },
+    {
+      "id": "mobile.black/warn-ink/page",
+      "fg": "semantic.theme.black.warn-ink",
+      "bg": "semantic.theme.black.page",
+      "label": "mobile: warning text on the page (black)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.black/warn-ink/surface",
+      "fg": "semantic.theme.black.warn-ink",
+      "bg": "semantic.theme.black.surface",
+      "label": "mobile: warning text on a surface (black)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.black/bad-ink/page",
+      "fg": "semantic.theme.black.bad-ink",
+      "bg": "semantic.theme.black.page",
+      "label": "mobile: error text on the page (black)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.black/bad-ink/surface",
+      "fg": "semantic.theme.black.bad-ink",
+      "bg": "semantic.theme.black.surface",
+      "label": "mobile: error text on a surface (black)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.black/page/ink",
+      "fg": "semantic.theme.black.page",
+      "bg": "semantic.theme.black.ink",
+      "label": "mobile: D2 monochrome action label (black)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.black/ok-ink/page",
+      "fg": "semantic.theme.black.ok-ink",
+      "bg": "semantic.theme.black.page",
+      "label": "mobile: Around me counter on the page (black)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.black/ink-3/disabled",
+      "fg": "semantic.theme.black.ink-3",
+      "bg": "semantic.theme.black.disabled",
+      "label": "mobile: disabled control label (black)",
+      "min": 3
+    },
+    {
+      "id": "mobile.black/ok/page",
+      "fg": "semantic.theme.black.ok",
+      "bg": "semantic.theme.black.page",
+      "label": "mobile: available presence dot on the page (black)",
+      "min": 3
+    },
+    {
+      "id": "mobile.black/warn/page",
+      "fg": "semantic.theme.black.warn",
+      "bg": "semantic.theme.black.page",
+      "label": "mobile: away presence dot on the page (black)",
+      "min": 3
+    },
+    {
+      "id": "mobile.black/bad/page",
+      "fg": "semantic.theme.black.bad",
+      "bg": "semantic.theme.black.page",
+      "label": "mobile: busy presence dot on the page (black)",
+      "min": 3
+    },
+    {
+      "id": "mobile.black/ink-4/page",
+      "fg": "semantic.theme.black.ink-4",
+      "bg": "semantic.theme.black.page",
+      "label": "mobile: offline presence dot on the page (black)",
+      "min": 3
+    },
+    {
+      "id": "mobile.black/action/sunken",
+      "fg": "semantic.theme.black.action",
+      "bg": "semantic.theme.black.sunken",
+      "label": "mobile: composer and text field focus on the sunken fill (black)",
+      "min": 3
+    },
+    {
+      "id": "mobile.black/border-input/page",
+      "fg": "semantic.theme.black.border-input",
+      "bg": "semantic.theme.black.page",
+      "label": "mobile: text field boundary on the page (black)",
+      "min": 3
+    },
+    {
+      "id": "mobile.black/action/accent-soft",
+      "fg": "semantic.theme.black.action",
+      "bg": "semantic.theme.black.accent-soft",
+      "label": "mobile: selected reaction indicator on the accent fill (black)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel/warn-ink/page",
+      "fg": "semantic.theme.ciel.warn-ink",
+      "bg": "semantic.theme.ciel.page",
+      "label": "mobile: warning text on the page (ciel)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel/warn-ink/surface",
+      "fg": "semantic.theme.ciel.warn-ink",
+      "bg": "semantic.theme.ciel.surface",
+      "label": "mobile: warning text on a surface (ciel)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel/bad-ink/page",
+      "fg": "semantic.theme.ciel.bad-ink",
+      "bg": "semantic.theme.ciel.page",
+      "label": "mobile: error text on the page (ciel)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel/bad-ink/surface",
+      "fg": "semantic.theme.ciel.bad-ink",
+      "bg": "semantic.theme.ciel.surface",
+      "label": "mobile: error text on a surface (ciel)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel/page/ink",
+      "fg": "semantic.theme.ciel.page",
+      "bg": "semantic.theme.ciel.ink",
+      "label": "mobile: D2 monochrome action label (ciel)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel/ok-ink/page",
+      "fg": "semantic.theme.ciel.ok-ink",
+      "bg": "semantic.theme.ciel.page",
+      "label": "mobile: Around me counter on the page (ciel)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel/ink-3/disabled",
+      "fg": "semantic.theme.ciel.ink-3",
+      "bg": "semantic.theme.ciel.disabled",
+      "label": "mobile: disabled control label (ciel)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel/ok/page",
+      "fg": "semantic.theme.ciel.ok",
+      "bg": "semantic.theme.ciel.page",
+      "label": "mobile: available presence dot on the page (ciel)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel/warn/page",
+      "fg": "semantic.theme.ciel.warn",
+      "bg": "semantic.theme.ciel.page",
+      "label": "mobile: away presence dot on the page (ciel)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel/bad/page",
+      "fg": "semantic.theme.ciel.bad",
+      "bg": "semantic.theme.ciel.page",
+      "label": "mobile: busy presence dot on the page (ciel)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel/ink-4/page",
+      "fg": "semantic.theme.ciel.ink-4",
+      "bg": "semantic.theme.ciel.page",
+      "label": "mobile: offline presence dot on the page (ciel)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel/action/sunken",
+      "fg": "semantic.theme.ciel.action",
+      "bg": "semantic.theme.ciel.sunken",
+      "label": "mobile: composer and text field focus on the sunken fill (ciel)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel/border-input/page",
+      "fg": "semantic.theme.ciel.border-input",
+      "bg": "semantic.theme.ciel.page",
+      "label": "mobile: text field boundary on the page (ciel)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel/action/accent-soft",
+      "fg": "semantic.theme.ciel.action",
+      "bg": "semantic.theme.ciel.accent-soft",
+      "label": "mobile: selected reaction indicator on the accent fill (ciel)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel-nuit/warn-ink/page",
+      "fg": "semantic.theme.ciel-nuit.warn-ink",
+      "bg": "semantic.theme.ciel-nuit.page",
+      "label": "mobile: warning text on the page (ciel-nuit)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel-nuit/warn-ink/surface",
+      "fg": "semantic.theme.ciel-nuit.warn-ink",
+      "bg": "semantic.theme.ciel-nuit.surface",
+      "label": "mobile: warning text on a surface (ciel-nuit)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel-nuit/bad-ink/page",
+      "fg": "semantic.theme.ciel-nuit.bad-ink",
+      "bg": "semantic.theme.ciel-nuit.page",
+      "label": "mobile: error text on the page (ciel-nuit)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel-nuit/bad-ink/surface",
+      "fg": "semantic.theme.ciel-nuit.bad-ink",
+      "bg": "semantic.theme.ciel-nuit.surface",
+      "label": "mobile: error text on a surface (ciel-nuit)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel-nuit/page/ink",
+      "fg": "semantic.theme.ciel-nuit.page",
+      "bg": "semantic.theme.ciel-nuit.ink",
+      "label": "mobile: D2 monochrome action label (ciel-nuit)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel-nuit/ok-ink/page",
+      "fg": "semantic.theme.ciel-nuit.ok-ink",
+      "bg": "semantic.theme.ciel-nuit.page",
+      "label": "mobile: Around me counter on the page (ciel-nuit)",
+      "min": 4.5
+    },
+    {
+      "id": "mobile.ciel-nuit/ink-3/disabled",
+      "fg": "semantic.theme.ciel-nuit.ink-3",
+      "bg": "semantic.theme.ciel-nuit.disabled",
+      "label": "mobile: disabled control label (ciel-nuit)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel-nuit/ok/page",
+      "fg": "semantic.theme.ciel-nuit.ok",
+      "bg": "semantic.theme.ciel-nuit.page",
+      "label": "mobile: available presence dot on the page (ciel-nuit)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel-nuit/warn/page",
+      "fg": "semantic.theme.ciel-nuit.warn",
+      "bg": "semantic.theme.ciel-nuit.page",
+      "label": "mobile: away presence dot on the page (ciel-nuit)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel-nuit/bad/page",
+      "fg": "semantic.theme.ciel-nuit.bad",
+      "bg": "semantic.theme.ciel-nuit.page",
+      "label": "mobile: busy presence dot on the page (ciel-nuit)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel-nuit/ink-4/page",
+      "fg": "semantic.theme.ciel-nuit.ink-4",
+      "bg": "semantic.theme.ciel-nuit.page",
+      "label": "mobile: offline presence dot on the page (ciel-nuit)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel-nuit/action/sunken",
+      "fg": "semantic.theme.ciel-nuit.action",
+      "bg": "semantic.theme.ciel-nuit.sunken",
+      "label": "mobile: composer and text field focus on the sunken fill (ciel-nuit)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel-nuit/border-input/page",
+      "fg": "semantic.theme.ciel-nuit.border-input",
+      "bg": "semantic.theme.ciel-nuit.page",
+      "label": "mobile: text field boundary on the page (ciel-nuit)",
+      "min": 3
+    },
+    {
+      "id": "mobile.ciel-nuit/accent-ink/accent-soft",
+      "fg": "semantic.theme.ciel-nuit.accent-ink",
+      "bg": "semantic.theme.ciel-nuit.accent-soft",
+      "label": "mobile: selected reaction indicator on the accent fill (ciel-nuit)",
+      "min": 3
     }
   ],
   "measurements": [
@@ -8077,6 +8567,46 @@
       "kind": "decorative",
       "purpose": "An inset specular highlight on the top edge of a landing card or button. Decorative only: never text, and never the sole boundary of a control; the card is found by its fill against the canvas.",
       "thresholdForComparison": 3
+    },
+    {
+      "id": "mobile.light/border-soft/surface",
+      "fg": "semantic.theme.light.border-soft",
+      "bg": "semantic.theme.light.surface",
+      "label": "mobile: decorative card edge on a surface (light)",
+      "kind": "decorative",
+      "purpose": "The card edge is decorative. Raised elevation defines the card boundary."
+    },
+    {
+      "id": "mobile.dark/border-soft/surface",
+      "fg": "semantic.theme.dark.border-soft",
+      "bg": "semantic.theme.dark.surface",
+      "label": "mobile: decorative card edge on a surface (dark)",
+      "kind": "decorative",
+      "purpose": "The card edge is decorative. Raised elevation defines the card boundary."
+    },
+    {
+      "id": "mobile.black/border-soft/surface",
+      "fg": "semantic.theme.black.border-soft",
+      "bg": "semantic.theme.black.surface",
+      "label": "mobile: decorative card edge on a surface (black)",
+      "kind": "decorative",
+      "purpose": "The card edge is decorative. Raised elevation defines the card boundary."
+    },
+    {
+      "id": "mobile.ciel/border-soft/surface",
+      "fg": "semantic.theme.ciel.border-soft",
+      "bg": "semantic.theme.ciel.surface",
+      "label": "mobile: decorative card edge on a surface (ciel)",
+      "kind": "decorative",
+      "purpose": "The card edge is decorative. Raised elevation defines the card boundary."
+    },
+    {
+      "id": "mobile.ciel-nuit/border-soft/surface",
+      "fg": "semantic.theme.ciel-nuit.border-soft",
+      "bg": "semantic.theme.ciel-nuit.surface",
+      "label": "mobile: decorative card edge on a surface (ciel-nuit)",
+      "kind": "decorative",
+      "purpose": "The card edge is decorative. Raised elevation defines the card boundary."
     }
   ],
   "backdropSets": {

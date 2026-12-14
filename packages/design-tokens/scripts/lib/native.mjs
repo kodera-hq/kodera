@@ -6,6 +6,7 @@ import { indexTokens, resolve, aliasTarget, parseColor } from './tokens.mjs';
 import { THEMES, THEME_REGISTRY, THEME_FAMILIES, DEFAULT_THEME } from './themes.mjs';
 import { MATERIAL_LEVELS, materialRole, materialPrimitive, resolveMaterial } from './material.mjs';
 import { springProfile } from './spring.mjs';
+import { collectMobile, emitMobile, MOBILE_MAPPING } from './native-mobile.mjs';
 
 const FORMAT = 'kodera-native-tokens/1';
 const GROUPS = [
@@ -23,6 +24,14 @@ const number = value => Number.isInteger(value) ? `${value}.0` : String(value);
 // Kotlin interpolation and Swift interpolation must remain literal family data.
 const swiftString = value => JSON.stringify(value).replace(/\\u([0-9a-fA-F]{4})/g, '\\u{$1}');
 const kotlinString = value => JSON.stringify(value).replace(/\$/g, '\\$');
+
+function dimension(value, path) {
+  const magnitude = typeof value === 'string' && /^(?:0|[1-9]\d*)(?:\.\d+)?px$/.test(value)
+    ? Number(value.slice(0, -2))
+    : NaN;
+  if (!Number.isFinite(Math.fround(magnitude))) fail(`px dimension ${path}`);
+  return magnitude;
+}
 
 function identifier(key) {
   let result = key.replace(/-([a-z0-9])/g, (_, c) => c.toUpperCase());
@@ -96,11 +105,11 @@ export function buildNative(sourceBytes) {
   }
   for (const [path, name, type, unit] of GROUPS) {
     for (const key of keys(group(path))) {
+      // Mobile layout primitives are reached through component aliases in the extended native surface.
+      if (path === 'space' && key === 'mobile') continue;
       const entry = take(`${path}.${key}`, `KoderaTokens.${name}.${identifier(key)}`, type);
       if (type === 'dimension') {
-        if (typeof entry.value !== 'string' || !/^(?:0|[1-9]\d*)(?:\.\d+)?px$/.test(entry.value)) fail(`px dimension ${entry.path}`);
-        entry.value = Number(entry.value.slice(0, -2));
-        if (!Number.isFinite(entry.value)) fail(`px dimension ${entry.path}`);
+        entry.value = dimension(entry.value, entry.path);
         entry.units = { source: 'px', swift: 'pt', compose: unit };
       } else if (type === 'fontWeight') {
         if (!Number.isInteger(entry.value) || !Object.hasOwn(WEIGHTS, entry.value)) fail(`font weight ${entry.path}`);
@@ -180,9 +189,10 @@ export function buildNative(sourceBytes) {
     springEntries.push({ name, ...entry });
   }
 
+  const mobile = collectMobile({ index, take, used, identifier, dimension, color, fail });
   const excluded = [...index.keys()].filter(path => !used.has(path)).map(path => ({
     path,
-    reason: index.get(path).type === 'gradient' ? 'gradient: no native approximation' : path.startsWith('semantic.elevation.') || index.get(path).type === 'shadow' ? 'elevation: no native approximation' : 'outside the native format 1 surface',
+    reason: index.get(path).type === 'gradient' ? 'gradient: no native approximation' : index.get(path).type === 'shadow' ? 'shadow: no native member' : 'outside the native format 1 surface',
   }));
   const manifest = {
     format: FORMAT,
@@ -197,6 +207,7 @@ export function buildNative(sourceBytes) {
       themes: 'Theme lists the registry; identifiers are camel-cased ids (ciel-nuit is cielNuit), the raw value is the id',
       materials: 'tint is opaque and alpha is the material alpha; blur maps to points and dp; fallback is the tint at alpha over the canvas, for reduced transparency and increased contrast; the shadow has no native approximation',
       springs: 'stiffness, damping and mass are the source; dampingRatio and response (seconds) follow from them, settlingMs is when the curve stays within 0.2 % of its target',
+      ...MOBILE_MAPPING,
     },
     entries, excluded,
   };
@@ -205,8 +216,9 @@ export function buildNative(sourceBytes) {
   const member = e => e.api.split('.').at(-1);
   const swColor = c => `Color(.sRGB, red: ${number(c.r / 255)}, green: ${number(c.g / 255)}, blue: ${number(c.b / 255)}, opacity: ${number(c.a)})`;
   const ktColor = c => `Color(red = ${number(c.r / 255)}f, green = ${number(c.g / 255)}f, blue = ${number(c.b / 255)}f, alpha = ${number(c.a)}f)`;
+  const extended = emitMobile(mobile, { entries, number, swColor, ktColor });
   const sw = [header, 'import SwiftUI\n', 'public enum KoderaTokens {', '    public struct Palette: Sendable {', ...themed(DEFAULT_THEME).map(e => `        public let ${member(e)}: Color`), '    }'];
-  const kt = [header, 'package io.kodera.tokens\n', 'import androidx.compose.ui.graphics.Color', 'import androidx.compose.ui.unit.dp', 'import androidx.compose.ui.unit.sp', 'import androidx.compose.ui.text.font.FontWeight as ComposeFontWeight\n', 'public object KoderaTokens {', '    public data class Palette(', ...themed(DEFAULT_THEME).map(e => `        public val ${member(e)}: Color,`), '    )'];
+  const kt = [header, 'package io.kodera.tokens\n', 'import androidx.compose.ui.graphics.Color', 'import androidx.compose.ui.unit.dp', 'import androidx.compose.ui.unit.sp', 'import androidx.compose.ui.text.font.FontWeight as ComposeFontWeight', ...[...extended.imports].sort().map(path => `import ${path}`), '', 'public object KoderaTokens {', '    public data class Palette(', ...themed(DEFAULT_THEME).map(e => `        public val ${member(e)}: Color,`), '    )'];
   for (const theme of THEMES) {
     sw.push(`    public static let ${identifier(theme)} = Palette(`, ...themed(theme).map((e, i, all) => `        ${member(e)}: ${swColor(e.value)}${i < all.length - 1 ? ',' : ''}`), '    )');
     kt.push(`    public val ${identifier(theme)} = Palette(`, ...themed(theme).map(e => `        ${member(e)} = ${ktColor(e.value)},`), '    )');
@@ -328,8 +340,8 @@ export function buildNative(sourceBytes) {
     sw.push('    }');
     kt.push('    }');
   }
-  sw.push('}', '');
-  kt.push('}', '');
+  sw.push(...extended.swift, '}', '');
+  kt.push(...extended.kotlin, '}', '');
   return {
     'native/KoderaTokens.swift': sw.join('\n'),
     'native/KoderaTokens.kt': kt.join('\n'),

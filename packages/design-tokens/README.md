@@ -87,7 +87,7 @@ A translucent surface is measured by the contrast gate over a **backdrop set**: 
 | `motion.duration.intro` | `2200ms` | `--dur-intro` | the landing intro sequence, played once | — |
 | `motion.easing.curtain` | `cubic-bezier(0.32, 0.72, 0, 1)` | `--ease-curtain` | the intro curtain reveal | — |
 
-The "four grounds" are `950`, `900`, `850` and `800`. In the preset the colours are `noir-<step>` (`bg-noir-950`, `text-noir-400`, `border-noir-600`), the face is `font-display`, and the motion pair is `duration-intro` with `ease-curtain`. Native bindings gain `KoderaTokens.FontFamily.display` only; the colours and the two motion tokens are outside native format 1, like every primitive that no theme role references.
+The "four grounds" are `950`, `900`, `850` and `800`. In the preset the colours are `noir-<step>` (`bg-noir-950`, `text-noir-400`, `border-noir-600`), the face is `font-display`, and the motion pair is `duration-intro` with `ease-curtain`. Native bindings expose the face as `KoderaTokens.FontFamily.display`, and since 0.9.0 they expose the motion pair as `KoderaTokens.Duration.intro` and `KoderaTokens.Easing.curtain`.
 
 Four rules come with the scale; the contrast register holds the first two:
 
@@ -132,17 +132,17 @@ Before it decides anything, `ci-ok` proves both of its scripts can still fail �
 
 ## Releasing
 
-`@kodera/design-tokens` is `private: true` (never published to an external npm registry) and lives at `packages/design-tokens/` inside the `kodera-hq/kodera` monorepo. Workspace consumers pin the exact semver version (`"0.8.0"`), while external sibling repositories sync the `packages/design-tokens/` subtree and pin the upstream commit, tree, and per-file SHA-256 lock (`check-design-tokens-sync.py`). The release checklist — gates green on `main`, `dist/` drift-clean, the contrast register read, and the decider of every value change named — is in [`RELEASE.md`](RELEASE.md). What each version carries is in [`CHANGELOG.md`](CHANGELOG.md).
+`@kodera/design-tokens` is `private: true` (never published to an external npm registry) and lives at `packages/design-tokens/` inside the `kodera-hq/kodera` monorepo. Workspace consumers pin the exact semver version (`"0.9.0"`), while external sibling repositories sync the `packages/design-tokens/` subtree and pin the upstream commit, tree, and per-file SHA-256 lock (`check-design-tokens-sync.py`). The release checklist — gates green on `main`, `dist/` drift-clean, the contrast register read, and the decider of every value change named — is in [`RELEASE.md`](RELEASE.md). What each version carries is in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## How a consumer takes it
 
-Inside the `kodera-hq/kodera` npm workspace, consumers pin the exact semver version (`"0.8.0"`). Because the repository root `package.json` is the `kodera-monorepo` workspace root rather than `@kodera/design-tokens` itself, external repositories do not point npm at a root repository git tag; instead, `kodera-hq/kodera-ops` vendors an exact copy of `packages/design-tokens/` (`file:../packages/design-tokens`) verified in CI against `scripts/ci/design-tokens.lock.json`.
+Inside the `kodera-hq/kodera` npm workspace, consumers pin the exact semver version (`"0.9.0"`). Because the repository root `package.json` is the `kodera-monorepo` workspace root rather than `@kodera/design-tokens` itself, external repositories do not point npm at a root repository git tag; instead, `kodera-hq/kodera-ops` vendors an exact copy of `packages/design-tokens/` (`file:../packages/design-tokens`) verified in CI against `scripts/ci/design-tokens.lock.json`.
 
 ```jsonc
 // package.json in a workspace consumer (e.g. apps/web)
 {
   "dependencies": {
-    "@kodera/design-tokens": "0.8.0"
+    "@kodera/design-tokens": "0.9.0"
   }
 }
 ```
@@ -194,7 +194,16 @@ Two things the build emits are still not tokens: the frost page gradient behind 
 
 `dist/` is generated. Editing it by hand is undone by the next build and caught by the drift gate.
 
-## Current architecture notes (`v0.8.0`)
+## Mobile component tokens
+
+The `component.mobile.*` tier provides geometry, hit targets, and composer and
+message limits as `--component-mobile-*` in CSS and `KoderaTokens.Mobile` in
+SwiftUI and Compose. Native format `kodera-native-tokens/1` also carries the
+shared typography metrics, mobile text styles, durations, easing curves and
+themed elevation layers. [ADR-0004](docs/adr/0004-mobile-component-tier-and-native-emission.md)
+documents the mappings and platform units.
+
+## Current architecture notes (`v0.9.0`)
 
 - **`dark` (*Linear Dark Precision*) is the unthemed default (`defaultTheme = 'dark'`).** `ciel` and `ciel-nuit` still carry every role, material and contrast row for backward compatibility, with initial values chosen so that every gate is green; `test/fixtures/themes.json` pins the flat `givre` family.
 - **Registered multi-theme tier alongside a legacy single-valued semantic tier.** `semantic.theme.light`, `.dark` and `.black` carry the same 79 roles — the product reference's 49 plus `elevated`, `scrim`, `border-input`, `placeholder`, `disabled` and `on-disabled`, the twelve collaborator cursor roles (`cursor-1`..`cursor-6` and `cursor-1-soft`..`cursor-6-soft`), and the twelve non-status categorical tag roles (`tag-1-bg`/`tag-1-fg`..`tag-6-bg`/`tag-6-fg`) — emitted as `--c-*` custom properties and `c-*` preset colours that follow `[data-theme]`, with `dark` as the unthemed default (`:root:where(:not(...))`). The older semantic tokens — `semantic.surface.*`, `semantic.text.*` and the rest — still hold one value each and do not follow the attribute, so migrating a component to `c-*` means auditing its surfaces, text and statuses together. Focus indication is no longer part of that audit: the ring follows the attribute on its own, and the only choice a component still makes is which of the two variants it draws (`--focus-ring` on a normal ground, `--focus-ring-on-inverse` on an inverse panel). `docs/specs/shell-themes.md`.
