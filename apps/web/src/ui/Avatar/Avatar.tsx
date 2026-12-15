@@ -66,11 +66,27 @@ export interface AvatarProps extends Omit<HTMLAttributes<HTMLElement>, 'children
   anonymous?: boolean
 }
 
+const graphemeSegmenter =
+  typeof Intl !== 'undefined' && 'Segmenter' in Intl
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null
+
+function firstGrapheme(word: string): string {
+  if (!word) return ''
+  if (graphemeSegmenter) {
+    for (const part of graphemeSegmenter.segment(word)) {
+      return part.segment
+    }
+    return ''
+  }
+  return Array.from(word)[0] ?? ''
+}
+
 /** The initials an avatar without a photo shows: also what a button holding one must name. */
 export function initialsOf(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean)
-  const first = words[0]?.[0] ?? ''
-  const second = words.length > 1 ? (words[words.length - 1]?.[0] ?? '') : ''
+  const first = firstGrapheme(words[0] ?? '')
+  const second = words.length > 1 ? firstGrapheme(words[words.length - 1] ?? '') : ''
   return (first + second).toUpperCase()
 }
 
