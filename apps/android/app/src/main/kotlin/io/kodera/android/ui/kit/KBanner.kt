@@ -29,6 +29,7 @@ internal fun KBanner(
     modifier: Modifier = Modifier,
     icon: KIconName? = null,
     actionLabel: String? = null,
+    announce: Boolean = tone == KBannerTone.Warn || tone == KBannerTone.Error,
     onAction: (() -> Unit)? = null,
 ) {
     val palette = LocalKoderaPalette.current
@@ -38,7 +39,7 @@ internal fun KBanner(
         KBannerTone.Error -> Triple(palette.badSoft, palette.badInk, KIconName.Warning)
         KBannerTone.Ok -> Triple(palette.okSoft, palette.okInk, KIconName.Check)
     }
-    val announcement = if (tone == KBannerTone.Warn || tone == KBannerTone.Error) {
+    val announcement = if (announce) {
         Modifier.semantics { liveRegion = LiveRegionMode.Polite }
     } else {
         Modifier

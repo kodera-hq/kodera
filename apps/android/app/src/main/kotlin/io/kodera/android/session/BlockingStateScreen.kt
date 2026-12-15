@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -14,12 +13,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import io.kodera.android.R
 import io.kodera.android.client.WorkspaceSetupState
 import io.kodera.android.client.WorkspaceState
-import io.kodera.android.entry.KoderaMonogramTile
+import io.kodera.android.ui.kit.KButton
+import io.kodera.android.ui.kit.KButtonVariant
+import io.kodera.android.ui.kit.KMarkTile
+import io.kodera.android.ui.kit.KMarkTileSize
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
@@ -101,21 +104,23 @@ internal fun BlockingStateContent(state: BlockingViewState, onRetry: () -> Unit 
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4)) {
-                KoderaMonogramTile(tileSize = KoderaTokens.Space.s12)
+                KMarkTile(modifier = Modifier.testTag("blocking-mark"), size = KMarkTileSize.Lg)
                 state.title?.let { title ->
-                    Text(stringResource(title), style = NativeTypography.title,
+                    Text(stringResource(title), style = NativeTypography.mobile.title,
                         modifier = Modifier.focusRequester(titleFocus).focusable(enabled = state.terminal).semantics {
                             heading()
                             if (!state.terminal) liveRegion = LiveRegionMode.Polite
                         })
                 }
-                state.body?.let { Text(stringResource(it), style = NativeTypography.body, color = palette.ink2) }
+                state.body?.let { Text(stringResource(it), style = NativeTypography.mobile.body, color = palette.ink2) }
                 if (state.spinner) CircularProgressIndicator(Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {}, color = palette.accentInk)
                 state.action?.let { action ->
-                    OutlinedButton(onClick = if (action == R.string.session_check_again) onCheckAgain else onRetry,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
-                        Text(stringResource(action), style = NativeTypography.emphasis, color = palette.accentInk)
-                    }
+                    KButton(
+                        label = stringResource(action),
+                        onClick = if (action == R.string.session_check_again) onCheckAgain else onRetry,
+                        variant = KButtonVariant.Primary,
+                        fullWidth = true,
+                    )
                 }
             }
             // Fixed footer: even the longest body at large text cannot push sign-out offscreen.

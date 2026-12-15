@@ -16,29 +16,29 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -54,10 +54,19 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import io.kodera.android.R
+import io.kodera.android.ui.kit.KAvatar
+import io.kodera.android.ui.kit.KAvatarSize
+import io.kodera.android.ui.kit.KBanner
+import io.kodera.android.ui.kit.KBannerTone
+import io.kodera.android.ui.kit.KButton
+import io.kodera.android.ui.kit.KButtonVariant
+import io.kodera.android.ui.kit.KCard
+import io.kodera.android.ui.kit.KIconName
+import io.kodera.android.ui.kit.KTextField
 import io.kodera.android.ui.theme.CielBadgePill
-import io.kodera.android.ui.theme.CielGlassCard
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
@@ -112,8 +121,7 @@ internal object ProximityVoluntaryPresentation {
 }
 
 /**
- * Wave 9 voluntary `#proximity` check-in and live nearby radar, consuming `CielGlassCard`, `CielBadgePill`,
- * `LocalKoderaPalette`, `NativeTypography`, and `KoderaTokens`. One tap turns presence on ([onActivate]), one
+ * Voluntary `#proximity` check-in and live nearby radar. One tap turns presence on ([onActivate]), one
  * tap turns it off ([onLeave]); without a host action the screen falls back to the controller's own steps.
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -158,217 +166,223 @@ fun ProximityVoluntaryCheckInScreen(
         }
     }
     val leave: () -> Unit = { if (onLeave != null) onLeave() else controller.leaveProximity() }
+    val errorMessage = statusMessage ?: if (controller.lastError != null) R.string.proximity_voluntary_radio_unavailable else null
 
-    CielGlassCard(modifier = modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(KoderaTokens.Space.s5),
-            verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4),
+    // Retained feedback is readable on tab entry. Announcements begin with the next change.
+    var quietLiveBadge by remember(controller) { mutableStateOf(active) }
+    var quietPreparation by remember(controller) { mutableStateOf(preparing) }
+    var quietError by remember(controller) { mutableStateOf(errorMessage) }
+    SideEffect {
+        if (!active) quietLiveBadge = false
+        if (!preparing) quietPreparation = false
+        if (errorMessage != quietError) quietError = null
+    }
+
+    KCard(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(KoderaTokens.Space.s5),
+        verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = stringResource(R.string.proximity_voluntary_title),
-                    style = NativeTypography.heading,
-                    modifier = Modifier.weight(1f).semantics { heading() },
-                )
-                if (ProximityVoluntaryPresentation.showsLiveBadge(active)) LiveBadge(active)
-            }
-
-            ProximityRadarBeacon(
-                active = active,
-                peerCount = controller.peers.size,
-                pulsePeriodMillis = ProximityVoluntaryPresentation.pulsePeriodMillis(active, animatorScale),
-                modifier = Modifier.align(Alignment.CenterHorizontally),
-            )
             Text(
-                text = stringResource(ProximityVoluntaryPresentation.statusBadgeLabelRes(active, controller.lastRadioWarning != null)),
-                style = NativeTypography.caption,
-                color = palette.ink2,
-                modifier = Modifier.align(Alignment.CenterHorizontally),
+                text = stringResource(R.string.proximity_voluntary_title),
+                style = NativeTypography.heading,
+                modifier = Modifier.weight(1f).semantics { heading() },
             )
+            if (ProximityVoluntaryPresentation.showsLiveBadge(active)) LiveBadge(active, announce = !quietLiveBadge)
+        }
 
-            Surface(color = palette.sunken, shape = RoundedCornerShape(KoderaTokens.Radius.md),
-                border = BorderStroke(Dp.Hairline, palette.borderSoft)) {
-                Text(
-                    text = stringResource(R.string.proximity_voluntary_pledge),
-                    style = NativeTypography.caption,
-                    color = palette.ink2,
-                    modifier = Modifier.fillMaxWidth().padding(KoderaTokens.Space.s3),
-                )
-            }
+        ProximityRadarBeacon(
+            active = active,
+            peerCount = controller.peers.size,
+            pulsePeriodMillis = ProximityVoluntaryPresentation.pulsePeriodMillis(active, animatorScale),
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+        )
+        Text(
+            text = stringResource(ProximityVoluntaryPresentation.statusBadgeLabelRes(active, controller.lastRadioWarning != null)),
+            style = NativeTypography.caption,
+            color = palette.ink2,
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+            textAlign = TextAlign.Center,
+        )
 
-            if (controller.missingRuntimePermissions.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                    Text(
-                        text = stringResource(R.string.proximity_voluntary_permissions_missing),
-                        style = NativeTypography.caption,
-                        color = palette.warnInk,
-                    )
-                    if (onPrepareConsent != null) {
-                        OutlinedButton(
-                            onClick = onPrepareConsent,
-                            enabled = actionsEnabled && !preparing && canPrepare,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.proximity_voluntary_grant_radio_action),
-                                style = NativeTypography.emphasis,
-                            )
-                        }
-                    }
-                }
-            }
+        KBanner(
+            message = stringResource(R.string.proximity_voluntary_pledge),
+            tone = KBannerTone.Info,
+            modifier = Modifier.fillMaxWidth(),
+        )
 
+        if (controller.missingRuntimePermissions.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                Text(
-                    text = stringResource(R.string.proximity_voluntary_duration_label),
-                    style = NativeTypography.caption,
-                    color = palette.ink3,
+                KBanner(
+                    message = stringResource(R.string.proximity_voluntary_permissions_missing),
+                    tone = KBannerTone.Warn,
+                    modifier = Modifier.fillMaxWidth(),
+                    announce = false,
                 )
-                FlowRow(
-                    modifier = Modifier.selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                    verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                ) {
-                    for (preset in ProximitySessionDuration.entries) {
-                        val selected = controller.selectedDuration == preset
-                        OutlinedButton(
-                            onClick = { controller.selectedDuration = preset },
-                            enabled = actionsEnabled && !active,
-                            modifier = Modifier.semantics {
-                                this.selected = selected
-                                this.role = Role.RadioButton
-                            },
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (selected) palette.action else palette.muted,
-                                contentColor = if (selected) palette.onInverse else palette.accentInk,
-                                disabledContainerColor = if (selected) palette.accentSoft else palette.muted,
-                                disabledContentColor = palette.ink2,
-                            ),
-                        ) {
-                            Text(
-                                text = stringResource(ProximityVoluntaryPresentation.durationLabelRes(preset)),
-                                style = NativeTypography.monoCaption,
-                            )
-                        }
-                    }
+                if (onPrepareConsent != null) {
+                    KButton(
+                        label = stringResource(R.string.proximity_voluntary_grant_radio_action),
+                        onClick = onPrepareConsent,
+                        variant = KButtonVariant.Secondary,
+                        enabled = actionsEnabled && !preparing && canPrepare,
+                        fullWidth = true,
+                    )
                 }
             }
+        }
 
-            if (statusNoteIsShared) {
-                Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                    OutlinedTextField(
-                        value = controller.statusNote,
-                        onValueChange = { next ->
-                            if (next.length <= ProximityRadioConstants.MAX_STATUS_NOTE_LENGTH) {
-                                controller.statusNote = next
-                            }
-                        },
+        Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
+            Text(
+                text = stringResource(R.string.proximity_voluntary_duration_label),
+                style = NativeTypography.caption,
+                color = palette.ink3,
+            )
+            FlowRow(
+                modifier = Modifier.selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+            ) {
+                for (preset in ProximitySessionDuration.entries) {
+                    val selected = controller.selectedDuration == preset
+                    OutlinedButton(
+                        onClick = { controller.selectedDuration = preset },
                         enabled = actionsEnabled && !active,
-                        singleLine = true,
-                        label = { Text(stringResource(R.string.proximity_voluntary_note_label)) },
-                        placeholder = { Text(stringResource(R.string.proximity_voluntary_note_placeholder)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(
-                        text = stringResource(R.string.proximity_voluntary_note_audience),
-                        style = NativeTypography.caption,
-                        color = palette.ink3,
-                    )
-                }
-            }
-
-            if (active) {
-                val leaveHint = stringResource(R.string.proximity_voluntary_leave_hint)
-                OutlinedButton(
-                    onClick = leave,
-                    enabled = actionsEnabled,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)
-                        .semantics { contentDescription = leaveHint },
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = palette.badSoft,
-                        contentColor = palette.badInk,
-                    ),
-                ) {
-                    Text(text = stringResource(R.string.proximity_voluntary_leave), style = NativeTypography.emphasis)
-                }
-            } else {
-                val activateHint = stringResource(R.string.proximity_voluntary_activate_hint)
-                Button(
-                    onClick = activate,
-                    enabled = actionsEnabled && !preparing && canPrepare,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)
-                        .semantics { contentDescription = activateHint },
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                        if (preparing) {
-                            CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s4).clearAndSetSemantics {},
-                                color = palette.onInverse, strokeWidth = KoderaTokens.Space.s1 / 2)
-                        } else {
-                            Icon(painterResource(R.drawable.around_me_antenna), contentDescription = null,
-                                modifier = Modifier.size(KoderaTokens.Space.s5))
-                        }
-                        Text(text = stringResource(R.string.proximity_voluntary_activate), style = NativeTypography.emphasis)
+                        modifier = Modifier.semantics {
+                            this.selected = selected
+                            this.role = Role.RadioButton
+                        },
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (selected) palette.action else palette.muted,
+                            contentColor = if (selected) palette.onInverse else palette.accentInk,
+                            disabledContainerColor = if (selected) palette.accentSoft else palette.muted,
+                            disabledContentColor = palette.ink2,
+                        ),
+                    ) {
+                        Text(
+                            text = stringResource(ProximityVoluntaryPresentation.durationLabelRes(preset)),
+                            style = NativeTypography.monoCaption,
+                        )
                     }
                 }
             }
+        }
 
-            if (preparing) {
-                Text(stringResource(R.string.proximity_voluntary_preparing), style = NativeTypography.caption, color = palette.ink2,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            }
-            if (ProximityVoluntaryPresentation.showsWorkspacePending(active, preparing, canPrepare)) {
-                Text(stringResource(R.string.proximity_voluntary_workspace_pending), style = NativeTypography.caption, color = palette.ink3)
-            }
-            if (statusMessage != null || controller.lastError != null) {
-                Text(stringResource(statusMessage ?: R.string.proximity_voluntary_radio_unavailable),
-                    style = NativeTypography.caption, color = palette.warnInk,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            }
-
-            HorizontalDivider(color = palette.borderSoft)
-
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                Text(
-                    text = stringResource(R.string.proximity_voluntary_peers_heading),
-                    style = NativeTypography.emphasis,
-                    modifier = Modifier.weight(1f).semantics { heading() },
+        if (statusNoteIsShared) {
+            Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
+                KTextField(
+                    value = controller.statusNote,
+                    onValueChange = { next ->
+                        if (next.length <= ProximityRadioConstants.MAX_STATUS_NOTE_LENGTH) {
+                            controller.statusNote = next
+                        }
+                    },
+                    enabled = actionsEnabled && !active,
+                    singleLine = true,
+                    label = stringResource(R.string.proximity_voluntary_note_label),
+                    placeholder = stringResource(R.string.proximity_voluntary_note_placeholder),
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                if (controller.peers.isNotEmpty()) {
-                    CielBadgePill(label = controller.peers.size.toString(), containerColor = palette.accentSoft,
-                        contentColor = palette.accentInk, modifier = Modifier.clearAndSetSemantics {})
-                }
-            }
-
-            if (actionsEnabled && onOpenProximityChannel != null) {
-                OutlinedButton(onClick = onOpenProximityChannel,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
-                    Text(stringResource(R.string.proximity_voluntary_open_thread), style = NativeTypography.emphasis,
-                        color = palette.accentInk)
-                }
-            }
-
-            if (controller.peers.isEmpty()) {
                 Text(
-                    text = stringResource(R.string.proximity_voluntary_peers_empty),
+                    text = stringResource(R.string.proximity_voluntary_note_audience),
                     style = NativeTypography.caption,
                     color = palette.ink3,
                 )
-            } else {
-                for (peer in controller.peers) {
-                    PeerRadarCard(peer)
-                }
+            }
+        }
+
+        if (active) {
+            val leaveHint = stringResource(R.string.proximity_voluntary_leave_hint)
+            KButton(
+                label = stringResource(R.string.proximity_voluntary_leave),
+                onClick = leave,
+                modifier = Modifier.semantics { contentDescription = leaveHint },
+                variant = KButtonVariant.Destructive,
+                enabled = actionsEnabled,
+                fullWidth = true,
+            )
+        } else {
+            val activateHint = stringResource(R.string.proximity_voluntary_activate_hint)
+            KButton(
+                label = stringResource(R.string.proximity_voluntary_activate),
+                onClick = activate,
+                modifier = Modifier.semantics { contentDescription = activateHint },
+                variant = KButtonVariant.Primary,
+                leadingIcon = KIconName.AroundMe,
+                loading = preparing,
+                enabled = actionsEnabled && canPrepare,
+                fullWidth = true,
+            )
+        }
+
+        if (preparing) {
+            KBanner(
+                message = stringResource(R.string.proximity_voluntary_preparing),
+                tone = KBannerTone.Info,
+                modifier = Modifier.fillMaxWidth(),
+                announce = !quietPreparation,
+            )
+        }
+        if (ProximityVoluntaryPresentation.showsWorkspacePending(active, preparing, canPrepare)) {
+            KBanner(
+                message = stringResource(R.string.proximity_voluntary_workspace_pending),
+                tone = KBannerTone.Info,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (errorMessage != null) {
+            KBanner(
+                message = stringResource(errorMessage),
+                tone = KBannerTone.Warn,
+                modifier = Modifier.fillMaxWidth(),
+                announce = errorMessage != quietError,
+            )
+        }
+
+        HorizontalDivider(color = palette.borderSoft)
+
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
+            Text(
+                text = stringResource(R.string.proximity_voluntary_peers_heading),
+                style = NativeTypography.emphasis,
+                modifier = Modifier.weight(1f).semantics { heading() },
+            )
+            if (controller.peers.isNotEmpty()) {
+                CielBadgePill(label = controller.peers.size.toString(), containerColor = palette.accentSoft,
+                    contentColor = palette.accentInk, modifier = Modifier.clearAndSetSemantics {})
+            }
+        }
+
+        if (actionsEnabled && onOpenProximityChannel != null) {
+            KButton(
+                label = stringResource(R.string.proximity_voluntary_open_thread),
+                onClick = onOpenProximityChannel,
+                variant = KButtonVariant.Secondary,
+                fullWidth = true,
+            )
+        }
+
+        if (controller.peers.isEmpty()) {
+            Text(
+                text = stringResource(R.string.proximity_voluntary_peers_empty),
+                style = NativeTypography.caption,
+                color = palette.ink3,
+            )
+        } else {
+            for (peer in controller.peers) {
+                PeerRadarCard(peer)
             }
         }
     }
 }
 
 @Composable
-private fun LiveBadge(active: Boolean) {
+private fun LiveBadge(active: Boolean, announce: Boolean) {
     val label = ProximityVoluntaryPresentation.liveBadgeLabelRes(active) ?: return
     val palette = LocalKoderaPalette.current
     Surface(
@@ -379,7 +393,7 @@ private fun LiveBadge(active: Boolean) {
     ) {
         Row(
             modifier = Modifier.padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s1)
-                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                .semantics(mergeDescendants = true) { if (announce) liveRegion = LiveRegionMode.Polite },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
         ) {
@@ -469,15 +483,12 @@ private fun PeerRadarCard(peer: DiscoveredProximityPeer) {
                 modifier = Modifier.semantics(mergeDescendants = true) {},
                 horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
             ) {
-                Box(
-                    modifier = Modifier.size(KoderaTokens.Space.s10).background(palette.accentSoft, CircleShape)
-                        .clearAndSetSemantics {},
-                    contentAlignment = Alignment.Center,
+                KAvatar(name = peer.handle, size = KAvatarSize.Sm, decorative = true)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
                 ) {
-                    Text(peer.handle.take(1).uppercase(), style = NativeTypography.emphasis, color = palette.accentInk)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-                    Text(text = peer.handle, style = NativeTypography.monoBody, color = palette.ink, maxLines = 1)
+                    Text(text = peer.handle, style = NativeTypography.monoBody, color = palette.ink)
                     if (peer.statusNote.isNotEmpty()) {
                         Text(text = peer.statusNote, style = NativeTypography.caption, color = palette.ink2)
                     }
