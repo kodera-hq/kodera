@@ -37,7 +37,7 @@ import io.kodera.tokens.KoderaTokens
 internal fun KEmptyState(
     icon: KIconName,
     title: String,
-    body: String,
+    body: String? = null,
     modifier: Modifier = Modifier,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
@@ -63,7 +63,9 @@ internal fun KEmptyState(
             textAlign = TextAlign.Center,
             style = NativeTypography.mobile.headline,
         )
-        Text(body, color = palette.ink2, textAlign = TextAlign.Center, style = NativeTypography.mobile.footnote)
+        if (body != null) {
+            Text(body, color = palette.ink2, textAlign = TextAlign.Center, style = NativeTypography.mobile.footnote)
+        }
         if (!actionLabel.isNullOrBlank() && onAction != null) {
             KButton(label = actionLabel, onClick = onAction, variant = KButtonVariant.Primary, size = KButtonSize.Lg)
         }

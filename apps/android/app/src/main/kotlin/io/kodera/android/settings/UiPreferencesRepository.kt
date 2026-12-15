@@ -50,16 +50,6 @@ class UiPreferencesRepository(private val backing: KeyValueBacking) : UiPreferen
         currentTheme.value = preference
     }
 
-    private class SharedPreferencesBacking(context: Context) : KeyValueBacking {
-        private val preferences = context.applicationContext.getSharedPreferences("kodera_ui_prefs", Context.MODE_PRIVATE)
-
-        override fun getString(key: String): String? = preferences.getString(key, null)
-
-        override fun putString(key: String, value: String) {
-            preferences.edit { putString(key, value) }
-        }
-    }
-
     companion object {
         private const val THEME_KEY = "theme_preference"
         @Volatile private var instance: UiPreferencesRepository? = null
@@ -67,5 +57,15 @@ class UiPreferencesRepository(private val backing: KeyValueBacking) : UiPreferen
         fun get(context: Context): UiPreferencesRepository = instance ?: synchronized(this) {
             instance ?: UiPreferencesRepository(context.applicationContext).also { instance = it }
         }
+    }
+}
+
+internal class SharedPreferencesBacking(context: Context) : KeyValueBacking {
+    private val preferences = context.applicationContext.getSharedPreferences("kodera_ui_prefs", Context.MODE_PRIVATE)
+
+    override fun getString(key: String): String? = preferences.getString(key, null)
+
+    override fun putString(key: String, value: String) {
+        preferences.edit { putString(key, value) }
     }
 }
