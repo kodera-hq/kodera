@@ -88,6 +88,7 @@ import io.kodera.android.client.WorkspaceState
 import io.kodera.android.domain.ChannelKind
 import io.kodera.android.proximity.ProximityVoluntaryCheckInScreen
 import io.kodera.android.proximity.VoluntaryProximitySessionController
+import io.kodera.android.ui.screens.YouScreen
 import io.kodera.android.ui.theme.CielBadgePill
 import io.kodera.android.ui.theme.CielGlassCard
 import io.kodera.android.ui.theme.KoderaMotion
@@ -261,17 +262,17 @@ fun SignedInScreen(
                                             color = palette.ink2)
                                     }
                                 }
-                                WorkspaceTab.PROFILE -> ShellColumn {
-                                    if (onSignOutWorkspace != null) OutlinedButton(onClick = {
-                                        onSignOutWorkspace(presentation.workspace.snapshot.organisationId)
-                                    }) { Text(stringResource(R.string.workspace_sign_out)) }
-                                    workspaceSignOutNotice?.let { text ->
-                                        Text(stringResource(text), style = NativeTypography.body, color = palette.ink2)
-                                    }
-                                    ProfileContent(presentation.member, onRetry, onCheckAgain, onSignOut) {
-                                        navigation = navigation.openDiagnostics()
-                                    }
-                                }
+                                WorkspaceTab.PROFILE -> YouScreen(
+                                    member = presentation.member,
+                                    onRetry = onRetry,
+                                    onCheckAgain = onCheckAgain,
+                                    onSignOut = onSignOut,
+                                    onSignOutWorkspace = onSignOutWorkspace?.let { signOutWorkspace ->
+                                        { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
+                                    },
+                                    workspaceSignOutNotice = workspaceSignOutNotice,
+                                    onDiagnostics = { navigation = navigation.openDiagnostics() },
+                                )
                             }
                         }
                         WorkspaceNavigationBar(selected = navigation.selectedTab, onSelect = { navigation = navigation.select(it) })
@@ -314,43 +315,14 @@ private fun ShellColumn(applyInsets: Boolean = false, content: @Composable () ->
     }
 }
 
-internal enum class ProfileSection { TITLE, MEMBER, SIGN_OUT, DIAGNOSTICS }
+internal enum class ProfileSection { TITLE, MEMBER, PREFERENCES, SIGN_OUT, DIAGNOSTICS }
 
 internal fun profileSections(): List<ProfileSection> = buildList {
     add(ProfileSection.TITLE)
     add(ProfileSection.MEMBER)
+    add(ProfileSection.PREFERENCES)
     add(ProfileSection.SIGN_OUT)
     if (DeveloperDiagnostics.available) add(ProfileSection.DIAGNOSTICS)
-}
-
-@Composable
-private fun ProfileContent(
-    member: MemberState,
-    onRetry: () -> Unit,
-    onCheckAgain: () -> Unit,
-    onSignOut: () -> Unit,
-    onDiagnostics: () -> Unit,
-) {
-    for (section in profileSections()) {
-        when (section) {
-            ProfileSection.TITLE -> Text(stringResource(R.string.session_title), style = NativeTypography.title,
-                modifier = Modifier.semantics { heading() })
-            ProfileSection.MEMBER -> MemberGlassCard(member, onRetry, onCheckAgain)
-            ProfileSection.SIGN_OUT -> SignOutBlock(onSignOut)
-            ProfileSection.DIAGNOSTICS -> DeveloperDiagnostics.Row(onDiagnostics)
-        }
-    }
-}
-
-@Composable
-private fun MemberGlassCard(member: MemberState, onRetry: () -> Unit, onCheckAgain: () -> Unit) {
-    CielGlassCard {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(KoderaTokens.Space.s5)
-                .semantics { liveRegion = LiveRegionMode.Polite },
-            verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4),
-        ) { MemberCard(member, onRetry, onCheckAgain) }
-    }
 }
 
 @Composable
@@ -532,51 +504,6 @@ fun RestoringScreen() {
                     color = palette.accentInk)
                 Text(stringResource(R.string.session_restoring), style = NativeTypography.body, color = palette.ink2)
             }
-        }
-    }
-}
-
-@Composable
-private fun MemberCard(member: MemberState, onRetry: () -> Unit, onCheckAgain: () -> Unit) {
-    val palette = LocalKoderaPalette.current
-    when (member) {
-        MemberState.Loading -> {
-            // The text says it once; the spinner itself is silent to TalkBack. accentInk, not action:
-            // action on the dark surface is under 3:1.
-            CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {},
-                color = palette.accentInk)
-            Text(stringResource(R.string.session_loading), style = NativeTypography.body, color = palette.ink2)
-        }
-        is MemberState.Loaded -> {
-            Column(modifier = Modifier.semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                Text(stringResource(R.string.session_member), style = NativeTypography.caption, color = palette.ink3)
-                Text(member.name, style = NativeTypography.heading)
-            }
-            member.organisation?.let { organisation ->
-                Column(modifier = Modifier.semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                    Text(stringResource(R.string.session_organisation), style = NativeTypography.caption, color = palette.ink3)
-                    Text(organisation, style = NativeTypography.emphasis)
-                }
-            }
-        }
-        MemberState.CoreUnavailable -> {
-            Text(stringResource(R.string.session_core_unavailable), style = NativeTypography.body, color = palette.ink2)
-            OutlinedButton(onClick = onRetry, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
-                // accentInk, not action: action on surface is under 4.5:1 in the dark palettes.
-                Text(stringResource(R.string.session_retry), style = NativeTypography.emphasis, color = palette.accentInk)
-            }
-        }
-        // A 403 is an answer, not an outage, and never a dead end: Check again, and sign-out below. An owner's
-        // claim is finished on the web, never in the app; that changes Core's answer, so coming back to the app
-        // checks again too (the Activity's resume). The app is a companion: it opens no page outside sign-in, so
-        // it offers no link to the Console, where the organisation's commercial pages live.
-        MemberState.NoOrganisationYet -> {
-            Text(stringResource(R.string.session_no_organisation), style = NativeTypography.body, color = palette.ink2)
-            OutlinedButton(onClick = onCheckAgain, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
-                // accentInk, not action: action on surface is under 4.5:1 in the dark palettes.
-                Text(stringResource(R.string.session_check_again), style = NativeTypography.emphasis, color = palette.accentInk)
-            }
-            Text(stringResource(R.string.session_check_again_hint), style = NativeTypography.caption, color = palette.ink3)
         }
     }
 }

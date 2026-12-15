@@ -43,15 +43,23 @@
     <string name="session_restoring">Ouverture de Kodera…</string>
     <string name="session_title">Vous</string>
     <string name="session_loading">Chargement de votre profil…</string>
-    <string name="session_member">Membre</string>
-    <string name="session_organisation">Espace</string>
     <string name="session_core_unavailable">Kodera est momentanément indisponible. Votre session reste ouverte.</string>
     <string name="session_retry">Réessayer</string>
     <string name="session_sign_out">Se déconnecter</string>
     <string name="session_sign_out_hint">Vous déconnecte de l’application Kodera sur tous vos appareils Android.</string>
     <string name="session_no_organisation">Vous n’avez pas encore d’espace. Si l’on vous a demandé d’en créer un, terminez sur le web, puis revenez ici.</string>
     <string name="session_check_again">Vérifier à nouveau</string>
-    <string name="session_check_again_hint">Vérifie si votre espace est prêt.</string>
+    <string name="you_preferences">Préférences</string>
+    <string name="you_account">Espace et compte</string>
+    <string name="appearance_title">Apparence</string>
+    <string name="appearance_dark">Sombre</string>
+    <string name="appearance_black">Noir OLED</string>
+    <string name="appearance_black_hint">Fond noir absolu</string>
+    <string name="appearance_light">Clair</string>
+    <string name="appearance_system">Système</string>
+    <string name="appearance_system_hint">Suit le réglage de votre appareil</string>
+    <string name="appearance_preview_channel">Général</string>
+    <string name="appearance_preview_hint">Exemple de salon</string>
 
     <!-- Read-only organisation channel metadata; no channel actions. -->
     <string name="workspace_title">Salons</string>

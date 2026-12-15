@@ -16,9 +16,11 @@ import io.kodera.android.client.ProximityBrokerPeer
 import io.kodera.android.proximity.*
 import io.kodera.android.snapshots.DebugComposeTest
 import io.kodera.android.snapshots.SnapshotReference
+import io.kodera.android.ui.screens.TestUiPreferencesStore
 import io.kodera.android.ui.theme.KoderaTheme
 import io.kodera.android.ui.theme.RootTheme
 import io.kodera.android.ui.theme.LocalKoderaPalette
+import io.kodera.android.ui.theme.LocalUiPreferences
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -155,6 +157,7 @@ class CopyReviewSnapshotTests : DebugComposeTest() {
 
     private fun screens(language: String, large: Boolean) {
         var screen by mutableStateOf(if (large) "shell" else "entry")
+        val uiPreferences = TestUiPreferencesStore()
         val radio = VoluntaryProximitySessionController(
             object : ProximityBleRadioDriver {
                 override var onPeerTokenObserved: ((ByteArray, Int) -> Unit)? = null
@@ -181,9 +184,11 @@ class CopyReviewSnapshotTests : DebugComposeTest() {
                                 state = io.kodera.android.entry.OrganisationEntryState(),
                                 onSlugChanged = {}, onLookup = {}, onClear = {}, onCancel = {}, onSelect = {})
                             "conversation" -> ChannelConversationScreen(conversation, onBack = {})
-                            else -> SignedInScreen(blockingMember, blockingWorkspace(), {}, {}, {}, {},
-                                voluntaryProximityController = radio, onActivateProximity = {},
-                                onOpenChannel = { _, _ -> screen = "conversation" })
+                            else -> CompositionLocalProvider(LocalUiPreferences provides uiPreferences) {
+                                SignedInScreen(blockingMember, blockingWorkspace(), {}, {}, {}, {},
+                                    voluntaryProximityController = radio, onActivateProximity = {},
+                                    onOpenChannel = { _, _ -> screen = "conversation" })
+                            }
                         }
                     }
                 }
@@ -223,6 +228,7 @@ class CopyReviewSnapshotTests : DebugComposeTest() {
             compose.onNode(hasText(resources.getString(R.string.workspace_tab_profile)) and SemanticsMatcher.expectValue(
                 androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Tab)).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick) { it() }
             compose.onNodeWithText(resources.getString(R.string.session_sign_out)).assertIsDisplayed()
+            compose.onNodeWithText(resources.getString(R.string.appearance_title)).assertIsDisplayed()
             capture("you")
         }
         compose.runOnIdle { conversation.clear(); radio.close() }
