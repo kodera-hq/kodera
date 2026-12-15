@@ -1,0 +1,87 @@
+package io.kodera.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import io.kodera.android.R
+import io.kodera.android.client.MatrixTimelineMessage
+import io.kodera.android.domain.ReactionKeyValidator
+import io.kodera.android.ui.kit.KIconName
+import io.kodera.android.ui.kit.KListDivider
+import io.kodera.android.ui.kit.KListGroup
+import io.kodera.android.ui.kit.KSettingsRow
+import io.kodera.android.ui.kit.KSheet
+import io.kodera.android.ui.kit.kHitTarget
+import io.kodera.android.ui.theme.LocalKoderaPalette
+import io.kodera.android.ui.theme.NativeTypography
+import io.kodera.tokens.KoderaTokens
+
+@Composable
+internal fun MessageActionSheet(
+    message: MatrixTimelineMessage,
+    canReact: Boolean,
+    onSelectEmoji: (String) -> Unit,
+    onReply: () -> Unit,
+    onCopyText: (() -> Unit)?,
+    onShare: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalKoderaPalette.current
+    fun select(action: () -> Unit) {
+        action()
+        onDismiss()
+    }
+
+    KSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.conversation_message_actions),
+        subtitle = message.senderDisplayName,
+        skipPartiallyExpanded = true,
+    ) {
+        if (canReact) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+            ) {
+                for (emoji in ReactionKeyValidator.QUICK_PALETTE) {
+                    Box(
+                        modifier = Modifier.kHitTarget().clip(CircleShape).background(palette.muted)
+                            .clickable(role = Role.Button) { select { onSelectEmoji(emoji) } },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            emoji, style = NativeTypography.mobile.body,
+                            modifier = Modifier.clearAndSetSemantics { contentDescription = emoji },
+                        )
+                    }
+                }
+            }
+        }
+        KListGroup {
+            KSettingsRow(stringResource(R.string.conversation_reply_action), icon = KIconName.Reply,
+                onClick = { select(onReply) })
+            if (onCopyText != null) {
+                KListDivider()
+                KSettingsRow(stringResource(R.string.conversation_copy_action), icon = KIconName.Copy,
+                    onClick = { select(onCopyText) })
+            }
+            KListDivider()
+            KSettingsRow(stringResource(R.string.conversation_share_action), icon = KIconName.ChevronRight,
+                onClick = { select(onShare) })
+        }
+    }
+}

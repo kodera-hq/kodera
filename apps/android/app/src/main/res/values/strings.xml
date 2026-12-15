@@ -307,7 +307,10 @@
     <string name="conversation_reply_action">Reply</string>
     <string name="conversation_replying_to">Replying</string>
     <string name="conversation_cancel_reply">Cancel reply</string>
-    <string name="conversation_react_action">React</string>
+    <string name="conversation_copy_action">Copy text</string>
+    <string name="conversation_message_copied">Message copied</string>
+    <string name="conversation_message_actions">Message actions</string>
+    <string name="conversation_jump_to_bottom">Jump to latest messages</string>
     <string name="conversation_reaction_selected">You reacted</string>
     <string name="conversation_reaction_not_selected">You haven’t reacted</string>
     <string name="conversation_share_action">Share</string>

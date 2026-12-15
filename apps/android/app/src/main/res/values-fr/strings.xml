@@ -307,7 +307,10 @@
     <string name="conversation_reply_action">Répondre</string>
     <string name="conversation_replying_to">Réponse en cours</string>
     <string name="conversation_cancel_reply">Annuler la réponse</string>
-    <string name="conversation_react_action">Réagir</string>
+    <string name="conversation_copy_action">Copier le texte</string>
+    <string name="conversation_message_copied">Message copié</string>
+    <string name="conversation_message_actions">Actions du message</string>
+    <string name="conversation_jump_to_bottom">Aller aux derniers messages</string>
     <string name="conversation_reaction_selected">Vous avez réagi</string>
     <string name="conversation_reaction_not_selected">Vous n’avez pas réagi</string>
     <string name="conversation_share_action">Partager</string>
