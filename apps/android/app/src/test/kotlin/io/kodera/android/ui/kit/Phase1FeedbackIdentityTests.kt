@@ -8,8 +8,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -46,6 +50,7 @@ import androidx.test.core.app.ApplicationProvider
 import io.kodera.android.snapshots.DebugComposeTest
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.KoderaTheme
+import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 import io.kodera.tokens.KoderaTokens.Theme
@@ -148,7 +153,7 @@ class Phase1FeedbackIdentityTests : DebugComposeTest() {
         KAvatarSize.entries.zip(listOf(20.dp, 24.dp, 32.dp, 36.dp, 64.dp)).forEach { (size, dp) ->
             val avatar = compose.onNodeWithTag(size.name)
             avatar.assertIsDisplayed().assertWidthIsEqualTo(dp).assertHeightIsEqualTo(dp)
-                .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription))
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.ContentDescription, listOf("Élodie Moreau")))
         }
         compose.onNodeWithText("ÉM").assertDoesNotExist()
         compose.onNodeWithContentDescription("Alice").assertIsDisplayed()
@@ -173,6 +178,47 @@ class Phase1FeedbackIdentityTests : DebugComposeTest() {
         }
         assertTrue(edgeColors.contains(palette.surface.toArgb()))
         assertTrue(edgeColors.any { it != palette.surface.toArgb() && it != palette.page.toArgb() })
+    }
+
+    @Test
+    fun avatarFallsBackToPersonAndCanBeDecorativeEvenWithAnExplicitLabel() {
+        compose.setContent {
+            KoderaTheme(themeOverride = Theme.Light) {
+                Row(Modifier.background(palette.page)) {
+                    KAvatar(" ", Modifier.testTag("blank"), contentDescription = "Unknown member")
+                    Box(
+                        modifier = Modifier.size(KAvatarSize.Md.dp).testTag("person")
+                            .background(palette.accentSoft, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        KIcon(KIconName.Person, null, tint = palette.accentInk)
+                    }
+                    KAvatar("  Élodie Moreau  ", Modifier.testTag("fallback"), contentDescription = " ")
+                    KAvatar("Alice", Modifier.testTag("decorative"), contentDescription = "Alice", decorative = true)
+                    KAvatar("Secret Member", Modifier.testTag("anon-silent"), anonymous = true)
+                    KAvatar("Secret Member", Modifier.testTag("anon-named"), anonymous = true, contentDescription = "Anonymous")
+                    KAvatar("", Modifier.testTag("empty"))
+                }
+            }
+        }
+        val actual = pixels("blank")
+        val person = pixels("person")
+        for (y in actual.height / 4 until actual.height * 3 / 4) {
+            for (x in actual.width / 4 until actual.width * 3 / 4) {
+                assertPixel(person[x, y], actual, x, y)
+            }
+        }
+        compose.onNodeWithContentDescription("Unknown member").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Élodie Moreau").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Anonymous").assertIsDisplayed()
+        listOf("decorative", "empty", "anon-silent").forEach { tag ->
+            val node = compose.onNodeWithTag(tag)
+            node.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription))
+            assertTrue(node.fetchSemanticsNode().config.isClearingSemantics)
+        }
+        compose.onNodeWithContentDescription("Alice").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Secret Member").assertDoesNotExist()
+        compose.onNodeWithText("A").assertDoesNotExist()
     }
 
     @Test
@@ -243,16 +289,27 @@ class Phase1FeedbackIdentityTests : DebugComposeTest() {
 
         fills.forEach { (status, fill) ->
             val node = compose.onNodeWithContentDescription(status.name)
-            node.assertWidthIsEqualTo(14.dp).assertHeightIsEqualTo(14.dp)
+            node.assertWidthIsEqualTo(18.dp).assertHeightIsEqualTo(18.dp)
             val pixels = pixels(status.name)
             val x = pixels.width / 2
             assertPixel(palette.inverse, pixels, x, 3)
-            assertPixel(fill, pixels, x, pixels.height / 3)
-            val center = if (status == KPresenceStatus.DoNotDisturb) palette.onInverse else fill
+            assertPixel(fill, pixels, x, with(compose.density) { 3.dp.roundToPx() })
+            val center = when (status) {
+                KPresenceStatus.DoNotDisturb -> palette.onInverse
+                KPresenceStatus.Offline -> palette.inverse
+                else -> fill
+            }
             assertPixel(center, pixels, x, pixels.height / 2)
         }
-        compose.onNodeWithTag("small").assertWidthIsEqualTo(10.dp).assertHeightIsEqualTo(10.dp)
+        compose.onNodeWithTag("small").assertWidthIsEqualTo(14.dp).assertHeightIsEqualTo(14.dp)
             .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription))
+        listOf("Online", "small").forEach { tag ->
+            val pixels = pixels(tag)
+            val ring = with(compose.density) { KoderaTokens.Mobile.Presence.ringWidth.roundToPx() }
+            assertPixel(palette.inverse, pixels, pixels.width / 2, ring - 2)
+            assertPixel(palette.ok, pixels, pixels.width / 2, ring + 1)
+            assertPixel(palette.ok, pixels, pixels.width / 2, pixels.height - ring - 2)
+        }
     }
 
     @Test
@@ -458,6 +515,31 @@ class Phase1FeedbackIdentityTests : DebugComposeTest() {
         } finally {
             Settings.Global.putString(resolver, key, previous)
         }
+    }
+
+    @Test
+    fun skeletonStopsAndRestartsWhenTheLocalMotionSettingChanges() {
+        var reduced by mutableStateOf(false)
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            KoderaTheme(themeOverride = Theme.Light) {
+                CompositionLocalProvider(LocalKoderaReduceMotion provides reduced) {
+                    KSkeleton(Modifier.testTag("skeleton"))
+                }
+            }
+        }
+
+        fun samplePulse(): List<Int> = List(8) {
+            compose.mainClock.advanceTimeBy(KoderaMotion.slow / 2L)
+            centerColor("skeleton").toArgb()
+        }
+        val muted = palette.muted.toArgb()
+        assertTrue(samplePulse().any { it != muted })
+        compose.runOnIdle { reduced = true }
+        compose.mainClock.advanceTimeByFrame()
+        assertTrue(samplePulse().all { it == muted })
+        compose.runOnIdle { reduced = false }
+        assertTrue(samplePulse().any { it != muted })
     }
 
     private fun pixels(tag: String): PixelMap = compose.onNodeWithTag(tag).captureToImage().toPixelMap()

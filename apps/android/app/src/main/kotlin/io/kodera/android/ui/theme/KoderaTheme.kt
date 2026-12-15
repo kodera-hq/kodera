@@ -1,5 +1,10 @@
 package io.kodera.android.ui.theme
 
+import android.content.ContentResolver
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
@@ -15,17 +20,35 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import io.kodera.android.settings.UiPreferencesStore
 import io.kodera.tokens.KoderaTokens
 
 internal val LocalKoderaPalette = staticCompositionLocalOf { KoderaTokens.dark }
 internal val LocalKoderaMaterials = staticCompositionLocalOf { KoderaTokens.MaterialSet.dark }
 internal val LocalKoderaTheme = staticCompositionLocalOf { KoderaTokens.Theme.Dark }
 internal val LocalKoderaElevation = staticCompositionLocalOf { KoderaTokens.Theme.Dark.elevation }
+internal val LocalKoderaReduceMotion = staticCompositionLocalOf { false }
+internal val LocalUiPreferences = staticCompositionLocalOf<UiPreferencesStore?> { null }
+
+private val KoderaShapes = Shapes(
+    extraSmall = RoundedCornerShape(KoderaTokens.Radius.sm),
+    small = RoundedCornerShape(KoderaTokens.Radius.sm),
+    medium = RoundedCornerShape(KoderaTokens.Radius.md),
+    large = RoundedCornerShape(KoderaTokens.Radius.lg),
+    extraLarge = RoundedCornerShape(KoderaTokens.Radius.xl),
+)
 
 @Immutable
 internal data class KoderaElevation(
@@ -60,6 +83,9 @@ internal val KoderaTokens.Theme.elevation: KoderaElevation
         KoderaTokens.Theme.CielNuit -> CielNuitElevation
     }
 
+internal val KoderaTokens.ShadowLayer.nativeElevation: Dp
+    get() = (blur + spread).coerceAtLeast(2.dp)
+
 /** The app root's default theme when no preference has been set. */
 internal val RootTheme: KoderaTokens.Theme = KoderaTokens.Theme.Dark
 
@@ -89,6 +115,13 @@ internal object KoderaMotion {
     )
 }
 
+private fun readReduceMotion(resolver: ContentResolver): Boolean {
+    val scale = runCatching {
+        Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+    }.getOrDefault(1f)
+    return !KoderaMotion.shouldAnimate(scale)
+}
+
 @Composable
 fun KoderaTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
@@ -98,61 +131,74 @@ fun KoderaTheme(
     val activeTheme = themeOverride ?: resolveActiveTheme(darkTheme)
     val palette = activeTheme.palette
     val materials = activeTheme.materials
-    val base = if (activeTheme.isDark) darkColorScheme() else lightColorScheme()
-    val colors = base.copy(
-        primary = palette.action,
-        onPrimary = palette.onInverse,
-        primaryContainer = palette.accentSoft,
-        onPrimaryContainer = palette.accentInk,
-        inversePrimary = palette.action,
-        secondary = palette.ink2,
-        onSecondary = palette.surface,
-        secondaryContainer = palette.muted,
-        onSecondaryContainer = palette.ink,
-        tertiary = palette.ink3,
-        onTertiary = palette.surface,
-        tertiaryContainer = palette.sunken,
-        onTertiaryContainer = palette.ink,
-        background = palette.page,
-        onBackground = palette.ink,
-        surface = palette.surface,
-        onSurface = palette.ink,
-        surfaceVariant = palette.sunken,
-        onSurfaceVariant = palette.ink2,
-        surfaceTint = palette.action,
-        inverseSurface = palette.inverse,
-        inverseOnSurface = palette.onInverse,
-        error = palette.bad,
-        onError = palette.onInverse,
-        errorContainer = palette.badSoft,
-        onErrorContainer = palette.badInk,
-        outline = palette.borderInput,
-        outlineVariant = palette.borderSoft,
-        scrim = palette.scrim,
-        surfaceBright = palette.surface,
-        surfaceDim = palette.sunken,
-        surfaceContainerLowest = palette.page,
-        surfaceContainerLow = palette.surface,
-        surfaceContainer = palette.surface,
-        surfaceContainerHigh = palette.elevated,
-        surfaceContainerHighest = palette.muted,
-    )
+    val context = LocalContext.current
+    var reduceMotion by remember(context) { mutableStateOf(readReduceMotion(context.contentResolver)) }
+    DisposableEffect(context) {
+        val resolver = context.contentResolver
+        val key = Settings.Global.ANIMATOR_DURATION_SCALE
+        fun update() {
+            reduceMotion = readReduceMotion(resolver)
+        }
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) = update()
+        }
+        resolver.registerContentObserver(Settings.Global.getUriFor(key), false, observer)
+        update()
+        onDispose { resolver.unregisterContentObserver(observer) }
+    }
+
+    val colors = remember(activeTheme) {
+        val base = if (activeTheme.isDark) darkColorScheme() else lightColorScheme()
+        base.copy(
+            primary = palette.action,
+            onPrimary = palette.onInverse,
+            primaryContainer = palette.accentSoft,
+            onPrimaryContainer = palette.accentInk,
+            inversePrimary = palette.action,
+            secondary = palette.ink2,
+            onSecondary = palette.surface,
+            secondaryContainer = palette.muted,
+            onSecondaryContainer = palette.ink,
+            tertiary = palette.ink3,
+            onTertiary = palette.surface,
+            tertiaryContainer = palette.sunken,
+            onTertiaryContainer = palette.ink,
+            background = palette.page,
+            onBackground = palette.ink,
+            surface = palette.surface,
+            onSurface = palette.ink,
+            surfaceVariant = palette.sunken,
+            onSurfaceVariant = palette.ink2,
+            surfaceTint = palette.action,
+            inverseSurface = palette.inverse,
+            inverseOnSurface = palette.onInverse,
+            error = palette.bad,
+            onError = palette.onInverse,
+            errorContainer = palette.badSoft,
+            onErrorContainer = palette.badInk,
+            outline = palette.borderInput,
+            outlineVariant = palette.borderSoft,
+            scrim = palette.scrim,
+            surfaceBright = palette.surface,
+            surfaceDim = palette.sunken,
+            surfaceContainerLowest = palette.page,
+            surfaceContainerLow = palette.surface,
+            surfaceContainer = palette.surface,
+            surfaceContainerHigh = palette.elevated,
+            surfaceContainerHighest = palette.muted,
+        )
+    }
     CompositionLocalProvider(
         LocalKoderaPalette provides palette,
         LocalKoderaMaterials provides materials,
         LocalKoderaTheme provides activeTheme,
         LocalKoderaElevation provides activeTheme.elevation,
+        LocalKoderaReduceMotion provides reduceMotion,
     ) {
         MaterialTheme(
             colorScheme = colors,
             typography = NativeTypography.material,
-            shapes = Shapes(
-                extraSmall = RoundedCornerShape(KoderaTokens.Radius.sm),
-                small = RoundedCornerShape(KoderaTokens.Radius.sm),
-                medium = RoundedCornerShape(KoderaTokens.Radius.md),
-                large = RoundedCornerShape(KoderaTokens.Radius.lg),
-                extraLarge = RoundedCornerShape(KoderaTokens.Radius.xl),
-            ),
+            shapes = KoderaShapes,
             content = content,
         )
     }

@@ -60,7 +60,12 @@ class UiPreferencesRepository(private val backing: KeyValueBacking) : UiPreferen
         }
     }
 
-    private companion object {
-        const val THEME_KEY = "theme_preference"
+    companion object {
+        private const val THEME_KEY = "theme_preference"
+        @Volatile private var instance: UiPreferencesRepository? = null
+
+        fun get(context: Context): UiPreferencesRepository = instance ?: synchronized(this) {
+            instance ?: UiPreferencesRepository(context.applicationContext).also { instance = it }
+        }
     }
 }

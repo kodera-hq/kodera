@@ -1,5 +1,7 @@
 package io.kodera.android.ui.kit
 
+import android.content.ContextWrapper
+
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -34,9 +36,13 @@ import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.LocalKoderaTheme
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.android.ui.theme.elevation
+import io.kodera.android.ui.theme.nativeElevation
 import io.kodera.tokens.KoderaTokens
 import io.kodera.tokens.KoderaTokens.ElevationSet
 import io.kodera.tokens.KoderaTokens.Theme
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -49,6 +55,15 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 class Phase1FoundationTests {
+    @Test
+    fun nativeElevationIncludesSpreadAndClampsNegativeResults() {
+        Theme.entries.forEach { theme ->
+            val raised = theme.elevation.raised.single()
+            assertEquals(8.dp, raised.nativeElevation)
+            assertEquals(2.dp, raised.copy(spread = -raised.blur).nativeElevation)
+        }
+    }
+
     @Test
     fun themePreferencesResolveUnderBothSystemSettings() {
         val expectedThemes = mapOf(
@@ -191,6 +206,30 @@ class Phase1FoundationTests {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class Phase1PreferencesAndroidTests {
+    @Test
+    fun concurrentLookupsShareOneRepositoryAndPublishChangesAcrossContexts() {
+        val app = RuntimeEnvironment.getApplication()
+        val executor = Executors.newFixedThreadPool(4)
+        val start = CountDownLatch(1)
+        try {
+            val requests = List(4) {
+                executor.submit<UiPreferencesRepository> {
+                    start.await()
+                    UiPreferencesRepository.get(ContextWrapper(app))
+                }
+            }
+            start.countDown()
+            val repositories = requests.map { it.get(5, TimeUnit.SECONDS) }
+            val repository = UiPreferencesRepository.get(app)
+            repositories.forEach { assertSame(repository, it) }
+            repositories.first().setThemePreference(ThemePreference.LIGHT)
+            assertEquals(ThemePreference.LIGHT, repositories.last().themePreference.value)
+        } finally {
+            UiPreferencesRepository.get(app).setThemePreference(ThemePreference.DARK)
+            executor.shutdownNow()
+        }
+    }
+
     @Test
     fun androidBackingRestoresThePreferenceAcrossRepositoryInstances() {
         val context = RuntimeEnvironment.getApplication()

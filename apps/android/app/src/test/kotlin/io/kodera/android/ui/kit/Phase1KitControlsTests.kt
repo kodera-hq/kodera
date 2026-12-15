@@ -17,20 +17,25 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PixelMap
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertHeightIsEqualTo
@@ -45,28 +50,34 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import io.kodera.android.snapshots.DebugComposeTest
 import io.kodera.android.ui.theme.KoderaTheme
+import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 import io.kodera.tokens.KoderaTokens.Theme
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -75,7 +86,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w393dp-h852dp-xxhdpi")
+@Config(sdk = [36], qualifiers = "en-w393dp-h852dp-xxhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class Phase1KitControlsTests : DebugComposeTest() {
     @Test
@@ -132,8 +143,10 @@ class Phase1KitControlsTests : DebugComposeTest() {
                     }
                     if (currentState == ButtonState.Loading) {
                         button.assert(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
+                            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Loading"))
                     } else {
                         button.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ProgressBarRangeInfo))
+                            .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
                     }
                     compose.onNode(
                         hasAnyAncestor(hasTestTag(tag)) and
@@ -149,7 +162,11 @@ class Phase1KitControlsTests : DebugComposeTest() {
                     val pixels = button.captureToImage().toPixelMap()
                     assertPixel(container, pixels, pixels.width / 8, pixels.height / 3)
                     if (variant != KButtonVariant.Tertiary) {
-                        val edge = if (variant == KButtonVariant.Secondary) palette.border else container
+                        val edge = if (variant == KButtonVariant.Secondary && currentState != ButtonState.Disabled) {
+                            palette.border
+                        } else {
+                            container
+                        }
                         val visualHeight = (pixels.height * (size.minHeight / 48.dp)).roundToInt()
                         val inset = (pixels.height - visualHeight) / 2
                         assertPixel(palette.page, pixels, pixels.width / 2, inset - 1)
@@ -161,6 +178,53 @@ class Phase1KitControlsTests : DebugComposeTest() {
             }
             compose.runOnIdle { assertEquals(tags, clicks) }
         }
+    }
+
+    @Test
+    fun buttonDefaultAndExplicitSizesUseTheirOwnTextStylesAndPadding() {
+        val label = "Continue"
+        val sizes = listOf(null, KButtonSize.Lg, KButtonSize.Md, KButtonSize.Sm)
+        val typography = NativeTypography.mobile
+        val styles = listOf(typography.headline, typography.headline, typography.callout, typography.footnote)
+        val padding = listOf(KoderaTokens.Space.s4, KoderaTokens.Space.s4, KoderaTokens.Space.s3, KoderaTokens.Space.s2)
+        compose.setContent {
+            KoderaTheme(themeOverride = Theme.Light) {
+                Column {
+                    sizes.forEach { size ->
+                        val modifier = Modifier.testTag(size?.name ?: "default")
+                        if (size == null) KButton(label, {}, modifier) else KButton(label, {}, modifier, size = size)
+                    }
+                }
+            }
+        }
+        sizes.forEachIndexed { index, size ->
+            val tag = size?.name ?: "default"
+            val taggedText = compose.onNode(
+                hasText(label) and hasAnyAncestor(hasTestTag(tag)),
+                useUnmergedTree = true,
+            )
+            val layouts = mutableListOf<TextLayoutResult>()
+            taggedText.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val style = layouts.single().layoutInput.style
+            assertEquals(styles[index].fontSize, style.fontSize)
+            assertEquals(styles[index].fontWeight, style.fontWeight)
+            assertEquals(styles[index].lineHeight, style.lineHeight)
+            val button = compose.onNodeWithTag(tag).getUnclippedBoundsInRoot()
+            val labelBounds = taggedText.getUnclippedBoundsInRoot()
+            assertEquals(padding[index].value, (labelBounds.left - button.left).value, 0.34f)
+            assertEquals(padding[index].value, (button.right - labelBounds.right).value, 0.34f)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "fr-w393dp-h852dp-xxhdpi")
+    fun loadingButtonAnnouncesTheFrenchState() {
+        compose.setContent {
+            KoderaTheme { KButton("Continue", {}, loading = true) }
+        }
+        compose.onNodeWithText("Continue").assert(
+            SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Chargement"),
+        )
     }
 
     @Test
@@ -180,6 +244,33 @@ class Phase1KitControlsTests : DebugComposeTest() {
                 .captureToImage().toPixelMap()
             assertPixel(theme.palette.ink, pixels, pixels.width / 8, pixels.height / 2)
             assertContainsContentColor(theme.palette.page, pixels)
+        }
+    }
+
+    @Test
+    fun selectedIconButtonDrawsItsContrastingOutlineInAllThemes() {
+        compose.setContent {
+            Column {
+                Theme.entries.forEach { theme ->
+                    KoderaTheme(themeOverride = theme) {
+                        Box(Modifier.background(theme.palette.page)) {
+                            KIconButton(KIconName.Check, theme.name, {}, selected = true)
+                        }
+                    }
+                }
+            }
+        }
+        val inset = with(compose.density) { ((48.dp - KoderaTokens.Mobile.Composer.attachSize) / 2).roundToPx() }
+        val stroke = with(compose.density) { 1.5.dp.toPx() }
+        Theme.entries.forEach { theme ->
+            val palette = theme.palette
+            val pixels = compose.onNodeWithContentDescription(theme.name).captureToImage().toPixelMap()
+            val y = pixels.height / 2
+            assertPixel(palette.accentInk, pixels, inset + stroke.toInt() - 1, y)
+            assertPixel(palette.accentSoft, pixels, inset + stroke.roundToInt() + 1, y)
+            val luminance = listOf(palette.accentInk.luminance(), palette.accentSoft.luminance())
+            val contrast = (luminance.max() + 0.05f) / (luminance.min() + 0.05f)
+            assertTrue("${theme.name} selected outline contrast was $contrast", contrast >= 3f)
         }
     }
 
@@ -223,6 +314,8 @@ class Phase1KitControlsTests : DebugComposeTest() {
         button.assertIsSelected()
         val active = button.captureToImage().toPixelMap()
         assertPixel(palette.accentSoft, active, active.width / 4, active.height / 2)
+        val visualInset = with(compose.density) { ((48.dp - KoderaTokens.Mobile.Composer.attachSize) / 2).roundToPx() }
+        assertPixel(palette.accentInk, active, visualInset + 2, active.height / 2)
         assertContainsContentColor(palette.accentInk, active)
         // This point is inside the rounded rectangle and outside the circle.
         val cornerX = active.width * 5 / 24
@@ -230,11 +323,12 @@ class Phase1KitControlsTests : DebugComposeTest() {
         assertPixel(palette.page, active, cornerX, cornerY)
         compose.runOnIdle { round = false }
         val rounded = button.assertIsSelected().captureToImage().toPixelMap()
-        assertPixel(palette.accentSoft, rounded, cornerX, cornerY)
+        assertNotEquals(palette.page.toArgb(), rounded[cornerX, cornerY].toArgb())
         compose.runOnIdle { enabled = false }
         button.assertIsNotEnabled().assertIsSelected().performTouchInput { click() }
         val disabled = button.captureToImage().toPixelMap()
         assertPixel(palette.page, disabled, disabled.width / 4, disabled.height / 2)
+        assertPixel(palette.page, disabled, visualInset + 2, disabled.height / 2)
         assertContainsContentColor(palette.onDisabled, disabled)
         compose.runOnIdle { assertEquals(1, clicks) }
     }
@@ -246,18 +340,23 @@ class Phase1KitControlsTests : DebugComposeTest() {
         var errorMessage by mutableStateOf<String?>(" ")
         var clearDescription by mutableStateOf<String?>("Clear name")
         var enabled by mutableStateOf(true)
+        var description by mutableStateOf<String?>(" ")
+        lateinit var focusManager: FocusManager
         var clears = 0
         var edits = 0
         var submissions = 0
         compose.setContent {
             KoderaTheme(themeOverride = Theme.Light) {
+                focusManager = LocalFocusManager.current
                 KTextField(
                     value = value,
                     onValueChange = {
                         edits++
                         value = it
                     },
+                    modifier = Modifier.testTag("name-field"),
                     label = "Name",
+                    contentDescription = description,
                     placeholder = "Enter a name",
                     errorMessage = errorMessage,
                     clearContentDescription = clearDescription,
@@ -275,17 +374,21 @@ class Phase1KitControlsTests : DebugComposeTest() {
         val field = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText))
         val clear = compose.onNodeWithContentDescription("Clear name")
         val placeholder = compose.onNodeWithText("Enter a name", useUnmergedTree = true)
-        val label = compose.onNode(
-            hasText("Name") and
-                SemanticsMatcher.keyNotDefined(SemanticsProperties.HideFromAccessibility),
-        )
-        label.assertIsDisplayed()
+        compose.onNodeWithText("Name").assertDoesNotExist()
         placeholder.assertIsDisplayed()
-        assertTrue(label.getUnclippedBoundsInRoot().bottom < field.getUnclippedBoundsInRoot().top)
         field.assertHeightIsAtLeast(48.dp)
-            .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription))
+            .assert(hasContentDescription("Name"))
             .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Error))
         val emptyBounds = field.getUnclippedBoundsInRoot()
+        fun labelShowsColor(color: Color): Boolean {
+            val node = compose.onNodeWithTag("name-field")
+            val pixels = node.captureToImage().toPixelMap()
+            val labelHeight = with(compose.density) { (field.getUnclippedBoundsInRoot().top - node.getUnclippedBoundsInRoot().top).roundToPx() }
+            return (0 until labelHeight).any { y ->
+                (0 until pixels.width).any { x -> pixels[x, y].toArgb() == color.toArgb() }
+            }
+        }
+        assertTrue(labelShowsColor(palette.ink2))
         clear.assertDoesNotExist()
         val unfocused = field.captureToImage().toPixelMap()
         assertOutlineColor(palette.borderInput, palette.sunken, unfocused)
@@ -293,32 +396,41 @@ class Phase1KitControlsTests : DebugComposeTest() {
 
         field.performClick().performTextInput("K")
         assertEquals(emptyBounds, field.getUnclippedBoundsInRoot())
-        label.assertIsDisplayed()
         clear.assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
             .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
         field.performTextInput("odera")
         field.performImeAction()
         field.assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("Kodera")))
+            .assert(hasContentDescription("Name"))
+        compose.onAllNodesWithContentDescription("Name").assertCountEquals(1)
         placeholder.assertDoesNotExist()
         compose.runOnIdle { assertEquals(1, submissions) }
         val focused = field.captureToImage().toPixelMap()
-        assertOutlineColor(palette.action, palette.sunken, focused)
+        assertTwoDpOutline(palette.action, palette.sunken, focused)
 
-        compose.runOnIdle { errorMessage = "Name unavailable" }
+        compose.runOnIdle {
+            description = "Display name"
+            focusManager.clearFocus()
+            errorMessage = "Name unavailable"
+        }
         field.assert(SemanticsMatcher.expectValue(SemanticsProperties.Error, "Name unavailable"))
+            .assert(hasContentDescription("Display name"))
+        compose.onNodeWithContentDescription("Name").assertDoesNotExist()
         compose.onNodeWithText("Name unavailable", useUnmergedTree = true).assertIsDisplayed()
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
         val invalid = field.captureToImage().toPixelMap()
-        assertOutlineColor(palette.bad, palette.sunken, invalid)
+        assertTwoDpOutline(palette.bad, palette.sunken, invalid)
 
         val editsBeforeDisable = compose.runOnIdle {
             enabled = false
             edits
         }
         field.assertIsNotEnabled()
+        assertTrue(labelShowsColor(palette.onDisabled))
         clear.assertDoesNotExist()
         val disabled = field.captureToImage().toPixelMap()
         assertOutlineColor(palette.borderSoft, palette.disabled, disabled)
+        assertPixel(palette.disabled, disabled, disabled.width / 2, 2)
         assertPixel(palette.disabled, disabled, disabled.width / 2, disabled.height / 3)
         field.performTouchInput { click() }.performKeyInput { pressKey(Key.A) }
         compose.runOnIdle {
@@ -411,12 +523,34 @@ class Phase1KitControlsTests : DebugComposeTest() {
         }
         val flat = compose.onNodeWithTag("Light-false-frame").captureToImage().toPixelMap()
         val raised = compose.onNodeWithTag("Light-true-frame").captureToImage().toPixelMap()
-        val belowCard = flat.height * 7 / 8
+        val belowCard = flat.height - with(compose.density) { 15.dp.roundToPx() }
         assertPixel(Theme.Light.palette.page, flat, flat.width / 2, belowCard)
         assertTrue(
             "Raised card casts a shadow below its surface",
             raised[raised.width / 2, belowCard] != flat[flat.width / 2, belowCard],
         )
+    }
+
+    @Test
+    fun cardSpacesChildrenButListGroupKeepsItsRowsFlush() {
+        compose.setContent {
+            KoderaTheme {
+                Column {
+                    KCard {
+                        Box(Modifier.size(20.dp).testTag("card-first"))
+                        Box(Modifier.size(20.dp).testTag("card-second"))
+                    }
+                    KListGroup {
+                        Box(Modifier.size(20.dp).testTag("group-first"))
+                        Box(Modifier.size(20.dp).testTag("group-second"))
+                    }
+                }
+            }
+        }
+        fun gap(prefix: String) = compose.onNodeWithTag("$prefix-second").getUnclippedBoundsInRoot().top -
+            compose.onNodeWithTag("$prefix-first").getUnclippedBoundsInRoot().bottom
+        assertEquals(KoderaTokens.Space.s3, gap("card"))
+        assertEquals(0.dp, gap("group"))
     }
 
     private fun assertPixel(expected: Color, pixels: PixelMap, x: Int, y: Int) {
@@ -433,6 +567,13 @@ class Phase1KitControlsTests : DebugComposeTest() {
                 abs(blend.blue - actual.blue) <= 2f / 255f
         }
         assertTrue("Expected outline color $expected over $container, found $actual", matches)
+    }
+
+    private fun assertTwoDpOutline(outline: Color, container: Color, pixels: PixelMap) {
+        val thickness = with(compose.density) { 2.dp.roundToPx() }
+        val center = pixels.width / 2
+        assertPixel(outline, pixels, center, thickness - 1)
+        assertPixel(container, pixels, center, thickness)
     }
 
     private fun assertContainsContentColor(expected: Color, pixels: PixelMap) {

@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -32,17 +33,30 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import io.kodera.android.R
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 
 internal enum class KButtonVariant { Primary, Secondary, Tertiary, Destructive }
 
-internal enum class KButtonSize(val minHeight: Dp) {
-    Lg(KoderaTokens.Mobile.Row.member),
-    Md(KoderaTokens.Mobile.Composer.attachSize),
-    Sm(KoderaTokens.Mobile.Icon.xl),
+internal enum class KButtonSize(val minHeight: Dp, val horizontalPadding: Dp) {
+    Lg(KoderaTokens.Mobile.Row.member, KoderaTokens.Space.s4),
+    Md(KoderaTokens.Mobile.Composer.attachSize, KoderaTokens.Space.s3),
+    Sm(KoderaTokens.Mobile.Icon.xl, KoderaTokens.Space.s2);
+
+    val textStyle: TextStyle
+        get() = with(NativeTypography.mobile) {
+            when (this@KButtonSize) {
+                Lg -> headline
+                Md -> callout
+                Sm -> footnote
+            }
+        }
 }
 
 @Composable
@@ -51,7 +65,7 @@ internal fun KButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     variant: KButtonVariant = KButtonVariant.Primary,
-    size: KButtonSize = KButtonSize.Md,
+    size: KButtonSize = KButtonSize.Lg,
     leadingIcon: KIconName? = null,
     loading: Boolean = false,
     enabled: Boolean = true,
@@ -72,11 +86,12 @@ internal fun KButton(
     }
     val shape = RoundedCornerShape(KoderaTokens.Radius.md)
     val width = if (fullWidth) Modifier.fillMaxWidth() else Modifier
-    val border = if (variant == KButtonVariant.Secondary) {
+    val border = if (variant == KButtonVariant.Secondary && enabled) {
         Modifier.border(BorderStroke(KoderaTokens.Mobile.Border.hairline, palette.border), shape)
     } else {
         Modifier
     }
+    val loadingDescription = if (loading) stringResource(R.string.kit_loading) else null
 
     Box(
         modifier = modifier.then(width).kHitTarget()
@@ -88,7 +103,10 @@ internal fun KButton(
                 onClick = onClick,
             )
             .semantics {
-                if (loading) progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
+                if (loadingDescription != null) {
+                    stateDescription = loadingDescription
+                    progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
+                }
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -102,7 +120,7 @@ internal fun KButton(
         ) {
             Row(
                 modifier = Modifier.alpha(if (loading) 0f else 1f).padding(
-                    horizontal = KoderaTokens.Space.s3,
+                    horizontal = size.horizontalPadding,
                     vertical = KoderaTokens.Space.s1,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
@@ -116,7 +134,7 @@ internal fun KButton(
                         tint = contentColor,
                     )
                 }
-                Text(label, color = contentColor, style = NativeTypography.mobile.callout)
+                Text(label, color = contentColor, style = size.textStyle)
             }
             if (loading) {
                 CircularProgressIndicator(
@@ -148,6 +166,7 @@ internal fun KIconButton(
         highlighted -> palette.accentInk
         else -> palette.ink2
     }
+    val selectedBorder = if (highlighted) Modifier.border(1.5.dp, palette.accentInk, shape) else Modifier
 
     Box(
         modifier = modifier.kHitTarget().clip(shape)
@@ -160,7 +179,8 @@ internal fun KIconButton(
     ) {
         Box(
             modifier = Modifier.size(KoderaTokens.Mobile.Composer.attachSize)
-                .background(if (highlighted) palette.accentSoft else Color.Transparent, shape),
+                .background(if (highlighted) palette.accentSoft else Color.Transparent, shape)
+                .then(selectedBorder),
             contentAlignment = Alignment.Center,
         ) {
             KIcon(icon = icon, contentDescription = null, tint = contentColor)

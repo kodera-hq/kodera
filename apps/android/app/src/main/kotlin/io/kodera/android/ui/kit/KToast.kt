@@ -1,6 +1,5 @@
 package io.kodera.android.ui.kit
 
-import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -21,13 +20,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -38,11 +35,14 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import io.kodera.android.R
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaElevation
 import io.kodera.android.ui.theme.LocalKoderaPalette
+import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.android.ui.theme.NativeTypography
+import io.kodera.android.ui.theme.nativeElevation
 import io.kodera.tokens.KoderaTokens
 
 internal enum class KToastTone(val icon: KIconName) {
@@ -65,7 +65,8 @@ internal fun resolveKToastColors(tone: KToastTone, palette: KoderaTokens.Palette
 internal fun kToastShowsAction(actionLabel: String?, hasHandler: Boolean): Boolean =
     !actionLabel.isNullOrBlank() && hasHandler
 
-internal fun kToastUsesSlideTransition(shouldAnimate: Boolean): Boolean = shouldAnimate
+private val ToastControlShape = RoundedCornerShape(KoderaTokens.Radius.sm)
+private val ToastElevationLimit = 12.dp
 
 @Composable
 internal fun KToast(
@@ -79,7 +80,18 @@ internal fun KToast(
 ) {
     val colors = resolveKToastColors(tone, LocalKoderaPalette.current)
     val shape = RoundedCornerShape(KoderaTokens.Radius.md)
-    val shadow = LocalKoderaElevation.current.overlay.first()
+    val layer = LocalKoderaElevation.current.overlay.firstOrNull()
+    val shadow = if (layer != null) {
+        Modifier.shadow(
+            elevation = layer.nativeElevation.coerceAtMost(ToastElevationLimit),
+            shape = shape,
+            clip = false,
+            ambientColor = layer.color,
+            spotColor = layer.color,
+        )
+    } else {
+        Modifier
+    }
     val action: (@Composable () -> Unit)? =
         if (kToastShowsAction(actionLabel, hasHandler = onAction != null) && actionLabel != null && onAction != null) {
             { KToastAction(actionLabel.trim(), colors.foreground, onAction) }
@@ -90,7 +102,7 @@ internal fun KToast(
 
     Column(
         modifier = modifier.fillMaxWidth()
-            .shadow(shadow.blur, shape, clip = false, ambientColor = shadow.color, spotColor = shadow.color)
+            .then(shadow)
             .clip(shape).background(colors.background).border(Dp.Hairline, colors.border, shape)
             .semantics { if (liveRegion) this.liveRegion = LiveRegionMode.Polite }
             .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
@@ -117,7 +129,8 @@ internal fun KToast(
             if (onDismiss != null) {
                 val dismissLabel = stringResource(R.string.kit_toast_dismiss)
                 Box(
-                    modifier = Modifier.kHitTarget().clickable(role = Role.Button, onClick = onDismiss)
+                    modifier = Modifier.kHitTarget().clip(ToastControlShape)
+                        .clickable(role = Role.Button, onClick = onDismiss)
                         .semantics { contentDescription = dismissLabel },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -132,7 +145,7 @@ internal fun KToast(
 @Composable
 private fun KToastAction(label: String, foreground: Color, onClick: () -> Unit) {
     Box(
-        modifier = Modifier.kHitTarget().clickable(role = Role.Button, onClick = onClick)
+        modifier = Modifier.kHitTarget().clip(ToastControlShape).clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = KoderaTokens.Space.s2),
         contentAlignment = Alignment.Center,
     ) {
@@ -155,11 +168,7 @@ internal fun KToastHost(
     onAction: (() -> Unit)? = null,
     onDismiss: (() -> Unit)? = null,
 ) {
-    val resolver = LocalContext.current.contentResolver
-    val useSlide = remember(resolver, visible) {
-        val scale = Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
-        kToastUsesSlideTransition(KoderaMotion.shouldAnimate(scale))
-    }
+    val useSlide = !LocalKoderaReduceMotion.current
     AnimatedVisibility(
         visible = visible,
         modifier = modifier,

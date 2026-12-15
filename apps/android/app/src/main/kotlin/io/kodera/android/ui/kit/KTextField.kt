@@ -20,10 +20,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
@@ -42,11 +45,13 @@ internal fun KTextField(
     singleLine: Boolean = true,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
+    contentDescription: String? = null,
 ) {
     val palette = LocalKoderaPalette.current
     val typography = NativeTypography.mobile
     val interactionSource = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(KoderaTokens.Radius.md)
+    val effectiveLabel = contentDescription?.takeIf { it.isNotBlank() } ?: label?.takeIf { it.isNotBlank() }
     val errorText = errorMessage?.takeIf { it.isNotBlank() }
     val isError = errorText != null
     val selectionColors = TextSelectionColors(handleColor = palette.action, backgroundColor = palette.accentSoft)
@@ -81,7 +86,8 @@ internal fun KTextField(
         label?.let {
             Text(
                 text = it,
-                color = palette.ink2,
+                modifier = Modifier.clearAndSetSemantics {},
+                color = if (enabled) palette.ink2 else palette.onDisabled,
                 style = typography.footnote,
             )
         }
@@ -90,7 +96,10 @@ internal fun KTextField(
                 value = value,
                 onValueChange = onValueChange,
                 modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Mobile.HitTarget.minimum)
-                    .semantics { errorText?.let { error(it) } },
+                    .semantics {
+                        effectiveLabel?.let { this.contentDescription = it }
+                        errorText?.let { error(it) }
+                    },
                 enabled = enabled,
                 singleLine = singleLine,
                 textStyle = typography.bodyCompact.copy(color = if (enabled) palette.ink else palette.onDisabled),
@@ -130,8 +139,8 @@ internal fun KTextField(
                                 interactionSource = interactionSource,
                                 colors = colors,
                                 shape = shape,
-                                focusedBorderThickness = KoderaTokens.Mobile.Border.hairline,
-                                unfocusedBorderThickness = KoderaTokens.Mobile.Border.hairline,
+                                focusedBorderThickness = 2.dp,
+                                unfocusedBorderThickness = if (isError && enabled) 2.dp else KoderaTokens.Mobile.Border.hairline,
                             )
                         },
                     )
