@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { Avatar } from './Avatar'
+import { Avatar, initialsOf } from './Avatar'
 
 describe('Avatar', () => {
   it('shows initials from the name when there is no image', () => {
@@ -87,6 +87,13 @@ describe('Avatar', () => {
     render(<Avatar name="Prestataire" />)
 
     expect(screen.getByText('P')).toBeInTheDocument()
+  })
+
+  it('preserves full grapheme clusters for emoji and combining marks in initials', () => {
+    expect(initialsOf('🚀 Jones')).toBe('🚀J')
+    expect(initialsOf('👩‍💻 Ada')).toBe('👩‍💻A')
+    expect(initialsOf('E\u0301lodie Moreau')).toBe('E\u0301M')
+    expect(initialsOf('   ')).toBe('')
   })
 })
 

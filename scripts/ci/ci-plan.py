@@ -50,6 +50,7 @@ AREAS: dict[str, str] = {
     r"|scripts/ci/(check-native-tokens|check-release-workflow|assemble-release-sbom)\.py$"
     r"|\.github/workflows/(ci-ios|release-binaries)\.yml$",
     "android": r"apps/android/|packages/kodera-rs/|packages/design-tokens/"
+    r"|apps/ios/fixtures/(?:matrix-room-ids|kvkb1-web-v1)\.tsv$"
     r"|scripts/ci/(check-native-tokens|check-release-workflow|package-android-release|assemble-release-sbom)\.py$"
     r"|scripts/ci/export-android-runtime\.init\.gradle\.kts$"
     r"|scripts/release/upload-play-internal\.py$"
@@ -239,6 +240,12 @@ def selftest() -> None:
         ("rust core touches desktop, iOS and Android", ["packages/kodera-rs/src/lib.rs"],
          expect(rust=True, ios=True, android=True)),
         ("ios only does not trigger android", ["apps/ios/App/KoderaApp.swift"], expect(ios=True)),
+        ("shared room-id fixture reaches ios and android", ["apps/ios/fixtures/matrix-room-ids.tsv"],
+         expect(ios=True, android=True)),
+        ("shared kvkb1 fixture reaches ios and android", ["apps/ios/fixtures/kvkb1-web-v1.tsv"],
+         expect(ios=True, android=True)),
+        ("unshared ios fixture stays ios only", ["apps/ios/fixtures/other.tsv"],
+         expect(ios=True)),
         ("android only does not trigger ios", ["apps/android/app/src/main/AndroidManifest.xml"], expect(android=True)),
         ("ios workflow triggers ios only", [".github/workflows/ci-ios.yml"], expect(ios=True)),
         ("android workflow triggers android only", [".github/workflows/ci-android.yml"], expect(android=True)),
