@@ -1435,3 +1435,44 @@ extension ConversationSceneLifecycleTests {
         XCTAssertNil(time(-1, fr, eastern))
     }
 }
+
+extension ConversationSceneLifecycleTests {
+    func testJumpButtonAppearsWhenLeavingBottomAndCountsNewMessages() {
+        let initial = ConversationJumpState()
+        XCTAssertTrue(initial.isAtBottom)
+        XCTAssertFalse(initial.shouldShowJumpButton)
+        XCTAssertEqual(initial.unreadBelowCount, 0)
+
+        let away = ConversationJumpState.reduce(current: initial, isNowAtBottom: false,
+                                                newAppendedCount: 0, isOwnMessage: false)
+        XCTAssertTrue(away.shouldShowJumpButton)
+        XCTAssertEqual(away.unreadBelowCount, 0)
+
+        let first = ConversationJumpState.reduce(current: away, isNowAtBottom: false,
+                                                 newAppendedCount: 2, isOwnMessage: false)
+        let next = ConversationJumpState.reduce(current: first, isNowAtBottom: false,
+                                                newAppendedCount: 3, isOwnMessage: false)
+        XCTAssertEqual(next, ConversationJumpState(isAtBottom: false, unreadBelowCount: 5))
+        XCTAssertEqual(ConversationJumpState.reduce(current: next, isNowAtBottom: false,
+                                                    newAppendedCount: -1, isOwnMessage: false), next)
+    }
+
+    func testReturningToBottomOrSendingOwnMessageClearsUnreadCount() {
+        let away = ConversationJumpState(isAtBottom: false, unreadBelowCount: 4)
+        XCTAssertEqual(ConversationJumpState.reduce(current: away, isNowAtBottom: true,
+                                                    newAppendedCount: 2, isOwnMessage: false), ConversationJumpState())
+        XCTAssertEqual(ConversationJumpState.reduce(current: away, isNowAtBottom: false,
+                                                    newAppendedCount: 1, isOwnMessage: true), ConversationJumpState())
+    }
+
+    func testAppendedTailCountIgnoresBackfillAndHandlesCapacityEviction() {
+        // Initial load (previousLastKey == nil) never inflates unread count.
+        XCTAssertEqual(ConversationJumpState.appendedTailCount(previousLastKey: nil, messageKeys: ["a", "b"]), 0)
+        // Prepending historical backfill does not advance tail.
+        XCTAssertEqual(ConversationJumpState.appendedTailCount(previousLastKey: "b", messageKeys: ["old", "a", "b"]), 0)
+        // Sliding window at 250-item cap: head evicted while 2 new messages appended at tail.
+        XCTAssertEqual(ConversationJumpState.appendedTailCount(previousLastKey: "b", messageKeys: ["b", "c", "d"]), 2)
+        // Previous tail evicted entirely: count all visible items.
+        XCTAssertEqual(ConversationJumpState.appendedTailCount(previousLastKey: "evicted", messageKeys: ["x", "y"]), 2)
+    }
+}
