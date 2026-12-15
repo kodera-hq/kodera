@@ -145,31 +145,23 @@ struct BlockingStateView: View {
         let palette = kodera.resolvedPalette(for: colorScheme)
         ScrollView {
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s5) {
-                KoderaMonogram()
-                    .fill(palette.ink)
-                    .padding(KoderaTokens.Space.s4)
-                    .frame(width: (KoderaTokens.Space.s12 + KoderaTokens.Space.s4), height: (KoderaTokens.Space.s12 + KoderaTokens.Space.s4))
-                    .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg))
+                KMarkTile(size: .lg)
                     .accessibilityHidden(true)
                 if let title = state.titleKey {
                     Text(LocalizedStringKey(title))
-                        .font(NativeTypography.title)
+                        .koderaTextStyle(.title)
                         .accessibilityAddTraits(.isHeader)
                         .id(state.isTerminal ? state : .loading)
                         .accessibilityFocused($focusedTitle, equals: state)
                 }
                 if state == .loading { ProgressView().accessibilityHidden(true) }
                 if let body = state.bodyKey {
-                    Text(verbatim: NSLocalizedString(body, comment: "")).font(NativeTypography.body).foregroundStyle(palette.ink2)
+                    Text(verbatim: NSLocalizedString(body, comment: ""))
+                        .koderaTextStyle(.body)
+                        .foregroundStyle(palette.ink2)
                 }
                 if let action = state.actionKey {
-                    Button(action: onRetry) {
-                        Text(LocalizedStringKey(action))
-                            .font(NativeTypography.emphasis)
-                            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-                    }
-                    .buttonStyle(.bordered)
-                    .foregroundStyle(palette.accentInk)
+                    KButton(Text(LocalizedStringKey(action)), variant: .primary, fullWidth: true, action: onRetry)
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -178,22 +170,17 @@ struct BlockingStateView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            Button(role: .destructive, action: onSignOut) {
-                Text(LocalizedStringKey(state.signOutKey))
-                    .font(NativeTypography.emphasis)
-                    .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.bordered)
-            .foregroundStyle(palette.badInk)
-            .accessibilityHint(Text("session.sign_out_hint"))
-            .background {
-                GeometryReader { geometry in
-                    Color.clear.onAppear { onSignOutLayout?(geometry.frame(in: .named("blockingViewport"))) }
+            KButton(Text(LocalizedStringKey(state.signOutKey)), variant: .destructive, fullWidth: true, action: onSignOut)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: KoderaTokens.Space.s12)
+                .accessibilityHint(Text("session.sign_out_hint"))
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.onAppear { onSignOutLayout?(geometry.frame(in: .named("blockingViewport"))) }
+                    }
                 }
-            }
-            .padding(KoderaTokens.Space.s5)
-            .background(palette.page)
+                .padding(KoderaTokens.Space.s5)
+                .background(palette.page)
         }
         .foregroundStyle(palette.ink)
         .background(palette.page.ignoresSafeArea())

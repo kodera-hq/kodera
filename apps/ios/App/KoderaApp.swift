@@ -2,6 +2,7 @@ import BackgroundTasks
 import KoderaClient
 import Network
 import SwiftUI
+import UIKit
 
 enum RootAppearance {
     static let colorScheme: ColorScheme = .dark
@@ -105,25 +106,50 @@ struct SceneLifecycleBridge: ViewModifier {
 @MainActor
 struct RestoringView: View {
     @Environment(\.kodera) private var kodera
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.postAccessibilityAnnouncement) private var postAnnouncement
+    @State private var isSlow: Bool
+    let slowThreshold: Duration
 
-    private var palette: KoderaTokens.Palette {
-        kodera.palette
+    init(slowThreshold: Duration = .seconds(5), isSlowInitially: Bool = false) {
+        self.slowThreshold = slowThreshold
+        _isSlow = State(initialValue: isSlowInitially)
     }
 
     var body: some View {
+        let palette = kodera.resolvedPalette(for: colorScheme)
         VStack(spacing: KoderaTokens.Space.s4) {
-            Text("brand.name")
-                .font(NativeTypography.wordmark)
-                .foregroundStyle(palette.action)
+            KMarkTile(size: .lg)
                 .accessibilityHidden(true)
             ProgressView("session.restoring")
-                .font(NativeTypography.body)
+                .koderaTextStyle(.body)
                 .foregroundStyle(palette.ink2)
                 .tint(palette.action)
                 .accessibilityLabel(Text("session.restoring"))
+            Text("session.restoring_slow")
+                .koderaTextStyle(.footnote)
+                .foregroundStyle(palette.ink2)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .opacity(isSlow ? 1 : 0)
+                .accessibilityHidden(!isSlow)
         }
+        .frame(maxWidth: KoderaTokens.Space.shellDocumentMaxWidth)
+        .padding(KoderaTokens.Space.s5)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.page.ignoresSafeArea())
+        .task {
+            guard !isSlow else { return }
+            do {
+                try await Task.sleep(for: slowThreshold)
+                try Task.checkCancellation()
+            } catch { return }
+            isSlow = true
+            postAnnouncement(NSAttributedString(
+                string: NSLocalizedString("session.restoring_slow", comment: ""),
+                attributes: [.accessibilitySpeechQueueAnnouncement: true]
+            ))
+        }
     }
 }
 
