@@ -1249,6 +1249,54 @@
         }
       }
     },
+    "channels.search_placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search channels"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rechercher un salon"
+          }
+        }
+      }
+    },
+    "channels.no_matches": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching channels"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aucun salon trouvé"
+          }
+        }
+      }
+    },
+    "channels.try_another_search": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try another search."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Essayez une autre recherche."
+          }
+        }
+      }
+    },
     "workspace.title": {
       "localizations": {
         "fr": {
@@ -1457,22 +1505,6 @@
         }
       }
     },
-    "workspace.channel_audio": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Salon vocal"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Voice channel"
-          }
-        }
-      }
-    },
     "workspace.room_pending": {
       "localizations": {
         "fr": {
@@ -1517,6 +1549,54 @@
           "stringUnit": {
             "state": "translated",
             "value": "Archived"
+          }
+        }
+      }
+    },
+    "channel.voice_soon_badge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Coming soon"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bientôt"
+          }
+        }
+      }
+    },
+    "channel.voice_soon_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice channels are coming soon"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les salons vocaux arrivent bientôt"
+          }
+        }
+      }
+    },
+    "channel.voice_soon_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You’ll be able to join #%@ from your phone soon."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous pourrez bientôt rejoindre le salon #%@ depuis votre téléphone."
           }
         }
       }
@@ -5105,6 +5185,86 @@
         }
       }
     },
+    "workspace.menu_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace menu"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menu de l’espace"
+          }
+        }
+      }
+    },
+    "workspace.menu_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens the workspace menu."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ouvre le menu de l’espace."
+          }
+        }
+      }
+    },
+    "workspace.channel_count_zero": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No channels"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aucun salon"
+          }
+        }
+      }
+    },
+    "workspace.channel_count_one": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 channel"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 salon"
+          }
+        }
+      }
+    },
+    "workspace.channel_count_many": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld channels"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld salons"
+          }
+        }
+      }
+    },
     "workspace.refresh": {
       "localizations": {
         "en": {
@@ -5158,13 +5318,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "See who is around you, without GPS."
+            "value": "See who’s nearby."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Voyez qui est à côté de vous, sans GPS."
+            "value": "Voyez qui est près de vous."
           }
         }
       }

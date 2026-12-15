@@ -757,7 +757,7 @@ expect_refusal "a dead Localizable key" 1 \
   "Localizable.xcstrings: fixture.unused is referenced nowhere in App/; delete the unused key"
 
 # Removing the last reference of a real key makes it dead: the rule reads the real tree too.
-fresh; python3 - "$work/App/SignedInView.swift" <<'PY_DEAD'
+fresh; python3 - "$work/App/UI/Screens/ChannelListScreen.swift" <<'PY_DEAD'
 import sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8").read()

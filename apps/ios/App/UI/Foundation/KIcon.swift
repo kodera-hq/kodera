@@ -42,6 +42,8 @@ enum KIconName: String, CaseIterable, Identifiable, Sendable {
     case check
     case warning
 
+    static let voice = Self.speaker
+
     var id: String { rawValue }
 
     var systemName: String {

@@ -36,6 +36,7 @@ struct KTextField: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.isEnabled) private var environmentIsEnabled
     @FocusState private var isFocused: Bool
+    @State private var didAutoFocus = false
 
     @Binding var text: String
     let visibleLabel: Text?
@@ -47,6 +48,7 @@ struct KTextField: View {
     let isDisabled: Bool
     let submitLabel: SubmitLabel
     let onSubmit: (() -> Void)?
+    let focusOnAppear: Bool
 
     /// Creates a field with a visible label that also serves as the editable field's accessible name.
     init(
@@ -58,7 +60,8 @@ struct KTextField: View {
         onClear: (() -> Void)? = nil,
         isDisabled: Bool = false,
         submitLabel: SubmitLabel = .done,
-        onSubmit: (() -> Void)? = nil
+        onSubmit: (() -> Void)? = nil,
+        focusOnAppear: Bool = false
     ) {
         self._text = text
         self.visibleLabel = label
@@ -70,6 +73,7 @@ struct KTextField: View {
         self.isDisabled = isDisabled
         self.submitLabel = submitLabel
         self.onSubmit = onSubmit
+        self.focusOnAppear = focusOnAppear
     }
 
     /// Creates a field without a visible label; requires an explicit accessible name for VoiceOver.
@@ -82,7 +86,8 @@ struct KTextField: View {
         onClear: (() -> Void)? = nil,
         isDisabled: Bool = false,
         submitLabel: SubmitLabel = .done,
-        onSubmit: (() -> Void)? = nil
+        onSubmit: (() -> Void)? = nil,
+        focusOnAppear: Bool = false
     ) {
         self._text = text
         self.visibleLabel = nil
@@ -94,6 +99,7 @@ struct KTextField: View {
         self.isDisabled = isDisabled
         self.submitLabel = submitLabel
         self.onSubmit = onSubmit
+        self.focusOnAppear = focusOnAppear
     }
 
     var body: some View {
@@ -133,6 +139,11 @@ struct KTextField: View {
                 .foregroundStyle(effectiveDisabled ? palette.onDisabled : palette.ink)
                 .tint(palette.action)
                 .focused($isFocused)
+                .onAppear {
+                    guard focusOnAppear, !effectiveDisabled, !didAutoFocus else { return }
+                    didAutoFocus = true
+                    isFocused = true
+                }
                 .disabled(effectiveDisabled)
                 .submitLabel(submitLabel)
                 .onSubmit { onSubmit?() }

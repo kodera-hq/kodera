@@ -86,61 +86,22 @@ struct SignedInView: View {
     // MARK: Channels
 
     private var channelsTab: some View {
-        tabPage {
-            workspaceHeader
-            ProximityQuickCard(radio: session.proximityRadioSession, palette: palette) {
-                selectedTab = .proximity
-            }
-            workspaceSection
-        }
-    }
-
-    private var organisationName: String? {
-        session.presentationOrganisationName
-    }
-
-    private var workspaceHeader: some View {
-        HStack(alignment: .center, spacing: KoderaTokens.Space.s3) {
-            KoderaMonogram()
-                .fill(palette.ink)
-                .padding(KoderaTokens.Space.s2)
-                .frame(width: KoderaTokens.Space.s10, height: KoderaTokens.Space.s10)
-                .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
-                .overlay(
-                    RoundedRectangle(cornerRadius: KoderaTokens.Radius.md)
-                        .strokeBorder(palette.border)
-                )
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
-                Text("brand.name")
-                    .font(NativeTypography.caption)
-                    .foregroundStyle(palette.ink3)
-                if let organisationName {
-                    Text(verbatim: organisationName)
-                        .font(NativeTypography.heading)
-                        .lineLimit(1)
-                } else {
-                    Text("workspace.title")
-                        .font(NativeTypography.heading)
-                        .lineLimit(1)
-                }
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: KoderaTokens.Space.s2)
-            // Stable identity through /me and workspace progress; never replaced by the spinner/list.
-            Button(action: session.retryChannels) {
-                Image(systemName: "arrow.clockwise")
-                    .font(NativeTypography.emphasis)
-                    .foregroundStyle(palette.accentInk)
-                    .frame(width: KoderaTokens.Space.s12, height: KoderaTokens.Space.s12)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!session.canRetryChannels)
-            .accessibilityLabel(Text("workspace.refresh"))
-            .accessibilityHint(Text("workspace.retry_hint"))
-        }
+        let snapshot = session.presentationWorkspace
+        return ChannelListScreen(
+            organisationName: session.presentationOrganisationName,
+            snapshot: snapshot,
+            isWorkspaceLoaded: session.workspace == snapshot.map(OrganisationChannelsLoader.Workspace.loaded),
+            isRefreshing: isRefreshingWorkspace,
+            failureKey: hasWorkspaceFailure ? workspaceStatusKey : nil,
+            workspaceSignOutNotice: session.workspaceSignOutNotice,
+            canRetryChannels: session.canRetryChannels,
+            proximityRadioSession: session.proximityRadioSession,
+            onRefresh: session.retryChannels,
+            onOpenProximity: { selectedTab = .proximity },
+            onSignOutWorkspace: session.signOutWorkspace,
+            onOpenChannel: session.openChannel
+        )
+        .id(snapshot?.organisationId)
     }
 
     // MARK: Proximity
@@ -269,7 +230,7 @@ struct SignedInView: View {
         case .loaded: workspaceStatusKey
         }
     }
-    /// The sole automatic status source: no list/spinner announcement or focus movement.
+    /// Announces member and workspace status without moving focus.
     private func announceStatus() {
         guard case .signedIn = session.phase, let key = announcementKey else { lastAnnouncement = nil; return }
         guard key != lastAnnouncement else { return }
@@ -283,107 +244,6 @@ struct SignedInView: View {
         switch session.workspace {
         case .unavailable, .targetUnavailable: return true
         default: return false
-        }
-    }
-
-    private var workspaceSection: some View {
-        VStack(alignment: .leading, spacing: KoderaTokens.Space.s4) {
-            Text("workspace.title").font(NativeTypography.heading).accessibilityAddTraits(.isHeader)
-            if isRefreshingWorkspace {
-                ProgressView().accessibilityHidden(true)
-            } else if hasWorkspaceFailure {
-                if let key = workspaceStatusKey {
-                    Text(LocalizedStringKey(key)).foregroundStyle(palette.ink2)
-                }
-                if session.member == .unavailable(.coreUnavailable) {
-                    Text("shell.blocked.unavailable_body").foregroundStyle(palette.ink2)
-                }
-                Button("session.retry", action: session.retryChannels).disabled(!session.canRetryChannels)
-            } else if let key = workspaceStatusKey {
-                Text(LocalizedStringKey(key)).foregroundStyle(palette.ink2)
-            }
-            if let snapshot = session.presentationWorkspace {
-                switch snapshot.setup.state {
-                case .pending: Text("workspace.setup_pending")
-                case .running: Text("workspace.setup_running")
-                case .failed: Text("workspace.setup_failed")
-                case .ready: EmptyView()
-                }
-                if snapshot.state == .notInitialised {
-                    Text("workspace.not_initialised")
-                } else {
-                    if snapshot.categories.allSatisfy({ $0.channels.isEmpty }) && snapshot.uncategorisedChannels.isEmpty {
-                        Text("workspace.empty")
-                    }
-                    ForEach(ChannelListEntry.entries(for: snapshot)) { entry in
-                        switch entry {
-                        case .uncategorisedHeader:
-                            Text("workspace.uncategorised").font(NativeTypography.emphasis).accessibilityAddTraits(.isHeader)
-                        case let .categoryHeader(_, title):
-                            Text(verbatim: title)
-                                .font(NativeTypography.emphasis)
-                                .accessibilityAddTraits(.isHeader)
-                        case let .channel(channel):
-                            channelMetadata(channel, organisationId: snapshot.organisationId)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(KoderaTokens.Space.s5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg))
-        .overlay(
-            RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg)
-                .strokeBorder(palette.borderSoft)
-        )
-    }
-
-    private func channelMetadata(_ channel: WorkspaceChannel, organisationId: String) -> some View {
-        VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
-            HStack(alignment: .center, spacing: KoderaTokens.Space.s2) {
-                if channel.lifecycle == .active {
-                    Button {
-                        session.openChannel(channel, organisationId: organisationId)
-                    } label: {
-                        HStack(spacing: KoderaTokens.Space.s2) {
-                            Image(systemName: channel.kind == .audio ? "waveform" : "number")
-                                .foregroundStyle(palette.accentInk)
-                                .accessibilityHidden(true)
-                            Text(verbatim: channel.name)
-                                .font(NativeTypography.emphasis)
-                                .foregroundStyle(palette.ink)
-                            Spacer(minLength: KoderaTokens.Space.s2)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(session.workspace != session.presentationWorkspace.map(OrganisationChannelsLoader.Workspace.loaded) || session.member == .loading)
-                } else {
-                    Text(verbatim: channel.name).font(NativeTypography.body)
-                    Spacer(minLength: KoderaTokens.Space.s2)
-                }
-            }
-            if channel.kind == .audio {
-                Text("workspace.channel_audio").font(NativeTypography.caption).foregroundStyle(palette.ink2)
-            }
-            if let key = roomKey(channel.roomState) {
-                Text(LocalizedStringKey(key)).font(NativeTypography.caption).foregroundStyle(palette.ink2)
-            }
-            if channel.lifecycle == .archived { Text("workspace.channel_archived").font(NativeTypography.caption).foregroundStyle(palette.ink3) }
-        }
-        .padding(KoderaTokens.Space.s3)
-        .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    /// A ready channel needs no line; only a channel that cannot open yet says so.
-    private func roomKey(_ state: WorkspaceChannelRoomState) -> String? {
-        switch state {
-        case .pending: "workspace.room_pending"
-        case .ready: nil
-        case .failed: "workspace.room_failed"
         }
     }
 }
@@ -443,6 +303,7 @@ enum ChannelListEntry: Equatable, Identifiable {
 /// The `#proximity` entry on the channels tab. It observes the radio session itself, so its status
 /// follows the session without the workspace model republishing.
 struct ProximityQuickCard: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var radio: VoluntaryProximityRadioSession
     let palette: KoderaTokens.Palette
     let onOpen: () -> Void
@@ -450,45 +311,38 @@ struct ProximityQuickCard: View {
     var body: some View {
         let active = radio.isSessionActive
         Button(action: onOpen) {
-            HStack(spacing: KoderaTokens.Space.s3) {
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(NativeTypography.heading)
+            HStack(spacing: KoderaTokens.Space.s2) {
+                KIcon(.aroundMe, size: .lg)
                     .foregroundStyle(active ? palette.okInk : palette.accentInk)
-                    .frame(width: KoderaTokens.Space.s12, height: KoderaTokens.Space.s12)
-                    .background(active ? palette.okSoft : palette.accentSoft,
-                                in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
+                VStack(alignment: .leading, spacing: KoderaTokens.Space.s1 / 2) {
                     Text("workspace.proximity_card_title")
-                        .font(NativeTypography.emphasis)
+                        .koderaTextStyle(.bodyCompact)
                         .foregroundStyle(palette.ink)
                     Text(LocalizedStringKey(Self.subtitleKey(isSessionActive: active, peerCount: radio.peers.count)))
-                        .font(NativeTypography.caption)
+                        .koderaTextStyle(.footnote)
                         .foregroundStyle(palette.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: KoderaTokens.Space.s2)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+
+                Spacer(minLength: 0)
+
                 if active && !radio.peers.isEmpty {
-                    Text(verbatim: "\(radio.peers.count)")
-                        .font(NativeTypography.monoCaption)
+                    Text(radio.peers.count.formatted())
+                        .koderaTextStyle(.caption)
                         .foregroundStyle(palette.onInverse)
                         .padding(.horizontal, KoderaTokens.Space.s2)
                         .padding(.vertical, KoderaTokens.Space.s1)
                         .background(palette.action, in: Capsule())
-                        .accessibilityHidden(true)
                 }
-                Image(systemName: "chevron.right")
+
+                KIcon(.chevronRight, size: .sm)
                     .foregroundStyle(palette.ink3)
-                    .accessibilityHidden(true)
             }
-            .padding(KoderaTokens.Space.s4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg))
-            .overlay(
-                RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg)
-                    .strokeBorder(active ? palette.okBorder : palette.borderSoft)
-            )
-            .contentShape(Rectangle())
+            .padding(.horizontal, KoderaTokens.Space.s3)
+            .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? KoderaTokens.Space.s2 : 0)
+            .kHitTarget()
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)

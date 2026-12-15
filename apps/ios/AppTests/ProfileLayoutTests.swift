@@ -154,6 +154,159 @@ final class ProfileLayoutTests: XCTestCase {
         }
     }
 
+    func testChannelRowsRouteVoiceToTheSheetAndTextToTheWorkspace() throws {
+        let voice = listChannel("Café vocal", kind: .audio, roomState: .pending)
+        let text = listChannel("Bienvenue")
+        var voiceSheetNames: [String] = []
+        var openedChannels: [WorkspaceChannel] = []
+        var openedOrganisation: String?
+        let screen = makeChannelList(channels: [voice, text]) { channel, organisationId in
+            openedChannels.append(channel)
+            openedOrganisation = organisationId
+        }
+        let organisationId = try XCTUnwrap(screen.snapshot?.organisationId)
+        let showVoiceSoon: (String) -> Void = { voiceSheetNames.append($0) }
+
+        try XCTUnwrap(screen.channelAction(for: voice, organisationId: organisationId, onShowVoiceSoon: showVoiceSoon))()
+        XCTAssertEqual(voiceSheetNames, [voice.name])
+        XCTAssertTrue(openedChannels.isEmpty)
+
+        try XCTUnwrap(screen.channelAction(for: text, organisationId: organisationId, onShowVoiceSoon: showVoiceSoon))()
+        XCTAssertEqual(voiceSheetNames, [voice.name])
+        XCTAssertEqual(openedChannels, [text])
+        XCTAssertEqual(openedOrganisation, organisationId)
+
+        for kind in [WorkspaceChannelKind.audio, .text] {
+            let archived = listChannel("Archives", kind: kind, lifecycle: .archived)
+            XCTAssertNil(screen.channelAction(for: archived, organisationId: organisationId, onShowVoiceSoon: showVoiceSoon))
+        }
+        for unavailableScreen in [
+            makeChannelList(channels: [text], isRefreshing: true),
+            makeChannelList(channels: [text], isWorkspaceLoaded: false),
+            makeChannelList(channels: [text], failureKey: "workspace.connection_unavailable"),
+        ] {
+            XCTAssertNil(unavailableScreen.channelAction(for: text, organisationId: organisationId, onShowVoiceSoon: showVoiceSoon))
+        }
+    }
+
+    func testArchivedChannelRowsAreDimmedWithoutAnnouncingMuted() throws {
+        let text = listChannel("Text archive", lifecycle: .archived)
+        let voice = listChannel("Voice archive", kind: .audio, lifecycle: .archived)
+        let screen = makeChannelList(channels: [text, voice])
+        let organisationId = try XCTUnwrap(screen.snapshot?.organisationId)
+        let palette = KoderaTokens.Theme.light.palette
+
+        for channel in [text, voice] {
+            let row = screen.channelRow(channel, organisationId: organisationId)
+            let colors = row.resolvedColors(in: palette)
+            XCTAssertNil(row.action)
+            XCTAssertEqual(colors.title, palette.ink3)
+            XCTAssertEqual(colors.icon, palette.ink4)
+            let expectedParts: [KChannelAccessibilityPart] = channel.kind == .audio
+                ? [.kindKey("kit.channel.voice")]
+                : []
+            XCTAssertEqual(row.accessibilityParts(colors: colors), expectedParts)
+        }
+    }
+
+    func testChannelListShowsAndAnnouncesWorkspaceWarnings() async throws {
+        let channels = [listChannel("General")]
+        let warnings = [
+            (makeChannelList(channels: channels, workspaceSignOutNotice: "session.workspace_sign_out_retry"),
+             "session.workspace_sign_out_retry"),
+            (makeChannelList(channels: channels, workspaceSignOutNotice: "session.workspace_sign_out_shared"),
+             "session.workspace_sign_out_shared"),
+            (makeChannelList(channels: channels, setupState: .failed), "workspace.setup_failed"),
+        ]
+
+        for (screen, key) in warnings {
+            let announcement = expectation(description: "Visible workspace warning announces \(key)")
+            let fixture = screen
+                .frame(width: 390, height: 714)
+                .environment(\.postAccessibilityAnnouncement, { argument in
+                    XCTAssertEqual((argument as? NSAttributedString)?.string, NSLocalizedString(key, comment: ""))
+                    announcement.fulfill()
+                })
+
+            try await withPhase1HostedView(fixture) { _ in
+                let result = await XCTWaiter.fulfillment(of: [announcement], timeout: 2)
+                XCTAssertEqual(result, .completed)
+            }
+        }
+    }
+
+    func testTwelveChannelRowsFitOnAn844PointPhoneWithSearchCollapsed() async throws {
+        let channels = (1...12).map { listChannel("Channel \($0)") }
+        let screen = makeChannelList(channels: channels)
+        let screenHeight: CGFloat = 844
+        let statusBarHeight: CGFloat = 47
+        let tabBarAndBottomInset: CGFloat = 83
+        let contentHeight = try await scrollHeight(
+            of: screen,
+            viewportHeight: screenHeight - statusBarHeight - tabBarAndBottomInset,
+            typeSize: .large,
+            width: 390,
+            fitsViewport: true
+        )
+        XCTAssertGreaterThanOrEqual(contentHeight, 12 * KoderaTokens.Mobile.HitTarget.minimum)
+    }
+
+    func testChannelListReflowsAtAX3And320Points() async throws {
+        let channels = [
+            listChannel("Bienvenue aux nouvelles équipes de conception"),
+            listChannel("Rendez-vous des équipes de conception et d’accompagnement", kind: .audio),
+            listChannel("Échanges des membres du quartier des Érables", lifecycle: .archived),
+        ]
+        let screen = makeChannelList(channels: channels)
+        let standard = try await scrollHeight(of: screen, viewportHeight: 420, typeSize: .large)
+        let expanded = try await scrollHeight(of: screen, viewportHeight: 420, typeSize: .accessibility3)
+        XCTAssertGreaterThan(expanded, standard)
+    }
+
+    func testWorkspaceMenuSheetReflowsAtAX3And320Points() async throws {
+        let sheet = WorkspaceMenuSheet(
+            workspaceName: "Communauté du quartier des Érables et des jardins partagés",
+            channelCount: 12,
+            canRetryChannels: true,
+            isWorkspaceLoaded: true,
+            onRefresh: {},
+            onOpenProximity: {},
+            onSignOutWorkspace: {}
+        )
+        let standard = try await scrollHeight(of: sheet, viewportHeight: 380, typeSize: .large)
+        let expanded = try await scrollHeight(of: sheet, viewportHeight: 380, typeSize: .accessibility3)
+        XCTAssertGreaterThan(expanded, standard)
+    }
+
+    func testWorkspaceMenuSheetSummarisesChannelCounts() {
+        let summaries: [(Int?, String?)] = [
+            (nil, nil),
+            (0, NSLocalizedString("workspace.channel_count_zero", comment: "")),
+            (1, NSLocalizedString("workspace.channel_count_one", comment: "")),
+            (12, String.localizedStringWithFormat(NSLocalizedString("workspace.channel_count_many", comment: ""), 12)),
+        ]
+
+        for (count, summary) in summaries {
+            let sheet = WorkspaceMenuSheet(
+                workspaceName: "Design Studio",
+                channelCount: count,
+                canRetryChannels: true,
+                isWorkspaceLoaded: true,
+                onRefresh: {},
+                onOpenProximity: {},
+                onSignOutWorkspace: {}
+            )
+            XCTAssertEqual(sheet.channelSummary, summary)
+        }
+    }
+
+    func testVoiceSoonSheetReflowsAtAX3And320Points() async throws {
+        let sheet = VoiceSoonSheet(channelName: "Rendez-vous des équipes de conception et d’accompagnement des nouveaux membres")
+        let standard = try await scrollHeight(of: sheet, viewportHeight: 380, typeSize: .large)
+        let expanded = try await scrollHeight(of: sheet, viewportHeight: 380, typeSize: .accessibility3)
+        XCTAssertGreaterThan(expanded, standard)
+    }
+
     @MainActor
     func testLiveThemeTransitionsRevertToSystemAppearanceInHostedWindow() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -246,18 +399,74 @@ final class ProfileLayoutTests: XCTestCase {
         )
     }
 
-    private func scrollHeight(of screen: some View, viewportHeight: CGFloat, typeSize: DynamicTypeSize) async throws -> CGFloat {
+    private func makeChannelList(
+        channels: [WorkspaceChannel],
+        isWorkspaceLoaded: Bool = true,
+        isRefreshing: Bool = false,
+        failureKey: String? = nil,
+        workspaceSignOutNotice: String? = nil,
+        setupState: WorkspaceSetupState = .ready,
+        onOpenChannel: @escaping (WorkspaceChannel, String) -> Void = { _, _ in }
+    ) -> ChannelListScreen {
+        let radioDriver = ChannelListTestRadioDriver()
+        return ChannelListScreen(
+            organisationName: "Communauté du quartier des Érables",
+            snapshot: WorkspaceSnapshot(
+                organisationId: UUID().uuidString,
+                state: .initialised,
+                setup: WorkspaceSetup(state: setupState, reason: nil),
+                canInitialise: false,
+                id: nil,
+                categories: [],
+                uncategorisedChannels: channels
+            ),
+            isWorkspaceLoaded: isWorkspaceLoaded,
+            isRefreshing: isRefreshing,
+            failureKey: failureKey,
+            workspaceSignOutNotice: workspaceSignOutNotice,
+            canRetryChannels: !isRefreshing,
+            proximityRadioSession: VoluntaryProximityRadioSession(gattDriver: radioDriver, bonjourDriver: radioDriver),
+            onRefresh: {},
+            onOpenProximity: {},
+            onSignOutWorkspace: {},
+            onOpenChannel: onOpenChannel
+        )
+    }
+
+    private func listChannel(
+        _ name: String,
+        kind: WorkspaceChannelKind = .text,
+        lifecycle: WorkspaceChannelLifecycle = .active,
+        roomState: WorkspaceChannelRoomState = .ready
+    ) -> WorkspaceChannel {
+        WorkspaceChannel(
+            id: UUID().uuidString, kind: kind, name: name, templateKey: nil,
+            topic: "", lifecycle: lifecycle, roomState: roomState, isConfidential: false
+        )
+    }
+
+    private func scrollHeight(
+        of screen: some View,
+        viewportHeight: CGFloat,
+        typeSize: DynamicTypeSize,
+        width: CGFloat = 320,
+        fitsViewport: Bool = false
+    ) async throws -> CGFloat {
         let content = screen
             .environment(\.dynamicTypeSize, typeSize)
-            .frame(width: 320, height: viewportHeight)
+            .frame(width: width, height: viewportHeight)
         var height: CGFloat = 0
         try await withPhase1HostedView(content) { host in
             host.view.layoutIfNeeded()
             let scroll = try XCTUnwrap(firstScrollView(in: host.view))
-            XCTAssertEqual(scroll.bounds.width, 320, accuracy: 1)
+            XCTAssertEqual(scroll.bounds.width, width, accuracy: 1)
             XCTAssertLessThanOrEqual(scroll.contentSize.width, scroll.bounds.width + 1)
             XCTAssertGreaterThan(scroll.contentSize.height, 0)
             height = scroll.contentSize.height
+            if fitsViewport {
+                let insets = scroll.adjustedContentInset
+                XCTAssertLessThanOrEqual(height + insets.top + insets.bottom, scroll.bounds.height + 1)
+            }
             if height > scroll.bounds.height {
                 let end = height - scroll.bounds.height + scroll.adjustedContentInset.bottom
                 scroll.setContentOffset(CGPoint(x: 0, y: end), animated: false)
@@ -271,6 +480,17 @@ final class ProfileLayoutTests: XCTestCase {
         if let scroll = view as? UIScrollView { return scroll }
         return view.subviews.lazy.compactMap { self.firstScrollView(in: $0) }.first
     }
+}
+
+@MainActor
+private final class ChannelListTestRadioDriver: ProximityGattRadioDriver, ProximityBonjourLanDriver {
+    var onPeerTokenObserved: (@MainActor (Data, Int) -> Void)?
+    var onPeerTxtObserved: (@MainActor ([String: String]) -> Void)?
+    var onFailure: (@MainActor (ProximityRadioAdapterError) -> Void)?
+
+    func startAdvertisingAndScanning(ephemeralToken: Data) throws {}
+    func startAdvertisingAndBrowsing(txtRecord: [String: String], quicPort: UInt16) throws {}
+    func stopAll() {}
 }
 
 private struct AppearanceSelectionProbe: View {
@@ -334,6 +554,59 @@ final class ChannelListEntryTests: XCTestCase {
         )
         let ids = ChannelListEntry.entries(for: snapshot).map(\.id)
         XCTAssertEqual(Set(ids).count, ids.count)
+    }
+
+    func testFilterMatchesChannelAndCategoryNamesWithoutCaseOrAccents() {
+        let snapshot = workspace(
+            categories: [("design", "Équipe Design", ["maquettes", "revue"]), ("ops", "Ops", ["cafétéria", "planning"])],
+            uncategorised: ["point café", "accueil"]
+        )
+        let channelMatches = ChannelListFilter(snapshot: snapshot, query: "  CAFE ")
+        XCTAssertTrue(channelMatches.isSearching)
+        XCTAssertEqual(channelMatches.sections.map(\.id), ["uncategorised", "category:ops"])
+        XCTAssertEqual(channelMatches.sections.flatMap(\.channels).map(\.name), ["point café", "cafétéria"])
+        XCTAssertFalse(channelMatches.showsNoMatches)
+
+        let categoryMatches = ChannelListFilter(snapshot: snapshot, query: "equipe DESIGN")
+        XCTAssertEqual(categoryMatches.sections.map(\.id), ["category:design"])
+        XCTAssertEqual(categoryMatches.sections.flatMap(\.channels).map(\.name), ["maquettes", "revue"])
+    }
+
+    func testEmptyQueryKeepsEntryOrderAndUnmatchedQueryShowsEmptyState() {
+        let snapshot = workspace(
+            categories: [("design", "Design", ["maquettes"]), ("empty", "Empty", [])],
+            uncategorised: ["accueil"]
+        )
+        for query in ["", " \n  "] {
+            let filter = ChannelListFilter(snapshot: snapshot, query: query)
+            XCTAssertFalse(filter.isSearching)
+            XCTAssertFalse(filter.showsNoMatches)
+            XCTAssertEqual(filter.sections.map(\.id), ["uncategorised", "category:design", "category:empty"])
+            XCTAssertEqual(filter.sections.flatMap(\.channels).map(\.name), ["accueil", "maquettes"])
+        }
+
+        let filter = ChannelListFilter(snapshot: snapshot, query: "calendar")
+        XCTAssertTrue(filter.showsNoMatches)
+        XCTAssertTrue(filter.sections.isEmpty)
+    }
+
+    func testCollapsedSectionsPersistPerOrganisation() throws {
+        let suite = "ChannelListEntryTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let otherOrganisationId = "22222222-2222-4222-8222-222222222222"
+        let section = "category:design"
+        let store = ChannelSectionCollapseStore(defaults: defaults)
+        XCTAssertTrue(store.collapsedSections(for: organisationId).isEmpty)
+        XCTAssertEqual(store.toggle(section, for: organisationId), [section])
+        XCTAssertTrue(store.collapsedSections(for: otherOrganisationId).isEmpty)
+        XCTAssertEqual(store.toggle("uncategorised", for: otherOrganisationId), ["uncategorised"])
+
+        let reopenedStore = ChannelSectionCollapseStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        XCTAssertEqual(reopenedStore.collapsedSections(for: organisationId), [section])
+        XCTAssertEqual(reopenedStore.collapsedSections(for: otherOrganisationId), ["uncategorised"])
+        XCTAssertTrue(reopenedStore.toggle(section, for: organisationId).isEmpty)
+        XCTAssertEqual(store.collapsedSections(for: otherOrganisationId), ["uncategorised"])
     }
 
     private func workspace(categories: [(id: String, name: String, channels: [String])], uncategorised: [String]) -> WorkspaceSnapshot {
