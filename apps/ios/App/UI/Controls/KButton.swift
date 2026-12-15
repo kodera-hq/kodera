@@ -108,6 +108,7 @@ private struct KButtonChromeStyle: ButtonStyle {
             .koderaTextStyle(size.textStyle)
             .foregroundStyle(colors.foreground)
             .padding(.horizontal, size.horizontalPadding)
+            .padding(.vertical, KoderaTokens.Space.s1)
             .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: size.minHeight)
             .background(colors.background, in: shape)
             .overlay {
@@ -214,6 +215,22 @@ private struct KIconButtonChromeStyle: ButtonStyle {
     }
 }
 
+/// Resolved token colors for a `KIconButton` state.
+struct KIconButtonColors: Equatable, Sendable {
+    let foreground: Color
+    let background: Color
+    let border: Color?
+
+    static func resolve(isSelected: Bool, isEnabled: Bool, palette: KoderaTokens.Palette) -> Self {
+        guard isEnabled else {
+            return Self(foreground: palette.onDisabled, background: .clear, border: nil)
+        }
+        return isSelected
+            ? Self(foreground: palette.accentInk, background: palette.accentSoft, border: palette.accentInk)
+            : Self(foreground: palette.ink2, background: .clear, border: nil)
+    }
+}
+
 /// Compact 36 pt visual icon button inside a guaranteed 44 pt hit target.
 ///
 /// Requires an explicit `accessibilityLabel` so icon-only controls always announce
@@ -250,26 +267,18 @@ struct KIconButton: View {
     var body: some View {
         let palette = kodera.resolvedPalette(for: colorScheme)
         let effectiveEnabled = isEnabled && environmentIsEnabled
-        let foreground: Color = if !effectiveEnabled {
-            palette.onDisabled
-        } else if isSelected {
-            palette.accentInk
-        } else {
-            palette.ink2
-        }
-        let background: Color = isSelected && effectiveEnabled ? palette.accentSoft : .clear
+        let colors = KIconButtonColors.resolve(isSelected: isSelected, isEnabled: effectiveEnabled, palette: palette)
         let visualSize = KoderaTokens.Mobile.Composer.attachSize
 
         Button(action: action) {
             KIcon(icon, size: .md)
-                .foregroundStyle(foreground)
+                .foregroundStyle(colors.foreground)
                 .frame(width: visualSize, height: visualSize)
                 .background {
                     if isRound {
-                        Circle().fill(background)
+                        chrome(Circle(), colors: colors)
                     } else {
-                        RoundedRectangle(cornerRadius: KoderaTokens.Radius.md, style: .continuous)
-                            .fill(background)
+                        chrome(RoundedRectangle(cornerRadius: KoderaTokens.Radius.md, style: .continuous), colors: colors)
                     }
                 }
                 .kHitTarget()
@@ -282,5 +291,14 @@ struct KIconButton: View {
             KoderaMotion.timingCurve(duration: KoderaTokens.Duration.fast, reduceMotion: reduceMotion),
             value: isSelected
         )
+    }
+
+    private func chrome(_ shape: some InsettableShape, colors: KIconButtonColors) -> some View {
+        shape.fill(colors.background)
+            .overlay {
+                if let border = colors.border {
+                    shape.strokeBorder(border, lineWidth: 1.5)
+                }
+            }
     }
 }

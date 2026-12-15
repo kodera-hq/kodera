@@ -19,7 +19,7 @@ final class Phase1ListPrimitivesTests: XCTestCase {
     }
 
     func testChannelRowColorSelectionMarkerAndIndicatorStateResolution() {
-        for theme in [KoderaTokens.Theme.dark, .black, .light] {
+        for theme in KoderaTokens.Theme.allCases {
             let palette = theme.palette
 
             let idle = KChannelRowColors.resolve(
@@ -34,6 +34,8 @@ final class Phase1ListPrimitivesTests: XCTestCase {
             XCTAssertNil(idle.selectionIndicator)
             XCTAssertEqual(idle.title, palette.ink2)
             XCTAssertEqual(idle.icon, palette.ink3)
+            XCTAssertEqual(idle.badgeBackground, palette.muted)
+            XCTAssertEqual(idle.titleStyle, .bodyCompact)
             XCTAssertFalse(idle.usesEmphasizedWeight)
             XCTAssertFalse(idle.showsUnreadDot)
             XCTAssertFalse(idle.showsMentionBadge)
@@ -48,6 +50,8 @@ final class Phase1ListPrimitivesTests: XCTestCase {
             )
             XCTAssertNil(unread.selectionIndicator)
             XCTAssertEqual(unread.title, palette.ink)
+            XCTAssertEqual(unread.titleStyle, .author)
+            XCTAssertEqual(unread.titleStyle.token.size, idle.titleStyle.token.size)
             XCTAssertTrue(unread.usesEmphasizedWeight)
             XCTAssertTrue(unread.showsUnreadDot)
             XCTAssertFalse(unread.showsMentionBadge)
@@ -102,6 +106,8 @@ final class Phase1ListPrimitivesTests: XCTestCase {
             XCTAssertEqual(selected.selectionIndicator, palette.ink)
             XCTAssertEqual(selected.title, palette.ink)
             XCTAssertEqual(selected.icon, palette.ink)
+            XCTAssertEqual(selected.badgeBackground, palette.surface)
+            XCTAssertEqual(selected.titleStyle, .author)
             XCTAssertTrue(selected.usesEmphasizedWeight)
 
             let voiceSoon = KChannelRowColors.resolve(
@@ -326,6 +332,88 @@ final class Phase1ListPrimitivesTests: XCTestCase {
         XCTAssertEqual(metrics.listRowHeight, 52.0)
         XCTAssertEqual(metrics.hitTargetMinimum, 44.0)
         XCTAssertEqual(metrics.hairline(displayScale: 3.0), 1.0 / 3.0, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testChannelPillLeavesRoomForTitleAt320Points() throws {
+        func render(pill: String) throws -> Phase1RenderedView {
+            try Phase1RenderedView(
+                KChannelRow(title: "Planning", isSelected: true, trailingBadgeText: pill, action: {})
+                    .koderaTheme(KoderaTheme(theme: .dark))
+                    .dynamicTypeSize(.xxxLarge)
+                    .frame(width: 320)
+            )
+        }
+
+        let short = try render(pill: "New")
+        let long = try render(pill: String(repeating: "Available soon ", count: 10))
+        try assertTrailingDetailCap(short: short, long: long, padding: KoderaTokens.Space.s3)
+    }
+
+    @MainActor
+    func testSettingsValueLeavesRoomForTitleAndAccessoryAt320Points() throws {
+        func render(value: String, at typeSize: DynamicTypeSize = .xxxLarge) throws -> Phase1RenderedView {
+            try Phase1RenderedView(
+                KSettingsRow(title: "Profile", value: value, icon: .person, accessory: .chevron)
+                    .koderaTheme(KoderaTheme(theme: .dark))
+                    .dynamicTypeSize(typeSize)
+                    .frame(width: 320)
+            )
+        }
+
+        let short = try render(value: "Auto")
+        let longValue = String(repeating: "Automatically updated ", count: 10)
+        let long = try render(value: longValue)
+        let accessorySpace = KoderaMetrics.standard.iconSM + KoderaTokens.Space.s3
+        try assertTrailingDetailCap(short: short, long: long, padding: KoderaTokens.Space.s4, accessorySpace: accessorySpace)
+        let stacked = try render(value: longValue, at: .accessibility3)
+        XCTAssertGreaterThan(stacked.height, long.height)
+    }
+
+    private func assertTrailingDetailCap(
+        short: Phase1RenderedView,
+        long: Phase1RenderedView,
+        padding: CGFloat,
+        accessorySpace: CGFloat = 0
+    ) throws {
+        XCTAssertEqual(long.width, 320)
+        XCTAssertEqual(long.height, short.height, "Long inline detail must stay on one line")
+        let changes = try XCTUnwrap(long.changedColumns(comparedWith: short))
+        let contentWidth = CGFloat(long.width) - 2 * padding
+        let detailEnd = CGFloat(long.width) - padding - accessorySpace
+        XCTAssertGreaterThanOrEqual(CGFloat(changes.lowerBound), floor(detailEnd - contentWidth * 0.42))
+        XCTAssertLessThan(CGFloat(changes.upperBound), detailEnd)
+    }
+
+    func testSectionChevronRotationTracksLayoutDirectionAndCollapseState() {
+        XCTAssertEqual(KSectionHeader.chevronRotationDegrees(isCollapsed: true, layoutDirection: .leftToRight), -90)
+        XCTAssertEqual(KSectionHeader.chevronRotationDegrees(isCollapsed: true, layoutDirection: .rightToLeft), 90)
+        XCTAssertEqual(KSectionHeader.chevronRotationDegrees(isCollapsed: false, layoutDirection: .leftToRight), 0)
+        XCTAssertEqual(KSectionHeader.chevronRotationDegrees(isCollapsed: false, layoutDirection: .rightToLeft), 0)
+    }
+
+    @MainActor
+    func testStaticSettingsRowAndSectionHeaderPreserveAccessibilityState() async throws {
+        let disabledState = KSettingsRow.staticAccessibilityState(accessory: .none, isEnabled: false)
+        let enabledState = KSettingsRow.staticAccessibilityState(accessory: .none, isEnabled: true)
+        let selectedDisabledState = KSettingsRow.staticAccessibilityState(accessory: .checkmark, isEnabled: false)
+        XCTAssertEqual(disabledState, .init(isSelected: false, isNotEnabled: true))
+        XCTAssertEqual(enabledState, .init(isSelected: false, isNotEnabled: false))
+        XCTAssertEqual(selectedDisabledState, .init(isSelected: true, isNotEnabled: true))
+
+        XCTAssertEqual(KSectionHeader.accessibilityStateKey(isCollapsed: true), "kit.section.collapsed")
+        XCTAssertEqual(KSectionHeader.accessibilityStateKey(isCollapsed: false), "kit.section.expanded")
+        XCTAssertNil(KSectionHeader.accessibilityStateKey(isCollapsed: nil))
+
+        try await withPhase1HostedView(VStack {
+            KSettingsRow(title: "Unavailable", isEnabled: false)
+            KSettingsRow(title: "Available")
+            KSectionHeader("Channels", isCollapsed: true)
+            KSectionHeader("Settings", isCollapsed: false)
+        }) { host in
+            XCTAssertGreaterThan(host.view.bounds.width, 0)
+            XCTAssertGreaterThan(host.view.bounds.height, 0)
+        }
     }
 
     @MainActor

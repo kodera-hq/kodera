@@ -48,6 +48,56 @@ final class Phase1KitControlsTests: XCTestCase {
         XCTAssertEqual(KButtonSize.sm.iconSize, .sm)
     }
 
+    @MainActor
+    func testMultilineButtonAddsVerticalInsetsAtAX3() throws {
+        let label = Text(verbatim: "Continue to the shared workspace and review your settings")
+        for size in KButtonSize.allCases {
+            let width: CGFloat = 240
+            let labelImage = try Phase1RenderedView(
+                label.koderaTextStyle(size.textStyle)
+                    .multilineTextAlignment(.center)
+                    .dynamicTypeSize(.accessibility3)
+                    .frame(width: width - 2 * size.horizontalPadding)
+            )
+            let button = try Phase1RenderedView(
+                KButton(label, size: size, fullWidth: true, action: {})
+                    .dynamicTypeSize(.accessibility3)
+                    .frame(width: width)
+            )
+            XCTAssertGreaterThan(labelImage.height, Int(size.minHeight))
+            XCTAssertEqual(CGFloat(button.height - labelImage.height), 2 * KoderaTokens.Space.s1, accuracy: 1)
+        }
+    }
+
+    func testIconButtonBorderMarksOnlyEnabledSelectionAndMeetsNonTextContrast() throws {
+        for theme in KoderaTokens.Theme.allCases {
+            let palette = theme.palette
+            let selected = KIconButtonColors.resolve(isSelected: true, isEnabled: true, palette: palette)
+            let border = try XCTUnwrap(selected.border)
+            XCTAssertEqual(border, palette.accentInk)
+            for background in [palette.surface, palette.muted] {
+                XCTAssertGreaterThanOrEqual(try phase1ContrastRatio(between: border, and: background), 3, theme.rawValue)
+            }
+            XCTAssertNil(KIconButtonColors.resolve(isSelected: false, isEnabled: true, palette: palette).border)
+            XCTAssertNil(KIconButtonColors.resolve(isSelected: true, isEnabled: false, palette: palette).border)
+        }
+    }
+
+    @MainActor
+    func testIconButtonDrawsSelectedBorderOnRoundAndRoundedChrome() throws {
+        let theme = KoderaTokens.Theme.dark
+        let reference = try Phase1RenderedView(theme.palette.accentInk.frame(width: 1, height: 1))
+        for round in [true, false] {
+            let image = try Phase1RenderedView(
+                KIconButton(.settings, accessibilityLabel: Text(verbatim: "Settings"), isSelected: true, isRound: round) {}
+                    .koderaTheme(KoderaTheme(theme: theme)),
+                scale: 3
+            )
+            let inset = (image.height - Int(KoderaTokens.Mobile.Composer.attachSize) * 3) / 2
+            XCTAssertEqual(image.pixel(x: image.width / 2, y: inset + 1), reference.pixel(x: 0, y: 0))
+        }
+    }
+
     func testKTextFieldStyleMetricsReflectIdleFocusErrorAndDisabledStates() {
         let palette = KoderaTokens.dark
 

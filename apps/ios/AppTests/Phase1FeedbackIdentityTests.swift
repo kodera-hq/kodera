@@ -54,6 +54,7 @@ final class Phase1FeedbackIdentityTests: XCTestCase {
         XCTAssertEqual(KAvatarSize.md.side, 32.0)
         XCTAssertEqual(KAvatarSize.lg.side, 36.0)
         XCTAssertEqual(KAvatarSize.xl.side, 64.0)
+        XCTAssertEqual(KAvatarSize.md.textStyle, .footnote)
 
         XCTAssertEqual(KPresenceDotSize.sm.side, 10.0)
         XCTAssertEqual(KPresenceDotSize.lg.side, 14.0)
@@ -64,6 +65,59 @@ final class Phase1FeedbackIdentityTests: XCTestCase {
         XCTAssertEqual(KBadgeFormatting.label(for: 99), "99")
         XCTAssertEqual(KBadgeFormatting.label(for: 100), "99+")
         XCTAssertEqual(KBadgeFormatting.label(for: 420), "99+")
+    }
+
+    @MainActor
+    func testAvatarMonogramsFitAndKeepTheirSizeAtAX3() throws {
+        for size in KAvatarSize.allCases {
+            func render(_ name: String, at typeSize: DynamicTypeSize) throws -> Phase1RenderedView {
+                try Phase1RenderedView(
+                    KAvatar(name: name, size: size)
+                        .koderaTheme(KoderaTheme(theme: .dark))
+                        .dynamicTypeSize(typeSize)
+                )
+            }
+
+            let standard = try render("William West", at: .large)
+            let enlarged = try render("William West", at: .accessibility3)
+            let otherInitial = try render("William Miles", at: .accessibility3)
+
+            XCTAssertEqual(enlarged.width, Int(size.side), size.rawValue)
+            XCTAssertEqual(enlarged.height, Int(size.side), size.rawValue)
+            XCTAssertNil(enlarged.changedColumns(comparedWith: standard), size.rawValue)
+            XCTAssertEqual(enlarged.pixel(x: 0, y: 0).last, 0, size.rawValue)
+            XCTAssertNotNil(enlarged.changedColumns(comparedWith: otherInitial), "Second initial missing in \(size)")
+        }
+    }
+
+    @MainActor
+    func testOfflinePresenceHasHollowCenterAndPreservesDotGeometry() throws {
+        XCTAssertEqual(KPresenceStatus.allCases.filter(\.usesHollowRing), [.offline])
+        for size in KPresenceDotSize.allCases {
+            func render(_ status: KPresenceStatus, ringColor: Color = KoderaTokens.dark.surface) throws -> Phase1RenderedView {
+                try Phase1RenderedView(
+                    KPresenceDot(status: status, ringColor: ringColor, size: size)
+                        .koderaTheme(KoderaTheme(theme: .dark))
+                )
+            }
+
+            let offline = try render(.offline)
+            let transparentOffline = try render(.offline, ringColor: .clear)
+            let idle = try render(.idle)
+            let doNotDisturb = try render(.doNotDisturb)
+            let ringWidth = Int(KoderaTokens.Mobile.Presence.ringWidth)
+            let side = Int(size.side) + ringWidth * 2
+            XCTAssertEqual(offline.width, side)
+            XCTAssertEqual(offline.height, side)
+
+            let mid = side / 2
+            let outerRing = offline.pixel(x: mid, y: 0)
+            XCTAssertEqual(offline.pixel(x: mid, y: mid), outerRing)
+            XCTAssertEqual(transparentOffline.pixel(x: mid, y: mid).last, 0)
+            XCTAssertNotEqual(offline.pixel(x: mid, y: ringWidth + 1), outerRing)
+            XCTAssertNotEqual(idle.pixel(x: mid, y: mid), outerRing)
+            XCTAssertNotEqual(doNotDisturb.pixel(x: mid, y: mid), doNotDisturb.pixel(x: mid, y: ringWidth + 1))
+        }
     }
 
     func testBannerTonesAndSkeletonReduceMotionRules() {
@@ -79,6 +133,20 @@ final class Phase1FeedbackIdentityTests: XCTestCase {
 
         XCTAssertTrue(KSkeleton.shouldAnimate(reduceMotion: false))
         XCTAssertFalse(KSkeleton.shouldAnimate(reduceMotion: true))
+    }
+
+    func testBannerAnnouncementsDefaultToWarningsAndErrorsAndRespectOverrides() {
+        for tone in KBannerTone.allCases {
+            XCTAssertEqual(
+                KBanner.shouldAnnounce(tone: tone, announcementText: "Connection lost", announcesOnAppear: nil),
+                tone == .warn || tone == .error
+            )
+            XCTAssertTrue(KBanner.shouldAnnounce(tone: tone, announcementText: "Updated", announcesOnAppear: true))
+            XCTAssertFalse(KBanner.shouldAnnounce(tone: tone, announcementText: "Updated", announcesOnAppear: false))
+            for blank in [nil, "", " \n\t"] {
+                XCTAssertFalse(KBanner.shouldAnnounce(tone: tone, announcementText: blank, announcesOnAppear: true))
+            }
+        }
     }
 
     @MainActor
