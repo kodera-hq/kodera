@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
@@ -19,6 +18,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -37,10 +39,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -62,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -79,7 +82,8 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
 import io.kodera.android.R
 import io.kodera.android.client.AttachmentUploadPayload
@@ -103,9 +107,26 @@ import io.kodera.android.domain.ChannelRoomState
 import io.kodera.android.domain.ReactionKeyValidator
 import io.kodera.android.domain.TrustPolicy
 import io.kodera.android.domain.UuidV7Identifier
+import io.kodera.android.ui.kit.KAvatar
+import io.kodera.android.ui.kit.KAvatarSize
+import io.kodera.android.ui.kit.KButton
+import io.kodera.android.ui.kit.KButtonSize
+import io.kodera.android.ui.kit.KButtonVariant
+import io.kodera.android.ui.kit.KEmptyState
+import io.kodera.android.ui.kit.KIcon
+import io.kodera.android.ui.kit.KIconButton
+import io.kodera.android.ui.kit.KIconName
+import io.kodera.android.ui.kit.KIconSize
+import io.kodera.android.ui.kit.KSkeleton
+import io.kodera.android.ui.screens.ConversationDayBucket
+import io.kodera.android.ui.screens.ConversationTimelineItem
+import io.kodera.android.ui.screens.buildConversationTimelineItems
+import io.kodera.android.ui.screens.formatConversationDateHeader
+import io.kodera.android.ui.screens.formatConversationMessageTime
 import io.kodera.android.ui.theme.CielBadgePill
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
+import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 import kotlinx.coroutines.delay
@@ -944,9 +965,10 @@ fun ChannelConversationScreen(
     val palette = LocalKoderaPalette.current
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val reduceMotion = LocalKoderaReduceMotion.current
     val listState = rememberLazyListState()
     val shareTitle = stringResource(R.string.conversation_share_action)
-    val loadingDescription = stringResource(R.string.conversation_status_connecting)
+    val timelineItems = remember(controller.messages) { buildConversationTimelineItems(controller.messages) }
 
     val shareLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -980,9 +1002,16 @@ fun ChannelConversationScreen(
         }
     }
 
-    LaunchedEffect(controller.messages.lastOrNull()?.key) {
-        if (controller.messages.isNotEmpty()) {
-            listState.animateScrollToItem(controller.messages.lastIndex)
+    val showLoadError = controller.timelineState == ConversationTimelineState.FAILED
+    LaunchedEffect(controller.messages.lastOrNull()?.key, showLoadError) {
+        if (timelineItems.isNotEmpty()) {
+            val leadingStateItems = if (showLoadError) 1 else 0
+            val targetIndex = leadingStateItems + timelineItems.lastIndex
+            if (reduceMotion) {
+                listState.scrollToItem(targetIndex)
+            } else {
+                listState.animateScrollToItem(targetIndex)
+            }
         }
     }
 
@@ -996,7 +1025,7 @@ fun ChannelConversationScreen(
                 controller = controller,
                 onBack = onBack,
             )
-            HorizontalDivider(color = palette.hairline)
+            HorizontalDivider(thickness = KoderaTokens.Mobile.Border.hairline, color = palette.borderSoft)
 
             LazyColumn(
                 state = listState,
@@ -1004,61 +1033,41 @@ fun ChannelConversationScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(horizontal = KoderaTokens.Space.s4),
-                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3,
-                    if (controller.messages.isEmpty()) Alignment.CenterVertically else Alignment.Top),
+                contentPadding = PaddingValues(vertical = KoderaTokens.Space.s2),
+                verticalArrangement = Arrangement.spacedBy(
+                    0.dp, if (timelineItems.isEmpty()) Alignment.CenterVertically else Alignment.Top,
+                ),
             ) {
-                item(key = "header-spacer") {
-                    Spacer(modifier = Modifier.heightIn(min = KoderaTokens.Space.s2))
-                }
-                if (controller.timelineState == ConversationTimelineState.FAILED) {
-                    item(key = "load-error") {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s8),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
-                        ) {
-                            Text(stringResource(controller.timelineErrorRes), style = NativeTypography.body,
-                                color = palette.ink2, textAlign = TextAlign.Center,
-                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                            controller.messagesActionRes?.let { actionRes ->
-                                OutlinedButton(onClick = controller::retryByMember, enabled = !controller.isSyncing,
-                                    modifier = Modifier.heightIn(min = KoderaTokens.Space.s12)) {
-                                    Text(stringResource(actionRes), color = palette.accentInk)
-                                }
-                            }
-                        }
+                when (controller.timelineState) {
+                    ConversationTimelineState.LOADING -> item(key = "state:loading") { ConversationLoadingState() }
+                    ConversationTimelineState.FAILED -> item(key = "state:failed") {
+                        KEmptyState(
+                            icon = KIconName.Warning,
+                            title = stringResource(controller.timelineErrorRes),
+                            actionLabel = controller.messagesActionRes?.let { stringResource(it) },
+                            actionEnabled = !controller.isSyncing,
+                            onAction = controller::retryByMember,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
                     }
-                } else if (controller.messages.isEmpty()) {
-                    item(key = "empty-state") {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s8),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (controller.timelineState == ConversationTimelineState.EMPTY) {
-                                Text(
-                                    text = stringResource(R.string.conversation_empty_timeline),
-                                    style = NativeTypography.body,
-                                    color = palette.ink3,
-                                    textAlign = TextAlign.Center,
-                                )
-                            } else {
-                                // Keep the loading announcement in the timeline.
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(KoderaTokens.Space.s6)
-                                        .semantics { contentDescription = loadingDescription },
-                                    color = palette.accentInk,
-                                )
-                            }
-                        }
+                    ConversationTimelineState.EMPTY -> item(key = "state:empty") {
+                        KEmptyState(icon = KIconName.Chat, title = stringResource(R.string.conversation_empty_timeline))
                     }
+                    ConversationTimelineState.MESSAGES -> Unit
                 }
-                if (controller.messages.isNotEmpty()) {
-                    items(
-                        items = controller.messages,
-                        key = { it.key },
-                    ) { message ->
+                items(timelineItems, key = { item ->
+                    when (item) {
+                        is ConversationTimelineItem.DaySeparator -> item.id
+                        is ConversationTimelineItem.Message -> "message:${item.message.key}"
+                    }
+                }) { item ->
+                    if (item is ConversationTimelineItem.DaySeparator) {
+                        ConversationDaySeparator(item.bucket)
+                    } else if (item is ConversationTimelineItem.Message) {
+                        val message = item.message
                         ConversationMessageItem(
                             message = message,
+                            isGroupedContinuation = item.isGroupedContinuation,
                             canRetrySend = canRetrySend,
                             failedSendHintRes = controller.failedSendHintRes,
                             onDeleteSend = controller::deleteFailedMessage,
@@ -1092,9 +1101,6 @@ fun ChannelConversationScreen(
                         )
                     }
                 }
-                item(key = "footer-spacer") {
-                    Spacer(modifier = Modifier.heightIn(min = KoderaTokens.Space.s2))
-                }
             }
 
             HorizontalDivider(color = palette.hairline)
@@ -1118,70 +1124,122 @@ private fun ConversationTopBar(
     onBack: () -> Unit,
 ) {
     val palette = LocalKoderaPalette.current
+    val scope = controller.scope
+    val largeText = LocalDensity.current.fontScale >= 1.5f
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.surface)
-            .padding(horizontal = KoderaTokens.Space.s4, vertical = KoderaTokens.Space.s3),
+        modifier = Modifier.fillMaxWidth().background(palette.surface)
+            .padding(horizontal = KoderaTokens.Space.s4, vertical = KoderaTokens.Space.s2),
         verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
     ) {
+        val showHeaderAction = controller.timelineState != ConversationTimelineState.FAILED &&
+            controller.messagesNotice != MatrixClientError.ACCESS_ENDED
+        val showOpenMessagesButton = showHeaderAction &&
+            controller.messagesNotice == MatrixClientError.OPEN_MESSAGES_REQUIRED
         Row(
-            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
+            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
         ) {
-            OutlinedButton(
-                onClick = onBack,
-                modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-            ) {
+            KIconButton(KIconName.Back, stringResource(R.string.conversation_back), onBack)
+            KIcon(
+                icon = if (scope.kind == ChannelKind.AUDIO) KIconName.Speaker else KIconName.Hash,
+                contentDescription = null, size = KIconSize.Sm, tint = palette.ink3,
+            )
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = stringResource(R.string.conversation_back),
-                    style = NativeTypography.emphasis,
-                    color = palette.accentInk,
-                )
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
-            ) {
-                Text(
-                    text = "#${controller.scope.channelName}",
-                    style = NativeTypography.heading,
-                    color = palette.ink,
+                    scope.channelName, style = NativeTypography.mobile.headline, color = palette.ink,
                     modifier = Modifier.semantics { heading() },
+                    maxLines = if (largeText) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis,
                 )
-                controller.headerStatusRes?.let { statusRes ->
-                    Text(
-                        text = stringResource(statusRes),
-                        style = NativeTypography.caption,
-                        color = palette.ink3,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                if (!largeText && scope.channelTopic.isNotEmpty()) {
+                    Text(scope.channelTopic, style = NativeTypography.mobile.footnote, color = palette.ink2,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (showHeaderAction && !(largeText && showOpenMessagesButton)) {
+                if (showOpenMessagesButton) {
+                    KButton(
+                        label = stringResource(R.string.messages_open),
+                        onClick = controller::retryByMember,
+                        variant = KButtonVariant.Secondary,
+                        size = KButtonSize.Sm,
+                        enabled = !controller.isSyncing,
+                    )
+                } else {
+                    KIconButton(
+                        icon = KIconName.Refresh,
+                        contentDescription = stringResource(R.string.conversation_sync_refresh),
+                        onClick = controller::retryByMember, enabled = !controller.isSyncing,
                     )
                 }
             }
-            if (controller.headerStatusRes != null && controller.messagesNotice != MatrixClientError.ACCESS_ENDED) OutlinedButton(
-                onClick = controller::retryByMember,
-                enabled = !controller.isSyncing,
-                modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-            ) {
-                Text(
-                    text = stringResource(when {
-                        controller.messagesNotice == MatrixClientError.OPEN_MESSAGES_REQUIRED -> R.string.messages_open
-                        controller.hasRefreshFailure -> R.string.conversation_retry_send
-                        else -> R.string.conversation_sync_refresh
-                    }),
-                    style = NativeTypography.caption,
-                    color = palette.accentInk,
-                )
-            }
         }
-        if (controller.scope.channelTopic.isNotEmpty()) {
+        if (largeText && scope.channelTopic.isNotEmpty()) {
             Text(
-                text = controller.scope.channelTopic,
-                style = NativeTypography.caption,
+                scope.channelTopic,
+                modifier = Modifier.fillMaxWidth(),
+                style = NativeTypography.mobile.footnote,
                 color = palette.ink2,
             )
         }
+        if (largeText && showOpenMessagesButton) {
+            KButton(
+                label = stringResource(R.string.messages_open),
+                onClick = controller::retryByMember,
+                variant = KButtonVariant.Secondary,
+                size = KButtonSize.Sm,
+                enabled = !controller.isSyncing,
+                fullWidth = true,
+            )
+        }
+        controller.headerStatusRes?.let { status ->
+            Text(
+                stringResource(status), style = NativeTypography.mobile.footnote, color = palette.ink2,
+                modifier = Modifier.fillMaxWidth().background(palette.muted, RoundedCornerShape(KoderaTokens.Radius.sm))
+                    .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConversationLoadingState() {
+    val palette = LocalKoderaPalette.current
+    Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3)) {
+        repeat(3) { index ->
+            Row(horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
+                KSkeleton(width = KAvatarSize.Sm.dp, height = KAvatarSize.Sm.dp, cornerRadius = KAvatarSize.Sm.dp / 2)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
+                    KSkeleton(Modifier.fillMaxWidth(0.35f + index * 0.05f), height = KoderaTokens.Space.s2)
+                    KSkeleton(Modifier.fillMaxWidth(0.85f - index * 0.12f), height = KoderaTokens.Space.s3)
+                }
+            }
+        }
+        Text(stringResource(R.string.conversation_status_connecting), style = NativeTypography.mobile.footnote,
+            color = palette.ink2, modifier = Modifier.align(Alignment.CenterHorizontally)
+                .semantics { liveRegion = LiveRegionMode.Polite })
+    }
+}
+
+@Composable
+private fun ConversationDaySeparator(bucket: ConversationDayBucket) {
+    val palette = LocalKoderaPalette.current
+    val locale = LocalConfiguration.current.locales[0] ?: java.util.Locale.ROOT
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = KoderaTokens.Space.s3),
+        horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        HorizontalDivider(Modifier.weight(1f), thickness = KoderaTokens.Mobile.Border.hairline, color = palette.borderSoft)
+        Text(
+            formatConversationDateHeader(bucket, stringResource(R.string.conversation_date_today),
+                stringResource(R.string.conversation_date_yesterday), locale),
+            style = NativeTypography.mobile.caption, color = palette.ink3,
+            modifier = Modifier.background(palette.muted, CircleShape)
+                .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s1)
+                .semantics { heading() },
+        )
+        HorizontalDivider(Modifier.weight(1f), thickness = KoderaTokens.Mobile.Border.hairline, color = palette.borderSoft)
     }
 }
 
@@ -1263,8 +1321,10 @@ internal fun Modifier.failedMessageRetry(
     ) { transactionId?.let(onRetrySend) }
 
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 private fun ConversationMessageItem(
     message: MatrixTimelineMessage,
+    isGroupedContinuation: Boolean = false,
     canRetrySend: Boolean,
     failedSendHintRes: Int?,
     onDeleteSend: (String) -> Boolean,
@@ -1275,26 +1335,24 @@ private fun ConversationMessageItem(
     onShare: () -> Unit,
     onRetrySend: (String) -> Unit,
 ) {
+    val spacing = if (isGroupedContinuation) KoderaTokens.Space.s1 else KoderaTokens.Space.s3
     if (message.deliveryStatus == MatrixDeliveryStatus.FAILED) {
-        FailedConversationMessageItem(message, canRetrySend, failedSendHintRes, onRetrySend, onDeleteSend)
+        Box(Modifier.padding(top = spacing)) {
+            FailedConversationMessageItem(message, canRetrySend, failedSendHintRes, onRetrySend, onDeleteSend)
+        }
         return
     }
     val palette = LocalKoderaPalette.current
-    val context = LocalContext.current
+    val reduceMotion = LocalKoderaReduceMotion.current
     val density = LocalDensity.current
     val maxSwipePx = with(density) { KoderaTokens.Space.s12.toPx() }
     val thresholdPx = maxSwipePx * 0.85f
     var dragOffsetPx by remember(message.key) { mutableFloatStateOf(0f) }
     var isDragging by remember(message.key) { mutableStateOf(false) }
     var didTriggerSwipe by remember(message.key) { mutableStateOf(false) }
-    val animatorScale = remember(context) {
-        runCatching {
-            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f)
-        }.getOrDefault(1.0f)
-    }
     val renderedOffsetPx by animateFloatAsState(
         targetValue = dragOffsetPx,
-        animationSpec = if (isDragging || !KoderaMotion.shouldAnimate(animatorScale)) {
+        animationSpec = if (isDragging || reduceMotion) {
             snap()
         } else {
             KoderaMotion.snappySpring()
@@ -1305,13 +1363,10 @@ private fun ConversationMessageItem(
     val selectedDesc = stringResource(R.string.conversation_reaction_selected)
     val notSelectedDesc = stringResource(R.string.conversation_reaction_not_selected)
 
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .offset { IntOffset(renderedOffsetPx.roundToInt(), 0) }
-            .clip(RoundedCornerShape(KoderaTokens.Radius.lg))
-            .background(palette.surface)
-            .border(BorderStroke(KoderaTokens.Space.s1 / 4, palette.borderSoft), RoundedCornerShape(KoderaTokens.Radius.lg))
             .pointerInput(message.key, message.isRedacted) {
                 if (!message.isRedacted) {
                     detectHorizontalDragGestures(
@@ -1339,195 +1394,199 @@ private fun ConversationMessageItem(
                     )
                 }
             }
-            .padding(KoderaTokens.Space.s4),
-        verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+            .padding(top = spacing),
+        horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
     ) {
-        val preview = message.replyPreview
-        if (preview != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(KoderaTokens.Space.s1)
-                        .heightIn(min = KoderaTokens.Space.s4)
-                        .background(palette.action),
-                )
-                Text(
-                    text = "${preview.sender}: ${preview.bodyExcerpt}",
-                    style = NativeTypography.caption,
-                    color = palette.ink2,
-                )
+        val locale = LocalConfiguration.current.locales[0] ?: java.util.Locale.ROOT
+        val formattedTime = formatConversationMessageTime(message.originServerTs, locale)
+        if (isGroupedContinuation) {
+            val continuationAttribution = if (formattedTime != null) {
+                "${message.senderDisplayName}, $formattedTime"
+            } else {
+                message.senderDisplayName
             }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(text = message.senderDisplayName, style = NativeTypography.emphasis, color = palette.ink)
-                if (message.isEdited && !message.isRedacted) {
-                    Text(
-                        text = stringResource(R.string.conversation_edited_badge),
-                        style = NativeTypography.caption,
-                        color = palette.ink3,
-                    )
-                }
-            }
-            when (message.deliveryStatus) {
-                MatrixDeliveryStatus.SENDING -> Text(
-                    text = stringResource(R.string.conversation_delivery_sending),
-                    style = NativeTypography.caption,
-                    color = palette.ink3,
-                )
-                MatrixDeliveryStatus.FAILED -> Unit
-                MatrixDeliveryStatus.SENT -> Unit
-            }
-        }
-
-        if (message.isRedacted) {
-            Text(
-                text = stringResource(R.string.conversation_redacted_placeholder),
-                style = NativeTypography.body,
-                color = palette.ink3,
+            Spacer(
+                Modifier
+                    .size(KAvatarSize.Sm.dp)
+                    .semantics { contentDescription = continuationAttribution },
             )
         } else {
-            if (message.body.isNotEmpty()) {
-                Text(text = message.body, style = NativeTypography.body, color = palette.ink)
+            KAvatar(name = message.senderDisplayName, identity = message.sender, size = KAvatarSize.Sm, decorative = true)
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
+            if (!isGroupedContinuation || message.isEdited || message.deliveryStatus == MatrixDeliveryStatus.SENDING) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
+                    if (!isGroupedContinuation) {
+                        Text(message.senderDisplayName, style = NativeTypography.mobile.author, color = palette.ink)
+                        formattedTime?.let {
+                            Text(it, style = NativeTypography.mobile.caption, color = palette.ink3)
+                        }
+                    }
+                    if (message.isEdited && !message.isRedacted) {
+                        Text(stringResource(R.string.conversation_edited_badge), style = NativeTypography.mobile.caption, color = palette.ink3)
+                    }
+                    if (message.deliveryStatus == MatrixDeliveryStatus.SENDING) {
+                        Text(stringResource(R.string.conversation_delivery_sending), style = NativeTypography.mobile.caption, color = palette.ink3)
+                    }
+                }
             }
-            if (message.attachments.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-                    for (ref in message.attachments) {
+            val preview = message.replyPreview
+            if (preview != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(KoderaTokens.Space.s1)
+                            .heightIn(min = KoderaTokens.Space.s4)
+                            .background(palette.action),
+                    )
+                    Text(
+                        text = "${preview.sender}: ${preview.bodyExcerpt}",
+                        style = NativeTypography.caption,
+                        color = palette.ink2,
+                    )
+                }
+            }
+
+            if (message.isRedacted) {
+                Text(
+                    text = stringResource(R.string.conversation_redacted_placeholder),
+                    style = NativeTypography.body,
+                    color = palette.ink3,
+                )
+            } else {
+                if (message.body.isNotEmpty()) {
+                    Text(text = message.body, style = NativeTypography.body, color = palette.ink)
+                }
+                if (message.attachments.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
+                        for (ref in message.attachments) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(KoderaTokens.Radius.sm))
+                                    .background(palette.muted)
+                                    .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
+                            ) {
+                                Text(
+                                    text = "${if (ref.contentType.isAudio) "🎤" else "📎"} ${ref.filename}",
+                                    style = NativeTypography.monoCaption,
+                                    color = palette.accentInk,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val reactionsAllowed = ChannelConversationController.canReact(message)
+
+            if (message.reactions.isNotEmpty() && !message.isRedacted) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                ) {
+                    for (reaction in message.reactions) {
+                        val pillShape = RoundedCornerShape(KoderaTokens.Radius.full)
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(KoderaTokens.Radius.sm))
-                                .background(palette.muted)
-                                .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
+                                .widthIn(min = KoderaTokens.Space.s12)
+                                .heightIn(min = KoderaTokens.Space.s12)
+                                .clip(pillShape)
+                                .background(if (reaction.isSelectedByMe) palette.accentSoft else palette.muted)
+                                .border(
+                                    width = KoderaTokens.Space.s1 / 4,
+                                    color = if (reaction.isSelectedByMe) palette.action else palette.borderSoft,
+                                    shape = pillShape,
+                                )
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "${reaction.key} ${reaction.count}"
+                                    stateDescription = if (reaction.isSelectedByMe) selectedDesc else notSelectedDesc
+                                    selected = reaction.isSelectedByMe
+                                }
+                                .clickable(enabled = reactionsAllowed) { onSelectEmoji(reaction.key) }
+                                .padding(horizontal = KoderaTokens.Space.s3),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = "${if (ref.contentType.isAudio) "🎤" else "📎"} ${ref.filename}",
-                                style = NativeTypography.monoCaption,
-                                color = palette.accentInk,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
+                            ) {
+                                Text(text = reaction.key, style = NativeTypography.body)
+                                Text(
+                                    text = reaction.count.toString(),
+                                    style = NativeTypography.monoCaption,
+                                    color = if (reaction.isSelectedByMe) palette.accentInk else palette.ink2,
+                                )
+                            }
                         }
                     }
                 }
             }
-        }
 
-        val reactionsAllowed = ChannelConversationController.canReact(message)
-
-        if (message.reactions.isNotEmpty() && !message.isRedacted) {
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-            ) {
-                for (reaction in message.reactions) {
-                    val pillShape = RoundedCornerShape(KoderaTokens.Radius.full)
-                    Box(
-                        modifier = Modifier
-                            .widthIn(min = KoderaTokens.Space.s12)
-                            .heightIn(min = KoderaTokens.Space.s12)
-                            .clip(pillShape)
-                            .background(if (reaction.isSelectedByMe) palette.accentSoft else palette.muted)
-                            .border(
-                                width = KoderaTokens.Space.s1 / 4,
-                                color = if (reaction.isSelectedByMe) palette.action else palette.borderSoft,
-                                shape = pillShape,
-                            )
-                            .semantics {
-                                role = Role.Button
-                                contentDescription = "${reaction.key} ${reaction.count}"
-                                stateDescription = if (reaction.isSelectedByMe) selectedDesc else notSelectedDesc
-                                selected = reaction.isSelectedByMe
-                            }
-                            .clickable(enabled = reactionsAllowed) { onSelectEmoji(reaction.key) }
-                            .padding(horizontal = KoderaTokens.Space.s3),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
+            if (isReactionBarExpanded && reactionsAllowed) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                ) {
+                    for (emoji in ReactionKeyValidator.QUICK_PALETTE) {
+                        Box(
+                            modifier = Modifier
+                                .widthIn(min = KoderaTokens.Space.s12)
+                                .heightIn(min = KoderaTokens.Space.s12)
+                                .clip(RoundedCornerShape(KoderaTokens.Radius.md))
+                                .background(palette.elevated)
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = emoji
+                                }
+                                .clickable { onSelectEmoji(emoji) },
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(text = reaction.key, style = NativeTypography.body)
-                            Text(
-                                text = reaction.count.toString(),
-                                style = NativeTypography.monoCaption,
-                                color = if (reaction.isSelectedByMe) palette.accentInk else palette.ink2,
-                            )
+                            Text(text = emoji, style = NativeTypography.heading)
                         }
                     }
                 }
             }
-        }
 
-        if (isReactionBarExpanded && reactionsAllowed) {
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-            ) {
-                for (emoji in ReactionKeyValidator.QUICK_PALETTE) {
-                    Box(
-                        modifier = Modifier
-                            .widthIn(min = KoderaTokens.Space.s12)
-                            .heightIn(min = KoderaTokens.Space.s12)
-                            .clip(RoundedCornerShape(KoderaTokens.Radius.md))
-                            .background(palette.elevated)
-                            .semantics {
-                                role = Role.Button
-                                contentDescription = emoji
-                            }
-                            .clickable { onSelectEmoji(emoji) },
-                        contentAlignment = Alignment.Center,
+            if (!message.isRedacted) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                ) {
+                    TextButton(
+                        onClick = onReply,
+                        modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
                     ) {
-                        Text(text = emoji, style = NativeTypography.heading)
+                        Text(
+                            text = stringResource(R.string.conversation_reply_action),
+                            style = NativeTypography.caption,
+                            color = palette.ink2,
+                        )
                     }
-                }
-            }
-        }
-
-        if (!message.isRedacted) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(
-                    onClick = onReply,
-                    modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                ) {
-                    Text(
-                        text = stringResource(R.string.conversation_reply_action),
-                        style = NativeTypography.caption,
-                        color = palette.ink2,
-                    )
-                }
-                TextButton(
-                    onClick = onToggleReactionBar,
-                    enabled = reactionsAllowed,
-                    modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                ) {
-                    Text(
-                        text = stringResource(R.string.conversation_react_action),
-                        style = NativeTypography.caption,
-                        color = if (reactionsAllowed) palette.ink2 else palette.ink3,
-                    )
-                }
-                TextButton(
-                    onClick = onShare,
-                    modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                ) {
-                    Text(
-                        text = stringResource(R.string.conversation_share_action),
-                        style = NativeTypography.caption,
-                        color = palette.ink2,
-                    )
+                    TextButton(
+                        onClick = onToggleReactionBar,
+                        enabled = reactionsAllowed,
+                        modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.conversation_react_action),
+                            style = NativeTypography.caption,
+                            color = if (reactionsAllowed) palette.ink2 else palette.ink3,
+                        )
+                    }
+                    TextButton(
+                        onClick = onShare,
+                        modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.conversation_share_action),
+                            style = NativeTypography.caption,
+                            color = palette.ink2,
+                        )
+                    }
                 }
             }
         }

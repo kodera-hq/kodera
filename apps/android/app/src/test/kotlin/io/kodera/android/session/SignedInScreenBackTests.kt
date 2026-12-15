@@ -209,13 +209,13 @@ class SignedInScreenBackTests : DebugComposeTest() {
         val channelTab = resources.getString(io.kodera.android.R.string.workspace_tab_channels)
         val back = resources.getString(io.kodera.android.R.string.conversation_back)
         compose.onNodeWithText("General").performClick()
-        compose.onNodeWithText(back).assertIsDisplayed()
+        compose.onNodeWithContentDescription(back).assertIsDisplayed()
         tab(channelTab).assertDoesNotExist()
         compose.runOnIdle { assertNotNull(conversation) }
         compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
         compose.onNodeWithText("General").assertIsDisplayed()
         tab(channelTab).assertIsDisplayed()
-        compose.onNodeWithText(back).assertDoesNotExist()
+        compose.onNodeWithContentDescription(back).assertDoesNotExist()
         compose.runOnIdle {
             assertNull(conversation)
             assertFalse(activity.isFinishing); assertFalse(activity.isDestroyed)

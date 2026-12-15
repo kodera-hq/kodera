@@ -40,6 +40,7 @@ internal fun KEmptyState(
     body: String? = null,
     modifier: Modifier = Modifier,
     actionLabel: String? = null,
+    actionEnabled: Boolean = true,
     onAction: (() -> Unit)? = null,
 ) {
     val palette = LocalKoderaPalette.current
@@ -67,7 +68,13 @@ internal fun KEmptyState(
             Text(body, color = palette.ink2, textAlign = TextAlign.Center, style = NativeTypography.mobile.footnote)
         }
         if (!actionLabel.isNullOrBlank() && onAction != null) {
-            KButton(label = actionLabel, onClick = onAction, variant = KButtonVariant.Primary, size = KButtonSize.Lg)
+            KButton(
+                label = actionLabel,
+                onClick = onAction,
+                variant = KButtonVariant.Primary,
+                size = KButtonSize.Lg,
+                enabled = actionEnabled,
+            )
         }
     }
 }
