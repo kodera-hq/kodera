@@ -46,7 +46,6 @@ struct WorkspaceMenuSheet: View {
                 }
             }
         }
-        .kSheetChrome(detents: [.medium, .large])
     }
 
     private var workspaceCard: some View {

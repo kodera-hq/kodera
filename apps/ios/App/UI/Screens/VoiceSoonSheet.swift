@@ -29,6 +29,5 @@ struct VoiceSoonSheet: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .kSheetChrome(detents: [.medium, .large])
     }
 }

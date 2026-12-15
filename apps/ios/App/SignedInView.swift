@@ -334,6 +334,7 @@ struct ProximityQuickCard: View {
                         .padding(.horizontal, KoderaTokens.Space.s2)
                         .padding(.vertical, KoderaTokens.Space.s1)
                         .background(palette.action, in: Capsule())
+                        .accessibilityHidden(true)
                 }
 
                 KIcon(.chevronRight, size: .sm)

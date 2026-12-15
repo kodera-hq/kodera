@@ -244,7 +244,7 @@ struct ProximityVoluntaryCheckInView: View {
                 .font(NativeTypography.monoCaption)
                 .foregroundStyle(isSelected ? palette.onInverse : palette.ink2)
                 .padding(.horizontal, stacksAccessibilityLayout ? KoderaTokens.Space.s2 : 0)
-                .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s10)
+                .frame(maxWidth: .infinity, minHeight: KoderaTokens.Mobile.HitTarget.minimum)
                 .background(isSelected ? palette.action : palette.sunken, in: Capsule())
                 .overlay(Capsule().strokeBorder(isSelected ? palette.action : palette.borderSoft))
                 .contentShape(Capsule())

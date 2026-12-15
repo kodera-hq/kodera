@@ -163,12 +163,32 @@ final class BlockingStatePresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testRestoringRendersSlowNoticeOnlyInSlowState() throws {
-        let initial = try Phase1RenderedView(RestoringView().frame(width: 393, height: 852))
-        let slow = try Phase1RenderedView(RestoringView(isSlowInitially: true).frame(width: 393, height: 852))
+    func testRestoringSlowNoticeLeavesMarkAndLabelInPlace() throws {
+        func render(isSlow: Bool) throws -> Phase1RenderedView {
+            try Phase1RenderedView(RestoringView(isSlowInitially: isSlow)
+                .environment(\.colorScheme, .light)
+                .frame(width: 393, height: 852))
+        }
+
+        let initial = try render(isSlow: false)
+        let slow = try render(isSlow: true)
         let changedColumns = try XCTUnwrap(slow.changedColumns(comparedWith: initial))
         XCTAssertLessThan(changedColumns.lowerBound, initial.width / 3)
         XCTAssertGreaterThan(changedColumns.upperBound, initial.width * 2 / 3)
+
+        let background = initial.pixel(x: 0, y: 0)
+        let initialContentRows = (0..<initial.height).filter { y in
+            (0..<initial.width).contains { x in initial.pixel(x: x, y: y) != background }
+        }
+        // The light page makes the dark mark tile measurable along with the restoring label below it.
+        let markTop = try XCTUnwrap(initialContentRows.first)
+        let labelBottom = try XCTUnwrap(initialContentRows.last)
+        XCTAssertGreaterThan(labelBottom - markTop, Int(KMarkTileSize.lg.side))
+
+        let firstChangedRow = try XCTUnwrap((0..<initial.height).first { y in
+            (0..<initial.width).contains { x in initial.pixel(x: x, y: y) != slow.pixel(x: x, y: y) }
+        })
+        XCTAssertGreaterThan(firstChangedRow, labelBottom, "Only rows below the mark tile and restoring label should change")
     }
 
     @MainActor

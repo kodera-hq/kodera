@@ -189,6 +189,28 @@ final class ProfileLayoutTests: XCTestCase {
         }
     }
 
+    func testTextChannelActionsRequireReadyWorkspaceSetup() throws {
+        let channel = listChannel("General")
+        var openedChannels: [WorkspaceChannel] = []
+
+        for state in [WorkspaceSetupState.pending, .running, .failed, .ready] {
+            let screen = makeChannelList(channels: [channel], setupState: state) { channel, _ in
+                openedChannels.append(channel)
+            }
+            let organisationId = try XCTUnwrap(screen.snapshot?.organisationId)
+            let action = screen.channelAction(for: channel, organisationId: organisationId) { _ in
+                XCTFail("A text channel should open in the workspace")
+            }
+            if state == .ready {
+                try XCTUnwrap(action)()
+            } else {
+                XCTAssertNil(action, "Workspace setup is \(state)")
+            }
+        }
+
+        XCTAssertEqual(openedChannels, [channel])
+    }
+
     func testArchivedChannelRowsAreDimmedWithoutAnnouncingMuted() throws {
         let text = listChannel("Text archive", lifecycle: .archived)
         let voice = listChannel("Voice archive", kind: .audio, lifecycle: .archived)
@@ -209,9 +231,9 @@ final class ProfileLayoutTests: XCTestCase {
         }
     }
 
-    func testChannelListShowsAndAnnouncesWorkspaceWarnings() async throws {
+    func testChannelListShowsAndAnnouncesWorkspaceNotices() async throws {
         let channels = [listChannel("General")]
-        let warnings = [
+        let notices = [
             (makeChannelList(channels: channels, workspaceSignOutNotice: "session.workspace_sign_out_retry"),
              "session.workspace_sign_out_retry"),
             (makeChannelList(channels: channels, workspaceSignOutNotice: "session.workspace_sign_out_shared"),
@@ -219,8 +241,8 @@ final class ProfileLayoutTests: XCTestCase {
             (makeChannelList(channels: channels, setupState: .failed), "workspace.setup_failed"),
         ]
 
-        for (screen, key) in warnings {
-            let announcement = expectation(description: "Visible workspace warning announces \(key)")
+        for (screen, key) in notices {
+            let announcement = expectation(description: "Visible workspace notice announces \(key)")
             let fixture = screen
                 .frame(width: 390, height: 714)
                 .environment(\.postAccessibilityAnnouncement, { argument in
@@ -305,6 +327,48 @@ final class ProfileLayoutTests: XCTestCase {
         let standard = try await scrollHeight(of: sheet, viewportHeight: 380, typeSize: .large)
         let expanded = try await scrollHeight(of: sheet, viewportHeight: 380, typeSize: .accessibility3)
         XCTAssertGreaterThan(expanded, standard)
+    }
+
+    func testPresentedVoiceSoonSheetTracksThemePreferenceInHostedWindow() async throws {
+        let preferences: [(ThemePreference, UIUserInterfaceStyle)] = [
+            (.dark, .dark), (.light, .light), (.system, .unspecified), (.black, .dark), (.system, .unspecified),
+        ]
+        for systemStyle in [UIUserInterfaceStyle.light, .dark] {
+            let (defaults, suite) = try isolatedDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let view = VoiceSoonSheetPresenter().defaultAppStorage(defaults)
+
+            try await withPhase1HostedView(view) { host in
+                let window = try XCTUnwrap(host.view.window)
+                window.overrideUserInterfaceStyle = systemStyle
+                var originalSheet: UIViewController?
+
+                for (preference, overrideStyle) in preferences {
+                    defaults.set(preference.rawValue, forKey: ThemePreference.storageKey)
+                    let expectedStyle = overrideStyle == .unspecified ? systemStyle : overrideStyle
+                    let deadline = ContinuousClock.now + .seconds(2)
+                    while ContinuousClock.now < deadline {
+                        if let sheet = host.presentedViewController,
+                           sheet.overrideUserInterfaceStyle == overrideStyle,
+                           sheet.traitCollection.userInterfaceStyle == expectedStyle {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+
+                    let sheet = try XCTUnwrap(host.presentedViewController)
+                    let context = "\(preference) preference with window style \(systemStyle.rawValue)"
+                    XCTAssertEqual(sheet.overrideUserInterfaceStyle, overrideStyle, context)
+                    XCTAssertEqual(sheet.traitCollection.userInterfaceStyle, expectedStyle, context)
+                    XCTAssertEqual(host.traitCollection.userInterfaceStyle, systemStyle, context)
+                    if let originalSheet {
+                        XCTAssertTrue(sheet === originalSheet, context)
+                    } else {
+                        originalSheet = sheet
+                    }
+                }
+            }
+        }
     }
 
     @MainActor
@@ -499,6 +563,19 @@ private struct AppearanceSelectionProbe: View {
 
     var body: some View {
         Color.clear.onAppear { onAppearSelection($selection) }
+    }
+}
+
+private struct VoiceSoonSheetPresenter: View {
+    @State private var showsSheet = false
+
+    var body: some View {
+        Color.clear
+            .sheet(isPresented: $showsSheet) {
+                VoiceSoonSheet(channelName: "General")
+                    .kSheetChrome()
+            }
+            .onAppear { showsSheet = true }
     }
 }
 

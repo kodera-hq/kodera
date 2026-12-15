@@ -146,28 +146,39 @@ struct KSheetContainer<Content: View>: View {
 /// Applies Kodera sheet detents, drag indicator, surface background, and `Radius.xl` corner radius
 /// while remaining 100% compatible with the iOS 16.0 deployment target.
 struct KSheetChromeModifier: ViewModifier {
+    @AppStorage(ThemePreference.storageKey) private var themePreference: ThemePreference = .defaultPreference
     @Environment(\.kodera) private var kodera
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorScheme) private var systemColorScheme
 
     let detents: [KSheetDetent]
     let showsDragIndicator: Bool
+    let previewPreference: ThemePreference?
 
-    init(detents: [KSheetDetent] = [.medium, .large], showsDragIndicator: Bool = true) {
+    init(detents: [KSheetDetent], showsDragIndicator: Bool, previewPreference: ThemePreference?) {
         self.detents = detents.isEmpty ? [.medium] : detents
         self.showsDragIndicator = showsDragIndicator
+        self.previewPreference = previewPreference
     }
 
     func body(content: Content) -> some View {
-        let palette = kodera.resolvedPalette(for: colorScheme)
+        let preference = previewPreference ?? themePreference
+        let theme = KoderaTheme(
+            theme: preference.resolveTheme(systemColorScheme: systemColorScheme),
+            metrics: kodera.metrics
+        )
         let resolvedDetents = Set(detents.map(\.presentationDetent))
+        // On iOS 26, a sheet can retain a preferred color scheme after it is cleared.
+        // The UIKit bridge lets the sheet inherit its window's appearance for System.
         let base = content
+            .koderaTheme(theme)
+            .background(ThemeInterfaceStyleBridge(style: preference.uiUserInterfaceStyle))
             .presentationDetents(resolvedDetents)
             .presentationDragIndicator(showsDragIndicator ? .visible : .hidden)
 
         if #available(iOS 16.4, *) {
             base
                 .presentationCornerRadius(KoderaTokens.Radius.xl)
-                .presentationBackground(palette.surface)
+                .presentationBackground(theme.palette.surface)
         } else {
             base
         }
@@ -177,8 +188,13 @@ struct KSheetChromeModifier: ViewModifier {
 extension View {
     func kSheetChrome(
         detents: [KSheetDetent] = [.medium, .large],
-        showsDragIndicator: Bool = true
+        showsDragIndicator: Bool = true,
+        previewPreference: ThemePreference? = nil
     ) -> some View {
-        modifier(KSheetChromeModifier(detents: detents, showsDragIndicator: showsDragIndicator))
+        modifier(KSheetChromeModifier(
+            detents: detents,
+            showsDragIndicator: showsDragIndicator,
+            previewPreference: previewPreference
+        ))
     }
 }
