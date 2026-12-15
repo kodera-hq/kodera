@@ -157,6 +157,7 @@ internal fun KIconButton(
     selected: Boolean? = null,
     enabled: Boolean = true,
     round: Boolean = false,
+    onClickLabel: String? = null,
 ) {
     val palette = LocalKoderaPalette.current
     val shape = if (round) CircleShape else RoundedCornerShape(KoderaTokens.Radius.md)
@@ -170,7 +171,7 @@ internal fun KIconButton(
 
     Box(
         modifier = modifier.kHitTarget().clip(shape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
             .semantics {
                 this.contentDescription = contentDescription
                 if (selected != null) this.selected = selected

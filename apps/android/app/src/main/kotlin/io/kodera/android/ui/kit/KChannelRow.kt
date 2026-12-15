@@ -28,6 +28,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -66,9 +68,11 @@ internal fun resolveKChannelRowColors(
     isMuted: Boolean,
     isVoiceSoon: Boolean,
     palette: KoderaTokens.Palette,
+    isArchived: Boolean = false,
 ): KChannelRowColors {
+    val isDimmed = isMuted || isArchived
     val showsMentionBadge = mentionCount > 0 && !isVoiceSoon
-    val showsUnreadDot = isUnread && !showsMentionBadge && !isMuted && !isVoiceSoon
+    val showsUnreadDot = isUnread && !showsMentionBadge && !isDimmed && !isVoiceSoon
     val emphasized = isSelected || showsMentionBadge || showsUnreadDot
 
     return KChannelRowColors(
@@ -76,7 +80,7 @@ internal fun resolveKChannelRowColors(
         selectionIndicator = if (isSelected) palette.ink else null,
         title = when {
             isSelected -> palette.ink
-            isVoiceSoon || isMuted -> palette.ink3
+            isVoiceSoon || isDimmed -> palette.ink3
             emphasized -> palette.ink
             else -> palette.ink2
         },
@@ -84,7 +88,7 @@ internal fun resolveKChannelRowColors(
         icon = when {
             isSelected -> palette.ink
             isVoiceSoon -> palette.ink3
-            isMuted -> palette.ink4
+            isDimmed -> palette.ink4
             emphasized -> palette.ink2
             else -> palette.ink3
         },
@@ -109,9 +113,11 @@ internal fun KChannelRow(
     isMuted: Boolean = false,
     isVoiceSoon: Boolean = false,
     trailingBadgeText: String? = null,
+    enabled: Boolean = true,
+    isArchived: Boolean = false,
 ) {
     val palette = LocalKoderaPalette.current
-    val colors = resolveKChannelRowColors(isUnread, mentionCount, isSelected, isMuted, isVoiceSoon, palette)
+    val colors = resolveKChannelRowColors(isUnread, mentionCount, isSelected, isMuted, isVoiceSoon, palette, isArchived)
     val state = kChannelRowStateDescription(kind, mentionCount, isUnread, isMuted, isVoiceSoon, colors)
     val pill = trailingBadgeText?.trim()?.takeIf {
         !colors.showsMentionBadge && !colors.showsUnreadDot && it.isNotEmpty()
@@ -129,11 +135,19 @@ internal fun KChannelRow(
     val titleStyle = if (colors.usesEmphasizedWeight) typography.author else typography.bodyCompact
     val interactionSource = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(KoderaTokens.Radius.md)
+    val interaction = if (enabled) {
+        Modifier.clickable(interactionSource, indication = null, role = Role.Button, onClick = onClick)
+    } else {
+        Modifier
+    }
 
     Box(
-        modifier = modifier.fillMaxWidth().kHitTarget()
-            .clickable(interactionSource, indication = null, role = Role.Button, onClick = onClick)
+        modifier = modifier.fillMaxWidth().kHitTarget().then(interaction)
             .semantics(mergeDescendants = true) {
+                if (!enabled) {
+                    role = Role.Button
+                    disabled()
+                }
                 if (state.isNotEmpty()) stateDescription = state
                 if (isSelected) selected = true
             },

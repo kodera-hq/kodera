@@ -39,12 +39,14 @@ class ShellPresentationTests {
             }
         }
         val shell = File(main, "io/kodera/android/session/SignedInScreen.kt").readText()
-        assertFalse(shell.contains("R.string.invite_"))
-        assertFalse(shell.contains("R.string.community_"))
-        assertFalse(shell.substringAfter("private fun WorkspaceSection(").contains("CielBadgePill"))
-        assertFalse(shell.substringAfter("private fun ChannelMetadata(").contains("OutlinedButton"))
+        val channels = File(main, "io/kodera/android/ui/screens/ChannelListScreen.kt").readText()
+        for (source in listOf(shell, channels)) {
+            assertFalse(source.contains("R.string.invite_"))
+            assertFalse(source.contains("R.string.community_"))
+        }
+        assertFalse(channels.contains("CielBadgePill"))
+        assertFalse(channels.contains("OutlinedButton"))
         assertFalse(shell.contains("BuildConfig.DEBUG"))
-        assertTrue(shell.contains("Text(category.name,"))
         // The retained debug sheet has no caller, including from diagnostics.
         val debug = File("src/debug/kotlin")
         val calls = (main.walkTopDown() + debug.walkTopDown()).filter { it.extension == "kt" }

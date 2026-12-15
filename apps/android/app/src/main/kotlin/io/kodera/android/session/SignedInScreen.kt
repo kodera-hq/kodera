@@ -8,8 +8,6 @@ import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
@@ -29,7 +27,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
-import io.kodera.android.entry.KoderaMonogramTile
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -66,12 +63,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import io.kodera.android.R
@@ -85,12 +79,15 @@ import io.kodera.android.client.WorkspaceChannelLifecycle
 import io.kodera.android.client.WorkspacePreferencesSession
 import io.kodera.android.client.WorkspaceSetupState
 import io.kodera.android.client.WorkspaceState
-import io.kodera.android.domain.ChannelKind
 import io.kodera.android.proximity.ProximityVoluntaryCheckInScreen
 import io.kodera.android.proximity.VoluntaryProximitySessionController
+import io.kodera.android.ui.kit.KIcon
+import io.kodera.android.ui.kit.KIconName
+import io.kodera.android.ui.kit.KIconSize
+import io.kodera.android.ui.kit.kHitTarget
+import io.kodera.android.ui.screens.ChannelListScreen
 import io.kodera.android.ui.screens.YouScreen
 import io.kodera.android.ui.theme.CielBadgePill
-import io.kodera.android.ui.theme.CielGlassCard
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
@@ -224,19 +221,24 @@ fun SignedInScreen(
                             contentAlignment = Alignment.TopCenter,
                         ) {
                             when (navigation.selectedTab) {
-                                WorkspaceTab.CHANNELS -> ShellColumn {
-                                    WorkspaceHeader(member = presentation.member, workspace = workspace, onRefresh = onWorkspaceRetry)
-                                    if (voluntaryProximityController != null) {
-                                        ProximityQuickCard(
-                                            controller = voluntaryProximityController,
-                                            onOpen = { navigation = navigation.select(WorkspaceTab.PROXIMITY) },
-                                        )
-                                    }
-                                    WorkspaceSection(
-                                        state = workspace,
-                                        onRetry = onWorkspaceRetry,
-                                        onOpenChannel = onOpenChannel.takeIf { actionsEnabled },
+                                WorkspaceTab.CHANNELS -> {
+                                    val openProximity = { navigation = navigation.select(WorkspaceTab.PROXIMITY) }
+                                    ChannelListScreen(
+                                        organisationName = presentation.member.organisation,
+                                        workspace = workspace,
                                         presentation = presentation.workspace,
+                                        actionsEnabled = actionsEnabled,
+                                        onRefresh = onWorkspaceRetry,
+                                        onOpenProximity = openProximity,
+                                        onOpenChannel = onOpenChannel,
+                                        onSignOutWorkspace = onSignOutWorkspace?.let { signOutWorkspace ->
+                                            { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
+                                        },
+                                        modifier = Modifier.widthIn(max = KoderaTokens.Space.shellDocumentMinWidth),
+                                        proximityCard = voluntaryProximityController?.let { controller ->
+                                            { ProximityQuickCard(controller, onOpen = openProximity) }
+                                        },
+                                        workspaceSignOutNotice = workspaceSignOutNotice,
                                     )
                                 }
                                 WorkspaceTab.PROXIMITY -> ShellColumn {
@@ -337,61 +339,6 @@ internal fun SignOutBlock(onSignOut: () -> Unit) {
     }
 }
 
-/** Monogram, organisation name and a compact refresh of the member and channel chain. */
-@Composable
-private fun WorkspaceHeader(member: MemberState.Loaded, workspace: WorkspaceViewState, onRefresh: () -> Unit) {
-    val palette = LocalKoderaPalette.current
-    val refreshing = workspace == WorkspaceViewState.Loading || workspace is WorkspaceViewState.Rereading
-    val stackedForLargeText = LocalDensity.current.fontScale >= 1.5f
-    val refreshButton: @Composable (Modifier) -> Unit = { buttonModifier ->
-        OutlinedButton(
-            onClick = onRefresh,
-            enabled = !refreshing,
-            contentPadding = PaddingValues(horizontal = KoderaTokens.Space.s3),
-            modifier = buttonModifier.heightIn(min = KoderaTokens.Space.s10),
-        ) {
-            if (refreshing) {
-                CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s4).clearAndSetSemantics {},
-                    color = palette.accentInk, strokeWidth = KoderaTokens.Space.s1 / 2)
-            } else {
-                Text(stringResource(R.string.workspace_refresh), style = NativeTypography.caption, color = palette.accentInk)
-            }
-        }
-    }
-    if (stackedForLargeText) {
-        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
-            ) {
-                KoderaMonogramTile(tileSize = KoderaTokens.Space.s10)
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-                    Text(member.organisation ?: stringResource(R.string.brand_name), style = NativeTypography.heading,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
-                    Text(stringResource(R.string.workspace_title), style = NativeTypography.caption, color = palette.ink2,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            refreshButton(Modifier.fillMaxWidth())
-        }
-    } else {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
-        ) {
-            KoderaMonogramTile(tileSize = KoderaTokens.Space.s10)
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-                Text(member.organisation ?: stringResource(R.string.brand_name), style = NativeTypography.heading,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
-                Text(stringResource(R.string.workspace_title), style = NativeTypography.caption, color = palette.ink2, maxLines = 1)
-            }
-            refreshButton(Modifier)
-        }
-    }
-}
-
 /** The `#proximity` entry of the channel list: it opens the Proximity tab, and says whether presence is on. */
 @Composable
 private fun ProximityQuickCard(controller: VoluntaryProximitySessionController, onOpen: () -> Unit) {
@@ -400,37 +347,34 @@ private fun ProximityQuickCard(controller: VoluntaryProximitySessionController, 
     val peerCount = controller.peers.size
     val hasLocalObservation = controller.peers.any { it.rssiDbm != null || it.viaMdnsLan }
     val hint = stringResource(R.string.workspace_proximity_card_hint)
+    val shape = RoundedCornerShape(KoderaTokens.Radius.md)
     Surface(
         color = palette.surface,
-        shape = RoundedCornerShape(KoderaTokens.Radius.lg),
-        border = BorderStroke(Dp.Hairline, if (active) palette.okBorder else palette.borderSoft),
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(KoderaTokens.Radius.lg))
+        shape = shape,
+        border = if (active) BorderStroke(Dp.Hairline, palette.okBorder) else null,
+        modifier = Modifier.fillMaxWidth().kHitTarget().clip(shape)
             .clickable(onClickLabel = hint, role = Role.Button, onClick = onOpen)
             .semantics(mergeDescendants = true) {},
     ) {
         Row(
-            modifier = Modifier.padding(KoderaTokens.Space.s4),
+            modifier = Modifier.padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s1),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
+            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
         ) {
-            Box(
-                modifier = Modifier.size(KoderaTokens.Space.s12)
-                    .background(if (active) palette.okSoft else palette.accentSoft, RoundedCornerShape(KoderaTokens.Radius.md)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(painterResource(R.drawable.around_me_antenna), contentDescription = null,
-                    modifier = Modifier.size(KoderaTokens.Space.s6), tint = if (active) palette.okInk else palette.accentInk)
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-                Text(stringResource(R.string.workspace_proximity_card_title), style = NativeTypography.emphasis, color = palette.ink)
+            KIcon(
+                KIconName.AroundMe, contentDescription = null, size = KIconSize.Lg,
+                tint = if (active) palette.okInk else palette.accentInk,
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1 / 2)) {
+                Text(stringResource(R.string.workspace_proximity_card_title), style = NativeTypography.mobile.bodyCompact, color = palette.ink)
                 Text(stringResource(ProximityQuickCardPresentation.subtitleRes(active, peerCount, hasLocalObservation)),
-                    style = NativeTypography.caption, color = palette.ink2)
+                    style = NativeTypography.mobile.footnote, color = palette.ink2)
             }
             if (active && peerCount > 0) {
                 CielBadgePill(label = peerCount.toString(), containerColor = palette.action, contentColor = palette.onInverse,
                     modifier = Modifier.clearAndSetSemantics {})
             }
-            Text("›", style = NativeTypography.heading, color = palette.ink3, modifier = Modifier.clearAndSetSemantics {})
+            KIcon(KIconName.ChevronRight, contentDescription = null, size = KIconSize.Sm, tint = palette.ink3)
         }
     }
 }
@@ -503,129 +447,6 @@ fun RestoringScreen() {
                 CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {},
                     color = palette.accentInk)
                 Text(stringResource(R.string.session_restoring), style = NativeTypography.body, color = palette.ink2)
-            }
-        }
-    }
-}
-
-/** One status-only live region, never the channel list or its surrounding controls. */
-@Composable
-private fun WorkspaceSection(
-    state: WorkspaceViewState,
-    onRetry: () -> Unit,
-    onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
-    presentation: WorkspaceViewState.Loaded? = null,
-) {
-    val palette = LocalKoderaPalette.current
-    CielGlassCard {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(KoderaTokens.Space.s5),
-            verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4),
-        ) {
-            Text(stringResource(R.string.workspace_title), style = NativeTypography.heading,
-                modifier = Modifier.semantics { heading() })
-            val status = when (state) {
-                WorkspaceViewState.Hidden -> null
-                WorkspaceViewState.TargetUnavailable -> R.string.workspace_service_unavailable
-                WorkspaceViewState.Loading, is WorkspaceViewState.Rereading -> R.string.workspace_loading
-                is WorkspaceViewState.Unavailable -> state.message
-                is WorkspaceViewState.Loaded -> null
-            }
-            if (state == WorkspaceViewState.Loading || state is WorkspaceViewState.Rereading) {
-                CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {},
-                    color = palette.accentInk)
-            }
-            if (status != null) Text(stringResource(status), style = NativeTypography.body, color = palette.ink2,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            if (state is WorkspaceViewState.Unavailable) {
-                OutlinedButton(onClick = onRetry, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
-                    Text(stringResource(R.string.session_retry), style = NativeTypography.emphasis, color = palette.accentInk)
-                }
-                Text(stringResource(R.string.workspace_retry_hint), style = NativeTypography.caption, color = palette.ink3)
-            }
-            val displayed = presentation ?: (state as? WorkspaceViewState.Loaded)
-            if (displayed != null) {
-                val snapshot = displayed.snapshot
-                val setupLabel = when (snapshot.setup.state) {
-                    WorkspaceSetupState.PENDING -> R.string.workspace_setup_pending
-                    WorkspaceSetupState.RUNNING -> R.string.workspace_setup_running
-                    WorkspaceSetupState.FAILED -> R.string.workspace_setup_failed
-                    WorkspaceSetupState.READY -> null
-                }
-                if (setupLabel != null) Text(stringResource(setupLabel), style = NativeTypography.body, color = palette.ink2)
-                if (snapshot.state == WorkspaceState.NOT_INITIALISED) {
-                    Text(stringResource(R.string.workspace_not_initialised), style = NativeTypography.body)
-                } else {
-                    if (snapshot.categories.all { it.channels.isEmpty() } && snapshot.uncategorisedChannels.isEmpty()) {
-                        Text(stringResource(R.string.workspace_empty), style = NativeTypography.body)
-                    }
-                    if (snapshot.uncategorisedChannels.isNotEmpty()) {
-                        Text(stringResource(R.string.workspace_uncategorised), style = NativeTypography.emphasis,
-                            modifier = Modifier.semantics { heading() })
-                        for (channel in snapshot.uncategorisedChannels) {
-                            ChannelMetadata(channel, snapshot.organisationId, onOpenChannel)
-                        }
-                    }
-                    for (category in snapshot.categories) {
-                        Text(category.name, style = NativeTypography.emphasis, modifier = Modifier.semantics { heading() })
-                        for (channel in category.channels) {
-                            ChannelMetadata(channel, snapshot.organisationId, onOpenChannel)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/** Only server-provided channel metadata; names carry no permissions or audience information. */
-@Composable
-private fun ChannelMetadata(
-    channel: WorkspaceChannel,
-    organisationId: String,
-    onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
-) {
-    val palette = LocalKoderaPalette.current
-    val presentation = channelRowPresentation(channel)
-    val isActive = presentation.isActive
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = KoderaTokens.Space.s12)
-                    .let { base ->
-                        if (isActive && onOpenChannel != null) {
-                            base.clickable { onOpenChannel(channel, organisationId) }
-                        } else {
-                            base
-                        }
-                    }
-                    .semantics(mergeDescendants = true) {},
-                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                ) {
-                    Text(presentation.name, style = if (isActive) NativeTypography.emphasis else NativeTypography.body)
-                }
-                if (channel.kind == ChannelKind.AUDIO) {
-                    Text(stringResource(R.string.workspace_channel_audio), style = NativeTypography.caption, color = palette.ink2)
-                }
-                workspaceRoomLabel(channel.roomState)?.let { label ->
-                    Text(stringResource(label), style = NativeTypography.caption, color = palette.ink2)
-                }
-                if (channel.lifecycle == WorkspaceChannelLifecycle.ARCHIVED) {
-                    Text(stringResource(R.string.workspace_channel_archived), style = NativeTypography.caption, color = palette.ink3)
-                }
             }
         }
     }

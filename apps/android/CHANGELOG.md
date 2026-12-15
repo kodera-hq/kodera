@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Show workspace sign-out notices in Channels and give stacked banners space. TalkBack announces notices politely and reads archived channels as archived. Search clears focus when submitted, and unnamed workspaces use the default title.
+
+- Browse a denser channel list, search by name, and keep sections collapsed per workspace. Open the workspace menu for Refresh, Around me, and workspace sign-out, or tap a voice channel to see what’s coming.
+
 - The redesigned You tab brings your profile, preferences, and sign-out options together. In Appearance, preview and switch between Dark, Black, Light, and System instantly.
 
 - Keep field and avatar names available to TalkBack, announce button loading in English and French, and distinguish selected controls and offline presence by shape. Apply the system's reduced-motion setting as it changes.
