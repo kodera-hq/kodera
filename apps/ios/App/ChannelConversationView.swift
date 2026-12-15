@@ -983,7 +983,12 @@ struct ChannelConversationView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.kodera) private var kodera
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.locale) private var locale
+    @Environment(\.calendar) private var calendar
+    @Environment(\.timeZone) private var timeZone
     @State private var selectedPhotos: [PhotosPickerItem] = []
     /// VoiceOver focus on the timeline state, moved there after "Try again" so focus is not lost when the
     /// button it was on goes away.
@@ -1005,7 +1010,7 @@ struct ChannelConversationView: View {
     var body: some View {
         VStack(spacing: 0) {
             conversationHeader
-            Divider().overlay(palette.hairline)
+            palette.borderSoft.frame(height: kodera.metrics.hairline(displayScale: displayScale))
             timelineSection
             Divider().overlay(palette.hairline)
             composerSection
@@ -1036,73 +1041,43 @@ struct ChannelConversationView: View {
     }
 
     private var conversationHeader: some View {
-        VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
-            HStack(alignment: .center, spacing: KoderaTokens.Space.s3) {
-                Button(action: onBack) {
-                    Label("conversation.back_to_channels", systemImage: "chevron.left")
-                        .font(NativeTypography.emphasis)
-                        .foregroundStyle(palette.accentInk)
-                        .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
-                        .contentShape(Rectangle())
+        let actionKey = model.hasLoaded ? model.channelStatusActionKey : nil
+        let statusKey = model.channelStatusKey
+        let showsStandaloneAction = actionKey != nil && statusKey == nil
+        return VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+            HStack(spacing: KoderaTokens.Space.s2) {
+                KIconButton(.back, accessibilityLabel: Text("conversation.back"), action: onBack)
+                if dynamicTypeSize.isAccessibilitySize {
+                    Spacer(minLength: KoderaTokens.Space.s2)
+                } else {
+                    channelHeading
                 }
-                .buttonStyle(.bordered)
-                .accessibilityLabel(Text("conversation.back_to_channels"))
-
-                VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
-                    HStack(spacing: KoderaTokens.Space.s2) {
-                        Image(systemName: model.scope.kind == .audio ? "waveform" : "number")
-                            .foregroundStyle(palette.ink2)
-                            .accessibilityHidden(true)
-                        Text(verbatim: model.scope.channelName)
-                            .font(NativeTypography.heading)
-                            .lineLimit(1)
-                            .accessibilityAddTraits(.isHeader)
-                    }
-                    if let statusKey = model.channelStatusKey {
-                        Text(LocalizedStringKey(statusKey))
-                            .font(NativeTypography.caption)
-                            .foregroundStyle(palette.ink3)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let actionKey = model.channelStatusActionKey {
-                        // "Open messages" on a loaded channel: the member's own tap, as on a failed first load.
-                        Button {
-                            model.reload()
-                        } label: {
-                            Text(LocalizedStringKey(actionKey))
-                                .font(NativeTypography.emphasis)
-                                .foregroundStyle(palette.accentInk)
-                                .frame(minHeight: KoderaTokens.Space.s12)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(model.isSyncing)
-                    }
-                }
-
-                Spacer(minLength: KoderaTokens.Space.s2)
-
-                // Before the channel has loaded, the timeline carries the one "Try again".
                 if model.hasLoaded {
-                    Button {
-                        model.reload()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .foregroundStyle(palette.accentInk)
-                            .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
-                            .contentShape(Rectangle())
+                    if let actionKey, showsStandaloneAction, !dynamicTypeSize.isAccessibilitySize {
+                        KButton(Text(LocalizedStringKey(actionKey)), variant: .secondary, size: .sm,
+                                isEnabled: !model.isSyncing, action: reloadTimeline)
+                    } else if actionKey == nil {
+                        KIconButton(.refresh, accessibilityLabel: Text("conversation.sync_refresh"),
+                                    isEnabled: !model.isSyncing, action: reloadTimeline)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(model.isSyncing)
-                    .accessibilityLabel(Text("conversation.sync_refresh"))
                 }
             }
-
-            if !model.scope.channelTopic.isEmpty {
-                Text(verbatim: model.scope.channelTopic)
-                    .font(NativeTypography.caption)
-                    .foregroundStyle(palette.ink2)
-                    .lineLimit(2)
+            if dynamicTypeSize.isAccessibilitySize {
+                channelHeading
+            }
+            if let actionKey, showsStandaloneAction, dynamicTypeSize.isAccessibilitySize {
+                KButton(Text(LocalizedStringKey(actionKey)), variant: .secondary, size: .sm,
+                        isEnabled: !model.isSyncing, fullWidth: true, action: reloadTimeline)
+            }
+            if let statusKey {
+                let bannerAction: (() -> Void)? = actionKey == nil ? nil : { reloadTimeline() }
+                KBanner(
+                    Text(LocalizedStringKey(statusKey)),
+                    tone: model.connectionLost ? .warn : .info,
+                    actionLabel: actionKey.map { Text(LocalizedStringKey($0)) },
+                    isActionEnabled: !model.isSyncing,
+                    onAction: bannerAction
+                )
             }
         }
         .padding(.horizontal, KoderaTokens.Space.s4)
@@ -1110,16 +1085,48 @@ struct ChannelConversationView: View {
         .background(palette.surface)
     }
 
+    private var channelHeading: some View {
+        HStack(alignment: .top, spacing: KoderaTokens.Space.s2) {
+            KIcon(model.scope.kind == .audio ? .voice : .hash, size: .sm)
+                .foregroundStyle(palette.ink3)
+            VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
+                Text(verbatim: model.scope.channelName)
+                    .koderaTextStyle(.headline)
+                    .foregroundStyle(palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                if !model.scope.channelTopic.isEmpty {
+                    Text(verbatim: model.scope.channelTopic)
+                        .koderaTextStyle(.footnote)
+                        .foregroundStyle(palette.ink2)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var timelineSection: some View {
-        ScrollViewReader { proxy in
+        let now = Date()
+        var localCalendar = calendar
+        localCalendar.timeZone = timeZone
+        let items = ConversationTimelineGrouping.buildItems(messages: model.messages, now: now, calendar: localCalendar)
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: KoderaTokens.Space.s3) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     if let placeholder = model.timelinePlaceholder {
                         timelinePlaceholder(placeholder)
                     }
-                    ForEach(model.messages, id: \.key) { message in
+                    ForEach(items) { item in
+                        switch item {
+                        case .daySeparator(_, let bucket):
+                            dateSeparator(bucket, now: now, calendar: localCalendar)
+                                .padding(.top, KoderaTokens.Space.s3)
+                        case .message(let message, let grouped):
                             ConversationMessageRow(
                                 message: message,
+                                isGroupedContinuation: grouped,
                                 channelName: model.scope.channelName,
                                 isReactionBarExpanded: model.expandedReactionMessageKey == message.key,
                                 canRetrySend: model.canRetrySend(transactionId: message.transactionId),
@@ -1150,7 +1157,9 @@ struct ChannelConversationView: View {
                                     model.deleteFailedMessage(transactionId: txnId)
                                 }
                             )
+                            .padding(.top, grouped ? KoderaTokens.Space.s1 : KoderaTokens.Space.s3)
                             .id(message.key)
+                        }
                     }
                 }
                 .padding(.horizontal, KoderaTokens.Space.s4)
@@ -1168,66 +1177,89 @@ struct ChannelConversationView: View {
         }
     }
 
+    private func dateSeparator(_ bucket: ConversationDayBucket, now: Date, calendar: Calendar) -> some View {
+        let label = ConversationTimelineGrouping.formatDateHeader(
+            bucket, locale: locale, timeZone: timeZone, now: now, calendar: calendar,
+            todayLabel: String(localized: "conversation.date_today", locale: locale),
+            yesterdayLabel: String(localized: "conversation.date_yesterday", locale: locale)
+        )
+        let hairline = kodera.metrics.hairline(displayScale: displayScale)
+        return HStack(spacing: KoderaTokens.Space.s2) {
+            palette.borderSoft.frame(height: hairline).accessibilityHidden(true)
+            Text(verbatim: label)
+                .koderaTextStyle(.caption)
+                .foregroundStyle(palette.ink3)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, KoderaTokens.Space.s3)
+                .padding(.vertical, KoderaTokens.Space.s1)
+                .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.full))
+                .layoutPriority(1)
+                .accessibilityAddTraits(.isHeader)
+            palette.borderSoft.frame(height: hairline).accessibilityHidden(true)
+        }
+    }
+
     /// Never "no messages" before the channel has loaded: loading says so, and a failed load offers to try again.
     @ViewBuilder
     private func timelinePlaceholder(_ placeholder: ChannelConversationModel.TimelinePlaceholder) -> some View {
         switch placeholder {
         case .loading:
-            ProgressView()
-                .tint(palette.action)
-                .padding(.vertical, KoderaTokens.Space.s8)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .accessibilityLabel(Text("conversation.status_connecting"))
-                .accessibilityFocused($focusedTimelineState, equals: .loading)
+            VStack(spacing: KoderaTokens.Space.s3) {
+                ForEach([KoderaTokens.Space.s8, KoderaTokens.Space.s2, KoderaTokens.Space.s12], id: \.self) { inset in
+                    HStack(alignment: .top, spacing: KoderaTokens.Space.s2) {
+                        KSkeleton(width: KoderaTokens.Mobile.Avatar.sm, height: KoderaTokens.Mobile.Avatar.sm,
+                                  cornerRadius: KoderaTokens.Radius.full)
+                        VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+                            KSkeleton(width: KoderaTokens.Space.s12 + inset, height: KoderaTokens.Space.s2)
+                            KSkeleton(height: KoderaTokens.Space.s3)
+                        }
+                    }
+                    .padding(.trailing, inset)
+                    .accessibilityHidden(true)
+                }
+                Text("conversation.status_connecting")
+                    .koderaTextStyle(.footnote)
+                    .foregroundStyle(palette.ink2)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityFocused($focusedTimelineState, equals: .loading)
+            }
         case .failed:
             let notice = model.loadNotice
-            VStack(spacing: KoderaTokens.Space.s3) {
-                if let textKey = notice.textKey {
-                    Text(LocalizedStringKey(textKey))
-                        .font(NativeTypography.body)
-                        .foregroundStyle(palette.ink2)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityFocused($focusedTimelineState, equals: .failed)
-                    loadActionButton(notice)
-                } else {
-                    // "Open messages" alone: VoiceOver lands on the action itself.
-                    loadActionButton(notice)
+            if let textKey = notice.textKey {
+                KEmptyState(icon: .warning,
+                            title: Text(LocalizedStringKey(textKey))
+                                .accessibilityFocused($focusedTimelineState, equals: .failed),
+                            actionLabel: Text(LocalizedStringKey(notice.actionKey)),
+                            isActionEnabled: !model.isSyncing,
+                            onAction: reloadTimeline)
+            } else {
+                VStack(spacing: KoderaTokens.Space.s4) {
+                    ZStack {
+                        Circle()
+                            .fill(palette.muted)
+                            .frame(width: KoderaTokens.Mobile.Avatar.xl + KoderaTokens.Space.s2,
+                                   height: KoderaTokens.Mobile.Avatar.xl + KoderaTokens.Space.s2)
+                        KIcon(.warning, size: .xl)
+                            .foregroundStyle(palette.ink3)
+                    }
+                    KButton(Text(LocalizedStringKey(notice.actionKey)), variant: .primary, size: .lg,
+                            isEnabled: !model.isSyncing, action: reloadTimeline)
                         .accessibilityFocused($focusedTimelineState, equals: .failed)
                 }
+                .padding(KoderaTokens.Space.s6)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.vertical, KoderaTokens.Space.s8)
-            .frame(maxWidth: .infinity, alignment: .center)
         case .empty:
-            Text("conversation.empty_timeline")
-                .font(NativeTypography.body)
-                .foregroundStyle(palette.ink3)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityFocused($focusedTimelineState, equals: .empty)
-                .padding(.vertical, KoderaTokens.Space.s8)
-                .frame(maxWidth: .infinity, alignment: .center)
+            KEmptyState(icon: .chat, title: Text("conversation.empty_timeline")
+                .accessibilityFocused($focusedTimelineState, equals: .empty))
         }
     }
 
-    /// Try again, or "Open messages": either is the member's own tap, the only way the sign-in sheet may stand
-    /// in for an unavailable exchange.
-    private func loadActionButton(_ notice: ChannelConversationModel.LoadNotice) -> some View {
-        Button {
-            retryRequested = true
-            model.reload()
-        } label: {
-            // accentInk, not the action tint: action on surface is under 4.5:1 in the dark palettes.
-            Text(LocalizedStringKey(notice.actionKey))
-                .font(NativeTypography.emphasis)
-                .foregroundStyle(palette.accentInk)
-                .multilineTextAlignment(.center)
-                .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
-                .padding(.horizontal, KoderaTokens.Space.s4)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.bordered)
-        .disabled(model.isSyncing)
+    private func reloadTimeline() {
+        if model.timelinePlaceholder == .failed { retryRequested = true }
+        model.reload()
     }
 
     private func announceTimelineState(_ placeholder: ChannelConversationModel.TimelinePlaceholder?) {
@@ -1421,6 +1453,7 @@ struct ChannelConversationView: View {
 @MainActor
 struct ConversationMessageRow: View {
     let message: MatrixTimelineMessage
+    var isGroupedContinuation = false
     let channelName: String
     let isReactionBarExpanded: Bool
     let canRetrySend: Bool
@@ -1434,6 +1467,9 @@ struct ConversationMessageRow: View {
     let onDeleteFailedSend: (String) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var swipeOffset: CGFloat = 0
     @State private var didTriggerSwipeHaptic = false
 
@@ -1615,21 +1651,71 @@ struct ConversationMessageRow: View {
     }
 
     private var deliveredOrSendingRow: some View {
-        VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
-            replyPreviewView
-
-            HStack(alignment: .firstTextBaseline, spacing: KoderaTokens.Space.s2) {
-                Text(verbatim: message.senderDisplayName)
-                    .font(NativeTypography.emphasis)
-                    .foregroundStyle(palette.ink)
-                if message.isEdited && !message.isRedacted {
-                    Text("conversation.edited_badge")
-                        .font(NativeTypography.caption)
-                        .foregroundStyle(palette.ink3)
-                }
-                Spacer(minLength: KoderaTokens.Space.s2)
-                deliveryStatusView
+        let formattedTime = ConversationTimelineGrouping.formatMessageTime(
+            originServerTs: message.originServerTs, locale: locale, timeZone: timeZone
+        )
+        let continuationAttribution = formattedTime.map { "\(message.senderDisplayName), \($0)" }
+            ?? message.senderDisplayName
+        return HStack(alignment: .top, spacing: KoderaTokens.Space.s2) {
+            if isGroupedContinuation {
+                Color.clear
+                    .frame(width: KoderaTokens.Mobile.Avatar.sm, height: KoderaTokens.Mobile.Avatar.sm)
+                    .accessibilityElement()
+                    .accessibilityLabel(Text(verbatim: continuationAttribution))
+                messageColumn
+            } else {
+                KAvatar(name: message.senderDisplayName, identity: message.sender, size: .sm, isDecorative: true)
+                messageColumn
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .offset(x: swipeOffset)
+        .gesture(
+            DragGesture(minimumDistance: 20, coordinateSpace: .local)
+                .onChanged { value in
+                    guard !message.isRedacted, value.translation.width > 0,
+                          abs(value.translation.width) > abs(value.translation.height) else {
+                        return
+                    }
+                    swipeOffset = min(value.translation.width, KoderaTokens.Space.s12)
+                    if swipeOffset >= swipeReplyThreshold && !didTriggerSwipeHaptic {
+                        didTriggerSwipeHaptic = true
+                        onReply()
+                    }
+                }
+                .onEnded { _ in
+                    didTriggerSwipeHaptic = false
+                    withAnimation(ChannelConversationView.timelineSpring(reduceMotion: reduceMotion)) {
+                        swipeOffset = 0
+                    }
+                }
+        )
+    }
+
+    private var messageColumn: some View {
+        VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+            if !isGroupedContinuation {
+                let layout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: KoderaTokens.Space.s1))
+                    : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: KoderaTokens.Space.s2))
+                layout {
+                    Text(verbatim: message.senderDisplayName)
+                        .koderaTextStyle(.author)
+                        .foregroundStyle(palette.ink)
+                    if let time = ConversationTimelineGrouping.formatMessageTime(
+                        originServerTs: message.originServerTs, locale: locale, timeZone: timeZone
+                    ) {
+                        Text(verbatim: time)
+                            .koderaTextStyle(.caption)
+                            .foregroundStyle(palette.ink3)
+                    }
+                    messageBadges
+                }
+            } else {
+                messageBadges
+            }
+            replyPreviewView
 
             if message.isRedacted {
                 Text("conversation.redacted_placeholder")
@@ -1734,34 +1820,16 @@ struct ConversationMessageRow: View {
                 }
             }
         }
-        .padding(KoderaTokens.Space.s4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg))
-        .overlay(
-            RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg)
-                .stroke(palette.borderSoft, lineWidth: 1)
-        )
-        .offset(x: swipeOffset)
-        .gesture(
-            DragGesture(minimumDistance: 20, coordinateSpace: .local)
-                .onChanged { value in
-                    guard !message.isRedacted, value.translation.width > 0,
-                          abs(value.translation.width) > abs(value.translation.height) else {
-                        return
-                    }
-                    swipeOffset = min(value.translation.width, KoderaTokens.Space.s12)
-                    if swipeOffset >= swipeReplyThreshold && !didTriggerSwipeHaptic {
-                        didTriggerSwipeHaptic = true
-                        onReply()
-                    }
-                }
-                .onEnded { _ in
-                    didTriggerSwipeHaptic = false
-                    withAnimation(ChannelConversationView.timelineSpring(reduceMotion: reduceMotion)) {
-                        swipeOffset = 0
-                    }
-                }
-        )
+    }
+
+    @ViewBuilder
+    private var messageBadges: some View {
+        if message.isEdited && !message.isRedacted {
+            Text("conversation.edited_badge")
+                .koderaTextStyle(.caption)
+                .foregroundStyle(palette.ink3)
+        }
+        deliveryStatusView
     }
 
     @ViewBuilder
@@ -1769,7 +1837,7 @@ struct ConversationMessageRow: View {
         switch message.deliveryStatus {
         case .sending:
             Text("conversation.delivery_sending")
-                .font(NativeTypography.caption)
+                .koderaTextStyle(.caption)
                 .foregroundStyle(palette.ink3)
         case .failed, .sent:
             // A failed message has its own row (`failedRow`).

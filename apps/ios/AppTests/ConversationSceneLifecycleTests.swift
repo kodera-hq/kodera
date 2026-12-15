@@ -1308,3 +1308,130 @@ actor GatedConversationTransport: ChannelConversationTransport {
         return ref
     }
 }
+
+extension ConversationSceneLifecycleTests {
+    private func timelineMessage(
+        _ key: String, at timestamp: Int64, sender: String = "@alex:example.org",
+        status: MatrixDeliveryStatus = .sent, redacted: Bool = false, reply: MatrixReplyPreview? = nil
+    ) -> MatrixTimelineMessage {
+        MatrixTimelineMessage(key: key, eventId: key, transactionId: nil, sender: sender,
+                              senderDisplayName: "Alex", body: key, originServerTs: timestamp,
+                              deliveryStatus: status, isRedacted: redacted, replyPreview: reply)
+    }
+
+    private var utcCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return calendar
+    }
+
+    func testCalendarDaySeparatorsAcrossSpringClockChange() throws {
+        var calendar = utcCalendar
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        // Midnight on March 10 follows a 23-hour Sunday.
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2025, month: 3, day: 10)))
+        let todayTs = Int64(now.timeIntervalSince1970) * 1000
+        let saturday = try XCTUnwrap(calendar.date(byAdding: .day, value: -2, to: now))
+        let old = timelineMessage("old", at: Int64(saturday.timeIntervalSince1970) * 1000)
+        let yesterday = timelineMessage("yesterday", at: todayTs - 1)
+        let today = timelineMessage("today", at: todayTs)
+        let next = timelineMessage("next", at: todayTs + 1)
+        let items = ConversationTimelineGrouping.buildItems(messages: [old, yesterday, today, next],
+                                                            now: now, calendar: calendar)
+        XCTAssertEqual(items, [
+            .daySeparator(id: "day:old", bucket: .date(saturday)), .message(old, isGroupedContinuation: false),
+            .daySeparator(id: "day:yesterday", bucket: .yesterday), .message(yesterday, isGroupedContinuation: false),
+            .daySeparator(id: "day:today", bucket: .today), .message(today, isGroupedContinuation: false),
+            .message(next, isGroupedContinuation: true),
+        ])
+        XCTAssertEqual(items.last?.id, next.key)
+    }
+
+    func testGroupingUsesAdjacentTimestampsAndCanonicalSender() {
+        let start = timelineMessage("first", at: 1)
+        let boundary = timelineMessage("five minutes", at: 300_001)
+        let tooLate = timelineMessage("over five minutes", at: 600_002)
+        let skew = timelineMessage("skew", at: 600_001)
+        let other = timelineMessage("same display name", at: 600_002, sender: "@alex:elsewhere.org")
+        let unknown = timelineMessage("unknown", at: 600_003, sender: "")
+        let anotherUnknown = timelineMessage("another unknown", at: 600_004, sender: "")
+        let items = ConversationTimelineGrouping.buildItems(
+            messages: [start, boundary, tooLate, skew, other, unknown, anotherUnknown], calendar: utcCalendar
+        )
+        XCTAssertEqual(Array(items.dropFirst()), [
+            .message(start, isGroupedContinuation: false), .message(boundary, isGroupedContinuation: true),
+            .message(tooLate, isGroupedContinuation: false), .message(skew, isGroupedContinuation: false),
+            .message(other, isGroupedContinuation: false), .message(unknown, isGroupedContinuation: false),
+            .message(anotherUnknown, isGroupedContinuation: false),
+        ])
+    }
+
+    func testFailedAndRedactedMessagesStandAloneAndRepliesStartGroups() {
+        let first = timelineMessage("first", at: 1)
+        let failed = timelineMessage("failed", at: 2, status: .failed)
+        let afterFailed = timelineMessage("after failed", at: 3)
+        let redacted = timelineMessage("redacted", at: 4, redacted: true)
+        let afterRedacted = timelineMessage("after redacted", at: 5)
+        let reply = timelineMessage("reply", at: 6, reply: MatrixReplyPreview(eventId: "first", sender: "Alex",
+                                                                               bodyExcerpt: "first"))
+        let sending = timelineMessage("sending", at: 6, status: .sending)
+        let messages = [first, failed, afterFailed, redacted, afterRedacted, reply, sending]
+        let items = ConversationTimelineGrouping.buildItems(messages: messages, calendar: utcCalendar)
+        XCTAssertEqual(Array(items.dropFirst()), messages.map { .message($0, isGroupedContinuation: $0 == sending) })
+    }
+
+    func testUndatedRunsAndRecurringDaysKeepDistinctScrollTargets() {
+        let now = Date(timeIntervalSince1970: 1)
+        let neg = timelineMessage("neg", at: -5)
+        let a = timelineMessage("a", at: 0)
+        let b = timelineMessage("b", at: 0)
+        let c = timelineMessage("c", at: 1)
+        let d = timelineMessage("d", at: 0)
+        let e = timelineMessage("e", at: 2)
+        let items = ConversationTimelineGrouping.buildItems(messages: [neg, a, b, c, d, e], now: now, calendar: utcCalendar)
+        XCTAssertEqual(items, [
+            .message(neg, isGroupedContinuation: false),
+            .message(a, isGroupedContinuation: false), .message(b, isGroupedContinuation: false),
+            .daySeparator(id: "day:c", bucket: .today), .message(c, isGroupedContinuation: false),
+            .message(d, isGroupedContinuation: false),
+            .daySeparator(id: "day:e", bucket: .today), .message(e, isGroupedContinuation: false),
+        ])
+        XCTAssertEqual(Set(items.map(\.id)).count, items.count)
+        XCTAssertTrue(ConversationTimelineGrouping.buildItems(messages: []).isEmpty)
+    }
+
+    func testDateAndTimeFormattingUsesProvidedLocaleAndTimeZone() throws {
+        let fr = Locale(identifier: "fr_FR")
+        let en = Locale(identifier: "en_US")
+        let eastern = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let date = try XCTUnwrap(utcCalendar.date(from: DateComponents(year: 2024, month: 1, day: 2, hour: 1, minute: 32)))
+        let now = try XCTUnwrap(utcCalendar.date(from: DateComponents(year: 2025, month: 2, day: 1)))
+        func header(_ bucket: ConversationDayBucket, _ locale: Locale, _ zone: TimeZone) -> String {
+            ConversationTimelineGrouping.formatDateHeader(bucket, locale: locale, timeZone: zone, now: now,
+                                                         calendar: utcCalendar, todayLabel: "T", yesterdayLabel: "Y")
+        }
+        XCTAssertEqual(header(.today, en, eastern), "T")
+        XCTAssertEqual(header(.yesterday, fr, .gmt), "Y")
+        XCTAssertEqual(header(.date(date), fr, .gmt), "2 janvier 2024")
+        XCTAssertEqual(header(.date(date), en, eastern), "January 1, 2024")
+        let sameYearNow = try XCTUnwrap(utcCalendar.date(from: DateComponents(year: 2024, month: 6, day: 1)))
+        XCTAssertEqual(
+            ConversationTimelineGrouping.formatDateHeader(.date(date), locale: fr, timeZone: .gmt, now: sameYearNow,
+                                                         calendar: utcCalendar, todayLabel: "T", yesterdayLabel: "Y"),
+            "2 janvier"
+        )
+        XCTAssertEqual(
+            ConversationTimelineGrouping.formatDateHeader(.date(date), locale: en, timeZone: eastern, now: sameYearNow,
+                                                         calendar: utcCalendar, todayLabel: "T", yesterdayLabel: "Y"),
+            "January 1"
+        )
+
+        let ts = Int64(date.timeIntervalSince1970) * 1000
+        let time = ConversationTimelineGrouping.formatMessageTime
+        XCTAssertEqual(time(ts, fr, eastern), "20:32")
+        let english = try XCTUnwrap(time(ts, en, .gmt))
+        XCTAssertEqual(english.split(whereSeparator: \.isWhitespace), ["1:32", "AM"])
+        XCTAssertNil(time(0, en, .gmt))
+        XCTAssertNil(time(-1, fr, eastern))
+    }
+}

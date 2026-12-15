@@ -1,27 +1,30 @@
 import SwiftUI
 
 /// Centered empty-state layout with icon circle, headline, footnote copy, and optional CTA.
-struct KEmptyState: View {
+struct KEmptyState<Title: View>: View {
     @Environment(\.kodera) private var kodera
     @Environment(\.colorScheme) private var colorScheme
 
     let icon: KIconName
-    let title: Text
+    let title: Title
     let message: Text?
     let actionLabel: Text?
+    let isActionEnabled: Bool
     let onAction: (() -> Void)?
 
     init(
         icon: KIconName,
-        title: Text,
+        title: Title,
         message: Text? = nil,
         actionLabel: Text? = nil,
+        isActionEnabled: Bool = true,
         onAction: (() -> Void)? = nil
     ) {
         self.icon = icon
         self.title = title
         self.message = message
         self.actionLabel = actionLabel
+        self.isActionEnabled = isActionEnabled
         self.onAction = onAction
     }
 
@@ -55,7 +58,7 @@ struct KEmptyState: View {
             }
 
             if let actionLabel, let onAction {
-                KButton(actionLabel, variant: .primary, size: .lg, action: onAction)
+                KButton(actionLabel, variant: .primary, size: .lg, isEnabled: isActionEnabled, action: onAction)
             }
         }
         .padding(KoderaTokens.Space.s6)

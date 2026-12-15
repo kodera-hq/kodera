@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Conversations now group nearby messages by author and day, show timestamps beside author names, and use a header that adapts to larger text. Loading, empty, and retry states have distinct layouts.
+
 - Switching Appearance to System restores the device appearance in open sheets.
 
 - Workspace menus and voice previews now follow your appearance setting, text channels become available when workspace setup is ready, and Around me has larger duration buttons and clearer VoiceOver labels.

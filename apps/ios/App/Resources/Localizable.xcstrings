@@ -4497,18 +4497,50 @@
         }
       }
     },
-    "conversation.back_to_channels": {
+    "conversation.back": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Salons"
+            "value": "Retour aux salons"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channels"
+            "value": "Back to channels"
+          }
+        }
+      }
+    },
+    "conversation.date_today": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aujourd’hui"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Today"
+          }
+        }
+      }
+    },
+    "conversation.date_yesterday": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hier"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yesterday"
           }
         }
       }
