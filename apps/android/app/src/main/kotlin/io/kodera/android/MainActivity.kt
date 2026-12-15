@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -25,6 +26,7 @@ import io.kodera.android.session.SessionPhase
 import io.kodera.android.session.SignedInScreen
 import io.kodera.android.settings.UiPreferencesRepository
 import io.kodera.android.ui.theme.KoderaTheme
+import io.kodera.android.ui.theme.LocalUiPreferences
 
 class MainActivity : ComponentActivity() {
     private lateinit var model: OrganisationEntryViewModel
@@ -82,7 +84,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        uiPreferences = UiPreferencesRepository(this)
+        uiPreferences = UiPreferencesRepository.get(this)
         model = ViewModelProvider(this)[OrganisationEntryViewModel::class.java]
         session = SessionController.get(this)
         session.attachPresenter(presenter)
@@ -102,63 +104,65 @@ class MainActivity : ComponentActivity() {
             }
             DisposableEffect(model) { onDispose { model.deactivate(lifecycleToken) } }
             KoderaTheme(themeOverride = activeTheme) {
-                when (session.phase) {
-                    SessionPhase.Restoring -> RestoringScreen()
-                    is SessionPhase.SignedIn -> {
-                        val proximityTextChannel = session.proximityTextChannel
-                        SignedInScreen(
-                            member = session.member,
-                            workspace = session.workspace,
-                            onRetry = session::retryMember,
-                            readAttemptId = session.readAttemptId,
-                            onCheckAgain = session::checkMemberAgain,
-                            onWorkspaceRetry = session::retryWorkspace,
-                            onSignOut = session::signOut,
-                            onSignOutWorkspace = session::signOutWorkspace,
-                            workspaceSignOutNotice = session.workspaceSignOutNotice,
-                            signOutFinishing = session.signOutFinishing,
-                            onSignOutRetry = session::retrySignOuts,
-                            telecomCoordinator = session.telecomCoordinator,
-                            voluntaryProximityController = session.voluntaryProximityController,
-                            proximityPreparing = session.proximityPreparing,
-                            proximityMessage = session.proximityMessage,
-                            onProximityConsent = { requestProximityConsent() },
-                            inviteCoordinator = session.inviteCoordinator,
-                            passkeyCoordinator = session.passkeyCoordinator,
-                            activeConversation = session.activeConversation,
-                            onOpenChannel = session::openChannel,
-                            onCloseChannel = session::closeChannel,
-                            onActivateProximity = ::activateProximityWithPermissionCheck,
-                            onLeaveProximity = session::leaveProximitySession,
-                            canActivateProximity = session.canActivateProximity,
-                            onOpenProximityChannel = proximityTextChannel?.let { session::openProximityChannel },
-                        )
+                CompositionLocalProvider(LocalUiPreferences provides uiPreferences) {
+                    when (session.phase) {
+                        SessionPhase.Restoring -> RestoringScreen()
+                        is SessionPhase.SignedIn -> {
+                            val proximityTextChannel = session.proximityTextChannel
+                            SignedInScreen(
+                                member = session.member,
+                                workspace = session.workspace,
+                                onRetry = session::retryMember,
+                                readAttemptId = session.readAttemptId,
+                                onCheckAgain = session::checkMemberAgain,
+                                onWorkspaceRetry = session::retryWorkspace,
+                                onSignOut = session::signOut,
+                                onSignOutWorkspace = session::signOutWorkspace,
+                                workspaceSignOutNotice = session.workspaceSignOutNotice,
+                                signOutFinishing = session.signOutFinishing,
+                                onSignOutRetry = session::retrySignOuts,
+                                telecomCoordinator = session.telecomCoordinator,
+                                voluntaryProximityController = session.voluntaryProximityController,
+                                proximityPreparing = session.proximityPreparing,
+                                proximityMessage = session.proximityMessage,
+                                onProximityConsent = { requestProximityConsent() },
+                                inviteCoordinator = session.inviteCoordinator,
+                                passkeyCoordinator = session.passkeyCoordinator,
+                                activeConversation = session.activeConversation,
+                                onOpenChannel = session::openChannel,
+                                onCloseChannel = session::closeChannel,
+                                onActivateProximity = ::activateProximityWithPermissionCheck,
+                                onLeaveProximity = session::leaveProximitySession,
+                                canActivateProximity = session.canActivateProximity,
+                                onOpenProximityChannel = proximityTextChannel?.let { session::openProximityChannel },
+                            )
+                        }
+                        else -> OrganisationEntryScreen(state = model.state, onSlugChanged = model::updateSlug,
+                            signOutFinishing = session.signOutFinishing, onSignOutRetry = session::retrySignOuts,
+                            onLookup = { model.lookup(session::clearEntryNotice) }, onClear = model::clear, onCancel = model::cancelLookup,
+                            onSelect = model::select,
+                            signIn = SignInPanel(configured = session.signInConfigured, canSignIn = session.canSignIn,
+                                signingIn = session.phase == SessionPhase.SigningIn, cancelling = session.cancellingSignIn,
+                                developmentIssuer = session.developmentIssuer, notice = session.notice),
+                            onSignIn = { issuer, organisationId, organisationSlug ->
+                                model.clearQuickEntryError()
+                                session.signIn(issuer, organisationId, organisationSlug, null)
+                            },
+                            onCancelSignIn = {
+                                if (model.state.quickEntryBusy) {
+                                    model.cancelCommunityAccess()
+                                    session.communityAccessCancelled()
+                                } else session.cancelSignIn()
+                            },
+                            // One tap into Community: discovery verifies the `community` organisation, then sign-in
+                            // starts with the requested prompt (account creation for CREATE).
+                            onCommunityAccess = { prompt ->
+                                model.startCommunityAccess(prompt, session::clearEntryNotice) { organisation, verifiedPrompt ->
+                                    session.signIn(organisation.issuer, organisation.organisationId,
+                                        organisation.organisationSlug, verifiedPrompt)
+                                }
+                            })
                     }
-                    else -> OrganisationEntryScreen(state = model.state, onSlugChanged = model::updateSlug,
-                        signOutFinishing = session.signOutFinishing, onSignOutRetry = session::retrySignOuts,
-                        onLookup = { model.lookup(session::clearEntryNotice) }, onClear = model::clear, onCancel = model::cancelLookup,
-                        onSelect = model::select,
-                        signIn = SignInPanel(configured = session.signInConfigured, canSignIn = session.canSignIn,
-                            signingIn = session.phase == SessionPhase.SigningIn, cancelling = session.cancellingSignIn,
-                            developmentIssuer = session.developmentIssuer, notice = session.notice),
-                        onSignIn = { issuer, organisationId, organisationSlug ->
-                            model.clearQuickEntryError()
-                            session.signIn(issuer, organisationId, organisationSlug, null)
-                        },
-                        onCancelSignIn = {
-                            if (model.state.quickEntryBusy) {
-                                model.cancelCommunityAccess()
-                                session.communityAccessCancelled()
-                            } else session.cancelSignIn()
-                        },
-                        // One tap into Community: discovery verifies the `community` organisation, then sign-in
-                        // starts with the requested prompt (account creation for CREATE).
-                        onCommunityAccess = { prompt ->
-                            model.startCommunityAccess(prompt, session::clearEntryNotice) { organisation, verifiedPrompt ->
-                                session.signIn(organisation.issuer, organisation.organisationId,
-                                    organisation.organisationSlug, verifiedPrompt)
-                            }
-                        })
                 }
             }
         }

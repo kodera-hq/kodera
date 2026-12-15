@@ -1,10 +1,11 @@
 package io.kodera.android.ui.kit
 
-import android.content.Context
-import android.provider.Settings
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,12 +43,13 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
-import androidx.test.core.app.ApplicationProvider
 import io.kodera.android.snapshots.DebugComposeTest
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.KoderaTheme
+import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.tokens.KoderaTokens
 import io.kodera.tokens.KoderaTokens.Theme
+import kotlin.math.roundToInt
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -196,34 +198,31 @@ class Phase1ListPrimitivesTests : DebugComposeTest() {
     }
 
     @Test
-    fun sectionChevronSnapsWithReduceMotion() {
-        val resolver = ApplicationProvider.getApplicationContext<Context>().contentResolver
-        val key = Settings.Global.ANIMATOR_DURATION_SCALE
-        val previous = Settings.Global.getString(resolver, key)
-        try {
-            Settings.Global.putFloat(resolver, key, 0f)
-            compose.setContent {
-                KoderaTheme(themeOverride = Theme.Light) {
+    fun sectionChevronSnapsWhenReduceMotionIsEnabledMidTransition() {
+        var reduced by mutableStateOf(false)
+        compose.setContent {
+            KoderaTheme(themeOverride = Theme.Light) {
+                CompositionLocalProvider(LocalKoderaReduceMotion provides reduced) {
                     var collapsed by remember { mutableStateOf(true) }
                     KSectionHeader("Channels", isCollapsed = collapsed, onToggle = { collapsed = !collapsed })
                 }
             }
-
-            val header = compose.onNodeWithText("CHANNELS").assert(state("Collapsed"))
-            val collapsed = header.captureToImage().toPixelMap().buffer
-            header.performClick()
-            val expanded = header.assert(state("Expanded")).captureToImage().toPixelMap().buffer
-            assertFalse(collapsed.contentEquals(expanded))
-
-            compose.mainClock.autoAdvance = false
-            header.performClick()
-            compose.mainClock.advanceTimeBy(KoderaMotion.fast / 2L)
-            val toggled = header.assert(state("Collapsed")).captureToImage().toPixelMap().buffer
-            assertArrayEquals(collapsed, toggled)
-        } finally {
-            compose.mainClock.autoAdvance = true
-            Settings.Global.putString(resolver, key, previous)
         }
+
+        val header = compose.onNodeWithText("CHANNELS").assert(state("Collapsed"))
+        val collapsed = header.captureToImage().toPixelMap().buffer
+        header.performClick()
+        val expanded = header.assert(state("Expanded")).captureToImage().toPixelMap().buffer
+        assertFalse(collapsed.contentEquals(expanded))
+
+        compose.mainClock.autoAdvance = false
+        header.performClick()
+        compose.mainClock.advanceTimeBy(KoderaMotion.fast / 2L)
+        val animating = header.assert(state("Collapsed")).captureToImage().toPixelMap().buffer
+        assertFalse(collapsed.contentEquals(animating))
+        compose.runOnIdle { reduced = true }
+        compose.mainClock.advanceTimeByFrame()
+        assertArrayEquals(collapsed, header.captureToImage().toPixelMap().buffer)
     }
 
     @Test
@@ -369,6 +368,20 @@ class Phase1ListPrimitivesTests : DebugComposeTest() {
         assertLongInlineTrailingLabelsLeaveRoomForTitles(1.3f)
     }
 
+    @Test
+    fun rowsSupportIntrinsicWidthMeasurementWithoutSubcomposition() {
+        compose.setContent {
+            KoderaTheme {
+                Column(Modifier.width(IntrinsicSize.Max)) {
+                    KChannelRow("Channels", {}, trailingBadgeText = "Available")
+                    KSettingsRow("Appearance", value = "System")
+                }
+            }
+        }
+        compose.onNodeWithText("Channels").assertIsDisplayed()
+        compose.onNodeWithText("Appearance").assertIsDisplayed()
+    }
+
     private fun assertLongInlineTrailingLabelsLeaveRoomForTitles(fontScale: Float) {
         val settingsTitle = "Notifications de votre équipe"
         val settingsValue = "Uniquement pour les mentions importantes"
@@ -389,6 +402,9 @@ class Phase1ListPrimitivesTests : DebugComposeTest() {
             }
         }
 
+        val settingsScope = 360.dp - KoderaTokens.Space.s4 * 2 - KoderaTokens.Space.s3 * 2 -
+            KoderaTokens.Mobile.Icon.xl - KIconSize.Sm.dp
+        val caps = mapOf(settingsValue to settingsScope, channelPill to 360.dp)
         listOf(settingsTitle to settingsValue, channelTitle to channelPill).forEach { (title, trailingLabel) ->
             val titleBounds = compose.onNodeWithText(title, useUnmergedTree = true)
                 .assertIsDisplayed().getUnclippedBoundsInRoot()
@@ -396,7 +412,15 @@ class Phase1ListPrimitivesTests : DebugComposeTest() {
             assertTrue("Expected at least 120 dp for '$title', got $titleWidth", titleWidth >= 120.dp)
 
             val trailing = compose.onNodeWithText(trailingLabel, useUnmergedTree = true).assertIsDisplayed()
-            assertTrue(trailing.getUnclippedBoundsInRoot().left >= titleBounds.right)
+            val bounds = trailing.getUnclippedBoundsInRoot()
+            val isPill = title == channelTitle
+            val pillPadding = if (isPill) KoderaTokens.Space.s2 else 0.dp
+            val spacing = if (isPill) KoderaTokens.Space.s2 else KoderaTokens.Space.s3
+            assertEquals((spacing + pillPadding).value, (bounds.left - titleBounds.right).value, 0.34f)
+            with(compose.density) {
+                val cap = (caps.getValue(trailingLabel).roundToPx() * 0.42f).roundToInt()
+                assertEquals(cap, (bounds.right - bounds.left).roundToPx() + 2 * pillPadding.roundToPx())
+            }
             val layouts = mutableListOf<TextLayoutResult>()
             trailing.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
             val layout = layouts.single()
@@ -450,6 +474,33 @@ class Phase1ListPrimitivesTests : DebugComposeTest() {
         val row = compose.onNodeWithTag("setting").assertWidthIsEqualTo(360.dp).assertHeightIsAtLeast(96.dp)
             .assertTextEquals(title, subtitle, value)
         assertTextStack(row, title, subtitle, value)
+    }
+
+    @Test
+    fun intrinsicHeightQueriesPreserveMainWidthForUncappedBadgesAndShortValues() {
+        compose.setContent {
+            KoderaTheme(themeOverride = Theme.Light) {
+                Column(Modifier.width(360.dp)) {
+                    KChannelRow(
+                        title = "general-announcements",
+                        onClick = {},
+                        modifier = Modifier.height(IntrinsicSize.Min).testTag("intrinsic-channel"),
+                        mentionCount = 3,
+                    )
+                    KSettingsRow(
+                        title = "Notifications",
+                        modifier = Modifier.height(IntrinsicSize.Min).testTag("intrinsic-settings"),
+                        value = "On",
+                        onClick = {},
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("intrinsic-channel").assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithTag("intrinsic-settings").assertHeightIsAtLeast(52.dp)
+        val channelBounds = compose.onNodeWithText("general-announcements", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue("Expected title width > 100dp, got ${channelBounds.right - channelBounds.left}",
+            (channelBounds.right - channelBounds.left) > 100.dp)
     }
 
     private fun state(description: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, description)

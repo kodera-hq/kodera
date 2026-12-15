@@ -1,6 +1,5 @@
 package io.kodera.android.ui.kit
 
-import android.provider.Settings
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -17,13 +16,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
@@ -32,6 +29,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
+import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 
@@ -81,11 +79,7 @@ internal fun KSkeleton(
     animate: Boolean? = null,
 ) {
     val palette = LocalKoderaPalette.current
-    val context = LocalContext.current
-    val shouldAnimate = animate ?: remember(context) {
-        val scale = Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
-        KoderaMotion.shouldAnimate(scale)
-    }
+    val shouldAnimate = animate ?: !LocalKoderaReduceMotion.current
     val pulse = if (shouldAnimate) {
         rememberInfiniteTransition(label = "skeleton").animateFloat(
             initialValue = 0f,

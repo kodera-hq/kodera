@@ -51,6 +51,7 @@ internal fun KListGroup(
         KCard(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(),
+            verticalArrangement = Arrangement.Top,
             content = content,
         )
         if (!footer.isNullOrBlank()) {

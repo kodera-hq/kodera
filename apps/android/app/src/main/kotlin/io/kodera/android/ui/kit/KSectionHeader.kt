@@ -1,8 +1,6 @@
 package io.kodera.android.ui.kit
 
-import android.provider.Settings
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,12 +10,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalLocale
@@ -31,6 +26,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import io.kodera.android.R
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
+import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 
@@ -73,21 +69,17 @@ internal fun KSectionHeader(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isCollapsed != null) {
-                val context = LocalContext.current
-                val shouldAnimate = remember(context) {
-                    val scale = Settings.Global.getFloat(
-                        context.contentResolver,
-                        Settings.Global.ANIMATOR_DURATION_SCALE,
-                        1f,
-                    )
-                    KoderaMotion.shouldAnimate(scale)
-                }
                 val collapsedRotation = if (LocalLayoutDirection.current == LayoutDirection.Rtl) 90f else -90f
-                val rotation by animateFloatAsState(
-                    targetValue = if (isCollapsed) collapsedRotation else 0f,
-                    animationSpec = if (shouldAnimate) tween(KoderaMotion.fast, easing = KoderaMotion.out) else snap(),
-                    label = "section chevron",
-                )
+                val targetRotation = if (isCollapsed) collapsedRotation else 0f
+                val rotation = if (LocalKoderaReduceMotion.current) {
+                    targetRotation
+                } else {
+                    animateFloatAsState(
+                        targetValue = targetRotation,
+                        animationSpec = tween(KoderaMotion.fast, easing = KoderaMotion.out),
+                        label = "section chevron",
+                    ).value
+                }
                 KIcon(
                     icon = KIconName.ChevronDown,
                     contentDescription = null,

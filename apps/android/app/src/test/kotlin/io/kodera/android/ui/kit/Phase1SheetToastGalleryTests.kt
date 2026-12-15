@@ -9,8 +9,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -45,6 +45,8 @@ import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.session.WorkspaceViewState
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.KoderaTheme
+import io.kodera.android.ui.theme.LocalKoderaElevation
+import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.tokens.KoderaTokens.Theme
 import kotlin.math.pow
 import org.junit.After
@@ -152,32 +154,52 @@ class Phase1SheetToastGalleryTests {
     }
 
     @Test
-    fun toastHostSnapsWithoutSlidingWhenSystemDisablesAnimations() {
+    fun toastHostSwitchesFromSlidingToSnappingWhenReduceMotionChanges() {
         val visible = mutableStateOf(false)
+        val reduced = mutableStateOf(false)
         val message = "Changes saved"
-        withSystemAnimationsDisabled { scale ->
-            assertFalse(kToastUsesSlideTransition(KoderaMotion.shouldAnimate(scale)))
-            assertTrue(kToastUsesSlideTransition(KoderaMotion.shouldAnimate(1f)))
-            setContent {
+        setContent {
+            CompositionLocalProvider(LocalKoderaReduceMotion provides reduced.value) {
                 Box(Modifier.fillMaxSize()) {
                     KToastHost(visible.value, message, Modifier.align(Alignment.BottomCenter))
                 }
             }
+        }
 
-            val toast = compose.onNodeWithText(message)
+        val toast = compose.onNodeWithText(message)
+        toast.assertDoesNotExist()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle { visible.value = true }
+            advanceSnapFrames()
+            val sliding = toast.getUnclippedBoundsInRoot()
+            compose.mainClock.advanceTimeBy(KoderaMotion.base.toLong())
+            val settled = toast.assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue(sliding.top > settled.top)
+
+            compose.runOnIdle { reduced.value = true }
+            advanceSnapFrames()
+            compose.runOnIdle { visible.value = false }
+            advanceSnapFrames()
             toast.assertDoesNotExist()
-            compose.mainClock.autoAdvance = false
-            try {
-                compose.runOnIdle { Snapshot.withMutableSnapshot { visible.value = true } }
-                advanceSnapFrames()
-                toast.assertIsDisplayed()
-                compose.runOnIdle { Snapshot.withMutableSnapshot { visible.value = false } }
-                advanceSnapFrames()
-                toast.assertDoesNotExist()
-            } finally {
-                compose.mainClock.autoAdvance = true
+            compose.runOnIdle { visible.value = true }
+            advanceSnapFrames()
+            assertEquals(settled, toast.assertIsDisplayed().getUnclippedBoundsInRoot())
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
+    fun toastWithoutAnOverlayLayerKeepsActionAndDismissAvailable() {
+        setContent {
+            val elevation = LocalKoderaElevation.current.copy(overlay = emptyList())
+            CompositionLocalProvider(LocalKoderaElevation provides elevation) {
+                KToast("Changes saved", actionLabel = "Undo", onAction = {}, onDismiss = {})
             }
         }
+        compose.onNodeWithText("Undo").assertHitTarget()
+        compose.onNodeWithContentDescription("Dismiss").assertHitTarget()
     }
 
     @Test
@@ -306,13 +328,13 @@ class Phase1SheetToastGalleryTests {
         }
     }
 
-    private fun withSystemAnimationsDisabled(block: (Float) -> Unit) {
+    private fun withSystemAnimationsDisabled(block: () -> Unit) {
         val resolver = RuntimeEnvironment.getApplication().contentResolver
         val key = Settings.Global.ANIMATOR_DURATION_SCALE
         val previous = Settings.Global.getString(resolver, key)
         Settings.Global.putFloat(resolver, key, 0f)
         try {
-            block(Settings.Global.getFloat(resolver, key))
+            block()
         } finally {
             Settings.Global.putString(resolver, key, previous)
         }

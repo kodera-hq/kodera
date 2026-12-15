@@ -7,7 +7,6 @@ import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -15,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -119,6 +117,12 @@ internal fun KChannelRow(
         !colors.showsMentionBadge && !colors.showsUnreadDot && it.isNotEmpty()
     }
     val wraps = LocalDensity.current.fontScale >= 1.5f
+    val trailing: (@Composable () -> Unit)? = when {
+        colors.showsMentionBadge -> { { KMentionBadge(mentionCount, Modifier.clearAndSetSemantics {}) } }
+        colors.showsUnreadDot -> { { KUnreadDot() } }
+        !wraps && pill != null -> { { KChannelPill(pill, colors, wraps) } }
+        else -> null
+    }
     val maxLines = if (wraps) Int.MAX_VALUE else 1
     val overflow = if (wraps) TextOverflow.Clip else TextOverflow.Ellipsis
     val typography = NativeTypography.mobile
@@ -135,7 +139,7 @@ internal fun KChannelRow(
             },
         contentAlignment = Alignment.Center,
     ) {
-        BoxWithConstraints(
+        Box(
             Modifier.fillMaxWidth()
                 .heightIn(min = KoderaTokens.Mobile.Row.channel)
                 .clip(shape)
@@ -143,41 +147,41 @@ internal fun KChannelRow(
                 .indication(interactionSource, LocalIndication.current),
             contentAlignment = Alignment.Center,
         ) {
-            val maxPillWidth = maxWidth * 0.42f
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(
-                    horizontal = KoderaTokens.Space.s3,
-                    vertical = KoderaTokens.Space.s1,
-                ),
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                verticalAlignment = if (wraps) Alignment.Top else Alignment.CenterVertically,
+            val alignment = if (wraps) Alignment.Top else Alignment.CenterVertically
+            KInlineCappedTrailingLayout(
+                modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s1),
+                spacing = KoderaTokens.Space.s2,
+                horizontalPadding = KoderaTokens.Space.s3,
+                verticalAlignment = alignment,
+                capTrailing = pill != null,
+                trailing = trailing,
             ) {
-                KIcon(kind.icon, contentDescription = null, tint = colors.icon)
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        color = colors.title,
-                        style = titleStyle,
-                        maxLines = maxLines,
-                        overflow = overflow,
-                    )
-                    if (!subtitle.isNullOrBlank()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                    verticalAlignment = alignment,
+                ) {
+                    KIcon(kind.icon, contentDescription = null, tint = colors.icon)
+                    Column(Modifier.weight(1f)) {
                         Text(
-                            text = subtitle,
-                            color = colors.subtitle,
-                            style = typography.footnote,
+                            text = title,
+                            color = colors.title,
+                            style = titleStyle,
                             maxLines = maxLines,
                             overflow = overflow,
                         )
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(
+                                text = subtitle,
+                                color = colors.subtitle,
+                                style = typography.footnote,
+                                maxLines = maxLines,
+                                overflow = overflow,
+                            )
+                        }
+                        if (wraps && pill != null) {
+                            KChannelPill(pill, colors, wraps, Modifier.padding(top = KoderaTokens.Space.s1))
+                        }
                     }
-                    if (wraps && pill != null) {
-                        KChannelPill(pill, colors, wraps, Modifier.padding(top = KoderaTokens.Space.s1))
-                    }
-                }
-                when {
-                    colors.showsMentionBadge -> KMentionBadge(mentionCount, Modifier.clearAndSetSemantics {})
-                    colors.showsUnreadDot -> KUnreadDot()
-                    !wraps && pill != null -> KChannelPill(pill, colors, wraps, Modifier.widthIn(max = maxPillWidth))
                 }
             }
             colors.selectionIndicator?.let { indicator ->

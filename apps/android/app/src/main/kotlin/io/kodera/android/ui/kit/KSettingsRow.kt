@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,7 +11,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -106,6 +104,19 @@ internal fun KSettingsRow(
     val colors = resolveKSettingsRowColors(role, accessory, enabled, palette)
     val valueText = value?.trim()?.takeIf(String::isNotEmpty)
     val largeText = LocalDensity.current.fontScale >= 1.5f
+    val trailing: (@Composable () -> Unit)? = if (!largeText && valueText != null) {
+        {
+            Text(
+                text = valueText,
+                color = colors.value,
+                style = NativeTypography.mobile.footnote,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    } else {
+        null
+    }
     val interaction = if (onClick != null) {
         Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
     } else {
@@ -133,30 +144,18 @@ internal fun KSettingsRow(
                 KIcon(icon, contentDescription = null, size = KIconSize.Sm, tint = colors.iconForeground)
             }
         }
-        BoxWithConstraints(Modifier.weight(1f)) {
-            val maxValueWidth = maxWidth * 0.42f
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(title, color = colors.title, style = NativeTypography.mobile.body)
-                    if (!subtitle.isNullOrBlank()) {
-                        Text(subtitle, color = colors.subtitle, style = NativeTypography.mobile.footnote)
-                    }
-                    if (largeText && valueText != null) {
-                        Text(valueText, color = colors.value, style = NativeTypography.mobile.footnote)
-                    }
+        KInlineCappedTrailingLayout(
+            modifier = Modifier.weight(1f),
+            spacing = KoderaTokens.Space.s3,
+            trailing = trailing,
+        ) {
+            Column {
+                Text(title, color = colors.title, style = NativeTypography.mobile.body)
+                if (!subtitle.isNullOrBlank()) {
+                    Text(subtitle, color = colors.subtitle, style = NativeTypography.mobile.footnote)
                 }
-                if (!largeText && valueText != null) {
-                    Text(
-                        text = valueText,
-                        modifier = Modifier.widthIn(max = maxValueWidth),
-                        color = colors.value,
-                        style = NativeTypography.mobile.footnote,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (largeText && valueText != null) {
+                    Text(valueText, color = colors.value, style = NativeTypography.mobile.footnote)
                 }
             }
         }

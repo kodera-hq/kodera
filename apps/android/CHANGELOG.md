@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep field and avatar names available to TalkBack, announce button loading in English and French, and distinguish selected controls and offline presence by shape. Apply the system's reduced-motion setting as it changes.
+
 - Add accessible sheets and toast notifications, plus a debug preview of the Android UI kit.
 
 - Add shared Android section headers, channel rows, and settings groups with layouts that adapt to larger text. Keep titles readable alongside long values, announce unread and disabled states in TalkBack, and point collapsed chevrons in the reading direction.

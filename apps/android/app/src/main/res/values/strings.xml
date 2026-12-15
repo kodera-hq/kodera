@@ -368,5 +368,6 @@
     <string name="kit_channel_mentions_many">%1$d mentions</string>
     <string name="kit_channel_mentions_overflow">99+ mentions</string>
     <string name="kit_sheet_close">Close</string>
+    <string name="kit_loading">Loading</string>
     <string name="kit_toast_dismiss">Dismiss</string>
 </resources>

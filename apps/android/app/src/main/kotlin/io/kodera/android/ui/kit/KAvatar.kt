@@ -96,8 +96,16 @@ internal fun KAvatar(
     variant: KAvatarVariant = KAvatarVariant.Member,
     anonymous: Boolean = false,
     contentDescription: String? = null,
+    decorative: Boolean = false,
 ) {
     val palette = LocalKoderaPalette.current
+    val initials = remember(name) { kInitialsOf(name) }
+    val effectiveDescription = if (!decorative) {
+        contentDescription?.takeIf { it.isNotBlank() }
+            ?: if (anonymous) null else name.trim().takeIf { it.isNotEmpty() }
+    } else {
+        null
+    }
     val (container, content) = when {
         anonymous -> palette.muted to palette.ink3
         variant == KAvatarVariant.Pending -> palette.surface to palette.ink3
@@ -129,11 +137,11 @@ internal fun KAvatar(
             .background(container)
             .then(outline)
             .clearAndSetSemantics {
-                if (contentDescription != null) this.contentDescription = contentDescription
+                effectiveDescription?.let { this.contentDescription = it }
             },
         contentAlignment = Alignment.Center,
     ) {
-        if (anonymous) {
+        if (anonymous || initials.isEmpty()) {
             val iconSize = when (size) {
                 KAvatarSize.Xs, KAvatarSize.Sm -> KIconSize.Sm
                 KAvatarSize.Md, KAvatarSize.Lg -> KIconSize.Md
@@ -152,7 +160,7 @@ internal fun KAvatar(
             val density = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 1f)) {
                 Text(
-                    text = remember(name) { kInitialsOf(name) },
+                    text = initials,
                     color = content,
                     fontWeight = KoderaTokens.FontWeight.semibold,
                     style = style,
@@ -180,6 +188,7 @@ internal fun KPresenceDot(
     contentDescription: String? = null,
 ) {
     val palette = LocalKoderaPalette.current
+    val ring = KoderaTokens.Mobile.Presence.ringWidth
     val fill = when (status) {
         KPresenceStatus.Online -> palette.ok
         KPresenceStatus.Idle -> palette.warn
@@ -188,22 +197,29 @@ internal fun KPresenceDot(
     }
 
     Box(
-        modifier = modifier.size(size.dp)
+        modifier = modifier.size(size.dp + ring * 2)
             .drawBehind {
-                val ringWidth = KoderaTokens.Mobile.Presence.ringWidth.toPx()
+                val ringWidth = ring.toPx()
                 val outerRadius = this.size.minDimension / 2f
                 val fillRadius = (outerRadius - ringWidth).coerceAtLeast(0f)
                 drawCircle(ringColor, radius = outerRadius)
                 if (fillRadius > 0f) {
                     drawCircle(fill, radius = fillRadius)
-                    if (status == KPresenceStatus.DoNotDisturb) {
-                        val halfBar = Offset(fillRadius / 2f, 0f)
-                        drawLine(
-                            color = palette.onInverse,
-                            start = center - halfBar,
-                            end = center + halfBar,
-                            strokeWidth = minOf(ringWidth / 2f, fillRadius),
-                        )
+                    when (status) {
+                        KPresenceStatus.Offline -> {
+                            val cutoutRadius = fillRadius - ringWidth
+                            if (cutoutRadius > 0f) drawCircle(ringColor, radius = cutoutRadius)
+                        }
+                        KPresenceStatus.DoNotDisturb -> {
+                            val halfBar = Offset(fillRadius / 2f, 0f)
+                            drawLine(
+                                color = palette.onInverse,
+                                start = center - halfBar,
+                                end = center + halfBar,
+                                strokeWidth = minOf(ringWidth / 2f, fillRadius),
+                            )
+                        }
+                        else -> Unit
                     }
                 }
             }
