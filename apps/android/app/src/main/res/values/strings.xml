@@ -43,15 +43,23 @@
     <string name="session_restoring">Opening Kodera…</string>
     <string name="session_title">You</string>
     <string name="session_loading">Loading your profile…</string>
-    <string name="session_member">Member</string>
-    <string name="session_organisation">Workspace</string>
     <string name="session_core_unavailable">Kodera is temporarily unavailable. You are still signed in.</string>
     <string name="session_retry">Try again</string>
     <string name="session_sign_out">Sign out</string>
     <string name="session_sign_out_hint">Signs you out of the Kodera app on all your Android devices.</string>
     <string name="session_no_organisation">You don’t have a workspace yet. If you were asked to set one up, finish on the web, then come back here.</string>
     <string name="session_check_again">Check again</string>
-    <string name="session_check_again_hint">Checks whether your workspace is ready.</string>
+    <string name="you_preferences">Preferences</string>
+    <string name="you_account">Workspace &amp; account</string>
+    <string name="appearance_title">Appearance</string>
+    <string name="appearance_dark">Dark</string>
+    <string name="appearance_black">Black</string>
+    <string name="appearance_black_hint">Pure black background</string>
+    <string name="appearance_light">Light</string>
+    <string name="appearance_system">System</string>
+    <string name="appearance_system_hint">Follows your device setting</string>
+    <string name="appearance_preview_channel">General</string>
+    <string name="appearance_preview_hint">Sample channel</string>
 
     <!-- Read-only organisation channel metadata; no channel actions. -->
     <string name="workspace_title">Channels</string>

@@ -6,9 +6,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DeveloperDiagnosticsReleaseTests {
-    @Test fun profileContainsOnlyTitleMemberAndSignOut() {
+    @Test fun profileContainsOnlyTitleMemberPreferencesAndSignOut() {
         assertFalse(DeveloperDiagnostics.available)
-        assertEquals(listOf(ProfileSection.TITLE, ProfileSection.MEMBER, ProfileSection.SIGN_OUT), profileSections())
+        assertEquals(listOf(ProfileSection.TITLE, ProfileSection.MEMBER, ProfileSection.PREFERENCES,
+            ProfileSection.SIGN_OUT), profileSections())
+        assertFalse(ProfileSection.DIAGNOSTICS in profileSections())
     }
 
     @Test fun diagnosticSurfacesAreAbsentFromTheReleaseClasses() {

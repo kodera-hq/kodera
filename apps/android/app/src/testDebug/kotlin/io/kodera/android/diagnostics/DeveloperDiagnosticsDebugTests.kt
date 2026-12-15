@@ -8,8 +8,8 @@ import org.junit.Test
 class DeveloperDiagnosticsDebugTests {
     @Test fun diagnosticsRowFollowsSignOut() {
         assertTrue(DeveloperDiagnostics.available)
-        assertEquals(listOf(ProfileSection.TITLE, ProfileSection.MEMBER, ProfileSection.SIGN_OUT,
-            ProfileSection.DIAGNOSTICS), profileSections())
+        assertEquals(listOf(ProfileSection.TITLE, ProfileSection.MEMBER, ProfileSection.PREFERENCES,
+            ProfileSection.SIGN_OUT, ProfileSection.DIAGNOSTICS), profileSections())
     }
 
     @Test fun diagnosticsRendersTheSixEntriesInOrderWithoutInvitations() {
