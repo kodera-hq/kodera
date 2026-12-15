@@ -296,6 +296,8 @@
     <string name="conversation_status_refresh_failed">Connexion perdue. Nouvel essai en cours…</string>
     <string name="conversation_signin_return_failed">La connexion n’a pas abouti dans Kodera. Si vous ne l’avez pas annulée, vérifiez que Kodera peut ouvrir les liens compatibles dans les réglages de l’appareil, puis réessayez.</string>
     <string name="conversation_load_error">Impossible de charger les messages.</string>
+    <string name="conversation_date_today">Aujourd’hui</string>
+    <string name="conversation_date_yesterday">Hier</string>
     <string name="conversation_empty_timeline">Aucun message dans ce salon pour l’instant.</string>
     <string name="conversation_composer_placeholder">Écrire un message…</string>
     <string name="conversation_send_action">Envoyer</string>

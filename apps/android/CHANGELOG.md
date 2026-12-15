@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Channel conversations now show local date separators, message times, and one author header for consecutive messages from the same person within five minutes. The channel header and timeline loading, empty, and retry states use shared Android controls.
+
 - Keep the opening notice on schedule through rotation and announce slow workspace loading in TalkBack. Search Channels by category or channel name, preserve search and sheets through rotation, and keep the keyboard closed on tab return. Show workspace sign-out in destructive styling when the workspace is loaded, and apply Reduce Motion changes live in Around me.
 
 - Refresh blocking and Around me screens with shared Android controls. Show a short notice when opening Kodera takes five seconds without shifting the opening screen. Keep the primary button styling while Around me prepares.

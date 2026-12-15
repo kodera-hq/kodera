@@ -296,6 +296,8 @@
     <string name="conversation_status_refresh_failed">Connection lost. Retrying…</string>
     <string name="conversation_signin_return_failed">Sign-in did not finish in Kodera. If you did not cancel it, check that Kodera can open supported links in your device settings, then try again.</string>
     <string name="conversation_load_error">Couldn\'t load messages.</string>
+    <string name="conversation_date_today">Today</string>
+    <string name="conversation_date_yesterday">Yesterday</string>
     <string name="conversation_empty_timeline">No messages in this channel yet.</string>
     <string name="conversation_composer_placeholder">Write a message…</string>
     <string name="conversation_send_action">Send</string>
