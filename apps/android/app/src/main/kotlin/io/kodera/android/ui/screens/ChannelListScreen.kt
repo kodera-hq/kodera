@@ -23,6 +23,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -78,7 +79,7 @@ internal fun ChannelListScreen(
     workspace: WorkspaceViewState,
     actionsEnabled: Boolean,
     onRefresh: () -> Unit,
-    onOpenProximity: () -> Unit,
+    onOpenProximity: (() -> Unit)?,
     modifier: Modifier = Modifier,
     presentation: WorkspaceViewState.Loaded? = null,
     onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
@@ -109,7 +110,10 @@ internal fun ChannelListScreen(
     }
     var isSearchVisible by rememberSaveable(organisationId) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(organisationId) { mutableStateOf("") }
-    var sheet by remember(organisationId) { mutableStateOf<ChannelListSheet?>(null) }
+    var didAutoFocus by rememberSaveable(organisationId) { mutableStateOf(false) }
+    var sheet by rememberSaveable(organisationId, stateSaver = channelListSheetSaver) {
+        mutableStateOf<ChannelListSheet?>(null)
+    }
     val query = remember(searchQuery) { searchQuery.trim().channelSearchKey() }
     val isSearching = query.isNotEmpty()
     val uncategorised = stringResource(R.string.workspace_uncategorised)
@@ -124,7 +128,11 @@ internal fun ChannelListScreen(
         }
         if (isSearching) {
             all.mapNotNull { section ->
-                val matches = section.channels.filter { it.name.channelSearchKey().contains(query) }
+                val matches = if (section.title.channelSearchKey().contains(query)) {
+                    section.channels
+                } else {
+                    section.channels.filter { it.name.channelSearchKey().contains(query) }
+                }
                 if (matches.isEmpty()) null else section.copy(channels = matches)
             }
         } else {
@@ -144,12 +152,26 @@ internal fun ChannelListScreen(
                 onOpenMenu = { sheet = ChannelListSheet.WorkspaceMenu },
                 onToggleSearch = {
                     isSearchVisible = !isSearchVisible
-                    if (!isSearchVisible) searchQuery = ""
+                    if (!isSearchVisible) {
+                        searchQuery = ""
+                        didAutoFocus = false
+                    }
                 },
                 onRefresh = onRefresh,
             )
             if (isSearchVisible) {
-                ChannelSearchField(searchQuery, onQueryChange = { searchQuery = it })
+                val focusRequester = remember { FocusRequester() }
+                ChannelSearchField(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    modifier = Modifier.focusRequester(focusRequester),
+                )
+                LaunchedEffect(focusRequester) {
+                    if (!didAutoFocus) {
+                        didAutoFocus = true
+                        focusRequester.requestFocus()
+                    }
+                }
             }
             proximityCard?.invoke()
         }
@@ -230,7 +252,7 @@ internal fun ChannelListScreen(
                         } else {
                             for (section in sections) {
                                 val collapsed = section.id in collapsedSections
-                                item(contentType = "section") {
+                                item(key = "section:${section.id}", contentType = "section") {
                                     if (isSearching) {
                                         KSectionHeader(section.title)
                                     } else {
@@ -240,7 +262,11 @@ internal fun ChannelListScreen(
                                     }
                                 }
                                 if (isSearching || !collapsed) {
-                                    items(section.channels, contentType = { "channel" }) { channel ->
+                                    items(
+                                        section.channels,
+                                        key = { "channel:${section.id}:${it.id}" },
+                                        contentType = { "channel" },
+                                    ) { channel ->
                                         WorkspaceChannelRow(
                                             channel,
                                             onOpen = onOpenChannel
@@ -280,6 +306,23 @@ private sealed interface ChannelListSheet {
     data object WorkspaceMenu : ChannelListSheet
     data class VoiceSoon(val channelName: String) : ChannelListSheet
 }
+
+private val channelListSheetSaver = listSaver<ChannelListSheet?, String>(
+    save = { sheet ->
+        when (sheet) {
+            null -> emptyList()
+            ChannelListSheet.WorkspaceMenu -> listOf("workspace")
+            is ChannelListSheet.VoiceSoon -> listOf("voice", sheet.channelName)
+        }
+    },
+    restore = { saved ->
+        when (saved.firstOrNull()) {
+            "workspace" -> ChannelListSheet.WorkspaceMenu
+            "voice" -> saved.getOrNull(1)?.let { ChannelListSheet.VoiceSoon(it) }
+            else -> null
+        }
+    },
+)
 
 private val channelSearchMarks = Regex("\\p{M}+")
 
@@ -338,14 +381,13 @@ private fun WorkspaceBar(
 }
 
 @Composable
-private fun ChannelSearchField(query: String, onQueryChange: (String) -> Unit) {
+private fun ChannelSearchField(query: String, onQueryChange: (String) -> Unit, modifier: Modifier) {
     val hint = stringResource(R.string.channels_search_placeholder)
     val focusManager = LocalFocusManager.current
-    val focusRequester = remember { FocusRequester() }
     KTextField(
         value = query,
         onValueChange = onQueryChange,
-        modifier = Modifier.padding(vertical = KoderaTokens.Space.s1).focusRequester(focusRequester),
+        modifier = Modifier.padding(vertical = KoderaTokens.Space.s1).then(modifier),
         placeholder = hint,
         contentDescription = hint,
         clearContentDescription = stringResource(R.string.input_clear),
@@ -353,7 +395,6 @@ private fun ChannelSearchField(query: String, onQueryChange: (String) -> Unit) {
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
     )
-    LaunchedEffect(focusRequester) { focusRequester.requestFocus() }
 }
 
 @Composable

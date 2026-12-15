@@ -97,7 +97,7 @@ class Phase2YouAppearanceTests : DebugComposeTest() {
         var accountSignOuts = 0
         var notice by mutableStateOf<Int?>(null)
         compose.setContent {
-            KoderaTheme {
+            KoderaTheme(themeOverride = KoderaTokens.Theme.Light) {
                 YouScreen(
                     member = MemberState.Loaded("Ada Martin", "Design Studio"),
                     onRetry = {},
@@ -112,7 +112,12 @@ class Phase2YouAppearanceTests : DebugComposeTest() {
             }
         }
 
-        compose.onNodeWithText(text(R.string.workspace_sign_out)).performScrollTo().performClick()
+        val workspaceSignOutLabel = text(R.string.workspace_sign_out)
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(workspaceSignOutLabel, useUnmergedTree = true).performScrollTo()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals(KoderaTokens.light.badInk, layouts.single().layoutInput.style.color)
+        compose.onNodeWithText(workspaceSignOutLabel).performClick()
         compose.onNodeWithText(text(R.string.workspace_sign_out_shared)).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(text(R.string.session_sign_out)).performScrollTo()
             .assert(hasText(text(R.string.session_sign_out_hint))).performClick()

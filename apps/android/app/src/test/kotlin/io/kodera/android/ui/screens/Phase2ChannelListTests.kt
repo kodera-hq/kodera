@@ -30,6 +30,7 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -90,17 +91,17 @@ class Phase2ChannelListTests : DebugComposeTest() {
     }
 
     @Test
-    fun searchMatchesChannelNamesAndTemporarilyExpandsOnlyMatchingSections() {
+    fun searchMatchesChannelAndCategoryNamesAndTemporarilyExpandsMatchingSections() {
         val workspace = loaded(
             channels = listOf(channel("General")),
             categories = listOf(
-                WorkspaceCategory("projects", "Projects", null, listOf(channel("Équipe"), channel("Planning"))),
+                WorkspaceCategory("projects", "Projets d’été", null, listOf(channel("Équipe"), channel("Planning"))),
                 WorkspaceCategory("social", "Social", null, listOf(channel("Coffee"))),
             ),
         )
         render { screen(workspace) }
 
-        val projects = compose.onNodeWithText("PROJECTS")
+        val projects = compose.onNodeWithText("PROJETS D’ÉTÉ")
         projects.performClick()
         compose.onNodeWithText("Équipe").assertDoesNotExist()
 
@@ -114,7 +115,14 @@ class Phase2ChannelListTests : DebugComposeTest() {
         compose.onNodeWithText("SOCIAL").assertDoesNotExist()
         compose.onNodeWithText("General").assertDoesNotExist()
 
-        field.performTextReplacement("Projects")
+        field.performTextReplacement("  PROJETS D’ETE  ")
+        projects.assertIsDisplayed().assert(!hasClickAction())
+        compose.onNodeWithText("Équipe").assertIsDisplayed()
+        compose.onNodeWithText("Planning").assertIsDisplayed()
+        compose.onNodeWithText("SOCIAL").assertDoesNotExist()
+        compose.onNodeWithText("General").assertDoesNotExist()
+
+        field.performTextReplacement("absent room")
         compose.onNodeWithText(text(R.string.channels_no_matches)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.channels_try_another_search)).assertIsDisplayed()
         compose.onNodeWithContentDescription(text(R.string.input_clear)).performClick()
@@ -134,8 +142,42 @@ class Phase2ChannelListTests : DebugComposeTest() {
         compose.onNodeWithText("Équipe").assertDoesNotExist()
         projects.assert(hasClickAction())
         searchButton.performClick()
+        field.assertIsFocused()
         compose.onNodeWithText("General").assertIsDisplayed()
         compose.onNodeWithText("Équipe").assertDoesNotExist()
+    }
+
+    @Test
+    fun searchKeepsItsQueryAndStaysUnfocusedAcrossTabReturnAndRecreation() {
+        val workspace = loaded(listOf(channel("General"), channel("Planning")))
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
+            KoderaTheme {
+                SignedInScreen(
+                    member = MemberState.Loaded("Member", WORKSPACE_NAME),
+                    workspace = workspace,
+                    onRetry = {},
+                    onCheckAgain = {},
+                    onWorkspaceRetry = {},
+                    onSignOut = {},
+                )
+            }
+        }
+
+        compose.onNodeWithContentDescription(text(R.string.channels_search_placeholder)).performClick()
+        val field = compose.onNode(hasSetTextAction()).assertIsFocused()
+        field.performTextReplacement("Planning")
+        val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+        compose.onNode(hasText(text(R.string.workspace_tab_profile)) and tab).performClick()
+        field.assertDoesNotExist()
+        compose.onNode(hasText(text(R.string.workspace_tab_channels)) and tab).performClick()
+        field.assertIsNotFocused()
+        compose.onNodeWithText("General").assertDoesNotExist()
+
+        field.performClick().assertIsFocused()
+        restoration.emulateSavedInstanceStateRestore()
+        field.assertIsNotFocused()
+        compose.onNodeWithText("General").assertDoesNotExist()
     }
 
     @Test
@@ -218,12 +260,17 @@ class Phase2ChannelListTests : DebugComposeTest() {
     @Test
     fun activeVoiceShowsItsOwnSheetWithoutAChannelCallback() {
         val voice = channel("Studio").copy(kind = ChannelKind.AUDIO)
-        render { screen(loaded(listOf(channel("General"), voice)), actionsEnabled = false, onOpenChannel = null) }
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
+            KoderaTheme { screen(loaded(listOf(channel("General"), voice)), actionsEnabled = false, onOpenChannel = null) }
+        }
 
         compose.onNodeWithText("General").assertIsNotEnabled().assert(!hasClickAction())
         compose.onNodeWithText(text(R.string.channel_voice_soon_badge)).assertIsDisplayed()
         compose.onNodeWithText("Studio").performClick()
         val title = compose.onNodeWithText(text(R.string.channel_voice_soon_title))
+        title.assertIsDisplayed()
+        restoration.emulateSavedInstanceStateRestore()
         title.assertIsDisplayed()
         compose.onNodeWithText(text(R.string.channel_voice_soon_message, "Studio")).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.kit_sheet_close)).performClick()
@@ -236,6 +283,7 @@ class Phase2ChannelListTests : DebugComposeTest() {
         var refreshes = 0
         var proximityOpens = 0
         var signOuts = 0
+        var canOpenProximity by mutableStateOf(true)
         var canSignOut by mutableStateOf(true)
         var workspace by mutableStateOf<WorkspaceViewState>(loaded(
             listOf(channel("General")),
@@ -245,7 +293,7 @@ class Phase2ChannelListTests : DebugComposeTest() {
             screen(
                 workspace,
                 onRefresh = { refreshes++ },
-                onOpenProximity = { proximityOpens++ },
+                onOpenProximity = if (canOpenProximity) ({ proximityOpens++ }) else null,
                 onSignOutWorkspace = if (canSignOut) ({ signOuts++ }) else null,
             )
         }
@@ -270,11 +318,13 @@ class Phase2ChannelListTests : DebugComposeTest() {
             assertEquals(1, refreshes)
             assertEquals(1, proximityOpens)
             assertEquals(1, signOuts)
+            canOpenProximity = false
             canSignOut = false
             workspace = loaded(listOf(channel("General")))
         }
         trigger.performClick()
         compose.onNodeWithText(text(R.string.workspace_channel_count_one)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.workspace_proximity_card_title)).assertDoesNotExist()
         signOut.assertDoesNotExist()
         compose.onNodeWithContentDescription(text(R.string.kit_sheet_close)).performClick()
 
@@ -371,7 +421,7 @@ class Phase2ChannelListTests : DebugComposeTest() {
         actionsEnabled: Boolean = true,
         presentation: WorkspaceViewState.Loaded? = null,
         onRefresh: () -> Unit = {},
-        onOpenProximity: () -> Unit = {},
+        onOpenProximity: (() -> Unit)? = {},
         onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = { _, _ -> },
         onSignOutWorkspace: (() -> Unit)? = null,
     ) = ChannelListScreen(

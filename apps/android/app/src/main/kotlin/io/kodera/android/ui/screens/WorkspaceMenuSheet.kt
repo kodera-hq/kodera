@@ -32,7 +32,7 @@ internal fun WorkspaceMenuSheet(
     canRetryChannels: Boolean,
     isWorkspaceLoaded: Boolean,
     onRefresh: () -> Unit,
-    onOpenProximity: () -> Unit,
+    onOpenProximity: (() -> Unit)?,
     onSignOutWorkspace: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
@@ -73,16 +73,18 @@ internal fun WorkspaceMenuSheet(
                     onDismiss()
                 },
             )
-            KListDivider()
-            KSettingsRow(
-                title = stringResource(R.string.workspace_proximity_card_title),
-                icon = KIconName.AroundMe,
-                accessory = KSettingsRowAccessory.Chevron,
-                onClick = {
-                    onOpenProximity()
-                    onDismiss()
-                },
-            )
+            if (onOpenProximity != null) {
+                KListDivider()
+                KSettingsRow(
+                    title = stringResource(R.string.workspace_proximity_card_title),
+                    icon = KIconName.AroundMe,
+                    accessory = KSettingsRowAccessory.Chevron,
+                    onClick = {
+                        onOpenProximity()
+                        onDismiss()
+                    },
+                )
+            }
             if (isWorkspaceLoaded && onSignOutWorkspace != null) {
                 KListDivider()
                 KSettingsRow(

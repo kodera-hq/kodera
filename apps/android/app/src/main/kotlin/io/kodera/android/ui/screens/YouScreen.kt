@@ -136,7 +136,7 @@ private fun YouIdentity(member: MemberState, onRetry: () -> Unit, onCheckAgain: 
             }
             MemberState.CoreUnavailable -> {
                 KBanner(stringResource(R.string.session_core_unavailable), KBannerTone.Warn, Modifier.fillMaxWidth())
-                KButton(stringResource(R.string.session_retry), onRetry, variant = KButtonVariant.Secondary)
+                KButton(stringResource(R.string.session_retry), onRetry, variant = KButtonVariant.Secondary, fullWidth = true)
             }
             MemberState.NoOrganisationYet -> {
                 KBanner(
@@ -144,7 +144,7 @@ private fun YouIdentity(member: MemberState, onRetry: () -> Unit, onCheckAgain: 
                     message = stringResource(R.string.session_no_organisation),
                     modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
                 )
-                KButton(stringResource(R.string.session_check_again), onCheckAgain, variant = KButtonVariant.Secondary)
+                KButton(stringResource(R.string.session_check_again), onCheckAgain, variant = KButtonVariant.Secondary, fullWidth = true)
             }
         }
     }
@@ -154,7 +154,11 @@ private fun YouIdentity(member: MemberState, onRetry: () -> Unit, onCheckAgain: 
 private fun YouAccount(onSignOut: () -> Unit, onSignOutWorkspace: (() -> Unit)?, @StringRes notice: Int?) {
     KListGroup(header = stringResource(R.string.you_account)) {
         if (onSignOutWorkspace != null) {
-            KSettingsRow(title = stringResource(R.string.workspace_sign_out), onClick = onSignOutWorkspace)
+            KSettingsRow(
+                title = stringResource(R.string.workspace_sign_out),
+                role = KSettingsRowRole.Destructive,
+                onClick = onSignOutWorkspace,
+            )
         }
         if (notice != null) {
             KBanner(
