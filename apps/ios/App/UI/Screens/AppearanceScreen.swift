@@ -6,12 +6,12 @@ struct AppearanceScreen: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let theme = KoderaTheme(theme: selection.resolveTheme(systemColorScheme: colorScheme))
+        let palette = selection.resolveTheme(systemColorScheme: colorScheme).palette
         KSheetContainer(
             title: NSLocalizedString("appearance.title", comment: "Appearance settings"),
             onDismiss: { dismiss() }
         ) {
-            preview(palette: theme.palette)
+            preview(palette: palette)
             KListGroup {
                 ForEach(ThemePreference.allCases) { option in
                     if option != ThemePreference.allCases.first {
@@ -21,10 +21,7 @@ struct AppearanceScreen: View {
                 }
             }
         }
-        .preferredColorScheme(selection.preferredColorScheme)
-        .background(ThemeInterfaceStyleBridge(style: selection.uiUserInterfaceStyle))
-        .kSheetChrome(detents: [.medium, .large])
-        .koderaTheme(theme)
+        .kSheetChrome()
     }
 
     private func preview(palette: KoderaTokens.Palette) -> some View {

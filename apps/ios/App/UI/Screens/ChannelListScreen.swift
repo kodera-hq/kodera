@@ -49,8 +49,12 @@ struct ChannelListScreen: View {
                 }
                 ProximityQuickCard(radio: proximityRadioSession, palette: palette, onOpen: onOpenProximity)
                 if let workspaceSignOutNotice {
-                    KBanner(NSLocalizedString(workspaceSignOutNotice, comment: ""), tone: .warn)
-                        .padding(.top, KoderaTokens.Space.s1)
+                    KBanner(
+                        NSLocalizedString(workspaceSignOutNotice, comment: ""),
+                        tone: .info,
+                        announcesOnAppear: true
+                    )
+                    .padding(.top, KoderaTokens.Space.s1)
                 }
             }
             .padding(.horizontal, KoderaTokens.Space.s2)
@@ -92,22 +96,25 @@ struct ChannelListScreen: View {
             restoreCollapsedSections()
         }
         .sheet(item: $presentedSheet) { sheet in
-            switch sheet {
-            case .workspaceMenu:
-                WorkspaceMenuSheet(
-                    workspaceName: workspaceName,
-                    channelCount: snapshot.map { snapshot in
-                        snapshot.categories.reduce(snapshot.uncategorisedChannels.count) { $0 + $1.channels.count }
-                    },
-                    canRetryChannels: canRetryChannels,
-                    isWorkspaceLoaded: isWorkspaceLoaded,
-                    onRefresh: onRefresh,
-                    onOpenProximity: onOpenProximity,
-                    onSignOutWorkspace: onSignOutWorkspace
-                )
-            case let .voiceSoon(channelName):
-                VoiceSoonSheet(channelName: channelName)
+            Group {
+                switch sheet {
+                case .workspaceMenu:
+                    WorkspaceMenuSheet(
+                        workspaceName: workspaceName,
+                        channelCount: snapshot.map { snapshot in
+                            snapshot.categories.reduce(snapshot.uncategorisedChannels.count) { $0 + $1.channels.count }
+                        },
+                        canRetryChannels: canRetryChannels,
+                        isWorkspaceLoaded: isWorkspaceLoaded,
+                        onRefresh: onRefresh,
+                        onOpenProximity: onOpenProximity,
+                        onSignOutWorkspace: onSignOutWorkspace
+                    )
+                case let .voiceSoon(channelName):
+                    VoiceSoonSheet(channelName: channelName)
+                }
             }
+            .kSheetChrome()
         }
     }
 
@@ -265,7 +272,9 @@ struct ChannelListScreen: View {
         case .audio:
             return { onShowVoiceSoon(channel.name) }
         case .text:
-            guard isWorkspaceLoaded, !isRefreshing, failureKey == nil else { return nil }
+            guard isWorkspaceLoaded, !isRefreshing, failureKey == nil, snapshot?.setup.state == .ready else {
+                return nil
+            }
             return { onOpenChannel(channel, organisationId) }
         }
     }

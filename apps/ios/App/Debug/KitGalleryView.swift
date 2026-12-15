@@ -94,8 +94,7 @@ struct KitGalleryView: View {
                     showsSheet = false
                 }
             }
-            .kSheetChrome(detents: [.medium, .large])
-            .koderaTheme(activeTheme)
+            .kSheetChrome(previewPreference: ThemePreference(rawValue: selectedTheme.rawValue))
         }
     }
 
