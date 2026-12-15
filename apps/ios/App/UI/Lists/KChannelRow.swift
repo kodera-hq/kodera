@@ -106,26 +106,6 @@ enum KChannelRowAccessibility {
 
         return parts
     }
-
-    static func formattedState(
-        kind: KChannelKind,
-        isUnread: Bool,
-        mentionCount: Int,
-        isMuted: Bool,
-        isVoiceSoon: Bool,
-        colors: KChannelRowColors
-    ) -> String {
-        stateParts(
-            kind: kind,
-            isUnread: isUnread,
-            mentionCount: mentionCount,
-            isMuted: isMuted,
-            isVoiceSoon: isVoiceSoon,
-            colors: colors
-        )
-        .map { $0.localizedString() }
-        .joined(separator: ", ")
-    }
 }
 
 /// Resolved token colors and indicator flags for `KChannelRow`.
@@ -148,6 +128,7 @@ struct KChannelRowColors: Equatable, Sendable {
         mentionCount: Int,
         isSelected: Bool,
         isMuted: Bool,
+        isArchived: Bool = false,
         isVoiceSoon: Bool,
         palette: KoderaTokens.Palette
     ) -> KChannelRowColors {
@@ -163,9 +144,9 @@ struct KChannelRowColors: Equatable, Sendable {
         if isSelected {
             title = palette.ink
             icon = palette.ink
-        } else if isVoiceSoon || isMuted {
+        } else if isVoiceSoon || isMuted || isArchived {
             title = palette.ink3
-            icon = isMuted && !isVoiceSoon ? palette.ink4 : palette.ink3
+            icon = isVoiceSoon ? palette.ink3 : palette.ink4
         } else if isEmphasized {
             title = palette.ink
             icon = palette.ink2
@@ -246,9 +227,10 @@ struct KChannelRow: View {
     let mentionCount: Int
     let isSelected: Bool
     let isMuted: Bool
+    let isArchived: Bool
     let isVoiceSoon: Bool
     let trailingBadgeText: String?
-    let action: () -> Void
+    let action: (() -> Void)?
 
     init(
         title: String,
@@ -258,9 +240,10 @@ struct KChannelRow: View {
         mentionCount: Int = 0,
         isSelected: Bool = false,
         isMuted: Bool = false,
+        isArchived: Bool = false,
         isVoiceSoon: Bool = false,
         trailingBadgeText: String? = nil,
-        action: @escaping () -> Void
+        action: (() -> Void)?
     ) {
         self.title = title
         self.subtitle = subtitle
@@ -269,6 +252,7 @@ struct KChannelRow: View {
         self.mentionCount = mentionCount
         self.isSelected = isSelected
         self.isMuted = isMuted
+        self.isArchived = isArchived
         self.isVoiceSoon = isVoiceSoon
         self.trailingBadgeText = trailingBadgeText
         self.action = action
@@ -276,14 +260,7 @@ struct KChannelRow: View {
 
     var body: some View {
         let palette = kodera.resolvedPalette(for: colorScheme)
-        let colors = KChannelRowColors.resolve(
-            isUnread: isUnread,
-            mentionCount: mentionCount,
-            isSelected: isSelected,
-            isMuted: isMuted,
-            isVoiceSoon: isVoiceSoon,
-            palette: palette
-        )
+        let colors = resolvedColors(in: palette)
         let cleanedBadge = trailingBadgeText?.trimmingCharacters(in: .whitespacesAndNewlines)
         let showsTrailingPill = KChannelRowAccessibility.showsTrailingPill(
             trailingBadgeText: trailingBadgeText,
@@ -295,16 +272,11 @@ struct KChannelRow: View {
         let layout = showsTrailingPill && !stacksTrailingPill
             ? AnyLayout(KInlineRowLayout(spacing: spacing))
             : AnyLayout(HStackLayout(alignment: alignment, spacing: spacing))
-        let accessibilityState = KChannelRowAccessibility.formattedState(
-            kind: kind,
-            isUnread: isUnread,
-            mentionCount: mentionCount,
-            isMuted: isMuted,
-            isVoiceSoon: isVoiceSoon,
-            colors: colors
-        )
+        let accessibilityState = accessibilityParts(colors: colors)
+            .map { $0.localizedString() }
+            .joined(separator: ", ")
 
-        Button(action: action) {
+        Button(action: { action?() }) {
             layout {
                 HStack(alignment: alignment, spacing: spacing) {
                     KIcon(kind.icon, size: .md)
@@ -357,6 +329,30 @@ struct KChannelRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityValue(Text(verbatim: accessibilityState))
+        .disabled(isArchived || action == nil)
+    }
+
+    func resolvedColors(in palette: KoderaTokens.Palette) -> KChannelRowColors {
+        KChannelRowColors.resolve(
+            isUnread: isUnread,
+            mentionCount: mentionCount,
+            isSelected: isSelected,
+            isMuted: isMuted,
+            isArchived: isArchived,
+            isVoiceSoon: isVoiceSoon,
+            palette: palette
+        )
+    }
+
+    func accessibilityParts(colors: KChannelRowColors) -> [KChannelAccessibilityPart] {
+        KChannelRowAccessibility.stateParts(
+            kind: kind,
+            isUnread: isUnread,
+            mentionCount: mentionCount,
+            isMuted: isMuted,
+            isVoiceSoon: isVoiceSoon,
+            colors: colors
+        )
     }
 
     @ViewBuilder

@@ -39,6 +39,7 @@ struct KBanner: View {
     let tone: KBannerTone
     let icon: KIconName?
     let actionLabel: Text?
+    let isActionEnabled: Bool
     let onAction: (() -> Void)?
     let announcementText: String?
     let announcesOnAppear: Bool?
@@ -48,6 +49,7 @@ struct KBanner: View {
         tone: KBannerTone = .info,
         icon: KIconName? = nil,
         actionLabel: Text? = nil,
+        isActionEnabled: Bool = true,
         announcementText: String? = nil,
         announcesOnAppear: Bool? = nil,
         onAction: (() -> Void)? = nil
@@ -56,6 +58,7 @@ struct KBanner: View {
         self.tone = tone
         self.icon = icon
         self.actionLabel = actionLabel
+        self.isActionEnabled = isActionEnabled
         self.announcementText = announcementText
         self.announcesOnAppear = announcesOnAppear
         self.onAction = onAction
@@ -66,6 +69,7 @@ struct KBanner: View {
         tone: KBannerTone = .info,
         icon: KIconName? = nil,
         actionLabel: Text? = nil,
+        isActionEnabled: Bool = true,
         announcesOnAppear: Bool? = nil,
         onAction: (() -> Void)? = nil
     ) {
@@ -74,6 +78,7 @@ struct KBanner: View {
             tone: tone,
             icon: icon,
             actionLabel: actionLabel,
+            isActionEnabled: isActionEnabled,
             announcementText: message,
             announcesOnAppear: announcesOnAppear,
             onAction: onAction
@@ -116,7 +121,7 @@ struct KBanner: View {
             }
 
             if let actionLabel, let onAction {
-                KButton(actionLabel, variant: .tertiary, size: .sm, action: onAction)
+                KButton(actionLabel, variant: .tertiary, size: .sm, isEnabled: isActionEnabled, action: onAction)
             }
         }
         .padding(.horizontal, KoderaTokens.Space.s3)

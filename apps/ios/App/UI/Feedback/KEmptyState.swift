@@ -7,14 +7,14 @@ struct KEmptyState: View {
 
     let icon: KIconName
     let title: Text
-    let message: Text
+    let message: Text?
     let actionLabel: Text?
     let onAction: (() -> Void)?
 
     init(
         icon: KIconName,
         title: Text,
-        message: Text,
+        message: Text? = nil,
         actionLabel: Text? = nil,
         onAction: (() -> Void)? = nil
     ) {
@@ -45,11 +45,13 @@ struct KEmptyState: View {
                     .multilineTextAlignment(.center)
                     .accessibilityAddTraits(.isHeader)
 
-                message
-                    .koderaTextStyle(.footnote)
-                    .foregroundStyle(palette.ink2)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let message {
+                    message
+                        .koderaTextStyle(.footnote)
+                        .foregroundStyle(palette.ink2)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if let actionLabel, let onAction {

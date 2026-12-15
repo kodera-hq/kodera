@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Browse a denser channel list with search, collapsible categories, a workspace menu, and a preview for voice channels coming to mobile.
+- Give Channels more space at accessibility text sizes and let the voice preview expand to full height. VoiceOver reads workspace setup and sign-out warnings and identifies archived channels. Returning to Channels keeps search open without reopening the keyboard.
+
 - Refresh the You screen with a member card, workspace and account actions, and a live Appearance picker for Dark, Black, Light, and System.
 
 - Harden the Phase 1 iOS UI kit with improved VoiceOver feedback, Reduce Motion support, and better channel and settings row layout at accessibility text sizes (#462).
