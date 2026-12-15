@@ -166,60 +166,33 @@ struct SignedInView: View {
     // MARK: Profile
 
     private var profileTab: some View {
-        tabPage {
-            ForEach(ProfileLayout.current, id: \.self) { section in
-                switch section {
-                case .title:
-                    Text("session.title")
-                        .font(NativeTypography.title)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
-                case .member:
-                    memberCard
-                case .signOut:
-                    if case .loaded = session.workspace {
-                        Button("session.workspace_sign_out", role: .destructive, action: session.signOutWorkspace)
-                            .buttonStyle(.bordered)
-                        if let notice = session.workspaceSignOutNotice {
-                            Text(LocalizedStringKey(notice))
-                                .font(NativeTypography.body)
-                                .foregroundStyle(palette.ink2)
-                        }
-                    }
-                    Button(role: .destructive, action: session.signOut) {
-                        Label("session.sign_out_all_workspaces", systemImage: "rectangle.portrait.and.arrow.right")
-                            .font(NativeTypography.emphasis)
-                            .foregroundStyle(palette.badInk)
-                            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel(Text("session.sign_out_all_workspaces"))
-                    .accessibilityHint(Text("session.sign_out_hint"))
-                case .diagnostics:
-                    diagnosticsEntry
-                }
-            }
+        let hasLoadedWorkspace: Bool
+        if case .loaded = session.workspace {
+            hasLoadedWorkspace = true
+        } else {
+            hasLoadedWorkspace = false
         }
+        let screen = YouScreen(
+            member: session.member,
+            hasLoadedWorkspace: hasLoadedWorkspace,
+            workspaceSignOutNotice: session.workspaceSignOutNotice,
+            onReloadMember: session.reloadMember,
+            onCheckMemberAgain: session.checkMemberAgain,
+            onSignOutWorkspace: session.signOutWorkspace,
+            onSignOut: session.signOut
+        )
+#if DEBUG
+        return diagnosticsEntry(screen)
+#else
+        return screen
+#endif
     }
 
 #if DEBUG
-    private var diagnosticsEntry: some View {
-        Button { isShowingDiagnostics = true } label: {
-            HStack(spacing: KoderaTokens.Space.s2) {
-                Text("diagnostics.open")
-                    .font(NativeTypography.body)
-                    .foregroundStyle(palette.ink2)
-                Spacer(minLength: KoderaTokens.Space.s2)
-                Image(systemName: "chevron.right")
-                    .foregroundStyle(palette.ink3)
-                    .accessibilityHidden(true)
-            }
-            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .fullScreenCover(isPresented: $isShowingDiagnostics) {
+    private func diagnosticsEntry(_ screen: YouScreen) -> some View {
+        var screen = screen
+        screen.onOpenDiagnostics = { isShowingDiagnostics = true }
+        return screen.fullScreenCover(isPresented: $isShowingDiagnostics) {
             DeveloperDiagnosticsView(
                 voiceScope: voiceScope,
                 passkeyOrganisationId: soundScope?.organisationId,
@@ -270,76 +243,7 @@ struct SignedInView: View {
         guard let scope = pollScope else { return nil }
         return try? WorkspacePreferencesScope(organisationId: scope.organisationId, channelId: scope.channelId)
     }
-#else
-    /// Release builds have no diagnostics: `ProfileLayout.current` never lists it, and nothing here reaches a card.
-    private var diagnosticsEntry: some View { EmptyView() }
 #endif
-
-    @ViewBuilder
-    private var memberCard: some View {
-        VStack(alignment: .leading, spacing: KoderaTokens.Space.s4) {
-            switch session.member {
-            case .loading:
-                ProgressView().accessibilityHidden(true)
-                Text("session.loading").font(NativeTypography.body)
-            case let .loaded(name, organisation):
-                VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
-                    Text("session.member")
-                        .font(NativeTypography.caption)
-                        .foregroundStyle(palette.ink3)
-                    Text(verbatim: name).font(NativeTypography.heading)
-                }
-                .accessibilityElement(children: .combine)
-                if let organisation {
-                    VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
-                        Text("session.organisation")
-                            .font(NativeTypography.caption)
-                            .foregroundStyle(palette.ink3)
-                        Text(verbatim: organisation).font(NativeTypography.emphasis)
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-            case .unavailable(.coreUnavailable):
-                Label("session.core_unavailable", systemImage: "exclamationmark.triangle")
-                    .font(NativeTypography.body)
-                    .foregroundStyle(palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(action: session.reloadMember) {
-                    // accentInk, not the action tint: action on surface is under 4.5:1 in the dark palettes.
-                    Text("session.retry")
-                        .font(NativeTypography.emphasis)
-                        .foregroundStyle(palette.accentInk)
-                        .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel(Text("session.retry"))
-            case .unavailable(.noOrganisationYet):
-                // A 403 is an answer, not an outage, and never a dead end: Check again, and sign-out below. An
-                // owner's claim is finished on the web, never in the app; that changes Core's answer, so returning
-                // to the foreground checks again too (see `body`). The app is a companion: it opens no page
-                // outside sign-in, so it offers no link to the Console, where the organisation's commercial pages live.
-                Label("session.no_organisation", systemImage: "person.crop.circle.badge.questionmark")
-                    .font(NativeTypography.body)
-                    .foregroundStyle(palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(action: session.checkMemberAgain) {
-                    // accentInk, not the action tint: action on surface is under 4.5:1 in the dark palettes.
-                    Text("session.check_again")
-                        .font(NativeTypography.emphasis)
-                        .foregroundStyle(palette.accentInk)
-                        .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel(Text("session.check_again"))
-                .accessibilityHint(Text("session.check_again_hint"))
-            }
-        }
-        .padding(KoderaTokens.Space.s5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg))
-    }
 
     private var workspaceStatusKey: String? {
         if session.member == .unavailable(.coreUnavailable) { return "shell.blocked.unavailable_title" }
@@ -484,18 +388,19 @@ struct SignedInView: View {
     }
 }
 
-/// The sections of the You tab, top to bottom. Release builds show the title, the member card and Sign out,
-/// nothing else, so Sign out stays on the first screen; DEBUG builds add the developer diagnostics row below it.
+/// The sections of the You tab in display order, with development controls below the account actions.
 enum ProfileLayout {
     enum Section: Hashable {
         case title
         case member
+        case preferences
         case signOut
         case diagnostics
     }
 
     static func sections(isDebug: Bool) -> [Section] {
-        isDebug ? [.title, .member, .signOut, .diagnostics] : [.title, .member, .signOut]
+        let sections: [Section] = [.title, .member, .preferences, .signOut]
+        return isDebug ? sections + [.diagnostics] : sections
     }
 
 #if DEBUG

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Refresh the You screen with a member card, workspace and account actions, and a live Appearance picker for Dark, Black, Light, and System.
+
+- Harden the Phase 1 iOS UI kit with improved VoiceOver feedback, Reduce Motion support, and better channel and settings row layout at accessibility text sizes (#462).
+
 - Complete Phase 1 iOS UI kit with `KSheetContainer` / `kSheetChrome`, `KToast`, and the `#if DEBUG` `KitGalleryView` reachable from Developer Diagnostics across Dark, Black (OLED), and Light themes.
 
 - Add Phase 1 list and settings UI kit primitives (`KSectionHeader`, `KChannelRow`, `KListGroup`, `KListDivider`, and `KSettingsRow`) bound to the mobile row and hairline tokens across Dark, Black, and Light themes with AX3 reflow.
