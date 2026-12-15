@@ -112,7 +112,14 @@ internal fun BlockingStateContent(state: BlockingViewState, onRetry: () -> Unit 
                             if (!state.terminal) liveRegion = LiveRegionMode.Polite
                         })
                 }
-                state.body?.let { Text(stringResource(it), style = NativeTypography.mobile.body, color = palette.ink2) }
+                state.body?.let { body ->
+                    Text(
+                        text = stringResource(body),
+                        style = NativeTypography.mobile.body,
+                        color = palette.ink2,
+                        modifier = Modifier.semantics { if (!state.terminal) liveRegion = LiveRegionMode.Polite },
+                    )
+                }
                 if (state.spinner) CircularProgressIndicator(Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {}, color = palette.accentInk)
                 state.action?.let { action ->
                     KButton(

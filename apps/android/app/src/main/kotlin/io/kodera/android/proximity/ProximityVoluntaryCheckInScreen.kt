@@ -1,6 +1,5 @@
 package io.kodera.android.proximity
 
-import android.provider.Settings
 import androidx.annotation.StringRes
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -42,7 +41,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -69,6 +67,7 @@ import io.kodera.android.ui.kit.KTextField
 import io.kodera.android.ui.theme.CielBadgePill
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
+import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 
@@ -110,7 +109,10 @@ internal object ProximityVoluntaryPresentation {
 
     /** The radar ripple period, from the motion tokens; `null` means still rings (session off or reduced motion). */
     fun pulsePeriodMillis(isSessionActive: Boolean, animatorDurationScale: Float): Int? =
-        if (isSessionActive && KoderaMotion.shouldAnimate(animatorDurationScale)) KoderaTokens.Motion.gentle.settlingMillis * 4 else null
+        pulsePeriodMillis(isSessionActive, reduceMotion = !KoderaMotion.shouldAnimate(animatorDurationScale))
+
+    fun pulsePeriodMillis(isSessionActive: Boolean, reduceMotion: Boolean): Int? =
+        if (isSessionActive && !reduceMotion) KoderaTokens.Motion.gentle.settlingMillis * 4 else null
 
     /** Only active presence has a live badge. */
     fun showsLiveBadge(isSessionActive: Boolean): Boolean = isSessionActive
@@ -143,12 +145,7 @@ fun ProximityVoluntaryCheckInScreen(
     clearsProvisioningOnDisappear: Boolean = true,
 ) {
     val palette = LocalKoderaPalette.current
-    val context = LocalContext.current
-    val animatorScale = remember(context) {
-        runCatching {
-            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f)
-        }.getOrDefault(1.0f)
-    }
+    val reduceMotion = LocalKoderaReduceMotion.current
     val clearsOnDispose by rememberUpdatedState(clearsProvisioningOnDisappear)
     DisposableEffect(controller) {
         onDispose { if (clearsOnDispose) controller.clearProvisioning() }
@@ -199,7 +196,7 @@ fun ProximityVoluntaryCheckInScreen(
         ProximityRadarBeacon(
             active = active,
             peerCount = controller.peers.size,
-            pulsePeriodMillis = ProximityVoluntaryPresentation.pulsePeriodMillis(active, animatorScale),
+            pulsePeriodMillis = ProximityVoluntaryPresentation.pulsePeriodMillis(active, reduceMotion),
             modifier = Modifier.align(Alignment.CenterHorizontally),
         )
         Text(
@@ -214,6 +211,7 @@ fun ProximityVoluntaryCheckInScreen(
             message = stringResource(R.string.proximity_voluntary_pledge),
             tone = KBannerTone.Info,
             modifier = Modifier.fillMaxWidth(),
+            icon = KIconName.Lock,
         )
 
         if (controller.missingRuntimePermissions.isNotEmpty()) {
@@ -314,7 +312,7 @@ fun ProximityVoluntaryCheckInScreen(
                 variant = KButtonVariant.Primary,
                 leadingIcon = KIconName.AroundMe,
                 loading = preparing,
-                enabled = actionsEnabled && canPrepare,
+                enabled = actionsEnabled && (canPrepare || preparing),
                 fullWidth = true,
             )
         }
@@ -363,6 +361,7 @@ fun ProximityVoluntaryCheckInScreen(
                 label = stringResource(R.string.proximity_voluntary_open_thread),
                 onClick = onOpenProximityChannel,
                 variant = KButtonVariant.Secondary,
+                leadingIcon = KIconName.Chat,
                 fullWidth = true,
             )
         }

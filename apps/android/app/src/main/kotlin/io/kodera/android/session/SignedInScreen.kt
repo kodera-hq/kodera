@@ -3,7 +3,7 @@ package io.kodera.android.session
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.provider.Settings
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
@@ -20,6 +20,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -57,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -97,6 +99,7 @@ import io.kodera.android.ui.screens.YouScreen
 import io.kodera.android.ui.theme.CielBadgePill
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
+import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 import kotlinx.coroutines.delay
@@ -147,11 +150,7 @@ fun SignedInScreen(
     workspaceSignOutNotice: Int? = null,
 ) {
     val context = LocalContext.current
-    val animatorScale = remember(context) {
-        runCatching {
-            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f)
-        }.getOrDefault(1.0f)
-    }
+    val reduceMotion = LocalKoderaReduceMotion.current
     // One owner for the #proximity presence: switching tabs or opening a conversation keeps it alive, and
     // only leaving the signed-in shell itself ends it. An Activity recreated for a configuration change
     // (rotation, say) is not leaving: the controller outlives it and the new composition picks it up.
@@ -174,6 +173,9 @@ fun SignedInScreen(
                     if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
                 return@Box
             }
+            val channelListState = key(presentation.workspace.snapshot.organisationId) {
+                rememberSaveableStateHolder()
+            }
             val actionsEnabled = member is MemberState.Loaded && (workspace as? WorkspaceViewState.Loaded)?.snapshot?.let {
                 it.state == WorkspaceState.INITIALISED && it.setup.state == WorkspaceSetupState.READY
             } == true
@@ -188,7 +190,7 @@ fun SignedInScreen(
             AnimatedContent(
                 targetState = conversationTarget,
                 transitionSpec = {
-                    if (KoderaMotion.shouldAnimate(animatorScale)) {
+                    if (!reduceMotion) {
                         fadeIn(animationSpec = KoderaMotion.gentleSpring()) togetherWith
                             fadeOut(animationSpec = KoderaMotion.snappySpring())
                     } else {
@@ -229,7 +231,7 @@ fun SignedInScreen(
                             contentAlignment = Alignment.TopCenter,
                         ) {
                             when (navigation.selectedTab) {
-                                WorkspaceTab.CHANNELS -> {
+                                WorkspaceTab.CHANNELS -> channelListState.SaveableStateProvider(WorkspaceTab.CHANNELS.name) {
                                     val openProximity = { navigation = navigation.select(WorkspaceTab.PROXIMITY) }
                                     ChannelListScreen(
                                         organisationName = presentation.member.organisation,
@@ -237,7 +239,7 @@ fun SignedInScreen(
                                         presentation = presentation.workspace,
                                         actionsEnabled = actionsEnabled,
                                         onRefresh = onWorkspaceRetry,
-                                        onOpenProximity = openProximity,
+                                        onOpenProximity = openProximity.takeIf { voluntaryProximityController != null },
                                         onOpenChannel = onOpenChannel,
                                         onSignOutWorkspace = onSignOutWorkspace?.let { signOutWorkspace ->
                                             { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
@@ -277,9 +279,11 @@ fun SignedInScreen(
                                     onRetry = onRetry,
                                     onCheckAgain = onCheckAgain,
                                     onSignOut = onSignOut,
-                                    onSignOutWorkspace = onSignOutWorkspace?.let { signOutWorkspace ->
-                                        { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
-                                    },
+                                    onSignOutWorkspace = onSignOutWorkspace
+                                        ?.takeIf { workspace is WorkspaceViewState.Loaded }
+                                        ?.let { signOutWorkspace ->
+                                            { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
+                                        },
                                     workspaceSignOutNotice = workspaceSignOutNotice,
                                     onDiagnostics = { navigation = navigation.openDiagnostics() },
                                 )
@@ -446,11 +450,24 @@ private fun WorkspaceTabIcon(tab: WorkspaceTab) {
 /** Launch, while the sealed session is read back: progress, never a blank screen. */
 @Composable
 fun RestoringScreen(slowThresholdMillis: Long = 5_000L, isSlowInitially: Boolean = false) {
+    RestoringScreen(slowThresholdMillis, isSlowInitially, nowRealtimeMillis = SystemClock::elapsedRealtime)
+}
+
+@Composable
+fun RestoringScreen(
+    slowThresholdMillis: Long = 5_000L,
+    isSlowInitially: Boolean = false,
+    nowRealtimeMillis: () -> Long = { SystemClock.elapsedRealtime() },
+) {
     val palette = LocalKoderaPalette.current
-    var isSlow by remember(slowThresholdMillis, isSlowInitially) { mutableStateOf(isSlowInitially) }
+    val restoreStartedAtMillis = rememberSaveable(slowThresholdMillis, isSlowInitially) { nowRealtimeMillis() }
+    var isSlow by rememberSaveable(slowThresholdMillis, isSlowInitially) { mutableStateOf(isSlowInitially) }
+    // Announce the transition to slow once, while keeping an already-visible notice readable.
+    val announceSlow = remember(slowThresholdMillis, isSlowInitially) { !isSlow }
     LaunchedEffect(slowThresholdMillis, isSlowInitially) {
         if (!isSlow) {
-            delay(slowThresholdMillis)
+            val remaining = (slowThresholdMillis - (nowRealtimeMillis() - restoreStartedAtMillis)).coerceAtLeast(0L)
+            delay(remaining)
             isSlow = true
         }
     }
@@ -483,7 +500,7 @@ fun RestoringScreen(slowThresholdMillis: Long = 5_000L, isSlowInitially: Boolean
                             style = NativeTypography.mobile.footnote,
                             color = palette.ink2,
                             textAlign = TextAlign.Center,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            modifier = Modifier.semantics { if (announceSlow) liveRegion = LiveRegionMode.Polite },
                         )
                     }
                 }

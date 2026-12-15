@@ -27,6 +27,7 @@ import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -40,7 +41,10 @@ import io.kodera.android.proximity.RuntimeProximityPermissionChecker
 import io.kodera.android.proximity.VoluntaryProximitySessionController
 import io.kodera.android.session.BlockingStateContent
 import io.kodera.android.session.BlockingViewState
+import io.kodera.android.session.MemberState
 import io.kodera.android.session.RestoringScreen
+import io.kodera.android.session.WorkspaceViewState
+import io.kodera.android.session.blockingViewState
 import io.kodera.android.snapshots.DebugComposeTest
 import io.kodera.android.ui.theme.KoderaTheme
 import io.kodera.tokens.KoderaTokens
@@ -59,11 +63,14 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class Phase2BlockingRestoringTests : DebugComposeTest() {
     private val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
+    private val noLiveRegion = SemanticsMatcher.keyNotDefined(SemanticsProperties.LiveRegion)
 
     @Test
     fun slowNoticeAppearsAfterFiveSecondsWithoutMovingTheMarkOrStatus() {
         compose.mainClock.autoAdvance = false
-        compose.setContent { KoderaTheme { RestoringScreen() } }
+        compose.setContent {
+            KoderaTheme { RestoringScreen(nowRealtimeMillis = { compose.mainClock.currentTime }) }
+        }
 
         val mark = compose.onNodeWithTag("restoring-mark").assertIsDisplayed()
         val restoring = compose.onNodeWithText("Opening Kodera…")
@@ -92,6 +99,31 @@ class Phase2BlockingRestoringTests : DebugComposeTest() {
     }
 
     @Test
+    fun recreationKeepsElapsedRestoreTimeAndAnAlreadyVisibleNotice() {
+        compose.mainClock.autoAdvance = false
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
+            KoderaTheme { RestoringScreen(nowRealtimeMillis = { compose.mainClock.currentTime }) }
+        }
+        val notice = compose.onNodeWithText(text(R.string.session_restoring_slow))
+        compose.mainClock.advanceTimeBy(3_000L)
+        notice.assertDoesNotExist()
+
+        // Let the tester dispose the old composition before it restores the saved state.
+        compose.mainClock.autoAdvance = true
+        restoration.emulateSavedInstanceStateRestore()
+        compose.mainClock.autoAdvance = false
+        compose.mainClock.advanceTimeBy(1_800L)
+        notice.assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(300L)
+        notice.assert(polite).assertIsDisplayed()
+
+        compose.mainClock.autoAdvance = true
+        restoration.emulateSavedInstanceStateRestore()
+        notice.assert(noLiveRegion).assertIsDisplayed()
+    }
+
+    @Test
     @Config(qualifiers = "fr-w393dp-h852dp-xxhdpi")
     fun initiallySlowUsesThePageAndSecondaryInkAcrossBaseThemes() {
         var theme by mutableStateOf(Theme.Dark)
@@ -110,8 +142,29 @@ class Phase2BlockingRestoringTests : DebugComposeTest() {
             assertEquals(palette.page.toArgb(), viewport[0, 0].toArgb())
             compose.onNodeWithText("Ouverture de Kodera…").assertContainsColor(palette.ink2)
             compose.onNodeWithText("Toujours en cours. C’est plus long que d’habitude.")
-                .assert(polite).assertContainsColor(palette.ink2)
+                .assert(noLiveRegion).assertContainsColor(palette.ink2)
         }
+    }
+
+    @Test
+    fun slowBlockingBodyIsPoliteAndTerminalTitleUsesFocus() {
+        var state by mutableStateOf(blockingViewState(MemberState.Loading, WorkspaceViewState.Loading, 400L))
+        compose.setContent { KoderaTheme { BlockingStateContent(state) } }
+
+        val slow = compose.onNodeWithText(text(R.string.shell_blocked_slow))
+        slow.assertDoesNotExist()
+        compose.runOnIdle {
+            state = blockingViewState(MemberState.Loading, WorkspaceViewState.Loading, 5_000L)
+        }
+        slow.assert(polite).assertIsDisplayed()
+
+        compose.runOnIdle {
+            state = blockingViewState(MemberState.CoreUnavailable, WorkspaceViewState.Hidden, 5_000L)
+        }
+        slow.assertDoesNotExist()
+        compose.onNodeWithText(text(R.string.shell_blocked_unavailable_body)).assert(noLiveRegion).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.shell_blocked_unavailable_title)).assert(noLiveRegion).assertIsDisplayed()
+        compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(0)
     }
 
     @Test
@@ -135,6 +188,7 @@ class Phase2BlockingRestoringTests : DebugComposeTest() {
                 ProximityVoluntaryCheckInScreen(
                     controller = controller,
                     preparing = true,
+                    canPrepare = false,
                     onActivate = { activations++ },
                 )
             }
@@ -187,6 +241,7 @@ class Phase2BlockingRestoringTests : DebugComposeTest() {
         mark.assertWidthIsEqualTo(markSide).assertHeightIsEqualTo(markSide)
         mark.assertContainsColor(KoderaTokens.dark.onInverse)
         mark.assertContainsColor(KoderaTokens.dark.page)
+        compose.onNodeWithText(text(R.string.shell_blocked_failed_body)).assert(noLiveRegion)
 
         val action = compose.onNodeWithText(text(R.string.session_check_again)).assertHasClickAction()
         val signOut = compose.onNodeWithText("Se déconnecter").assertHasClickAction()
