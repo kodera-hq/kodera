@@ -52,8 +52,6 @@ struct KitGalleryView: View {
         .background(palette.page.ignoresSafeArea())
         .overlay(alignment: .bottom) {
             if showsLiveToast {
-                let dismissAnimation: Animation = KoderaMotion.snappy(reduceMotion: reduceMotion)
-                    ?? .easeInOut(duration: KoderaTokens.Duration.fast)
                 KToast(
                     message: KitGalleryCopy.text(
                         en: "Invite link ready to share.",
@@ -61,8 +59,8 @@ struct KitGalleryView: View {
                     ),
                     tone: .ok,
                     actionLabel: KitGalleryCopy.text(en: "Undo", fr: "Annuler"),
-                    onAction: { withAnimation(dismissAnimation) { showsLiveToast = false } },
-                    onDismiss: { withAnimation(dismissAnimation) { showsLiveToast = false } },
+                    onAction: dismissLiveToast,
+                    onDismiss: dismissLiveToast,
                     announcesOnAppear: true
                 )
                 .padding(.horizontal, KoderaTokens.Space.s4)
@@ -98,6 +96,16 @@ struct KitGalleryView: View {
             }
             .kSheetChrome(detents: [.medium, .large])
             .koderaTheme(activeTheme)
+        }
+    }
+
+    static func animateToast(reduceMotion: Bool, _ update: () -> Void) {
+        withAnimation(KoderaMotion.snappy(reduceMotion: reduceMotion), update)
+    }
+
+    private func dismissLiveToast() {
+        Self.animateToast(reduceMotion: reduceMotion) {
+            showsLiveToast = false
         }
     }
 
@@ -274,9 +282,7 @@ struct KitGalleryView: View {
                     variant: .secondary,
                     fullWidth: true
                 ) {
-                    let animation: Animation = KoderaMotion.snappy(reduceMotion: reduceMotion)
-                        ?? .easeInOut(duration: KoderaTokens.Duration.fast)
-                    withAnimation(animation) {
+                    Self.animateToast(reduceMotion: reduceMotion) {
                         showsLiveToast.toggle()
                     }
                 }

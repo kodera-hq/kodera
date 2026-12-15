@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Semantic alert tones for `KBanner`.
 enum KBannerTone: String, CaseIterable, Identifiable, Sendable {
@@ -32,25 +33,63 @@ struct KBanner: View {
     @Environment(\.kodera) private var kodera
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.postAccessibilityAnnouncement) private var postAnnouncement
 
     let message: Text
     let tone: KBannerTone
     let icon: KIconName?
     let actionLabel: Text?
     let onAction: (() -> Void)?
+    let announcementText: String?
+    let announcesOnAppear: Bool?
 
     init(
         _ message: Text,
         tone: KBannerTone = .info,
         icon: KIconName? = nil,
         actionLabel: Text? = nil,
+        announcementText: String? = nil,
+        announcesOnAppear: Bool? = nil,
         onAction: (() -> Void)? = nil
     ) {
         self.message = message
         self.tone = tone
         self.icon = icon
         self.actionLabel = actionLabel
+        self.announcementText = announcementText
+        self.announcesOnAppear = announcesOnAppear
         self.onAction = onAction
+    }
+
+    init(
+        _ message: String,
+        tone: KBannerTone = .info,
+        icon: KIconName? = nil,
+        actionLabel: Text? = nil,
+        announcesOnAppear: Bool? = nil,
+        onAction: (() -> Void)? = nil
+    ) {
+        self.init(
+            Text(verbatim: message),
+            tone: tone,
+            icon: icon,
+            actionLabel: actionLabel,
+            announcementText: message,
+            announcesOnAppear: announcesOnAppear,
+            onAction: onAction
+        )
+    }
+
+    nonisolated static func shouldAnnounce(
+        tone: KBannerTone,
+        announcementText: String?,
+        announcesOnAppear: Bool?
+    ) -> Bool {
+        guard let announcementText,
+              !announcementText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        return announcesOnAppear ?? (tone == .warn || tone == .error)
     }
 
     nonisolated static func stacksAction(at size: DynamicTypeSize) -> Bool { size.isAccessibilitySize }
@@ -84,5 +123,15 @@ struct KBanner: View {
         .padding(.vertical, KoderaTokens.Space.s2)
         .frame(minHeight: KoderaTokens.Mobile.Row.member)
         .background(colors.background, in: shape)
+        .onAppear { announce(announcementText) }
+        .onChange(of: announcementText) { newText in announce(newText) }
+    }
+
+    private func announce(_ text: String?) {
+        guard let text,
+              Self.shouldAnnounce(tone: tone, announcementText: text, announcesOnAppear: announcesOnAppear) else {
+            return
+        }
+        postAnnouncement(NSAttributedString(string: text, attributes: [.accessibilitySpeechQueueAnnouncement: true]))
     }
 }

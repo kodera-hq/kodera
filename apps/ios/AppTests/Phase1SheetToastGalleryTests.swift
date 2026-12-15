@@ -4,35 +4,13 @@ import XCTest
 @testable import Kodera
 
 final class Phase1SheetToastGalleryTests: XCTestCase {
-    private func contrastRatio(between first: Color, and second: Color) throws -> Double {
-        func relativeLuminance(_ color: Color) throws -> Double {
-            let uiColor = UIColor(color)
-            var red: CGFloat = 0
-            var green: CGFloat = 0
-            var blue: CGFloat = 0
-            var alpha: CGFloat = 0
-            guard uiColor.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else {
-                throw XCTSkip("Could not extract sRGB components")
-            }
-            func linearize(_ channel: CGFloat) -> Double {
-                let value = Double(channel)
-                return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
-            }
-            return 0.2126 * linearize(red) + 0.7152 * linearize(green) + 0.0722 * linearize(blue)
-        }
-
-        let l1 = try relativeLuminance(first)
-        let l2 = try relativeLuminance(second)
-        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
-    }
-
     func testToastToneColorsMeetWCAGAAContrastAcrossAllFiveThemes() throws {
         for theme in KoderaTokens.Theme.allCases {
             let palette = theme.palette
 
             for tone in KToastTone.allCases {
                 let colors = KToastColors.resolve(tone: tone, palette: palette)
-                let ratio = try contrastRatio(between: colors.foreground, and: colors.background)
+                let ratio = try phase1ContrastRatio(between: colors.foreground, and: colors.background)
                 XCTAssertGreaterThanOrEqual(
                     ratio,
                     4.5,
@@ -70,6 +48,54 @@ final class Phase1SheetToastGalleryTests: XCTestCase {
 
         XCTAssertFalse(KToast.stacksAction(at: .large))
         XCTAssertTrue(KToast.stacksAction(at: .accessibility3))
+    }
+
+    @MainActor
+    func testBannerAndToastAnnounceAppearanceAndInPlaceMessageUpdates() async throws {
+        let messages = FeedbackAnnouncementMessages()
+        let appeared = expectation(description: "Banner and toast announce the initial message")
+        appeared.expectedFulfillmentCount = 2
+        let updated = expectation(description: "Banner and toast announce the updated message")
+        updated.expectedFulfillmentCount = 2
+        let unexpected = expectation(description: "Blank and disabled announcements are suppressed")
+        unexpected.isInverted = true
+        var bannerTexts: [String] = []
+        var toastTexts: [String] = []
+
+        let fixture = FeedbackAnnouncementView(messages: messages)
+            .environment(\.postAccessibilityAnnouncement, { argument in
+                let text: String
+                if let banner = argument as? NSAttributedString {
+                    text = banner.string
+                    XCTAssertEqual(banner.attribute(.accessibilitySpeechQueueAnnouncement, at: 0, effectiveRange: nil) as? Bool, true)
+                    bannerTexts.append(text)
+                } else if let toast = argument as? String {
+                    text = toast
+                    toastTexts.append(text)
+                } else {
+                    XCTFail("Unexpected announcement argument")
+                    return
+                }
+
+                switch text {
+                case "Connection interrupted": appeared.fulfill()
+                case "Connection restored": updated.fulfill()
+                default: unexpected.fulfill()
+                }
+            })
+
+        try await withPhase1HostedView(fixture) { _ in
+            let appearance = await XCTWaiter.fulfillment(of: [appeared], timeout: 2)
+            XCTAssertEqual(appearance, .completed)
+            messages.text = "Connection restored"
+            let update = await XCTWaiter.fulfillment(of: [updated], timeout: 2)
+            XCTAssertEqual(update, .completed)
+            messages.text = " \n"
+            let silence = await XCTWaiter.fulfillment(of: [unexpected], timeout: 0.2)
+            XCTAssertEqual(silence, .completed)
+            XCTAssertEqual(bannerTexts, ["Connection interrupted", "Connection restored"])
+            XCTAssertEqual(toastTexts, ["Connection interrupted", "Connection restored"])
+        }
     }
 
     func testSheetDetentsAndAXScrollableHeaderPolicy() {
@@ -193,6 +219,31 @@ final class Phase1SheetToastGalleryTests: XCTestCase {
 
     #if DEBUG
     @MainActor
+    func testGalleryToastTransactionDisablesAnimationWithReduceMotion() async throws {
+        for reduceMotion in [false, true] {
+            let probe = GalleryToastAnimationProbe()
+            defer { probe.toggle = nil }
+            let changed = expectation(description: "Gallery toast visibility changed")
+            var receivedUpdate = false
+            let fixture = GalleryToastAnimationFixture(probe: probe, reduceMotion: reduceMotion) { animation in
+                guard !receivedUpdate else { return }
+                receivedUpdate = true
+                XCTAssertEqual(animation == nil, reduceMotion)
+                changed.fulfill()
+            }
+
+            try await withPhase1HostedView(fixture) { _ in
+                let ready = await XCTWaiter.fulfillment(of: [probe.ready], timeout: 2)
+                XCTAssertEqual(ready, .completed)
+                let toggle = try XCTUnwrap(probe.toggle)
+                toggle()
+                let result = await XCTWaiter.fulfillment(of: [changed], timeout: 2)
+                XCTAssertEqual(result, .completed)
+            }
+        }
+    }
+
+    @MainActor
     func testDebugKitGalleryRendersAcrossDarkBlackLightAndAX3() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previous = scene.windows.first(where: \.isKeyWindow)
@@ -221,3 +272,64 @@ final class Phase1SheetToastGalleryTests: XCTestCase {
     }
     #endif
 }
+
+@MainActor
+private final class FeedbackAnnouncementMessages: ObservableObject {
+    @Published var text = "Connection interrupted"
+}
+
+private struct FeedbackAnnouncementView: View {
+    @ObservedObject var messages: FeedbackAnnouncementMessages
+
+    var body: some View {
+        VStack {
+            KBanner(messages.text, tone: .warn)
+            KToast(message: messages.text)
+            KBanner(
+                Text(verbatim: messages.text),
+                tone: .error,
+                announcementText: "Suppressed banner: " + messages.text,
+                announcesOnAppear: false
+            )
+            KToast(message: "Suppressed toast: " + messages.text, announcesOnAppear: false)
+        }
+    }
+}
+
+#if DEBUG
+@MainActor
+private final class GalleryToastAnimationProbe {
+    let ready = XCTestExpectation(description: "Gallery toast toggle is ready")
+    var toggle: (() -> Void)?
+}
+
+private struct GalleryToastAnimationFixture: View {
+    @State private var showsToast = false
+    let probe: GalleryToastAnimationProbe
+    let reduceMotion: Bool
+    let onShow: (Animation?) -> Void
+
+    var body: some View {
+        GalleryToastTransactionView(showsToast: showsToast, onShow: onShow)
+            .onAppear {
+                probe.toggle = {
+                    KitGalleryView.animateToast(reduceMotion: reduceMotion) { showsToast.toggle() }
+                }
+                probe.ready.fulfill()
+            }
+    }
+}
+
+private struct GalleryToastTransactionView: UIViewRepresentable {
+    let showsToast: Bool
+    let onShow: (Animation?) -> Void
+
+    func makeUIView(context: Context) -> UIView { UIView() }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if showsToast {
+            onShow(context.transaction.animation)
+        }
+    }
+}
+#endif

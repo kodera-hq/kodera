@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 /// Semantic feedback tones for `KToast`.
 enum KToastTone: String, CaseIterable, Identifiable, Sendable {
@@ -63,6 +62,7 @@ struct KToast: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.postAccessibilityAnnouncement) private var postAnnouncement
 
     let message: String
     let tone: KToastTone
@@ -163,12 +163,13 @@ struct KToast: View {
                 ? .move(edge: .bottom).combined(with: .opacity)
                 : .opacity
         )
-        .onAppear {
-            guard announcesOnAppear, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return
-            }
-            UIAccessibility.post(notification: .announcement, argument: message)
-        }
+        .onAppear { announce(message) }
+        .onChange(of: message) { newMessage in announce(newMessage) }
+    }
+
+    private func announce(_ text: String) {
+        guard announcesOnAppear, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        postAnnouncement(text)
     }
 
     private func toastActionButton(

@@ -10,6 +10,7 @@ struct KSectionHeader: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.layoutDirection) private var layoutDirection
 
     let title: String
     let isCollapsed: Bool?
@@ -51,7 +52,9 @@ struct KSectionHeader: View {
             } else {
                 headerLabel(palette: palette)
                     .frame(maxWidth: .infinity, minHeight: kodera.metrics.sectionHeaderHeight, alignment: .leading)
+                    .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityValue(collapsedAccessibilityValue)
             }
 
             if showsTrailingAction, let trailingAccessibilityLabel, let onTrailingAction {
@@ -71,7 +74,10 @@ struct KSectionHeader: View {
             if let isCollapsed {
                 KIcon(.chevronDown, size: .sm)
                     .foregroundStyle(palette.ink3)
-                    .rotationEffect(.degrees(isCollapsed ? -90 : 0))
+                    .rotationEffect(.degrees(Self.chevronRotationDegrees(
+                        isCollapsed: isCollapsed,
+                        layoutDirection: layoutDirection
+                    )))
                     .animation(
                         KoderaMotion.timingCurve(duration: KoderaTokens.Duration.fast, reduceMotion: reduceMotion),
                         value: isCollapsed
@@ -87,8 +93,18 @@ struct KSectionHeader: View {
         }
     }
 
+    nonisolated static func chevronRotationDegrees(isCollapsed: Bool, layoutDirection: LayoutDirection) -> Double {
+        guard isCollapsed else { return 0 }
+        return layoutDirection == .rightToLeft ? 90 : -90
+    }
+
+    nonisolated static func accessibilityStateKey(isCollapsed: Bool?) -> String? {
+        guard let isCollapsed else { return nil }
+        return isCollapsed ? "kit.section.collapsed" : "kit.section.expanded"
+    }
+
     private var collapsedAccessibilityValue: Text {
         guard let isCollapsed else { return Text(verbatim: "") }
-        return Text(isCollapsed ? "kit.section.collapsed" : "kit.section.expanded")
+        return isCollapsed ? Text("kit.section.collapsed") : Text("kit.section.expanded")
     }
 }

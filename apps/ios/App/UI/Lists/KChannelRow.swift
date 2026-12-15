@@ -141,6 +141,8 @@ struct KChannelRowColors: Equatable, Sendable {
     let showsUnreadDot: Bool
     let showsMentionBadge: Bool
 
+    var titleStyle: KoderaTextStyle { usesEmphasizedWeight ? .author : .bodyCompact }
+
     static func resolve(
         isUnread: Bool,
         mentionCount: Int,
@@ -178,7 +180,7 @@ struct KChannelRowColors: Equatable, Sendable {
             title: title,
             icon: icon,
             subtitle: palette.ink3,
-            badgeBackground: palette.muted,
+            badgeBackground: isSelected ? palette.surface : palette.muted,
             badgeForeground: palette.ink3,
             usesEmphasizedWeight: isEmphasized,
             showsUnreadDot: hasUnread,
@@ -288,6 +290,11 @@ struct KChannelRow: View {
             colors: colors
         )
         let stacksTrailingPill = dynamicTypeSize.isAccessibilitySize && showsTrailingPill
+        let alignment: VerticalAlignment = dynamicTypeSize.isAccessibilitySize ? .top : .center
+        let spacing = KoderaTokens.Space.s2
+        let layout = showsTrailingPill && !stacksTrailingPill
+            ? AnyLayout(KInlineRowLayout(spacing: spacing))
+            : AnyLayout(HStackLayout(alignment: alignment, spacing: spacing))
         let accessibilityState = KChannelRowAccessibility.formattedState(
             kind: kind,
             isUnread: isUnread,
@@ -298,33 +305,36 @@ struct KChannelRow: View {
         )
 
         Button(action: action) {
-            HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: KoderaTokens.Space.s2) {
-                KIcon(kind.icon, size: .md)
-                    .foregroundStyle(colors.icon)
-                    .padding(.top, dynamicTypeSize.isAccessibilitySize ? KoderaTokens.Space.s1 : 0)
+            layout {
+                HStack(alignment: alignment, spacing: spacing) {
+                    KIcon(kind.icon, size: .md)
+                        .foregroundStyle(colors.icon)
+                        .padding(.top, dynamicTypeSize.isAccessibilitySize ? KoderaTokens.Space.s1 : 0)
 
-                VStack(alignment: .leading, spacing: KoderaTokens.Space.s1 / 2) {
-                    Text(verbatim: title)
-                        .koderaTextStyle(colors.usesEmphasizedWeight ? .author : .body)
-                        .foregroundStyle(colors.title)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
-                        .multilineTextAlignment(.leading)
-
-                    if let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(verbatim: subtitle)
-                            .koderaTextStyle(.footnote)
-                            .foregroundStyle(colors.subtitle)
+                    VStack(alignment: .leading, spacing: KoderaTokens.Space.s1 / 2) {
+                        Text(verbatim: title)
+                            .koderaTextStyle(colors.titleStyle)
+                            .foregroundStyle(colors.title)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                             .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
                             .multilineTextAlignment(.leading)
-                    }
 
-                    if stacksTrailingPill, let pillText = cleanedBadge {
-                        trailingPill(pillText, colors: colors)
+                        if let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text(verbatim: subtitle)
+                                .koderaTextStyle(.footnote)
+                                .foregroundStyle(colors.subtitle)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                                .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+                                .multilineTextAlignment(.leading)
+                        }
+
+                        if stacksTrailingPill, let pillText = cleanedBadge {
+                            trailingPill(pillText, colors: colors)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(1)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
 
                 if colors.showsMentionBadge {
                     KMentionBadge(count: mentionCount)
@@ -355,6 +365,7 @@ struct KChannelRow: View {
             .koderaTextStyle(.caption)
             .foregroundStyle(colors.badgeForeground)
             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+            .truncationMode(.tail)
             .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
             .multilineTextAlignment(.leading)
             .padding(.horizontal, KoderaTokens.Space.s2)

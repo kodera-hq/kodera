@@ -147,19 +147,44 @@ struct KSettingsRow: View {
             palette: palette
         )
 
-        if let action {
-            Button(action: action) {
-                rowContent(colors: colors, isEnabled: effectiveEnabled)
-            }
-            .buttonStyle(KSettingsRowButtonStyle(visualEnabled: effectiveEnabled))
-            .disabled(!effectiveEnabled)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(accessory == .checkmark ? [.isButton, .isSelected] : .isButton)
-        } else {
-            rowContent(colors: colors, isEnabled: effectiveEnabled)
+        Group {
+            if let action {
+                Button(action: action) {
+                    rowContent(colors: colors, isEnabled: effectiveEnabled)
+                }
+                .buttonStyle(KSettingsRowButtonStyle(visualEnabled: effectiveEnabled))
                 .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(accessory == .checkmark ? .isSelected : [])
+                .accessibilityAddTraits(accessory == .checkmark ? [.isButton, .isSelected] : .isButton)
+            } else {
+                let staticState = Self.staticAccessibilityState(
+                    accessory: accessory,
+                    isEnabled: effectiveEnabled
+                )
+                rowContent(colors: colors, isEnabled: effectiveEnabled)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(staticState.traits)
+            }
         }
+        .disabled(!effectiveEnabled)
+    }
+
+    struct StaticAccessibilityState: Equatable, Sendable {
+        let isSelected: Bool
+        let isNotEnabled: Bool
+
+        var traits: AccessibilityTraits {
+            isSelected ? .isSelected : []
+        }
+    }
+
+    nonisolated static func staticAccessibilityState(
+        accessory: KSettingsRowAccessory,
+        isEnabled: Bool
+    ) -> StaticAccessibilityState {
+        StaticAccessibilityState(
+            isSelected: accessory == .checkmark,
+            isNotEnabled: !isEnabled
+        )
     }
 
     private func rowContent(colors: KSettingsRowColors, isEnabled: Bool) -> some View {
@@ -167,48 +192,58 @@ struct KSettingsRow: View {
         let hasValue = cleanedValue.map { !$0.isEmpty } ?? false
         let stacksValue = dynamicTypeSize.isAccessibilitySize && hasValue
 
-        return HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: KoderaTokens.Space.s3) {
-            if let icon {
-                ZStack {
-                    RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm, style: .continuous)
-                        .fill(colors.iconTileBackground)
-                    KIcon(icon, size: .sm)
-                        .foregroundStyle(colors.iconForeground)
+        let alignment: VerticalAlignment = dynamicTypeSize.isAccessibilitySize ? .top : .center
+        let spacing = KoderaTokens.Space.s3
+        let layout = hasValue && !stacksValue
+            ? AnyLayout(KInlineRowLayout(spacing: spacing))
+            : AnyLayout(HStackLayout(alignment: alignment, spacing: spacing))
+
+        return layout {
+            HStack(alignment: alignment, spacing: spacing) {
+                if let icon {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm, style: .continuous)
+                            .fill(colors.iconTileBackground)
+                        KIcon(icon, size: .sm)
+                            .foregroundStyle(colors.iconForeground)
+                    }
+                    .frame(width: kodera.metrics.iconXL, height: kodera.metrics.iconXL)
+                    .accessibilityHidden(true)
                 }
-                .frame(width: kodera.metrics.iconXL, height: kodera.metrics.iconXL)
-                .accessibilityHidden(true)
-            }
 
-            VStack(alignment: .leading, spacing: KoderaTokens.Space.s1 / 2) {
-                Text(verbatim: title)
-                    .koderaTextStyle(.body)
-                    .foregroundStyle(colors.title)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-
-                if let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(verbatim: subtitle)
-                        .koderaTextStyle(.footnote)
-                        .foregroundStyle(colors.subtitle)
+                VStack(alignment: .leading, spacing: KoderaTokens.Space.s1 / 2) {
+                    Text(verbatim: title)
+                        .koderaTextStyle(.body)
+                        .foregroundStyle(colors.title)
                         .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.leading)
-                }
 
-                if stacksValue, let valueText = cleanedValue {
-                    Text(verbatim: valueText)
-                        .koderaTextStyle(.footnote)
-                        .foregroundStyle(colors.value)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.leading)
+                    if let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(verbatim: subtitle)
+                            .koderaTextStyle(.footnote)
+                            .foregroundStyle(colors.subtitle)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
+                    }
+
+                    if stacksValue, let valueText = cleanedValue {
+                        Text(verbatim: valueText)
+                            .koderaTextStyle(.footnote)
+                            .foregroundStyle(colors.value)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
             if !stacksValue, let valueText = cleanedValue, hasValue {
                 Text(verbatim: valueText)
                     .koderaTextStyle(.footnote)
                     .foregroundStyle(colors.value)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
 
             accessoryView(colors: colors, isEnabled: isEnabled)

@@ -23,7 +23,8 @@ enum KAvatarSize: String, CaseIterable, Identifiable, Sendable {
     var textStyle: KoderaTextStyle {
         switch self {
         case .xs, .sm: .caption
-        case .md, .lg: .callout
+        case .md: .footnote
+        case .lg: .callout
         case .xl: .title
         }
     }
@@ -108,6 +109,8 @@ enum KPresenceStatus: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
+    var usesHollowRing: Bool { self == .offline }
+
     func color(in palette: KoderaTokens.Palette) -> Color {
         switch self {
         case .online: palette.ok
@@ -167,10 +170,12 @@ struct KAvatar: View {
     nonisolated static func effectiveAccessibilityLabel(
         name: String,
         isDecorative: Bool,
+        isAnonymous: Bool = false,
         explicitLabel: Text?
     ) -> Text? {
         guard !isDecorative else { return nil }
         if let explicitLabel { return explicitLabel }
+        guard !isAnonymous else { return nil }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : Text(verbatim: trimmed)
     }
@@ -188,12 +193,16 @@ struct KAvatar: View {
             } else {
                 Text(verbatim: initials)
                     .koderaTextStyle(size.textStyle)
+                    .fontWeight(.semibold)
+                    .dynamicTypeSize(.large)
                     .foregroundStyle(colors.foreground)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .minimumScaleFactor(0.5)
+                    .padding(.horizontal, KoderaTokens.Space.s1 / 2)
             }
         }
         .frame(width: size.side, height: size.side)
+        .clipShape(Circle())
         .overlay {
             if variant == .pending && !isAnonymous {
                 Circle().strokeBorder(
@@ -206,6 +215,7 @@ struct KAvatar: View {
         if let resolvedLabel = Self.effectiveAccessibilityLabel(
             name: name,
             isDecorative: isDecorative,
+            isAnonymous: isAnonymous,
             explicitLabel: accessibilityLabel
         ) {
             avatar
@@ -261,12 +271,18 @@ struct KPresenceDot: View {
         let palette = kodera.resolvedPalette(for: colorScheme)
         let ringWidth = KoderaTokens.Mobile.Presence.ringWidth
         let totalSide = size.side + ringWidth * 2
+        let statusColor = status.color(in: palette)
 
         let dot = ZStack {
             Circle().fill(ringColor)
-            Circle()
-                .fill(status.color(in: palette))
-                .frame(width: size.side, height: size.side)
+            Group {
+                if status.usesHollowRing {
+                    Circle().strokeBorder(statusColor, lineWidth: ringWidth)
+                } else {
+                    Circle().fill(statusColor)
+                }
+            }
+            .frame(width: size.side, height: size.side)
             if status == .doNotDisturb {
                 Capsule()
                     .fill(palette.onInverse)
