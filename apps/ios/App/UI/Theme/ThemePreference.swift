@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Persisted appearance choice for the iOS app.
 ///
@@ -33,6 +34,16 @@ enum ThemePreference: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// The UIKit interface style override applied to the hosting view controller.
+    /// Returns `.unspecified` for `.system` so reverting from a forced theme restores iOS appearance.
+    var uiUserInterfaceStyle: UIUserInterfaceStyle {
+        switch self {
+        case .dark, .black: .dark
+        case .light: .light
+        case .system: .unspecified
+        }
+    }
+
     /// Resolves the concrete generated token theme for a given system color scheme.
     func resolveTheme(systemColorScheme: ColorScheme) -> KoderaTokens.Theme {
         switch self {
@@ -40,6 +51,49 @@ enum ThemePreference: String, CaseIterable, Identifiable, Sendable {
         case .black: .black
         case .light: .light
         case .system: systemColorScheme == .dark ? .dark : .light
+        }
+    }
+}
+
+/// Synchronizes the nearest hosting view controller's `overrideUserInterfaceStyle` with `ThemePreference`.
+/// Explicitly resetting to `.unspecified` reliably reverts back to the window/system appearance on iOS 16+
+/// without tearing down SwiftUI state or dismissing presented sheets.
+struct ThemeInterfaceStyleBridge: UIViewRepresentable {
+    let style: UIUserInterfaceStyle
+
+    func makeUIView(context: Context) -> BridgeView {
+        let view = BridgeView()
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        view.desiredStyle = style
+        return view
+    }
+
+    func updateUIView(_ uiView: BridgeView, context: Context) {
+        uiView.desiredStyle = style
+        uiView.applyIfAttached()
+    }
+
+    final class BridgeView: UIView {
+        var desiredStyle: UIUserInterfaceStyle = .unspecified
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            applyIfAttached()
+        }
+
+        func applyIfAttached() {
+            var responder: UIResponder? = next
+            while let current = responder {
+                if let controller = current as? UIViewController {
+                    if controller.overrideUserInterfaceStyle != desiredStyle {
+                        controller.overrideUserInterfaceStyle = desiredStyle
+                        controller.setNeedsStatusBarAppearanceUpdate()
+                    }
+                    return
+                }
+                responder = current.next
+            }
         }
     }
 }

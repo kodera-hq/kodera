@@ -75,6 +75,7 @@ struct RootView: View {
             }
         }
         .preferredColorScheme(themePreference.preferredColorScheme)
+        .background(ThemeInterfaceStyleBridge(style: themePreference.uiUserInterfaceStyle))
         .koderaTheme(resolvedTheme)
         .modifier(SceneLifecycleBridge(session: session))
         .task { await session.start() }
