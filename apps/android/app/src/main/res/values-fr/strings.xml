@@ -41,6 +41,7 @@
     <string name="session_ended">Votre session a pris fin. Reconnectez-vous.</string>
     <string name="session_not_wiped">Vous êtes déconnecté. Kodera finira de nettoyer cet appareil au prochain lancement.</string>
     <string name="session_restoring">Ouverture de Kodera…</string>
+    <string name="session_restoring_slow">Toujours en cours. C’est plus long que d’habitude.</string>
     <string name="session_title">Vous</string>
     <string name="session_loading">Chargement de votre profil…</string>
     <string name="session_core_unavailable">Kodera est momentanément indisponible. Votre session reste ouverte.</string>

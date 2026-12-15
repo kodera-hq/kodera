@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Refresh blocking and Around me screens with shared Android controls. Show a short notice when opening Kodera takes five seconds without shifting the opening screen. Keep the primary button styling while Around me prepares.
+
 - Show workspace sign-out notices in Channels and give stacked banners space. TalkBack announces notices politely and reads archived channels as archived. Search clears focus when submitted, and unnamed workspaces use the default title.
 
 - Browse a denser channel list, search by name, and keep sections collapsed per workspace. Open the workspace menu for Refresh, Around me, and workspace sign-out, or tap a voice channel to see what’s coming.

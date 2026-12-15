@@ -41,6 +41,7 @@
     <string name="session_ended">Your session has ended. Please sign in again.</string>
     <string name="session_not_wiped">You’re signed out. Kodera will finish clearing this device next time it opens.</string>
     <string name="session_restoring">Opening Kodera…</string>
+    <string name="session_restoring_slow">Still working. This is taking longer than usual.</string>
     <string name="session_title">You</string>
     <string name="session_loading">Loading your profile…</string>
     <string name="session_core_unavailable">Kodera is temporarily unavailable. You are still signed in.</string>

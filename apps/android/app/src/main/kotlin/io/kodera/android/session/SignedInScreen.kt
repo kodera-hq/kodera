@@ -20,6 +20,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -41,7 +42,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -55,6 +55,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,11 +64,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import io.kodera.android.R
 import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.client.ChannelPollSession
@@ -81,9 +84,13 @@ import io.kodera.android.client.WorkspaceSetupState
 import io.kodera.android.client.WorkspaceState
 import io.kodera.android.proximity.ProximityVoluntaryCheckInScreen
 import io.kodera.android.proximity.VoluntaryProximitySessionController
+import io.kodera.android.ui.kit.KButton
+import io.kodera.android.ui.kit.KButtonVariant
 import io.kodera.android.ui.kit.KIcon
 import io.kodera.android.ui.kit.KIconName
 import io.kodera.android.ui.kit.KIconSize
+import io.kodera.android.ui.kit.KMarkTile
+import io.kodera.android.ui.kit.KMarkTileSize
 import io.kodera.android.ui.kit.kHitTarget
 import io.kodera.android.ui.screens.ChannelListScreen
 import io.kodera.android.ui.screens.YouScreen
@@ -92,6 +99,7 @@ import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
+import kotlinx.coroutines.delay
 
 /** The three destinations of the signed-in workspace shell. */
 enum class WorkspaceTab(@param:StringRes val label: Int) {
@@ -331,10 +339,12 @@ internal fun profileSections(): List<ProfileSection> = buildList {
 internal fun SignOutBlock(onSignOut: () -> Unit) {
     val palette = LocalKoderaPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-        OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
-            // Ink, not the danger role: bad on page is under 4.5:1 in the dark palettes.
-            Text(stringResource(R.string.session_sign_out), style = NativeTypography.emphasis, color = palette.ink)
-        }
+        KButton(
+            label = stringResource(R.string.session_sign_out),
+            onClick = onSignOut,
+            variant = KButtonVariant.Destructive,
+            fullWidth = true,
+        )
         Text(stringResource(R.string.session_sign_out_hint), style = NativeTypography.caption, color = palette.ink3)
     }
 }
@@ -435,18 +445,48 @@ private fun WorkspaceTabIcon(tab: WorkspaceTab) {
 
 /** Launch, while the sealed session is read back: progress, never a blank screen. */
 @Composable
-fun RestoringScreen() {
+fun RestoringScreen(slowThresholdMillis: Long = 5_000L, isSlowInitially: Boolean = false) {
     val palette = LocalKoderaPalette.current
+    var isSlow by remember(slowThresholdMillis, isSlowInitially) { mutableStateOf(isSlowInitially) }
+    LaunchedEffect(slowThresholdMillis, isSlowInitially) {
+        if (!isSlow) {
+            delay(slowThresholdMillis)
+            isSlow = true
+        }
+    }
     Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
         Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.Center) {
             Column(
-                modifier = Modifier.padding(KoderaTokens.Space.s6).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                modifier = Modifier.padding(KoderaTokens.Space.s6),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4),
             ) {
+                KMarkTile(modifier = Modifier.testTag("restoring-mark"), size = KMarkTileSize.Lg)
                 CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {},
                     color = palette.accentInk)
-                Text(stringResource(R.string.session_restoring), style = NativeTypography.body, color = palette.ink2)
+                Text(
+                    text = stringResource(R.string.session_restoring),
+                    style = NativeTypography.mobile.body,
+                    color = palette.ink2,
+                    textAlign = TextAlign.Center,
+                )
+                Box(contentAlignment = Alignment.TopCenter) {
+                    Text(
+                        text = stringResource(R.string.session_restoring_slow),
+                        style = NativeTypography.mobile.footnote,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.alpha(0f).clearAndSetSemantics {},
+                    )
+                    if (isSlow) {
+                        Text(
+                            text = stringResource(R.string.session_restoring_slow),
+                            style = NativeTypography.mobile.footnote,
+                            color = palette.ink2,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                }
             }
         }
     }
