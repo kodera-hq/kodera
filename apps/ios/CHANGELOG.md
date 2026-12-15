@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Refresh workspace loading and Around me with shared controls and more room for nearby people’s details at accessibility text sizes. Launch restore follows the selected appearance and shows a notice after five seconds that VoiceOver reads once.
+
 - Browse a denser channel list with search, collapsible categories, a workspace menu, and a preview for voice channels coming to mobile.
 - Give Channels more space at accessibility text sizes and let the voice preview expand to full height. VoiceOver reads workspace setup and sign-out warnings and identifies archived channels. Returning to Channels keeps search open without reopening the keyboard.
 

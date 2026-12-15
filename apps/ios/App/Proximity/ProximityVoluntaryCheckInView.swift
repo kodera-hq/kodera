@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import KoderaClient
 import KoderaDomain
 
@@ -79,6 +80,7 @@ struct ProximityVoluntaryCheckInView: View {
     @Environment(\.kodera) private var kodera
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.postAccessibilityAnnouncement) private var postAnnouncement
 
     private var stacksAccessibilityLayout: Bool { dynamicTypeSize.isAccessibilitySize }
 
@@ -87,32 +89,32 @@ struct ProximityVoluntaryCheckInView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: KoderaTokens.Space.s5) {
-            radarHeader
-            privacyPledgeBanner
-            durationSelector
-            if statusNoteIsShared { statusNoteField }
-            sessionControls
-            statusMessages
-            peerRadarList
-            if let onOpenProximity {
-                Button(action: onOpenProximity) {
-                    Label("proximity.voluntary_open_thread", systemImage: "bubble.left.and.bubble.right")
-                        .font(NativeTypography.emphasis)
-                        .foregroundStyle(palette.accentInk)
-                        .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
+        let errors = errorKeys
+        KCard(contentPadding: KoderaTokens.Space.s5) {
+            VStack(alignment: .leading, spacing: KoderaTokens.Space.s5) {
+                radarHeader
+                privacyPledgeBanner
+                durationSelector
+                if statusNoteIsShared { statusNoteField }
+                sessionControls
+                statusMessages(errors: errors)
+                peerRadarList
+                if let onOpenProximity {
+                    KButton(Text("proximity.voluntary_open_thread"), variant: .secondary, leadingIcon: .chat,
+                            fullWidth: true, action: onOpenProximity)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.bordered)
+            }
+            .foregroundStyle(palette.ink)
+        }
+        .onChange(of: errors) { [errors] updatedErrors in
+            for key in updatedErrors where !errors.contains(key) {
+                postAnnouncement(NSAttributedString(
+                    string: NSLocalizedString(key, comment: ""),
+                    attributes: [.accessibilitySpeechQueueAnnouncement: true]
+                ))
             }
         }
-        .foregroundStyle(palette.ink)
-        .padding(KoderaTokens.Space.s5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg))
-        .overlay(
-            RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg)
-                .strokeBorder(palette.borderSoft)
-        )
         .onAppear {
             session.handleSceneForegroundChange(isActive: scenePhase == .active)
         }
@@ -199,17 +201,7 @@ struct ProximityVoluntaryCheckInView: View {
     }
 
     private var privacyPledgeBanner: some View {
-        Label("proximity.voluntary_pledge", systemImage: "lock.shield")
-            .font(NativeTypography.caption)
-            .foregroundStyle(palette.ink2)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(KoderaTokens.Space.s3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.sunken, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
-            .overlay(
-                RoundedRectangle(cornerRadius: KoderaTokens.Radius.md)
-                    .strokeBorder(palette.borderSoft)
-            )
+        KBanner(Text("proximity.voluntary_pledge"), icon: .lock, announcesOnAppear: false)
     }
 
     // MARK: Settings
@@ -264,21 +256,12 @@ struct ProximityVoluntaryCheckInView: View {
 
     private var statusNoteField: some View {
         VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
-            Text("proximity.voluntary_note_label")
-                .font(NativeTypography.caption)
-                .foregroundStyle(palette.ink3)
-            TextField(
-                LocalizedStringKey("proximity.voluntary_note_placeholder"),
-                text: $session.statusNote
+            KTextField(
+                text: $session.statusNote,
+                label: Text("proximity.voluntary_note_label"),
+                prompt: Text("proximity.voluntary_note_placeholder"),
+                isDisabled: session.isSessionActive
             )
-            .font(NativeTypography.body)
-            .padding(KoderaTokens.Space.s3)
-            .background(palette.sunken, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
-            .overlay(
-                RoundedRectangle(cornerRadius: KoderaTokens.Radius.md)
-                    .strokeBorder(palette.borderInput)
-            )
-            .disabled(session.isSessionActive)
             Text("proximity.voluntary_note_audience")
                 .font(NativeTypography.caption)
                 .foregroundStyle(palette.ink3)
@@ -291,60 +274,38 @@ struct ProximityVoluntaryCheckInView: View {
     @ViewBuilder
     private var sessionControls: some View {
         if session.isSessionActive {
-            Button(role: .destructive, action: leavePresence) {
-                Label("proximity.voluntary_leave", systemImage: "xmark.circle")
-                    .font(NativeTypography.emphasis)
-                    .foregroundStyle(palette.badInk)
-                    .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.bordered)
-            .accessibilityHint(Text("proximity.voluntary_leave_hint"))
+            KButton(Text("proximity.voluntary_leave"), variant: .destructive, leadingIcon: .close,
+                    fullWidth: true, action: leavePresence)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityHint(Text("proximity.voluntary_leave_hint"))
         } else {
-            Button(action: activatePresence) {
-                HStack(spacing: KoderaTokens.Space.s2) {
-                    if isPreparing {
-                        ProgressView().tint(palette.onInverse).accessibilityHidden(true)
-                    } else {
-                        Image(systemName: "antenna.radiowaves.left.and.right").accessibilityHidden(true)
-                    }
-                    Text("proximity.voluntary_activate")
-                }
-                .font(NativeTypography.emphasis)
-                .foregroundStyle(palette.onInverse)
-                .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!canActivate)
-            .accessibilityHint(Text("proximity.voluntary_activate_hint"))
+            KButton(Text("proximity.voluntary_activate"), variant: .primary, leadingIcon: .aroundMe,
+                    isLoading: isPreparing, loadingAccessibilityValue: Text("proximity.voluntary_preparing"),
+                    isEnabled: canActivate || isPreparing, fullWidth: true, action: activatePresence)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityHint(Text("proximity.voluntary_activate_hint"))
         }
     }
 
-    @ViewBuilder
-    private var statusMessages: some View {
-        if isPreparing {
-            Text("proximity.voluntary_preparing")
-                .font(NativeTypography.caption)
-                .foregroundStyle(palette.ink2)
+    private var errorKeys: [String] {
+        var keys = [preparationErrorKey].compactMap { $0 }
+        let unavailable = "proximity.voluntary_unavailable"
+        if session.lastError != nil && !keys.contains(unavailable) {
+            keys.append(unavailable)
         }
-        if let preparationErrorKey {
-            Label(LocalizedStringKey(preparationErrorKey), systemImage: "exclamationmark.triangle")
-                .font(NativeTypography.caption)
-                .foregroundStyle(palette.warnInk)
-                .fixedSize(horizontal: false, vertical: true)
+        return keys
+    }
+
+    @ViewBuilder
+    private func statusMessages(errors: [String]) -> some View {
+        if isPreparing {
+            KBanner(Text("proximity.voluntary_preparing"), announcesOnAppear: false)
         }
         if !session.isSessionActive && !isPreparing && !canActivate && session.isForegroundActive {
-            Text("proximity.voluntary_workspace_pending")
-                .font(NativeTypography.caption)
-                .foregroundStyle(palette.ink3)
-                .fixedSize(horizontal: false, vertical: true)
+            KBanner(Text("proximity.voluntary_workspace_pending"), announcesOnAppear: false)
         }
-        if session.lastError != nil {
-            Label("proximity.voluntary_unavailable", systemImage: "exclamationmark.triangle")
-                .font(NativeTypography.caption)
-                .foregroundStyle(palette.warnInk)
-                .fixedSize(horizontal: false, vertical: true)
+        ForEach(errors, id: \.self) { key in
+            KBanner(Text(LocalizedStringKey(key)), tone: .warn, announcesOnAppear: false)
         }
     }
 
@@ -384,31 +345,23 @@ struct ProximityVoluntaryCheckInView: View {
     }
 
     private func peerCard(_ peer: DiscoveredProximityPeer) -> some View {
-        VStack(alignment: .leading, spacing: KoderaTokens.Space.s3) {
-            HStack(alignment: .top, spacing: KoderaTokens.Space.s3) {
-                Text(verbatim: String(peer.handle.prefix(1)).uppercased())
-                    .font(NativeTypography.emphasis)
-                    .foregroundStyle(palette.accentInk)
-                    .frame(width: KoderaTokens.Space.s10, height: KoderaTokens.Space.s10)
-                    .background(palette.accentSoft, in: Circle())
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
-                    Text(verbatim: peer.handle)
-                        .font(NativeTypography.monoBody)
-                        .lineLimit(1)
-                    if !peer.statusNote.isEmpty {
-                        Text(verbatim: peer.statusNote)
-                            .font(NativeTypography.caption)
-                            .foregroundStyle(palette.ink2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    peerBadges(peer)
+        HStack(alignment: .top, spacing: KoderaTokens.Space.s3) {
+            KAvatar(name: peer.handle, size: .sm, isDecorative: true)
+            VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
+                Text(verbatim: peer.handle)
+                    .font(NativeTypography.monoBody)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !peer.statusNote.isEmpty {
+                    Text(verbatim: peer.statusNote)
+                        .font(NativeTypography.caption)
+                        .foregroundStyle(palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 0)
+                peerBadges(peer)
             }
-            .accessibilityElement(children: .combine)
-
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .accessibilityElement(children: .combine)
         .padding(KoderaTokens.Space.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.sunken, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
@@ -419,7 +372,10 @@ struct ProximityVoluntaryCheckInView: View {
     }
 
     private func peerBadges(_ peer: DiscoveredProximityPeer) -> some View {
-        HStack(spacing: KoderaTokens.Space.s1) {
+        let layout = stacksAccessibilityLayout
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: KoderaTokens.Space.s1))
+            : AnyLayout(HStackLayout(spacing: KoderaTokens.Space.s1))
+        return layout {
             pill(ProximityVoluntaryPresentation.distanceBadgeKey(for: peer),
                  foreground: palette.accentInk, background: palette.accentSoft)
             if let key = ProximityVoluntaryPresentation.sameNetworkKey(for: peer) {
@@ -432,6 +388,7 @@ struct ProximityVoluntaryCheckInView: View {
         Text(LocalizedStringKey(key))
             .font(monospaced ? NativeTypography.monoCaption : NativeTypography.caption)
             .foregroundStyle(foreground)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, KoderaTokens.Space.s2)
             .padding(.vertical, KoderaTokens.Space.s1)
             .background(background, in: Capsule())

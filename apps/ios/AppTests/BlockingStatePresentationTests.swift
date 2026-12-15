@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import KoderaClient
 @testable import Kodera
@@ -93,4 +95,98 @@ final class BlockingStatePresentationTests: XCTestCase {
         XCTAssertEqual(BlockingViewState.failed.announcementKey, "shell.blocked.failed_title")
     }
 
+    @MainActor
+    func testBlockingSignOutStaysInTheSameViewportPositionAcrossStates() async throws {
+        let viewport = CGRect(x: 0, y: 0, width: 393, height: 852)
+        for scheme in [ColorScheme.dark, .light] {
+            for size in [DynamicTypeSize.large, .accessibility3] {
+                var previousFrame: CGRect?
+                for state in BlockingViewState.allCases where state != .ready {
+                    let appeared = expectation(description: "Sign out layout for \(state), \(scheme), \(size)")
+                    var footerFrame: CGRect?
+                    let view = BlockingStateView(state: state, onRetry: {}, onSignOut: {}, onSignOutLayout: { frame in
+                        guard footerFrame == nil else { return }
+                        footerFrame = frame
+                        appeared.fulfill()
+                    })
+                    .environment(\.colorScheme, scheme)
+                    .environment(\.dynamicTypeSize, size)
+                    .frame(width: viewport.width, height: viewport.height)
+
+                    try await withPhase1HostedView(view) { _ in
+                        let result = await XCTWaiter.fulfillment(of: [appeared], timeout: 2)
+                        XCTAssertEqual(result, .completed)
+                    }
+                    let frame = try XCTUnwrap(footerFrame)
+                    XCTAssertTrue(viewport.contains(frame))
+                    XCTAssertGreaterThanOrEqual(frame.height, KoderaTokens.Space.s12)
+                    if let previousFrame { XCTAssertEqual(frame, previousFrame) }
+                    previousFrame = frame
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testRestoringThresholdPostsOneQueuedAnnouncement() async throws {
+        XCTAssertEqual(RestoringView().slowThreshold, .seconds(5))
+        let notice = expectation(description: "Slow restore announcement")
+        notice.assertForOverFulfill = true
+        let view = RestoringView(slowThreshold: .zero)
+            .environment(\.postAccessibilityAnnouncement, { argument in
+                guard let announcement = argument as? NSAttributedString else {
+                    XCTFail("Expected a queued announcement")
+                    return
+                }
+                XCTAssertEqual(announcement.string, NSLocalizedString("session.restoring_slow", comment: ""))
+                XCTAssertEqual(announcement.attribute(.accessibilitySpeechQueueAnnouncement, at: 0, effectiveRange: nil) as? Bool, true)
+                notice.fulfill()
+            })
+
+        try await withPhase1HostedView(view) { _ in
+            let result = await XCTWaiter.fulfillment(of: [notice], timeout: 2)
+            XCTAssertEqual(result, .completed)
+        }
+    }
+
+    @MainActor
+    func testRestoringInitiallySlowPostsNoAnnouncement() async throws {
+        let notice = expectation(description: "Slow restore announcement")
+        notice.isInverted = true
+        let view = RestoringView(slowThreshold: .milliseconds(20), isSlowInitially: true)
+            .environment(\.postAccessibilityAnnouncement, { _ in notice.fulfill() })
+
+        try await withPhase1HostedView(view) { _ in
+            let result = await XCTWaiter.fulfillment(of: [notice], timeout: 0.2)
+            XCTAssertEqual(result, .completed)
+        }
+    }
+
+    @MainActor
+    func testRestoringRendersSlowNoticeOnlyInSlowState() throws {
+        let initial = try Phase1RenderedView(RestoringView().frame(width: 393, height: 852))
+        let slow = try Phase1RenderedView(RestoringView(isSlowInitially: true).frame(width: 393, height: 852))
+        let changedColumns = try XCTUnwrap(slow.changedColumns(comparedWith: initial))
+        XCTAssertLessThan(changedColumns.lowerBound, initial.width / 3)
+        XCTAssertGreaterThan(changedColumns.upperBound, initial.width * 2 / 3)
+    }
+
+    @MainActor
+    func testRestoringRendersExplicitAndSystemPalettes() throws {
+        let appearances: [(KoderaTheme, ColorScheme, Color)] = [
+            (.default, .light, KoderaTokens.light.page),
+            (.default, .dark, KoderaTokens.dark.page),
+            (KoderaTheme(theme: .dark), .light, KoderaTokens.dark.page),
+            (KoderaTheme(theme: .black), .light, KoderaTokens.black.page),
+            (KoderaTheme(theme: .light), .dark, KoderaTokens.light.page),
+        ]
+        for (theme, colorScheme, page) in appearances {
+            let expected = try Phase1RenderedView(page.frame(width: 1, height: 1))
+            let rendered = try Phase1RenderedView(RestoringView()
+                .koderaTheme(theme)
+                .environment(\.colorScheme, colorScheme)
+                .frame(width: 393, height: 852))
+            XCTAssertEqual(rendered.pixel(x: 5, y: 5), expected.pixel(x: 0, y: 0))
+        }
+    }
 }

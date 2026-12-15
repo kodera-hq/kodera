@@ -833,6 +833,22 @@
         }
       }
     },
+    "session.restoring_slow": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toujours en cours. C’est plus long que d’habitude."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Still working. This is taking longer than usual."
+          }
+        }
+      }
+    },
     "session.loading": {
       "localizations": {
         "fr": {
