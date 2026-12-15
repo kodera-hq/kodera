@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The conversation composer has new attachment and send controls. Long-press a message or tap its actions button to reply, react, copy text, or share. While reading older messages, you can see how many have arrived and jump to the latest message.
+
 - Conversations now group nearby messages by author and day, show timestamps beside author names, and use a header that adapts to larger text. Loading, empty, and retry states have distinct layouts.
 
 - Switching Appearance to System restores the device appearance in open sheets.

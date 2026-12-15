@@ -80,14 +80,12 @@ private struct FailedRowFixture: View {
         let palette = KoderaTokens.activePalette(for: colorScheme)
         ConversationMessageRow(
             message: Self.message,
-            channelName: "general",
-            isReactionBarExpanded: false,
             canRetrySend: canRetry,
             failedSendHint: hint,
             canDeleteFailedSend: true,
             palette: palette,
             onReply: {},
-            onToggleReactionBar: {},
+            onOpenActions: {},
             onSelectEmoji: { _ in },
             onRetrySend: { _ in },
             onDeleteFailedSend: { _ in }
