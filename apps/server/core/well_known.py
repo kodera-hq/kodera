@@ -20,11 +20,17 @@ REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}\Z")
 MAX_ENTRIES = 16
 
 UNIVERSAL_LINK_COMPONENTS = (
+    {"/": "/espace/*", "exclude": True},
+    {"/": "/api/*", "exclude": True},
+    {"/": "/admin/*", "exclude": True},
+    {"/": "/.well-known/*", "exclude": True},
     {"/": "/auth/*"},
     {"/": "/invite/*"},
     {"/": "/invitations/*"},
     {"/": "/workspace/*"},
     {"/": "/spaces/*"},
+    {"/": "/?*/workspace/?*"},
+    {"/": "/join/?*"},
 )
 
 
