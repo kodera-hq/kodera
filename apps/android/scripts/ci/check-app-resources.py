@@ -201,6 +201,10 @@ PROFILE_ACTIONS = ("INSTALL_PROFILE", "SKIP_FILE", "SAVE_PROFILE", "BENCHMARK_OP
 # filter, never a blanket pass for any <data>.
 SSO_RECEIVER = "net.openid.appauth.RedirectUriReceiverActivity"
 APP_LINK_DATA = frozenset({frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("path", "/espace/callback/android")})})
+WORKSPACE_LINK_DATA = frozenset({
+    frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("pathPattern", "/.*/workspace/.*")}),
+    frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("pathPrefix", "/join/")}),
+})
 VIEW_ACTIONS = {"android.intent.action.VIEW"}
 VIEW_CATEGORIES = {"android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"}
 REDIRECT_DATA = frozenset({frozenset({("scheme", "io.kodera.app")})})
@@ -210,7 +214,8 @@ CALL_SERVICE_ACTION = "android.telecom.ConnectionService"
 MERGED_EXPORTED = {
     CALL_SERVICE: ("service", CALL_BIND_PERMISSION, [({CALL_SERVICE_ACTION}, set(), frozenset())]),
     "io.kodera.android.MainActivity": (
-        "activity", None, [({"android.intent.action.MAIN"}, {"android.intent.category.LAUNCHER"}, frozenset())]),
+        "activity", None, [(LAUNCHER_ACTIONS, LAUNCHER_CATEGORIES, frozenset()),
+                           (VIEW_ACTIONS, VIEW_CATEGORIES, WORKSPACE_LINK_DATA)]),
     "androidx.profileinstaller.ProfileInstallReceiver": (
         "receiver", "android.permission.DUMP", [({f"androidx.profileinstaller.action.{a}"}, set(), frozenset()) for a in PROFILE_ACTIONS]),
     # AppAuth receives PKCE codes via the private scheme and bearer SSO grants via the App Link. An
@@ -221,7 +226,7 @@ MERGED_EXPORTED = {
 }
 
 
-# Sign-in is the only page the app opens, and AppAuth opens it. No shipped app code opens another:
+# AppAuth alone opens sign-in. Inbound App Links are navigation requests, not external opens:
 # a link out is how a companion app ends up one tap away from a checkout.
 EXTERNAL_OPEN = re.compile(
     r"\bACTION_VIEW\b|\bstartActivity\s*\(|CustomTabsIntent|android\.webkit|\bWebView\s*\("
@@ -304,6 +309,10 @@ def companion_findings(where, text, rules, numbered=True):
                 "        )?.activityInfo"
             )
             checked = text.replace(inspection, inspection.replace("ACTION_VIEW", " " * len("ACTION_VIEW")))
+        if pattern is EXTERNAL_OPEN and where == "main/kotlin/io/kodera/android/MainActivity.kt":
+            # This exact inbound comparison grants no permission to construct or launch a VIEW intent.
+            inspection = "if (intent?.action != Intent.ACTION_VIEW) return"
+            checked = checked.replace(inspection, inspection.replace("ACTION_VIEW", " " * len("ACTION_VIEW")))
         match = pattern.search(checked)
         if match:
             location = f"{where}:{text.count(chr(10), 0, match.start()) + 1}" if numbered else where
@@ -484,8 +493,16 @@ def findings(root):
             or len(receivers[0].findall("intent-filter")) != 1
             or not verified_sso_filter(receivers[0].find("intent-filter"))):
         errors.append("AndroidManifest.xml must declare the exact verified SSO App Link")
+    main_activities = [c for c in manifest.iter("activity") if c.get(ANDROID + "name") == ".MainActivity"]
+    if (len(main_activities) != 1 or main_activities[0].get(ANDROID + "exported") != "true"
+            or main_activities[0].get(ANDROID + "launchMode") != "singleTask"
+            or len(main_activities[0].findall("intent-filter")) != 2
+            or sum(verified_workspace_filter(f) for f in main_activities[0].findall("intent-filter")) != 1):
+        errors.append("AndroidManifest.xml must declare the exact verified workspace App Link on MainActivity")
     for intent_filter in manifest.iter("intent-filter"):
         if any(intent_filter in list(receiver) for receiver in receivers):
+            continue
+        if any(intent_filter in list(activity) for activity in main_activities) and verified_workspace_filter(intent_filter):
             continue
         actions = {a.get(ANDROID + "name") for a in intent_filter.findall("action")}
         categories = {c.get(ANDROID + "name") for c in intent_filter.findall("category")}
@@ -742,6 +759,16 @@ def verified_sso_filter(intent_filter):
             and filter_parts(intent_filter) == (VIEW_ACTIONS, VIEW_CATEGORIES, APP_LINK_DATA))
 
 
+def verified_workspace_filter(intent_filter):
+    return (intent_filter is not None and intent_filter.attrib == {ANDROID + "autoVerify": "true"}
+            and len(intent_filter.findall("action")) == 1
+            and len(intent_filter.findall("category")) == 2
+            and len(intent_filter.findall("data")) == 2 and len(list(intent_filter)) == 5
+            and all(set(child.attrib) == {ANDROID + "name"}
+                    for child in list(intent_filter) if child.tag in ("action", "category"))
+            and filter_parts(intent_filter) == (VIEW_ACTIONS, VIEW_CATEGORIES, WORKSPACE_LINK_DATA))
+
+
 def exposed(component):
     # Anything but an explicit "false" may export: "TRUE", or a @bool/
     # resource resolved at build time. Absent, an intent filter exports it.
@@ -787,6 +814,13 @@ def merged_findings(path, release=False):
             value = application.get(ANDROID + attribute)
             if value is not None and value != "false":
                 errors.append(f'merged release manifest sets android:{attribute}="{value}"')
+    main_activities = [c for c in manifest.iter("activity")
+                       if c.get(ANDROID + "name") == "io.kodera.android.MainActivity"]
+    if (len(main_activities) != 1 or main_activities[0].get(ANDROID + "exported") != "true"
+            or main_activities[0].get(ANDROID + "launchMode") != "singleTask"
+            or len(main_activities[0].findall("intent-filter")) != 2
+            or sum(verified_workspace_filter(f) for f in main_activities[0].findall("intent-filter")) != 1):
+        errors.append("merged manifest must retain the exact verified workspace App Link on MainActivity")
     exported_allowlist = dict(MERGED_EXPORTED)
     if not release:
         exported_allowlist["androidx.activity.ComponentActivity"] = ("activity", None, [])

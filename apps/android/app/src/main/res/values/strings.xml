@@ -393,4 +393,6 @@
     <string name="kit_sheet_close">Close</string>
     <string name="kit_loading">Loading</string>
     <string name="kit_toast_dismiss">Dismiss</string>
+    <string name="deeplink_other_workspace">This link belongs to another workspace.</string>
+    <string name="deeplink_unsupported">This link is not supported on mobile yet.</string>
 </resources>

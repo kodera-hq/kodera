@@ -393,4 +393,6 @@
     <string name="kit_sheet_close">Fermer</string>
     <string name="kit_loading">Chargement</string>
     <string name="kit_toast_dismiss">Ignorer</string>
+    <string name="deeplink_other_workspace">Ce lien appartient à un autre espace.</string>
+    <string name="deeplink_unsupported">Ce lien n’est pas encore pris en charge sur mobile.</string>
 </resources>

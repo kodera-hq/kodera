@@ -9,6 +9,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,7 +19,6 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.draw.alpha
@@ -46,6 +46,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -65,6 +66,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -74,6 +76,12 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import io.kodera.android.R
+import io.kodera.android.app.AppRoute
+import io.kodera.android.app.AppRouter
+import io.kodera.android.app.AppTab
+import io.kodera.android.app.rememberAppRouter
+import io.kodera.android.ui.kit.KBanner
+import io.kodera.android.ui.kit.KBannerTone
 import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.client.ChannelPollSession
 import io.kodera.android.client.DocsWorkspaceSession
@@ -95,6 +103,7 @@ import io.kodera.android.ui.kit.KMarkTile
 import io.kodera.android.ui.kit.KMarkTileSize
 import io.kodera.android.ui.kit.kHitTarget
 import io.kodera.android.ui.screens.ChannelListScreen
+import io.kodera.android.ui.screens.AppearanceSheet
 import io.kodera.android.ui.screens.YouScreen
 import io.kodera.android.ui.theme.CielBadgePill
 import io.kodera.android.ui.theme.KoderaMotion
@@ -148,6 +157,7 @@ fun SignedInScreen(
     onSignOutRetry: () -> Unit = {},
     onSignOutWorkspace: ((String) -> Unit)? = null,
     workspaceSignOutNotice: Int? = null,
+    appRouter: AppRouter? = null,
 ) {
     val context = LocalContext.current
     val reduceMotion = LocalKoderaReduceMotion.current
@@ -159,13 +169,40 @@ fun SignedInScreen(
     DisposableEffect(Unit) {
         onDispose { if (hostActivity?.isChangingConfigurations != true) currentOnLeaveProximity?.invoke() }
     }
-    var navigation by rememberSaveable(stateSaver = listSaver<WorkspaceNavigationState, String>(
-        save = { listOf(it.selectedTab.name, it.proximityOrigin.name, it.diagnosticsOpen.toString()) },
-        restore = { WorkspaceNavigationState(WorkspaceTab.valueOf(it[0]), WorkspaceTab.valueOf(it[1]),
-            it.getOrNull(2)?.toBoolean() == true && DeveloperDiagnostics.available) },
-    )) { mutableStateOf(WorkspaceNavigationState()) }
+    val router = appRouter ?: rememberAppRouter()
+    val workspaceId = shellPresentation(member, workspace)?.workspace?.snapshot?.organisationId
+    // Standalone hosts get the same organisation boundary; the Activity also supplies the session fence.
+    LaunchedEffect(workspaceId) {
+        if (appRouter == null) router.bindFence("shell", workspaceId, onCloseChannel ?: {})
+    }
+    LaunchedEffect(activeConversation) {
+        router.synchronizeConversation(activeConversation?.scope?.let {
+            AppRoute.Conversation(it.organisationId, it.channelId)
+        })
+    }
+    val selectedTab = when (router.selectedTab) {
+        AppTab.CHANNELS -> WorkspaceTab.CHANNELS
+        AppTab.AROUND_ME -> WorkspaceTab.PROXIMITY
+        AppTab.YOU -> WorkspaceTab.PROFILE
+    }
+    fun selectTab(tab: WorkspaceTab) = router.select(when (tab) {
+        WorkspaceTab.CHANNELS -> AppTab.CHANNELS
+        WorkspaceTab.PROXIMITY -> AppTab.AROUND_ME
+        WorkspaceTab.PROFILE -> AppTab.YOU
+    })
+    if (router.route == AppRoute.Appearance) {
+        AppearanceSheet(onDismissRequest = { router.back(onCloseChannel ?: {}) })
+    }
     Column(Modifier.fillMaxSize()) {
         if (signOutFinishing) SignOutFinishingBanner(onSignOutRetry)
+        if (router.otherWorkspaceNotice || router.unsupportedNotice) KBanner(
+            message = stringResource(if (router.otherWorkspaceNotice) R.string.deeplink_other_workspace else R.string.deeplink_unsupported),
+            tone = KBannerTone.Info,
+            actionLabel = stringResource(R.string.kit_toast_dismiss), onAction = router::dismissDeepLinkNotice,
+            modifier = Modifier.fillMaxWidth()
+                .then(if (!signOutFinishing) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+        )
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val presentation = shellPresentation(member, workspace)
             if (presentation == null) {
@@ -173,18 +210,20 @@ fun SignedInScreen(
                     if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
                 return@Box
             }
-            val channelListState = key(presentation.workspace.snapshot.organisationId) {
+            val tabState = key(presentation.workspace.snapshot.organisationId) {
                 rememberSaveableStateHolder()
             }
             val actionsEnabled = member is MemberState.Loaded && (workspace as? WorkspaceViewState.Loaded)?.snapshot?.let {
                 it.state == WorkspaceState.INITIALISED && it.setup.state == WorkspaceSetupState.READY
             } == true
-            val conversationTarget = if (activeConversation != null && onCloseChannel != null) activeConversation else null
+            val conversationTarget = activeConversation.takeIf { router.route is AppRoute.Conversation && onCloseChannel != null }
+            val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            val closeComposer = conversationTarget?.takeIf { it.activeReplyTarget != null }?.let { it::clearReplyTarget }
             val navigateBack: () -> Unit = {
-                navigation = navigation.back(conversationTarget != null)
-                if (conversationTarget != null) onCloseChannel?.invoke()
+                router.back(onCloseChannel ?: {}, closeComposer = closeComposer)
             }
-            BackHandler(enabled = navigation.canGoBack(conversationTarget != null)) {
+            // Sheets own a modal window above this handler. Let the system consume IME Back next.
+            BackHandler(enabled = closeComposer != null || (router.canGoBack && !imeVisible)) {
                 navigateBack()
             }
             AnimatedContent(
@@ -209,7 +248,7 @@ fun SignedInScreen(
                 }
                 val palette = LocalKoderaPalette.current
                 Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
-                    if (navigation.diagnosticsOpen && DeveloperDiagnostics.available) {
+                    if (router.route == AppRoute.Diagnostics && DeveloperDiagnostics.available) {
                         DeveloperDiagnostics.Screen(
                             workspace = workspace,
                             voiceCallSession = voiceCallSession,
@@ -230,9 +269,9 @@ fun SignedInScreen(
                                 .imePadding(),
                             contentAlignment = Alignment.TopCenter,
                         ) {
-                            when (navigation.selectedTab) {
-                                WorkspaceTab.CHANNELS -> channelListState.SaveableStateProvider(WorkspaceTab.CHANNELS.name) {
-                                    val openProximity = { navigation = navigation.select(WorkspaceTab.PROXIMITY) }
+                            when (selectedTab) {
+                                WorkspaceTab.CHANNELS -> tabState.SaveableStateProvider(WorkspaceTab.CHANNELS.name) {
+                                    val openProximity = { selectTab(WorkspaceTab.PROXIMITY) }
                                     ChannelListScreen(
                                         organisationName = presentation.member.organisation,
                                         workspace = workspace,
@@ -251,45 +290,49 @@ fun SignedInScreen(
                                         workspaceSignOutNotice = workspaceSignOutNotice,
                                     )
                                 }
-                                WorkspaceTab.PROXIMITY -> ShellColumn {
-                                    if (presentation.workspace.snapshot.id != null &&
-                                        voluntaryProximityController != null && (voluntaryProximityController.organisationId == null ||
-                                            voluntaryProximityController.organisationId == presentation.workspace.snapshot.id)) {
-                                        ProximityVoluntaryCheckInScreen(
-                                            controller = voluntaryProximityController,
-                                            onOpenProximityChannel = onOpenProximityChannel.takeIf { actionsEnabled },
-                                            onPrepareConsent = onProximityConsent,
-                                            preparing = proximityPreparing,
-                                            statusMessage = proximityMessage,
-                                            statusNoteIsShared = true,
-                                            onActivate = onActivateProximity,
-                                            onLeave = onLeaveProximity,
-                                            canPrepare = if (actionsEnabled) canActivateProximity else
-                                                presentation.workspace.snapshot.setup.state == WorkspaceSetupState.READY,
-                                            actionsEnabled = actionsEnabled,
-                                            clearsProvisioningOnDisappear = false,
-                                        )
-                                    } else {
-                                        Text(stringResource(R.string.proximity_voluntary_workspace_pending), style = NativeTypography.body,
-                                            color = palette.ink2)
+                                WorkspaceTab.PROXIMITY -> tabState.SaveableStateProvider(WorkspaceTab.PROXIMITY.name) {
+                                    ShellColumn {
+                                        if (presentation.workspace.snapshot.id != null &&
+                                            voluntaryProximityController != null && (voluntaryProximityController.organisationId == null ||
+                                                voluntaryProximityController.organisationId == presentation.workspace.snapshot.id)) {
+                                            ProximityVoluntaryCheckInScreen(
+                                                controller = voluntaryProximityController,
+                                                onOpenProximityChannel = onOpenProximityChannel.takeIf { actionsEnabled },
+                                                onPrepareConsent = onProximityConsent,
+                                                preparing = proximityPreparing,
+                                                statusMessage = proximityMessage,
+                                                statusNoteIsShared = true,
+                                                onActivate = onActivateProximity,
+                                                onLeave = onLeaveProximity,
+                                                canPrepare = if (actionsEnabled) canActivateProximity else
+                                                    presentation.workspace.snapshot.setup.state == WorkspaceSetupState.READY,
+                                                actionsEnabled = actionsEnabled,
+                                                clearsProvisioningOnDisappear = false,
+                                            )
+                                        } else {
+                                            Text(stringResource(R.string.proximity_voluntary_workspace_pending), style = NativeTypography.body,
+                                                color = palette.ink2)
+                                        }
                                     }
                                 }
-                                WorkspaceTab.PROFILE -> YouScreen(
-                                    member = presentation.member,
-                                    onRetry = onRetry,
-                                    onCheckAgain = onCheckAgain,
-                                    onSignOut = onSignOut,
-                                    onSignOutWorkspace = onSignOutWorkspace
-                                        ?.takeIf { workspace is WorkspaceViewState.Loaded }
-                                        ?.let { signOutWorkspace ->
-                                            { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
-                                        },
-                                    workspaceSignOutNotice = workspaceSignOutNotice,
-                                    onDiagnostics = { navigation = navigation.openDiagnostics() },
-                                )
+                                WorkspaceTab.PROFILE -> tabState.SaveableStateProvider(WorkspaceTab.PROFILE.name) {
+                                    YouScreen(
+                                        member = presentation.member,
+                                        onRetry = onRetry,
+                                        onCheckAgain = onCheckAgain,
+                                        onSignOut = onSignOut,
+                                        onSignOutWorkspace = onSignOutWorkspace
+                                            ?.takeIf { workspace is WorkspaceViewState.Loaded }
+                                            ?.let { signOutWorkspace ->
+                                                { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
+                                            },
+                                        workspaceSignOutNotice = workspaceSignOutNotice,
+                                        onDiagnostics = { router.openDiagnostics() },
+                                    )
+                                }
                             }
                         }
-                        WorkspaceNavigationBar(selected = navigation.selectedTab, onSelect = { navigation = navigation.select(it) })
+                        WorkspaceNavigationBar(selected = selectedTab, onSelect = ::selectTab)
                     }
                 }
             }
