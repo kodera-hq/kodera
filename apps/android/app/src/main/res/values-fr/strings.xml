@@ -333,9 +333,9 @@
     <string name="welcome_community_create">Créer un compte</string>
     <string name="welcome_community_create_hint">Ouvre la création de compte dans le navigateur.</string>
     <string name="welcome_other_workspace">Rejoindre un autre espace</string>
+    <string name="welcome_recent_workspaces">Récents</string>
+    <string name="welcome_recent_clear">Effacer les récents</string>
     <string name="welcome_other_workspace_hint">Avec l’adresse de l’espace ou votre e-mail pro.</string>
-    <string name="welcome_other_workspace_expanded">Déplié</string>
-    <string name="welcome_other_workspace_collapsed">Replié</string>
     <string name="organisation_resolved">Espace : %1$s</string>
     <string name="workspace_tab_channels">Salons</string>
     <string name="workspace_tab_proximity">Autour de moi</string>

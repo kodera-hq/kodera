@@ -18,6 +18,7 @@ data class OrganisationEntryState(
     val quickEntryPrompt: AuthPrompt? = null,
     /** Why the last one-tap entry did not reach sign-in, as a discovery message resource. */
     @StringRes val quickEntryError: Int? = null,
+    val recentWorkspaces: List<RecentWorkspace> = emptyList(),
 ) {
     val isLoading: Boolean get() = discovery == AnonymousDiscoveryState.Loading
     /** What the typed text resolves to: a pasted workspace address becomes its slug, an email stays an email. */

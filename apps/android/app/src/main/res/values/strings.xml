@@ -333,9 +333,9 @@
     <string name="welcome_community_create">Create an account</string>
     <string name="welcome_community_create_hint">Opens account creation in the browser.</string>
     <string name="welcome_other_workspace">Join another workspace</string>
+    <string name="welcome_recent_workspaces">Recent</string>
+    <string name="welcome_recent_clear">Clear recent</string>
     <string name="welcome_other_workspace_hint">With the workspace address or your work email.</string>
-    <string name="welcome_other_workspace_expanded">Expanded</string>
-    <string name="welcome_other_workspace_collapsed">Collapsed</string>
     <string name="organisation_resolved">Workspace: %1$s</string>
     <string name="workspace_tab_channels">Channels</string>
     <string name="workspace_tab_proximity">Around me</string>

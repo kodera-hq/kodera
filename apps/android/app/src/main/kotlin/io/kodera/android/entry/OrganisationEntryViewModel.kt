@@ -1,5 +1,6 @@
 package io.kodera.android.entry
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.StringRes
@@ -27,6 +28,7 @@ class OrganisationEntryViewModel internal constructor(
     private val postMain: (() -> Unit) -> Unit,
     private val isMain: () -> Boolean,
     private val closeClient: () -> Unit = {},
+    private var recentStore: RecentWorkspacesStore? = null,
 ) : ViewModel() {
     private constructor(runtime: EntryDiscoveryRuntime) : this(
         runtime.client != null, runtime.client?.let { it::discover },
@@ -47,15 +49,24 @@ class OrganisationEntryViewModel internal constructor(
     var state by mutableStateOf(OrganisationEntryState(configured = configured))
         private set
 
-    init { if (!configured) present(DiscoveryFailure.NotConfigured) else publish() }
+    init {
+        state = state.copy(recentWorkspaces = recentStore?.load().orEmpty())
+        if (!configured) present(DiscoveryFailure.NotConfigured) else publish()
+    }
     private fun requireMain() { check(isMain()) }
+    fun bindRecentStore(context: Context) {
+        requireMain(); if (cleared || recentStore != null) return
+        recentStore = RecentWorkspacesStore(context.applicationContext)
+        state = state.copy(recentWorkspaces = recentStore?.load().orEmpty())
+    }
     fun activate(owner: Any) {
         requireMain(); if (cleared) return
         activeOwner = owner; publish()
     }
     fun deactivate(owner: Any) {
         requireMain(); if (activeOwner !== owner) return
-        activeOwner = null; fenceWork(); fenceQuickEntry(); reducer.reset()
+        activeOwner = null; fenceWork(); fenceQuickEntry()
+        if (reducer.value !is AnonymousDiscoveryState.Selected && reducer.value !is AnonymousDiscoveryState.Choosing) reducer.reset()
         if (!configured) present(DiscoveryFailure.NotConfigured) else publish()
     }
     fun updateSlug(value: String) {
@@ -64,7 +75,14 @@ class OrganisationEntryViewModel internal constructor(
         if (!configured) present(DiscoveryFailure.NotConfigured) else publish()
     }
     fun lookup(onAttemptStarted: () -> Unit = {}) {
-        requireMain(); if (cleared || !state.canLookup) return
+        requireMain(); if (cleared || !state.configured || !state.active || state.isLoading) return
+        if (state.organisationSlug.isNotBlank() && state.normalizedQuery == null) {
+            onAttemptStarted()
+            state = state.copy(quickEntryError = null)
+            fenceQuickEntry(); present(DiscoveryFailure.InvalidInput)
+            return
+        }
+        if (!state.canLookup) return
         val ownedDiscover = discover ?: return
         val owner = activeOwner ?: return
         val query = state.normalizedQuery ?: return
@@ -80,7 +98,7 @@ class OrganisationEntryViewModel internal constructor(
             postMain {
                 if (!cleared && activeOwner === owner && lifecycleId == capturedLifecycle && currentTicket === ticket) {
                     currentTicket = null; operation = null
-                    reducer.receive(outcome, ticket); publish()
+                    reducer.receive(outcome, ticket); recordSelected(); publish()
                 }
             }
         }
@@ -136,7 +154,7 @@ class OrganisationEntryViewModel internal constructor(
         fenceQuickEntry()
     }
     fun cancelLookup() {
-        requireMain(); if (cleared) return
+        requireMain(); if (cleared || !state.isLoading) return
         fenceWork(); reducer.cancel(); publish()
     }
     fun clear() {
@@ -146,8 +164,22 @@ class OrganisationEntryViewModel internal constructor(
     }
     fun select(organisationId: String) {
         requireMain(); if (cleared || activeOwner == null) return
-        try { reducer.select(organisationId); publish() }
+        try { reducer.select(organisationId); recordSelected(); publish() }
         catch (_: io.kodera.android.client.DiscoveryDecodingException) { present(DiscoveryFailure.ProtocolViolation) }
+    }
+    fun selectRecentWorkspace(recent: RecentWorkspace, onAttemptStarted: () -> Unit = {}) {
+        requireMain(); if (cleared || !state.configured || !state.active || state.isLoading || !isCanonicalSlug(recent.slug)) return
+        updateSlug(recent.slug)
+        lookup(onAttemptStarted)
+    }
+    fun clearRecentWorkspaces() {
+        requireMain(); if (cleared) return
+        recentStore?.clear()
+        state = state.copy(recentWorkspaces = emptyList())
+    }
+    private fun recordSelected() {
+        val selected = (reducer.value as? AnonymousDiscoveryState.Selected)?.metadata ?: return
+        recentStore?.let { state = state.copy(recentWorkspaces = it.record(selected.organisationSlug, selected.displayName)) }
     }
     private fun fenceWork() {
         currentTicket = null; lifecycleId = UUID.randomUUID()
