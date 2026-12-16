@@ -49,6 +49,7 @@ final class AppSessionModel: ObservableObject {
     private var signOutReplayTask: Task<Void, Never>?
     private var signOutReplayFence: SessionFence?
     private var signingOut = false
+    private var requestingAccountDeletion = false
     private var retiringRealm = false
     private var realmOnlySignOutID: UUID?
     private var detachedGrant: DetachedRealmGrant?
@@ -170,6 +171,7 @@ final class AppSessionModel: ObservableObject {
         // client that still holds it sends nothing more, so no bearer outlives the session that owned it.
         didSet {
             if let left = oldValue?.requester, left !== core?.requester {
+                reportMembershipId = nil
                 presentationWorkspace = nil
                 presentationOrganisationName = nil
                 left.invalidate()
@@ -435,7 +437,8 @@ final class AppSessionModel: ObservableObject {
     }
 
     var canSignIn: Bool {
-        service != nil && phase == .signedOut && !channels.isAuthenticating && !isCancelledSignInReturning
+        service != nil && phase == .signedOut && !requestingAccountDeletion
+            && !channels.isAuthenticating && !isCancelledSignInReturning
     }
     /// A sign-in runs and can still be cancelled.
     var canCancelSignIn: Bool { phase == .signingIn && signInAttempt != nil && !isCancellingSignIn }
@@ -452,7 +455,7 @@ final class AppSessionModel: ObservableObject {
         guard phase == .restoring else { return }
         guard let service else { phase = .signedOut; return }
         await listenToSessionEnds(of: service)
-        guard phase == .restoring, let context = channels.beginAuthentication() else { return }
+        guard phase == .restoring, !requestingAccountDeletion, let context = channels.beginAuthentication() else { return }
         if let issuer = defaults.string(forKey: Self.explicitRetirementKey),
            let service = service as? KoderaSignInService {
             guard await recoverRetirement(issuer: issuer, service: service) else {
@@ -534,7 +537,7 @@ final class AppSessionModel: ObservableObject {
     }
 
     func signIn(issuer: String, organisationId: String? = nil, organisationSlug: String? = nil, prompt: AuthPrompt? = nil) {
-        guard let service, !signingOut, phase == .signedOut else { return }
+        guard let service, !signingOut, !requestingAccountDeletion, phase == .signedOut else { return }
         if realmOnlySignOutID == nil, let retiringIssuer = defaults.string(forKey: Self.explicitRetirementKey),
            let concrete = service as? KoderaSignInService {
             let previous = signOutTask
@@ -738,6 +741,7 @@ final class AppSessionModel: ObservableObject {
     func retryChannels() { channels.retry() }
     func retrySlowChannels() { channels.retry(supersedingInFlight: true) }
     func selectOrganisation(id: String? = nil, slug: String? = nil) {
+        guard !requestingAccountDeletion else { return }
         router.reset()
         if let issuer = vaultIssuer, let subject = vaultSubject,
            let selected = id ?? channels.loadedMemberProfile?.organisations.first(where: { $0.slug == slug })?.id {
@@ -1094,6 +1098,97 @@ final class AppSessionModel: ObservableObject {
         openChannel(channel, organisationId: snapshot.organisationId)
     }
 
+    func requestAccountDeletion(reason: String?, idempotencyKey: UUID) async
+        -> Result<AccountDeletionReceipt, CoreSafetyError> {
+        guard !requestingAccountDeletion, !signingOut, !channels.isAuthenticating,
+              case .signedIn = phase, let _ = service, let core else { return .failure(.unavailable) }
+        requestingAccountDeletion = true
+        defer { requestingAccountDeletion = false }
+        let requester = core.requester
+        let result = await CoreSafetyClient(requester: requester).requestAccountDeletion(
+            reason: reason, idempotencyKey: idempotencyKey)
+        // An answer belonging to a replaced sign-in must never sign the new account out.
+        guard self.core?.requester === requester else { return .failure(.unavailable) }
+        switch result {
+        case let .success(receipt):
+            guard receipt.status != .failed else { return .failure(.rejected) }
+            // No authentication can start while this request owns the deletion fence. Close the
+            // requester immediately; signOut rotates the workspace fences and cancels their work.
+            requester.invalidate()
+            workspaceMatrixStart?.task.cancel()
+            signOut()
+        case let .failure(error): applySafetySessionEnd(error)
+        }
+        return result
+    }
+
+    /// Supplied only by a verified directory binding, scoped by organisation and full Matrix sender ID.
+    /// The timeline itself has no Core membership IDs. An absent binding must keep reporting hidden.
+    var reportMembershipId: (@MainActor (String, String) -> UUID?)?
+
+    func reportSubmission(for message: MatrixTimelineMessage) ->
+        (@MainActor @Sendable (String, UUID) async -> Result<AbuseReportReceipt, CoreSafetyError>)? {
+        guard case .signedIn = phase, !signingOut, !requestingAccountDeletion,
+              let requester = core?.requester, !requester.isInvalidated,
+              let conversation = activeConversation, !conversation.fence.isInvalidated,
+              !conversation.accessEnded, let ownUserId = activeMatrixSession?.userId,
+              !message.isRedacted, message.deliveryStatus == .sent, message.sender != ownUserId,
+              let eventId = message.eventId, !eventId.isEmpty,
+              TrustPolicy.canonicalNonNilUUID(conversation.scope.organisationId),
+              let organisationId = UUID(uuidString: conversation.scope.organisationId),
+              TrustPolicy.canonicalNonNilUUID(conversation.scope.channelId),
+              let channelId = UUID(uuidString: conversation.scope.channelId),
+              let membershipId = reportMembershipId?(conversation.scope.organisationId, message.sender),
+              TrustPolicy.canonicalNonNilUUID(membershipId.uuidString.lowercased()),
+              channels.loadedOrganisation?.id == conversation.scope.organisationId else { return nil }
+        return { [weak self, weak conversation] reason, key in
+            guard let self, let conversation, self.activeConversation === conversation,
+                  case .signedIn = self.phase, !self.signingOut, !self.requestingAccountDeletion,
+                  !requester.isInvalidated,
+                  self.channels.loadedOrganisation?.id == conversation.scope.organisationId,
+                  self.core?.requester === requester, !conversation.fence.isInvalidated,
+                  !conversation.accessEnded,
+                  self.reportMembershipId?(conversation.scope.organisationId, message.sender) == membershipId,
+                  conversation.messages.contains(where: {
+                      $0.eventId == eventId && $0.sender == message.sender && !$0.isRedacted && $0.deliveryStatus == .sent
+                  }) else { return .failure(.unavailable) }
+            let result = await CoreSafetyClient(requester: requester).createAbuseReport(
+                organisationId: organisationId, membershipId: membershipId, channelId: channelId,
+                eventId: eventId, reason: reason, idempotencyKey: key)
+            // Session-end receipts precede conversation/requester liveness: the token service may
+            // already have cleared the grant and closed the conversation on a repeated 401.
+            guard self.core?.requester === requester else { return .failure(.unavailable) }
+            if case let .failure(error) = result { self.applySafetySessionEnd(error) }
+            guard !requester.isInvalidated, !conversation.fence.isInvalidated else {
+                if case .failure(.signedOut) = result { return result }
+                if case .failure(.signedOutNotWiped) = result { return result }
+                return .failure(.unavailable)
+            }
+            return result
+        }
+    }
+
+    private func applySafetySessionEnd(_ error: CoreSafetyError) {
+        guard error == .signedOut || error == .signedOutNotWiped else { return }
+        core?.requester.invalidate()
+        if let context = channels.beginSignOut() {
+            channels.completeSignOut(context, notWiped: error == .signedOutNotWiped)
+        }
+        // A terminal or busy coordinator must not leave the UI signed in after tokens were cleared.
+        if case .signedIn = phase {
+            channels.closeReads()
+            rotateSignInFence()
+            let retiringFence = rotateSessionFence()
+            activeVaultOrganisationId = nil
+            activeMatrixSession = nil
+            closeChannel()
+            let wiped = wipeSessionVaultAndDeviceIds(invalidating: retiringFence)
+            phase = .signedOut
+            noticeKey = wiped ? "session.ended" : "session.not_wiped"
+        }
+        if error == .signedOutNotWiped { sessionNotWiped() }
+    }
+
     func signOut() {
         guard !signingOut, !channels.isAuthenticating, case let .signedIn(session) = phase, let service else { return }
         signingOut = true
@@ -1325,7 +1420,7 @@ final class AppSessionModel: ObservableObject {
     }
 
     func signOutWorkspace() {
-        guard !signingOut, let organisation = channels.loadedOrganisation,
+        guard !signingOut, !requestingAccountDeletion, let organisation = channels.loadedOrganisation,
               let profile = channels.loadedMemberProfile else { return }
         guard let issuer = vaultIssuer, let subject = vaultSubject else {
             workspaceSignOutNotice = "session.workspace_sign_out_retry"
@@ -1387,7 +1482,8 @@ final class AppSessionModel: ObservableObject {
                     return
                 }
             }
-            guard !fence.isInvalidated, channels.loadedOrganisation?.id == organisation.id else { return }
+            guard !fence.isInvalidated, !requestingAccountDeletion,
+                  channels.loadedOrganisation?.id == organisation.id else { return }
             let retired = rotateSessionFence()
             maintenanceByWorkspace.removeValue(forKey: organisation.id)?.invalidate()
             closeChannel()
@@ -1696,7 +1792,8 @@ final class AppSessionModel: ObservableObject {
     /// A start in flight or that succeeded is not repeated for the same organisation; one that failed is let go,
     /// so the next workspace load for that organisation tries again.
     private func startWorkspaceMessages(organisationId: String) {
-        guard matrixSessionExchange.isEnabled, conversationTransportFactory == nil, !workspaceIsSignedOut(organisationId),
+        guard !requestingAccountDeletion, !signingOut,
+              matrixSessionExchange.isEnabled, conversationTransportFactory == nil, !workspaceIsSignedOut(organisationId),
               workspaceMatrixStart?.organisationId != organisationId,
               let org = channels.loadedOrganisation, org.id == organisationId,
               let requester = core?.requester, service is any ExchangeIDTokenSource else { return }
@@ -2010,7 +2107,8 @@ final class AppSessionModel: ObservableObject {
         maintenanceCore: CoreClients? = nil,
         maintenanceSubject: String? = nil
     ) -> MatrixChannelConversationTransport? {
-        guard let clients = maintenanceCore ?? core,
+        guard !requestingAccountDeletion, !signingOut,
+              let clients = maintenanceCore ?? core,
               let service,
               let coreOrigin = configuration.coreApiOrigin,
               let matrixDomain = MatrixRoomClient.deriveMatrixDomain(

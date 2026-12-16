@@ -6,6 +6,13 @@ import UIKit
 struct MessageActionSheet: View {
     @Environment(\.kodera) private var kodera
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.safetyReportActions) private var safetyReportActions
+    @State private var activeReport: ReportDraft?
+
+    private struct ReportDraft: Identifiable {
+        let id = UUID()
+        let submission: @MainActor @Sendable (String, UUID) async -> Result<AbuseReportReceipt, CoreSafetyError>
+    }
 
     let message: MatrixTimelineMessage
     let channelName: String
@@ -14,6 +21,7 @@ struct MessageActionSheet: View {
     let onReply: (() -> Void)?
     let onCopyText: (() -> Void)?
     let onDismiss: () -> Void
+    var onReport: (() -> Void)? = nil
 
     static func copyAction(for message: MatrixTimelineMessage, onCopied: @escaping () -> Void) -> (() -> Void)? {
         guard !message.isRedacted, message.deliveryStatus != .failed, !message.body.isEmpty else { return nil }
@@ -24,6 +32,10 @@ struct MessageActionSheet: View {
     }
 
     var body: some View {
+        let submission = safetyReportActions?.submission(message)
+        let onReport: (() -> Void)? = self.onReport ?? submission.map { submit in
+            { activeReport = ReportDraft(submission: submit) }
+        }
         KSheetContainer(title: String(localized: "conversation.message_actions"), onDismiss: onDismiss) {
             if canReact {
                 quickReactions
@@ -48,9 +60,19 @@ struct MessageActionSheet: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                if let onReport {
+                    KListDivider()
+                    KSettingsRow(title: String(localized: "safety.report.title"), role: .destructive) {
+                        onReport()
+                        if self.onReport != nil { onDismiss() }
+                    }
+                }
             }
         }
         .kSheetChrome(detents: [.medium, .large])
+        .sheet(item: $activeReport, onDismiss: onDismiss) { draft in
+            ReportMessageSheet(onSubmit: draft.submission, onDismiss: { activeReport = nil })
+        }
     }
 
     private var quickReactions: some View {
