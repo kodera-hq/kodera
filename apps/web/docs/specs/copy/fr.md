@@ -59,6 +59,9 @@ when a key is present here and missing there, or present in one language and not
 | `console.common.label-request-reference` | Référence : {requestId} |
 | `console.common.title-not-found` | Organisation introuvable |
 | `console.common.body-not-found-organisation` | Aucune organisation ne correspond à cette adresse. Vérifiez le lien, ou connectez-vous pour retrouver la vôtre. |
+| `console.common.title-page-not-found` | Page introuvable |
+| `console.common.body-page-not-found` | Cette page n’existe pas. Retournez à votre espace de travail pour continuer. |
+| `console.common.action-back-to-workspace` | Retour à l’espace de travail |
 | `console.common.body-area-pending` | Cette page n'est pas encore disponible. |
 | `console.common.a11y-loading` | Chargement |
 | `console.common.a11y-notification` | Notification |
@@ -589,7 +592,7 @@ a number.
 | Key | Texte |
 |---|---|
 | `console.people.list.title` | Personnes |
-| `console.people.list.subtitle` | {members} membres · {admins} administratrices · {invitations} invitations en attente |
+| `console.people.list.subtitle` | {members} membres · Administration : {admins} · {invitations} invitations en attente |
 | `console.people.list.label-tab-members` | Membres |
 | `console.people.list.label-tab-invitations` | Invitations |
 | `console.people.list.label-tab-on-site` | Accès sur site |

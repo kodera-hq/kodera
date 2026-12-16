@@ -22,7 +22,10 @@ import { ToastProvider } from '../../ui/Toast/Toast'
 import { peopleKeys, useMembershipsQuery, type Invitation } from './queries'
 
 beforeAll(() => server.listen({ onUnhandledFrame: 'error' }))
-afterEach(() => server.resetHandlers())
+afterEach(async () => {
+  server.resetHandlers()
+  await i18n.changeLanguage('fr')
+})
 afterAll(() => server.close())
 beforeEach(signInSynthetic)
 
@@ -69,16 +72,21 @@ describe('People list (03-people.md §4.1)', () => {
     )
   })
 
-  it('counts the three groups from memberships/count, one call per group', async () => {
+  it('counts administrators and owners through separate role counts', async () => {
     const counted: string[] = []
     server.events.on('request:start', ({ request }) => {
       if (request.url.includes('/memberships/count')) counted.push(new URL(request.url).search)
     })
     renderScreen([defaultPeople()])
     expect(
-      await screen.findByText('5 membres · 2 administratrices · 2 invitations en attente')
+      await screen.findByText('5 membres · Administration : 3 · 2 invitations en attente')
     ).toBeVisible()
-    expect(counted.sort()).toEqual(['?role=org_admin', '?state=active', '?state=invited'])
+    expect(counted.sort()).toEqual([
+      '?role=org_admin',
+      '?role=org_owner',
+      '?state=active',
+      '?state=invited',
+    ])
     server.events.removeAllListeners()
   })
 
@@ -939,4 +947,42 @@ it('restores member search from the address and synchronizes edits and history',
   } finally {
     window.history.replaceState(window.history.state, '', previous)
   }
+})
+
+it.each(['fr', 'en'])(
+  'includes the sole owner in the %s administration summary',
+  async (language) => {
+    await i18n.changeLanguage(language)
+    renderScreen([emptyPeople()], { callerRole: 'org_owner' })
+    const summary = await screen.findByText(
+      language === 'fr'
+        ? '1 membres · Administration : 1 · 0 invitations en attente'
+        : '1 members · Administration: 1 · 0 pending invitations'
+    )
+    expect(summary).toBeVisible()
+    expect(screen.queryByText(/0 administratrices|0 admins|Administration\s*:\s*0/i)).toBeNull()
+  }
+)
+
+it.each(['fr', 'en'])('counts every owner beside the owner rows in %s', async (language) => {
+  await i18n.changeLanguage(language)
+  renderScreen(
+    [
+      peopleHandlers({
+        callerRole: 'org_owner',
+        members: [caller('org_owner'), member('Another owner', 'owner@example.test', 'org_owner')],
+      }),
+    ],
+    { callerRole: 'org_owner' }
+  )
+  const row = await screen.findByRole('row', { name: /Another owner/ })
+  expect(row).toHaveTextContent(language === 'fr' ? 'Propriétaire' : 'Owner')
+  expect(
+    await screen.findByText(
+      language === 'fr'
+        ? '2 membres · Administration : 2 · 0 invitations en attente'
+        : '2 members · Administration: 2 · 0 pending invitations'
+    )
+  ).toBeVisible()
+  expect(screen.queryByText(/0 administratrices|0 admins|Administration\s*:\s*0/i)).toBeNull()
 })

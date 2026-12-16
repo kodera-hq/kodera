@@ -16,6 +16,24 @@ import { forgetSharedRealmSlug } from '../auth/sharedRealmHints'
 import { useParams } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 import { StageContainer, useInOrgShell } from '../ui/StageFrame/KoderaStageEmblem'
+import { LinkButton } from '../ui/LinkButton/LinkButton'
+
+function NotFoundPage({ org }: { org: string }) {
+  const { t } = useTranslation()
+  return (
+    <StageContainer inShell>
+      <h1 className="text-lg font-semibold text-c-ink">
+        {t('console.common.title-page-not-found')}
+      </h1>
+      <p className="max-w-shell-dock-width text-sm text-c-ink-3">
+        {t('console.common.body-page-not-found')}
+      </p>
+      <LinkButton href={`/${org}/workspace`} variant="secondary">
+        {t('console.common.action-back-to-workspace')}
+      </LinkButton>
+    </StageContainer>
+  )
+}
 
 export function NotFoundOrganisation() {
   const { t } = useTranslation()
@@ -24,6 +42,8 @@ export function NotFoundOrganisation() {
   useEffect(() => {
     if (!inShell && typeof org === 'string') forgetSharedRealmSlug(org)
   }, [inShell, org])
+  // The shell requires a successful organisation match, even when no child page matches.
+  if (inShell && typeof org === 'string') return <NotFoundPage org={org} />
   return (
     <StageContainer inShell={inShell}>
       <h1 className="text-lg font-semibold text-c-ink">{t('console.common.title-not-found')}</h1>

@@ -54,6 +54,9 @@ translates it key for key. CI fails when a key exists in one file and not the ot
 | `console.common.label-request-reference` | Reference: {requestId} |
 | `console.common.title-not-found` | Organisation not found |
 | `console.common.body-not-found-organisation` | No organisation matches this address. Check the link, or sign in to find yours. |
+| `console.common.title-page-not-found` | Page not found |
+| `console.common.body-page-not-found` | This page does not exist. Return to your workspace to continue. |
+| `console.common.action-back-to-workspace` | Back to workspace |
 | `console.common.body-area-pending` | This page is not available yet. |
 | `console.common.a11y-loading` | Loading |
 | `console.common.a11y-notification` | Notification |
@@ -584,7 +587,7 @@ a number.
 | Key | Text |
 |---|---|
 | `console.people.list.title` | People |
-| `console.people.list.subtitle` | {members} members · {admins} administrators · {invitations} pending invitations |
+| `console.people.list.subtitle` | {members} members · Administration: {admins} · {invitations} pending invitations |
 | `console.people.list.label-tab-members` | Members |
 | `console.people.list.label-tab-invitations` | Invitations |
 | `console.people.list.label-tab-on-site` | On-site access |

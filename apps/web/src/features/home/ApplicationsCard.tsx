@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { components } from '../../api/schema'
 import { publicConsoleOrigin } from '../../config'
+import { useNarrowViewport } from '../../app/useNarrowViewport'
 import type { MessageKey } from '../../i18n'
 import { Card, CardBody, CardHeader } from '../../ui/Card/Card'
 import { Button } from '../../ui/Button/Button'
@@ -65,6 +66,7 @@ export function ApplicationsCard({
   agentStale = false,
 }: ApplicationsCardProps) {
   const { t, i18n } = useTranslation()
+  const narrow = useNarrowViewport()
   const isEnglish = i18n.resolvedLanguage?.startsWith('en') === true
   const origin = publicConsoleOrigin(org)
   const workspaceHref = org ? `/${org}/workspace` : '/workspace'
@@ -110,6 +112,50 @@ export function ApplicationsCard({
     }
   }
 
+  const address = (row: DisplayedApp) => (
+    <div className="flex items-center gap-2 narrow:min-w-0 narrow:flex-col narrow:items-start">
+      <span
+        className={
+          narrow
+            ? 'self-stretch font-mono text-sm wrap-anywhere text-c-ink'
+            : 'min-w-0 truncate font-mono text-sm text-c-ink'
+        }
+      >
+        {row.url}
+      </span>
+      <Button variant="tertiary" size="sm" aria-live="polite" onClick={() => void copy(row)}>
+        {copied?.code === row.code && copied.url === row.url
+          ? t('console.common.toast-copied')
+          : t('console.common.action-copy')}
+      </Button>
+      <span className="sr-only" role="status" aria-live="polite">
+        {copied?.code === row.code && copied.url === row.url
+          ? t('console.common.a11y-copied', { field: row.name })
+          : ''}
+      </span>
+    </div>
+  )
+  const status = (row: DisplayedApp) => (
+    <StatusPill state={TONE_TO_PILL[appStatusTone(row.state)]}>
+      {t(STATUS_KEY[row.state] ?? 'console.home.overview.status-app-unknown')}
+    </StatusPill>
+  )
+  const open = (row: DisplayedApp) => (
+    <LinkButton
+      href={row.code === 'workspace' ? row.internalHref : row.url}
+      {...(row.code === 'workspace' ? {} : { target: '_blank' as const })}
+      variant="tertiary"
+      size="sm"
+      onClick={() => {
+        if (row.code === 'visio' || row.code === 'docs') {
+          trackAppOpened(row.code as HomeApp)
+        }
+      }}
+    >
+      {t('console.home.overview.action-open-app', { app: row.name })}
+    </LinkButton>
+  )
+
   return (
     <Card>
       <CardHeader>
@@ -135,6 +181,37 @@ export function ApplicationsCard({
             </InlineAlert>
             {onRetry ? <Button onClick={onRetry}>{t('console.common.action-retry')}</Button> : null}
           </div>
+        ) : narrow ? (
+          <div aria-busy={effectiveApps === undefined ? true : undefined}>
+            {effectiveApps === undefined ? (
+              <p role="status" className="p-3 text-sm text-c-ink-3">
+                {t('console.common.a11y-loading')}
+              </p>
+            ) : effectiveApps.length === 0 ? (
+              <p className="p-3 text-sm text-c-ink-3">{t('console.home.overview.empty-body')}</p>
+            ) : (
+              <ul
+                aria-label={t('console.home.overview.a11y-apps-table')}
+                className="flex min-w-0 flex-col"
+              >
+                {effectiveApps.map((row) => (
+                  <li
+                    key={row.code}
+                    className="relative flex min-w-0 flex-col gap-3 border-t border-c-border p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="min-w-0 font-medium wrap-anywhere text-c-ink">
+                        {row.name}
+                      </span>
+                      {status(row)}
+                    </div>
+                    {address(row)}
+                    <div className="self-start">{open(row)}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         ) : (
           <DataTable<DisplayedApp>
             caption={t('console.home.overview.a11y-apps-table')}
@@ -156,56 +233,17 @@ export function ApplicationsCard({
                 {
                   key: 'address',
                   header: t('console.home.overview.label-app-column-address'),
-                  render: (row) => (
-                    <div className="flex items-center gap-2">
-                      <span className="min-w-0 truncate font-mono text-sm text-c-ink">
-                        {row.url}
-                      </span>
-                      <Button
-                        variant="tertiary"
-                        size="sm"
-                        aria-live="polite"
-                        onClick={() => void copy(row)}
-                      >
-                        {copied?.code === row.code && copied.url === row.url
-                          ? t('console.common.toast-copied')
-                          : t('console.common.action-copy')}
-                      </Button>
-                      <span className="sr-only" role="status" aria-live="polite">
-                        {copied?.code === row.code && copied.url === row.url
-                          ? t('console.common.a11y-copied', { field: row.name })
-                          : ''}
-                      </span>
-                    </div>
-                  ),
+                  render: address,
                 },
                 {
                   key: 'status',
                   header: t('console.home.overview.label-app-column-status'),
                   status: true,
-                  render: (row) => (
-                    <StatusPill state={TONE_TO_PILL[appStatusTone(row.state)]}>
-                      {t(STATUS_KEY[row.state] ?? 'console.home.overview.status-app-unknown')}
-                    </StatusPill>
-                  ),
+                  render: status,
                 },
               ] satisfies DataTableColumn<DisplayedApp>[]
             }
-            rowActions={(row) => (
-              <LinkButton
-                href={row.code === 'workspace' ? row.internalHref : row.url}
-                {...(row.code === 'workspace' ? {} : { target: '_blank' as const })}
-                variant="tertiary"
-                size="sm"
-                onClick={() => {
-                  if (row.code === 'visio' || row.code === 'docs') {
-                    trackAppOpened(row.code as HomeApp)
-                  }
-                }}
-              >
-                {t('console.home.overview.action-open-app', { app: row.name })}
-              </LinkButton>
-            )}
+            rowActions={open}
           />
         )}
       </CardBody>

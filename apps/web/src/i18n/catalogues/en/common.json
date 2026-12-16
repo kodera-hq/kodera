@@ -6,6 +6,7 @@
   "console.common.a11y-opens-new-tab": "Opens in a new tab",
   "console.common.a11y-page-loaded": "{{title}} page loaded.",
   "console.common.action-back": "Back",
+  "console.common.action-back-to-workspace": "Back to workspace",
   "console.common.action-cancel": "Cancel",
   "console.common.action-close": "Close",
   "console.common.action-contact-support": "Contact us",
@@ -20,6 +21,7 @@
   "console.common.app-title": "Kodera",
   "console.common.body-area-pending": "This page is not available yet.",
   "console.common.body-not-found-organisation": "No organisation matches this address. Check the link, or sign in to find yours.",
+  "console.common.body-page-not-found": "This page does not exist. Return to your workspace to continue.",
   "console.common.error-offline": "You are no longer connected to the internet. Changes are paused and will resume automatically.",
   "console.common.error-rate-limited": "Too many attempts. Try again in {{seconds}} seconds.",
   "console.common.error-unavailable": "The service is temporarily unavailable. Try again in a few minutes; if it continues, email us at {{email}}.",
@@ -29,5 +31,6 @@
   "console.common.label-request-reference": "Reference: {{requestId}}",
   "console.common.product-name": "Kodera",
   "console.common.title-not-found": "Organisation not found",
+  "console.common.title-page-not-found": "Page not found",
   "console.common.toast-copied": "Copied"
 }

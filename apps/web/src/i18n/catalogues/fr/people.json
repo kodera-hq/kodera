@@ -130,7 +130,7 @@
   "console.people.list.status-role-member": "Membre",
   "console.people.list.status-role-owner": "Propriétaire",
   "console.people.list.status-suspended": "Suspendu",
-  "console.people.list.subtitle": "{{members}} membres · {{admins}} administratrices · {{invitations}} invitations en attente",
+  "console.people.list.subtitle": "{{members}} membres · Administration : {{admins}} · {{invitations}} invitations en attente",
   "console.people.list.title": "Personnes",
   "console.people.list.title-federation-nudge": "Laissez vos comptes existants se connecter",
   "console.people.members.action-confirm-owner": "Nommer propriétaire",
