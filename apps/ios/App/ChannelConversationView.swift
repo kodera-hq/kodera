@@ -93,7 +93,6 @@ final class ChannelConversationModel: ObservableObject {
     @Published var composerText: String = ""
     @Published var activeReplyTarget: MatrixTimelineMessage?
     @Published private(set) var stagedAttachments: [AttachmentUploadPayload] = []
-    @Published var expandedReactionMessageKey: String?
     /// A first load or a live update is in flight. Only one runs at a time.
     @Published private(set) var isSyncing: Bool = false
     /// The channel could not be loaded (no conversation service, or the first load failed). Nothing retries it
@@ -107,30 +106,31 @@ final class ChannelConversationModel: ObservableObject {
     /// switched off, every failure keeps today's copy.
     private let exchangeNoticeKey: ((MatrixClientFailure) -> String?)?
     /// This homeserver ended the member's access (exchange `403`): terminal for the channel. Nothing runs by
-    /// itself any more (no poll, no return-to-app load); only the member's own Try again asks again. The Core
+    /// itself any more (no poll, no return-to-app load), and the interface offers no retry. The Core
     /// session, its realm grant and other homeservers are untouched (SRV-ADR-0027, `403`).
     @Published private(set) var accessEnded = false
 
     /// What the timeline shows in place of, or above, the messages.
     enum TimelinePlaceholder: Equatable { case loading, failed, empty }
 
-    /// What a failed first load says, and the one action it offers.
+    /// What a failed first load says, and its optional recovery action.
     struct LoadNotice: Equatable {
         /// `nil` when the action says it all ("Open messages").
         let textKey: String?
-        let actionKey: String
+        /// `nil` when access has ended and the interface must offer no retry.
+        let actionKey: String?
 
         static let generic = LoadNotice(textKey: "conversation.load_failed", actionKey: "conversation.load_retry")
     }
 
-    /// With the exchange on: "You no longer have access to this workspace", "Messages are not available yet"
-    /// or "Try again in a moment" with Try again, or "Open messages" where the sign-in sheet may stand in.
+    /// With the exchange on: ended access has no action; "Messages are not available yet" and "Try again in a
+    /// moment" offer Try again, or "Open messages" where the sign-in sheet may stand in.
     /// Switched off: today's "Couldn't load messages" with Try again.
     var loadNotice: LoadNotice {
         guard let exchangeNoticeKey, let lastFailure else { return .generic }
         if lastFailure == .interactionRequired { return LoadNotice(textKey: nil, actionKey: "messages.open") }
         guard let key = exchangeNoticeKey(lastFailure) else { return .generic }
-        return LoadNotice(textKey: key, actionKey: "conversation.load_retry")
+        return LoadNotice(textKey: key, actionKey: lastFailure == .accessEnded ? nil : "conversation.load_retry")
     }
 
     var timelinePlaceholder: TimelinePlaceholder? {
@@ -154,7 +154,7 @@ final class ChannelConversationModel: ObservableObject {
 
     /// The action under a loaded channel's status line: "Open messages" where the sign-in sheet may stand in
     /// for an unavailable exchange (the exchange on, the platform's fallback available), else nothing (the
-    /// header's refresh button stays the way to try again).
+    /// header's refresh button stays the way to try again unless access has ended).
     var channelStatusActionKey: String? {
         guard roomId != nil, connectionLost, exchangeNoticeKey != nil, lastFailure == .interactionRequired else { return nil }
         return "messages.open"
@@ -784,7 +784,6 @@ final class ChannelConversationModel: ObservableObject {
         composerText = ""
         activeReplyTarget = nil
         stagedAttachments = []
-        expandedReactionMessageKey = nil
         outbounds.removeAll()
         roomId = nil
         sinceToken = nil
@@ -1098,7 +1097,7 @@ struct ChannelConversationView: View {
                     if let actionKey, showsStandaloneAction, !dynamicTypeSize.isAccessibilitySize {
                         KButton(Text(LocalizedStringKey(actionKey)), variant: .secondary, size: .sm,
                                 isEnabled: !model.isSyncing, action: reloadTimeline)
-                    } else if actionKey == nil {
+                    } else if actionKey == nil && !model.accessEnded {
                         KIconButton(.refresh, accessibilityLabel: Text("conversation.sync_refresh"),
                                     isEnabled: !model.isSyncing, action: reloadTimeline)
                     }
@@ -1404,13 +1403,15 @@ struct ChannelConversationView: View {
         case .failed:
             let notice = model.loadNotice
             if let textKey = notice.textKey {
+                let actionLabel: Text? = notice.actionKey.map { Text(LocalizedStringKey($0)) }
+                let retryAction: (() -> Void)? = notice.actionKey == nil ? nil : { reloadTimeline() }
                 KEmptyState(icon: .warning,
                             title: Text(LocalizedStringKey(textKey))
                                 .accessibilityFocused($focusedTimelineState, equals: .failed),
-                            actionLabel: Text(LocalizedStringKey(notice.actionKey)),
+                            actionLabel: actionLabel,
                             isActionEnabled: !model.isSyncing,
-                            onAction: reloadTimeline)
-            } else {
+                            onAction: retryAction)
+            } else if let actionKey = notice.actionKey {
                 VStack(spacing: KoderaTokens.Space.s4) {
                     ZStack {
                         Circle()
@@ -1420,7 +1421,7 @@ struct ChannelConversationView: View {
                         KIcon(.warning, size: .xl)
                             .foregroundStyle(palette.ink3)
                     }
-                    KButton(Text(LocalizedStringKey(notice.actionKey)), variant: .primary, size: .lg,
+                    KButton(Text(LocalizedStringKey(actionKey)), variant: .primary, size: .lg,
                             isEnabled: !model.isSyncing, action: reloadTimeline)
                         .accessibilityFocused($focusedTimelineState, equals: .failed)
                 }
@@ -1444,8 +1445,9 @@ struct ChannelConversationView: View {
         if let focus = update.focus { focusedTimelineState = focus }
         if update.announcesFailure {
             let notice = model.loadNotice
-            UIAccessibility.post(notification: .announcement,
-                                 argument: NSLocalizedString(notice.textKey ?? notice.actionKey, comment: ""))
+            if let key = notice.textKey ?? notice.actionKey {
+                UIAccessibility.post(notification: .announcement, argument: NSLocalizedString(key, comment: ""))
+            }
         }
     }
 

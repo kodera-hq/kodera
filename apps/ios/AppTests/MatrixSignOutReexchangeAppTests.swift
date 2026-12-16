@@ -33,6 +33,7 @@ enum MatrixExchangeAppFixture {
                           refusesRefresh: Bool = false,
                           backend injectedBackend: ExchangeAppBackend? = nil,
                           pusher: MatrixPusherRegistration? = nil,
+                          channels: OrganisationChannelsLoader = OrganisationChannelsLoader(),
                           beforeSignIn: (ExchangeAppScenario) -> Void = { _ in }) async throws -> Harness {
         let defaultsName = reused ?? "matrix-exchange-app-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
@@ -56,7 +57,7 @@ enum MatrixExchangeAppFixture {
         let vault = injected ?? KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
         let model = AppSessionModel(
             configuration: configuration, service: service, store: store, defaults: defaults,
-            channels: OrganisationChannelsLoader(),
+            channels: channels,
             requesterFactory: { origin, policy, tokens in
                 try CoreRequester(coreApiOrigin: origin, loopback: policy, tokens: tokens,
                                   protocolClass: ExchangeAppProtocol.self, timeout: 5)

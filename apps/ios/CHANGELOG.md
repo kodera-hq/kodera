@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Around me clears names and notes when members leave its roster and explains who can see a presence note.
+- Channels stay closed until workspace setup is ready. Ended message access offers no retry controls, and workspace sign-out notices clear when a session ends or changes.
+
 - New messages count toward the jump badge even when a failed send is the last row. Sending returns you to the latest message, and an interrupted jump keeps the badge available.
 - Replies with missing parents start their own groups. Reply and reaction controls follow message availability, and reactions also follow channel write access.
 - The conversation composer has a larger tap target and clearer disabled styling. Long topics leave more room for messages at accessibility text sizes, and VoiceOver reads grouped messages and their actions with the sender’s name.

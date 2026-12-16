@@ -171,20 +171,25 @@ private final class HarnessProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
             entry.registered.finish(); entry.finished.finish(); return
         }
-        let worker = Task {
+        // A detached worker captures only explicitly Sendable owners; Foundation request/client values
+        // stay in the synchronous delivery method, outside the task's suspension boundary.
+        let worker = Task.detached { @Sendable [self, entry, scenario] in
             await entry.gate.wait()
-            if !stateLock.withLock({ stopped }) {
-                if let url = request.url,
-                   let response = HTTPURLResponse(url: url, statusCode: scenario.status(for: entry), httpVersion: nil,
-                                                  headerFields: ["Content-Type": "application/json"]) {
-                    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-                    client?.urlProtocol(self, didLoad: scenario.body(for: entry))
-                    client?.urlProtocolDidFinishLoading(self)
-                } else { client?.urlProtocol(self, didFailWithError: URLError(.badURL)) }
-            }
-            entry.finished.finish()
+            finishLoading(entry, scenario: scenario)
         }
         scenario.retain(worker, entry: entry)
+    }
+    private func finishLoading(_ entry: HarnessRequest, scenario: HarnessHTTP) {
+        if !stateLock.withLock({ stopped }) {
+            if let url = request.url,
+               let response = HTTPURLResponse(url: url, statusCode: scenario.status(for: entry), httpVersion: nil,
+                                              headerFields: ["Content-Type": "application/json"]) {
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: scenario.body(for: entry))
+                client?.urlProtocolDidFinishLoading(self)
+            } else { client?.urlProtocol(self, didFailWithError: URLError(.badURL)) }
+        }
+        entry.finished.finish()
     }
     override func stopLoading() {
         let entry = stateLock.withLock { stopped = true; return self.entry }

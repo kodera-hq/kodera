@@ -19,6 +19,7 @@ final class AppSessionModel: ObservableObject {
         // Leaving a session drops its Core clients, so nothing of it outlives it.
         didSet {
             guard case let .signedIn(session) = phase, core?.session == session else {
+                workspaceSignOutNotice = nil
                 core = nil
                 if phase == .signedOut { pendingOrganisationSelection = (nil, nil) }
                 return
@@ -341,6 +342,7 @@ final class AppSessionModel: ObservableObject {
                 self.phase = .signedOut
                 self.noticeKey = wiped ? (explicit ? nil : "session.ended") : "session.not_wiped"
             case .requireWipe:
+                self.workspaceSignOutNotice = nil
                 self.rotateSignInFence()
                 let retiringFence = self.rotateSessionFence()
                 self.activeVaultOrganisationId = nil
@@ -417,6 +419,7 @@ final class AppSessionModel: ObservableObject {
     /// sign-in screen stays the coordinator's decision, on its own paths.
     private func signInServiceEndedSession(epoch ended: UInt64) {
         guard sessionEpoch.current == ended, case .signedIn = phase else { return }
+        workspaceSignOutNotice = nil
         rotateSessionFence()
         closeChannel()
     }
@@ -1008,12 +1011,12 @@ final class AppSessionModel: ObservableObject {
                 do {
                     let nearby = try await client.nearby(workspaceId: workspaceId)
                     guard !Task.isCancelled, self.proximityAttempt == attempt, self.isForegroundActive else { return }
-                    self.proximityRadioSession.mergeBrokerPeers(nearby)
+                    self.proximityRadioSession.mergeBrokerPeers(nearby, reconcileRoster: true)
                     guard !Task.isCancelled, self.proximityAttempt == attempt, self.proximityRadioSession.isSessionActive else { return }
                     let observed = self.proximityRadioSession.observedTokens
                     let resolved = try await client.resolve(workspaceId: workspaceId, observedTokens: observed)
                     guard !Task.isCancelled, self.proximityAttempt == attempt, self.isForegroundActive else { return }
-                    self.proximityRadioSession.mergeBrokerPeers(resolved)
+                    self.proximityRadioSession.mergeBrokerPeers(resolved, reconcileRoster: false)
                 } catch ProximityBootstrapFailure.refused {
                     guard !Task.isCancelled, self.proximityAttempt == attempt else { return }
                     self.resetProximity()
@@ -1083,6 +1086,7 @@ final class AppSessionModel: ObservableObject {
     func signOut() {
         guard !signingOut, !channels.isAuthenticating, case let .signedIn(session) = phase, let service else { return }
         signingOut = true
+        workspaceSignOutNotice = nil
         resetProximity()
         let departure = proximityDepartureTask
         let pushDeviceId = registeredPushDeviceId ?? defaults.string(forKey: Self.pushDeviceIdDefaultsKey)
@@ -1433,6 +1437,7 @@ final class AppSessionModel: ObservableObject {
               case .loaded = member,
               case let .loaded(snapshot) = workspace,
               snapshot.organisationId == organisationId,
+              snapshot.setup.state == .ready,
               // A retained row can supply an ID, never the channel's current authority or metadata.
               let currentChannel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
                 .first(where: { $0.id == channel.id }),
@@ -2267,6 +2272,7 @@ final class AppSessionModel: ObservableObject {
     }
 
     private func enter(_ session: Session, subject: String?) {
+        workspaceSignOutNotice = nil
         if defaults.string(forKey: Self.explicitRetirementKey) != nil {
             // The realm service has committed the replacement grant after taking ownership of the old one.
             realmOnlySignOutID = nil
