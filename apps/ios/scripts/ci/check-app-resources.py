@@ -51,13 +51,22 @@ Xcode does not fail a build on any of these, and each ships silently:
   released version and exact revision, or a remote package whose locked
   version differs from its exactVersion in project.yml.
 
-Usage: check-app-resources.py [REPOSITORY_ROOT]   (default: .)
+- a mobile crypto bridge link input or binary while REL-10 export compliance
+  and MPL-2.0 publication remain open (FFI-ADR-0002 §8). The optional release
+  artifact check also detects statically linked UniFFI symbols.
+
+Usage: check-app-resources.py [REPOSITORY_ROOT] [--release-app APP_OR_BINARY]
+REPOSITORY_ROOT defaults to .; --release-app adds artifact inspection to the
+normal source checks. A bundle must carry the current false export declaration;
+a standalone Mach-O uses the source app's declaration.
 Exit 0: clean. Exit 1: findings, one `::error::` line each. Exit 2: an input
 could not be read, so nothing was decided.
 """
 
+import argparse
 import hashlib
 import json
+import os
 import plistlib
 import re
 import struct
@@ -128,6 +137,26 @@ UNUSED_SNAPSHOT_PRODUCTS = re.compile(r"\b(?:InlineSnapshotTesting|SnapshotTesti
 # The committed lock a fresh checkout copies into the generated workspace.
 WORKSPACE_LOCK = "swiftpm/Package.resolved"
 REVISION = re.compile(r"[0-9a-f]{40}")
+
+# FFI-ADR-0002 §8: changing a runtime flag does not remove linked crypto.
+# Retiring this gate requires REL-10 evidence, MPL-2.0 source publication and
+# coordinated export-declaration/check changes; a plist edit alone is no waiver.
+REL10_LINK_NAME = re.compile(
+    r"\b(?:KoderaCryptoSpikeFFI|KoderaCryptoSpike|KoderaCryptoFFI|KoderaCrypto|libkodera_rs_ffi|kodera_rs_ffi)\b"
+    r"|-l[ \t]*(?:kodera_rs_ffi|KoderaCrypto\w*)\b"
+    r"|[^\s\"']*(?:kodera_rs_ffi|KoderaCrypto)[^\s\"']*\.(?:xcframework|framework|a|dylib)\b",
+    re.IGNORECASE,
+)
+REL10_SYMBOLS = (b"uniffi_kodera_rs_ffi_", b"ffi_kodera_rs_ffi_", b"KoderaCryptoFFI",
+                 b"kodera_rs_ffi", b"KoderaCryptoSpikeFFI")
+REL10_CHUNK_SIZE = 64 * 1024
+REL10_MAX_FILE_BYTES = 256 * 1024 * 1024
+REL10_MAX_TOTAL_BYTES = 512 * 1024 * 1024
+REL10_MAX_BUNDLE_ENTRIES = 10_000
+MACHO_MAGICS = {
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+}
 
 # Deployment values written into app code. Each is matched on the whole file,
 # so a call split over several lines is still read.
@@ -490,6 +519,288 @@ def workspace_lock_findings(root, pinned):
     return errors
 
 
+def rel10_tree(root, *, prune_git=True):
+    """Walk names without following symlinks or silently omitting unreadable directories."""
+    def failed(exc):
+        raise Unreadable(f"REL-10 cannot inspect {exc.filename}: {exc.strerror}") from exc
+
+    if root.is_symlink():
+        raise Unreadable(f"REL-10 {root} must not be a symlink directory")
+    for directory, directories, files in os.walk(root, onerror=failed, followlinks=False):
+        for name in directories:
+            if prune_git and name == ".git":
+                continue
+            child = Path(directory) / name
+            if child.is_symlink():
+                raise Unreadable(f"REL-10 {child} must not be a symlink directory")
+        # Never inspect private environment files, even in a supplied artifact.
+        entries = sorted(name for name in directories + files if not (prune_git and name == ".git"))
+        directories[:] = sorted(name for name in directories
+                                if not (prune_git and name == ".git")
+                                and name != ".env" and not name.startswith(".env."))
+        for name in entries:
+            yield Path(directory) / name
+
+
+def rel10_yaml_active(text):
+    """Remove YAML comments, preserving link input in quoted and block scalars.
+
+    Quotes open at scalar boundaries, not at apostrophes inside plain scalars.
+    Block scalars are scanned conservatively as link input too.
+    """
+    active, quote, i = [], None, 0
+    scalar_start, flow_depth = True, 0
+    block_base, block_indent = None, None
+    while i < len(text):
+        if (i == 0 or text[i - 1] == "\n") and block_base is not None:
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end + 1
+            line = text[i:end]
+            indent = len(line) - len(line.lstrip(" "))
+            blank = not line.strip()
+            if block_indent is None and not blank and indent > block_base:
+                block_indent = indent
+            if blank or (block_indent is not None and indent >= block_indent):
+                active.append(line)
+                i = end
+                continue
+            block_base, block_indent = None, None
+        char = text[i]
+        if quote:
+            if char == "\\" and quote == '"' and i + 1 < len(text):
+                continuation = re.match(r"\\\r?\n[ \t]*", text[i:])
+                if continuation:
+                    i += len(continuation.group(0))
+                    continue
+                # Only double-quoted YAML scalars interpret Unicode escapes.
+                escape = re.match(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))", text[i:])
+                if escape:
+                    active.append(chr(int(next(group for group in escape.groups() if group), 16)))
+                    i += len(escape.group(0))
+                    continue
+                active.extend((char, text[i + 1]))
+                i += 2
+                continue
+            active.append(char)
+            if char == quote:
+                if quote == "'" and text[i:i + 2] == "''":
+                    active.append("'")
+                    i += 2
+                    continue
+                quote = None
+        elif char == "#" and (i == 0 or text[i - 1].isspace()):
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+            active.append(" " * (end - i))
+            i = end
+            continue
+        else:
+            if char in "!&" and scalar_start:
+                # Node properties precede the scalar and may be chained.
+                if text.startswith("!<", i):
+                    end = text.find(">", i + 2)
+                    if end < 0:
+                        raise ValueError("unterminated YAML verbatim tag")
+                    end += 1
+                else:
+                    end = i + 1
+                    while end < len(text) and not text[end].isspace() and text[end] not in ",[]{}":
+                        end += 1
+                active.append(text[i:end])
+                i = end
+                continue
+            if char in "\"'" and scalar_start:
+                quote = char
+                scalar_start = False
+            elif char in "|>" and scalar_start and re.match(
+                    r"[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*(?:#[^\n]*)?(?:\r?\n|$)", text[i:]):
+                line_start = text.rfind("\n", 0, i) + 1
+                prefix = text[line_start:i]
+                block_base = len(prefix) - len(prefix.lstrip(" "))
+                digit = re.match(r"[|>][+-]?([1-9])", text[i:])
+                block_indent = block_base + int(digit[1]) if digit else None
+                scalar_start = False
+            elif char == "\n":
+                scalar_start = True
+            elif char not in " \t\r":
+                if char in "[{" and scalar_start:
+                    flow_depth += 1
+                    scalar_start = True
+                elif char in "]}":
+                    flow_depth = max(0, flow_depth - 1)
+                    scalar_start = False
+                elif char == "," and flow_depth:
+                    scalar_start = True
+                elif char == ":" and (flow_depth or i + 1 == len(text) or text[i + 1].isspace()):
+                    scalar_start = True
+                elif char in "-?" and scalar_start and (i + 1 == len(text) or text[i + 1].isspace()):
+                    scalar_start = True
+                else:
+                    scalar_start = False
+            active.append(char)
+        i += 1
+    return "".join(active)
+
+
+def rel10_source_findings(root, info=None):
+    """Normative REL-10 source/link gate, in addition to the entitlement allowlist."""
+    errors = []
+    manifests = {root / "project.yml"}
+    for path in rel10_tree(root):
+        if path.name == ".env" or path.name.startswith(".env."):
+            if path.is_dir():
+                raise Unreadable(f"REL-10 {path} is a private environment directory; content cannot be qualified")
+            continue
+        relative = path.relative_to(root)
+        swift_manifest = path.name == "Package.swift" or (path.name.startswith("Package@swift-") and path.suffix == ".swift")
+        manifest = swift_manifest or path.suffix.lower() in {".yml", ".yaml"}
+        artifact = path.suffix.lower() in {".a", ".dylib", ".xcframework", ".framework"}
+        if (manifest or artifact) and path.is_symlink():
+            raise Unreadable(f"REL-10 {path} must not be a symlink link input")
+        if manifest:
+            manifests.add(path)
+        if artifact and re.search(r"KoderaCrypto|kodera_rs_ffi", path.name, re.IGNORECASE):
+            errors.append(f"REL-10 {relative.as_posix()} contains a forbidden crypto binary/framework; "
+                          "export compliance and MPL-2.0 publication must close before linking")
+    for path in sorted(manifests):
+        if path.is_symlink() or not path.is_file():
+            raise Unreadable(f"REL-10 {path} must be a regular, nonsymlink link-input file")
+        try:
+            text = read_bytes(path).decode("utf-8", "strict")
+            active = rel10_swift_active(text, path) if path.suffix == ".swift" else rel10_yaml_active(text)
+        except (UnicodeError, ValueError) as exc:
+            raise Unreadable(f"REL-10 invalid link input {path}: {exc}") from exc
+        match = REL10_LINK_NAME.search(active)
+        if match:
+            errors.append(f"REL-10 {path.relative_to(root).as_posix()} references {match.group(0)}; "
+                          "crypto link inputs are forbidden until export compliance and MPL-2.0 publication close")
+    return errors
+
+
+class Rel10Reader:
+    """Account for actual reads, sharing the byte budget across a release bundle."""
+    def __init__(self, binary, path, budget):
+        self.binary, self.path, self.budget = binary, path, budget
+        self.file_bytes = 0
+
+    def read(self, size):
+        chunk = self.binary.read(min(size, REL10_MAX_FILE_BYTES - self.file_bytes + 1,
+                                     REL10_MAX_TOTAL_BYTES - self.budget["bytes"] + 1))
+        self.file_bytes += len(chunk)
+        self.budget["bytes"] += len(chunk)
+        if self.file_bytes > REL10_MAX_FILE_BYTES:
+            raise Unreadable(f"REL-10 {self.path} exceeds the per-file byte limit")
+        if self.budget["bytes"] > REL10_MAX_TOTAL_BYTES:
+            raise Unreadable("REL-10 release artifact exceeds the total byte limit")
+        return chunk
+
+
+def rel10_binary_symbols(path, *, required=False, budget=None):
+    """Bounded byte scan; overlap catches markers split across read boundaries."""
+    try:
+        with path.open("rb") as binary:
+            reader = Rel10Reader(binary, path, budget if budget is not None else {"bytes": 0})
+            header = reader.read(8)
+            recognized = header[:4] in MACHO_MAGICS or header == b"!<arch>\n"
+            if required and not recognized:
+                raise Unreadable(f"REL-10 {path} must be a Mach-O binary or static archive")
+            if not recognized:
+                return []
+            found, tail = set(), header
+            overlap = max(map(len, REL10_SYMBOLS)) - 1
+            while True:
+                chunk = reader.read(REL10_CHUNK_SIZE)
+                data = tail + chunk
+                found.update(marker for marker in REL10_SYMBOLS if marker in data)
+                if not chunk:
+                    return sorted(found)
+                tail = data[-overlap:]
+    except OSError as exc:
+        raise Unreadable(f"REL-10 cannot inspect binary {path}: {exc.strerror}") from exc
+
+
+def rel10_release_findings(path):
+    """Inspect final content, including static bridge code in the main executable."""
+    if not str(path).strip() or "\x00" in str(path):
+        raise Unreadable("REL-10 release artifact path must be nonempty and contain no NUL bytes")
+    path = Path(path)
+    budget = {"bytes": 0}
+    plist = None
+    if path.is_symlink():
+        return [f"REL-10 release artifact {path} must not be a symlink"]
+    if path.name == ".env" or path.name.startswith(".env."):
+        return ["REL-10 a private environment file cannot be a release artifact"]
+    if path.is_file():
+        paths, executable = [path], path
+    elif path.is_dir() and path.suffix.lower() == ".app":
+        try:
+            plist = path / "Info.plist"
+            if plist.is_symlink() or not plist.is_file():
+                raise Unreadable(f"REL-10 {plist} must be a regular, nonsymlink file")
+            with plist.open("rb") as binary:
+                reader = Rel10Reader(binary, plist, budget)
+                chunks = []
+                while chunk := reader.read(REL10_CHUNK_SIZE):
+                    chunks.append(chunk)
+            info = plistlib.loads(b"".join(chunks))
+        except (OSError, Unreadable, plistlib.InvalidFileException, ValueError, ExpatError) as exc:
+            raise Unreadable(f"REL-10 release Info.plist is missing or unreadable: {exc}") from exc
+        if not isinstance(info, dict) or info.get("ITSAppUsesNonExemptEncryption") is not False:
+            return ["REL-10 release Info.plist must declare ITSAppUsesNonExemptEncryption = false; "
+                    "export declarations and release gates require coordinated qualification"]
+        name = info.get("CFBundleExecutable")
+        if not isinstance(name, str) or not name or name in {".", ".."} or name.casefold() == ".env" or \
+                name.casefold().startswith(".env.") or "\x00" in name or "/" in name or "\\" in name or \
+                any(unicodedata.category(char) == "Cc" for char in name) or Path(name).name != name:
+            return ["REL-10 release Info.plist must name a bundle-local CFBundleExecutable"]
+        executable = path / name
+        if executable.is_symlink() or not executable.is_file():
+            return ["REL-10 release CFBundleExecutable must exist as a regular, nonsymlink file"]
+        try:
+            if executable.resolve(strict=True).parent != path.resolve(strict=True):
+                raise Unreadable("REL-10 release CFBundleExecutable must resolve inside its bundle")
+        except (OSError, RuntimeError) as exc:
+            raise Unreadable(f"REL-10 cannot resolve release executable: {exc}") from exc
+        paths = rel10_tree(path, prune_git=False)
+    else:
+        raise Unreadable(f"REL-10 release artifact {path} is not an app bundle or binary")
+    errors = []
+    executable_checked = False
+    for count, entry in enumerate(paths, 1):
+        if count > REL10_MAX_BUNDLE_ENTRIES:
+            raise Unreadable("REL-10 release artifact exceeds the bundle entry limit")
+        relative = entry.relative_to(path) if path.is_dir() else Path(entry.name)
+        library = entry.suffix.lower() in {".framework", ".xcframework", ".dylib", ".a"}
+        embedded = {part.casefold() for part in relative.parts} & {"frameworks", "sharedframeworks", "plugins"}
+        if (library or embedded or entry == path) and re.search(
+                r"KoderaCrypto|kodera_rs_ffi", entry.name, re.IGNORECASE):
+            errors.append(f"REL-10 release {relative} embeds a forbidden crypto framework/library")
+        if entry.is_symlink():
+            errors.append(f"REL-10 release {relative} must not be a symlink; its content cannot be qualified")
+        elif entry.name == ".env" or entry.name.startswith(".env."):
+            errors.append(f"REL-10 release {relative} is a private environment file; content was not read")
+        elif entry.is_file():
+            try:
+                is_executable = os.path.samefile(entry, executable)
+                is_plist = plist is not None and os.path.samefile(entry, plist)
+            except OSError as exc:
+                raise Unreadable(f"REL-10 cannot identify release file {entry}: {exc.strerror}") from exc
+            if is_plist and not is_executable:
+                continue
+            markers = rel10_binary_symbols(entry, required=is_executable, budget=budget)
+            if is_executable:
+                executable_checked = True
+            if markers:
+                names = ", ".join(marker.decode() for marker in markers)
+                errors.append(f"REL-10 release {relative} contains linked crypto symbol {names}; "
+                              "export compliance and MPL-2.0 publication must close before release")
+        elif not entry.is_dir():
+            errors.append(f"REL-10 release {relative} is not a regular file or directory")
+    if not executable_checked:
+        raise Unreadable("REL-10 release CFBundleExecutable was not checked as a required binary")
+    return errors
+
+
 def _paeth(a, b, c):
     p = a + b - c
     pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
@@ -688,7 +999,9 @@ def store_distribution_findings(root, info):
 
 def findings(root):
     app = root / "App"
-    errors = config_findings(root / "Config")
+    # Validate link-input paths before the other checks can read through them.
+    errors = rel10_source_findings(root)
+    errors += config_findings(root / "Config")
     errors += stray_setting_findings(root)
     errors += association_findings(root)
     errors += app_icon_findings(root)
@@ -1187,13 +1500,46 @@ def jargon_references(root):
     return references
 
 
-def main(argv):
-    if len(argv) > 2:
-        print("usage: check-app-resources.py [REPOSITORY_ROOT]", file=sys.stderr)
-        return 2
-    root = Path(argv[1] if len(argv) == 2 else ".")
+def rel10_swift_active(text, path):
+    """Reuse Swift's nested comment/raw string/interpolation lexer for manifests."""
+    class LinkInputs(SwiftReferences):
+        def comment(self):
+            start = self.i
+            matched = super().comment()
+            if matched:
+                spans.append((start, self.i))
+            return matched
+
+    spans = []
+    lexer = LinkInputs(text, path)
     try:
+        lexer.code()
+    except JargonInvalid as exc:
+        raise Unreadable(f"REL-10 invalid Swift link input: {exc}") from exc
+    active, start = [], 0
+    for left, right in spans:
+        active.extend((text[start:left], re.sub(r"[^\n]", " ", text[left:right])))
+        start = right
+    # Decoded literals also catch Unicode escapes without treating string URLs
+    # or raw strings containing comment delimiters as actual comments.
+    return "".join(active) + text[start:] + "\n" + "\n".join(lexer.references)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", nargs="?", default=".", metavar="REPOSITORY_ROOT")
+    parser.add_argument("--release-app", type=str, metavar="APP_OR_BINARY")
+    try:
+        args = parser.parse_args(argv[1:])
+    except SystemExit as exc:
+        return exc.code
+    root = Path(args.root)
+    try:
+        if args.release_app is not None and (not args.release_app.strip() or "\x00" in args.release_app):
+            raise Unreadable("REL-10 release artifact path must be nonempty and contain no NUL bytes")
         errors = findings(root)
+        if args.release_app is not None:
+            errors += rel10_release_findings(args.release_app)
     except Unreadable as exc:
         print(f"::error::{exc}. Nothing was checked.")
         return 2
