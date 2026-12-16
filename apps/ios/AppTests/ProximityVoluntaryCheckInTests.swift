@@ -79,6 +79,18 @@ final class ProximityVoluntaryCheckInTests: XCTestCase {
         }
     }
 
+    func testOpenThreadLabelUsesAroundMeNameInEnglishAndFrench() throws {
+        let key = "proximity.voluntary_open_thread"
+        for (language, expected) in [("en", "Open Around Me"), ("fr", "Ouvrir À proximité")] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            let label = bundle.localizedString(forKey: key, value: nil, table: nil)
+            XCTAssertEqual(label, expected, language)
+            XCTAssertFalse(label.contains("#proximity"), language)
+            XCTAssertFalse(label.contains("#urgence"), language)
+        }
+    }
+
     func testVoluntaryCheckInViewBindsSessionLifecycleAndPeerCallbacks() throws {
         let gatt = HostedTestGattDriver()
         let bonjour = HostedTestBonjourDriver()
