@@ -189,7 +189,9 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
             ProximityBrokerPeer(handle: "bob", statusNote: "", rollingPseudonym: peer.rollingPseudonym,
                 transport: "ble", distanceBand: "near", expiresInSeconds: 900, expiresAt: now),
         ]
-        let rosters: [[ProximityBrokerPeer]] = invalid.map { [$0] } + [Array(repeating: invalid[0], count: 512) + [peer]]
+        let overflowRoster: [ProximityBrokerPeer] = Array(repeating: invalid[0], count: 512) + [peer]
+        var rosters: [[ProximityBrokerPeer]] = invalid.map { [$0] }
+        rosters.append(overflowRoster)
         for roster in rosters {
             session.mergeBrokerPeers([peer], nowUnixSeconds: now)
             XCTAssertEqual(session.peers.count, 1)
