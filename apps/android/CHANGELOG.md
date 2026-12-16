@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Read notifications from the You tab, load older updates, and mark one or all displayed notifications as read.
 - Use clearer English and French labels to open Around Me, and proportional text for nearby names, badges, counts, and visibility durations.
 
 - Give workspace search its own screen with post-submit format guidance, preserve the selected workspace across sign-in round-trips and clear it after signing in, reopen repeated workspace join links after Back, disable search until discovery is available, and offer up to five sanitized local recent workspaces verified again before sign-in.

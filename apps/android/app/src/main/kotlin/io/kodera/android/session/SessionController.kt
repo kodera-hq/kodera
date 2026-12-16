@@ -46,6 +46,9 @@ import io.kodera.android.client.AcceptedOwner
 import io.kodera.android.client.AccessTokenException
 import io.kodera.android.client.ChannelConversationTransport
 import io.kodera.android.client.CoreMeClient
+import io.kodera.android.client.CoreNotificationPage
+import io.kodera.android.client.CoreNotificationsClient
+import io.kodera.android.client.CoreProximityClient
 import io.kodera.android.client.CoreRequester
 import io.kodera.android.client.CoreSafetyClient
 import io.kodera.android.client.MatrixTimelineMessage
@@ -58,7 +61,6 @@ import io.kodera.android.client.AbuseReportReceipt
 import io.kodera.android.client.SafetyFailure
 import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.client.CoreWorkspaceClient
-import io.kodera.android.client.CoreProximityClient
 import io.kodera.android.client.KoderaSignInService
 import io.kodera.android.client.MatrixChannelConversationTransport
 import io.kodera.android.client.MatrixClientError
@@ -79,6 +81,8 @@ import io.kodera.android.client.MatrixExchangeScope
 import io.kodera.android.client.MatrixSpentRefreshTokens
 import io.kodera.android.client.MatrixTenantLookup
 import io.kodera.android.client.MatrixExchangeStorageException
+import io.kodera.android.client.NotificationsFailure
+import io.kodera.android.client.NotificationsOutcome
 import io.kodera.android.client.readAccount
 import io.kodera.android.client.readRefused
 import io.kodera.android.client.readTenant
@@ -137,7 +141,14 @@ import java.io.File
 import java.security.SecureRandom
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.concurrent.withLock
+
+/** Captured once when opening the inbox; every operation belongs to that accepted owner. */
+internal class NotificationsActions(
+    val listNotifications: (String?, (NotificationsOutcome<CoreNotificationPage>) -> Unit) -> Unit,
+    val markNotificationsRead: (List<String>, String, (NotificationsOutcome<Unit>) -> Unit) -> Unit,
+)
 
 /**
  * How the controller reaches the Matrix session exchange (SRV-ADR-0027). Production follows the build's
@@ -3341,6 +3352,56 @@ class SessionController internal constructor(
         return SignOutRecovery(cleared, cleared && replayComplete)
     }
 
+    internal fun notificationsActions(): NotificationsActions? {
+        requireMain()
+        val owner = generation ?: return null
+        val requester = core?.requester ?: return null
+        if (closed || owner.isRetired || phase !is SessionPhase.SignedIn) return null
+        val client = CoreNotificationsClient(requester)
+        return NotificationsActions(
+            listNotifications = { cursor, complete -> listNotifications(owner, client, cursor, complete) },
+            markNotificationsRead = { ids, key, complete -> markNotificationsRead(owner, client, ids.toList(), key, complete) },
+        )
+    }
+
+    private fun listNotifications(owner: AcceptedOwner, client: CoreNotificationsClient, cursor: String?,
+        complete: (NotificationsOutcome<CoreNotificationPage>) -> Unit) =
+        runNotifications(owner, { client.listNotifications(cursor = cursor) }, complete)
+
+    private fun markNotificationsRead(owner: AcceptedOwner, client: CoreNotificationsClient, ids: List<String>, key: String,
+        complete: (NotificationsOutcome<Unit>) -> Unit) =
+        runNotifications(owner, { client.markNotificationsRead(ids, key) }, complete)
+
+    private fun <T> runNotifications(owner: AcceptedOwner, operation: () -> NotificationsOutcome<T>,
+        complete: (NotificationsOutcome<T>) -> Unit) {
+        requireMain()
+        if (closed || owner.isRetired || generation !== owner) {
+            complete(NotificationsOutcome.SignedOut)
+            return
+        }
+        val publish: (NotificationsOutcome<T>) -> Unit = { result ->
+            try {
+                main.execute {
+                    val current = !closed && !owner.isRetired && generation === owner
+                    complete(if (current) result else NotificationsOutcome.SignedOut)
+                }
+            } catch (_: RejectedExecutionException) {}
+        }
+        try {
+            workers.execute {
+                var result: NotificationsOutcome<T> = NotificationsOutcome.Refused(NotificationsFailure.Unavailable)
+                try {
+                    result = if (owner.isRetired || generation !== owner) NotificationsOutcome.SignedOut else operation()
+                } catch (_: Exception) {
+                } finally {
+                    publish(result)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            complete(NotificationsOutcome.Refused(NotificationsFailure.Unavailable))
+        }
+    }
+
     /** The current session's requester, for host tests. */
     internal val coreRequester: CoreRequester? get() = core?.requester
 
@@ -3398,6 +3459,11 @@ class SessionController internal constructor(
         internal fun safetyController(member: MemberState, workspace: WorkspaceViewState): SessionController? =
             instance?.takeIf { !it.closed && it.phase is SessionPhase.SignedIn &&
                 it.member === member && it.workspace === workspace }
+
+        /** Reuse the published owner only; standalone UI hosts never create a session or touch storage. */
+        internal fun notificationsActions(member: MemberState): NotificationsActions? =
+            instance?.takeIf { !it.closed && it.phase is SessionPhase.SignedIn && it.member === member }
+                ?.notificationsActions()
 
         /** The transport's `PersistedMatrixSession` view of an `app` record; any other role is refused. */
         internal fun persistedSession(record: MatrixSessionRecord, account: VaultAccount): PersistedMatrixSession {
