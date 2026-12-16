@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 
 import pytest
@@ -18,6 +19,17 @@ SAMPLE_ANDROID_SHA256 = (
     "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:"
     "01:23:45:67:89:ab:cd:ef:fe:dc:ba:98:76:54:32:10"
 )
+
+
+def _matches_aasa_components(path: str, components: list[dict[str, object]]) -> bool:
+    for entry in components:
+        pattern = entry.get("/")
+        if not isinstance(pattern, str):
+            continue
+        regex = re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".")
+        if re.fullmatch(regex, path) is not None:
+            return not bool(entry.get("exclude", False))
+    return False
 
 
 def test_ios_app_ids_validator_accepts_empty_and_deduplicates_valid_ids() -> None:
@@ -115,11 +127,46 @@ def test_apple_app_site_association_serves_direct_200_json_without_redirect() ->
     details = payload["applinks"]["details"]
     assert len(details) == 1
     assert details[0]["appIDs"] == [SAMPLE_IOS_APP_ID, SAMPLE_IOS_EXT_ID]
-    paths = [entry["/"] for entry in details[0]["components"]]
+    components = details[0]["components"]
+    paths = [entry["/"] for entry in components if not entry.get("exclude")]
     assert "/auth/*" in paths
     assert "/invite/*" in paths
     assert "/workspace/*" in paths
+    assert "/?*/workspace/?*" in paths
+    assert "/join/?*" in paths
+    workspace_index = components.index({"/": "/?*/workspace/?*"})
+    for excluded_path in ("/espace/*", "/api/*", "/admin/*", "/.well-known/*"):
+        assert components.index({"/": excluded_path, "exclude": True}) < workspace_index
+    assert all("espace" not in p and "callback" not in p for p in paths)
+    assert "/*" not in paths
     assert payload["webcredentials"]["apps"] == [SAMPLE_IOS_APP_ID, SAMPLE_IOS_EXT_ID]
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/samourai/workspace/0195a3d8-2f10-7c4e-9a12-4b8d1f2e3a4c", True),
+        ("/samourai/workspace/channels/0195a3d8-2f10-7c4e-9a12-4b8d1f2e3a4c", True),
+        ("/join/samourai", True),
+        ("/workspace/general", True),
+        ("/invitations/accept/org/slug", True),
+        ("/espace/callback/android", False),
+        ("/espace/callback/ios", False),
+        ("/espace/callback/workspace/probe", False),
+        ("/api/v1/workspace/123", False),
+        ("/admin/team/workspace/settings", False),
+        ("/.well-known/apple-app-site-association", False),
+        ("/join/", False),
+        ("//workspace/", False),
+        ("/", False),
+    ],
+)
+@override_settings(KODERA_IOS_APP_IDS=(SAMPLE_IOS_APP_ID,))
+def test_apple_app_site_association_matches_components_in_order(path: str, expected: bool) -> None:
+    response = Client().get("/.well-known/apple-app-site-association")
+    assert response.status_code == 200
+    components = response.json()["applinks"]["details"][0]["components"]
+    assert _matches_aasa_components(path, components) is expected
 
 
 @override_settings(KODERA_ANDROID_ASSETLINKS_SHA256=())
