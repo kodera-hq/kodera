@@ -1312,11 +1312,12 @@ actor GatedConversationTransport: ChannelConversationTransport {
 extension ConversationSceneLifecycleTests {
     private func timelineMessage(
         _ key: String, at timestamp: Int64, sender: String = "@alex:example.org",
-        status: MatrixDeliveryStatus = .sent, redacted: Bool = false, reply: MatrixReplyPreview? = nil
+        status: MatrixDeliveryStatus = .sent, redacted: Bool = false, replyTo: String? = nil,
+        reply: MatrixReplyPreview? = nil
     ) -> MatrixTimelineMessage {
         MatrixTimelineMessage(key: key, eventId: key, transactionId: nil, sender: sender,
                               senderDisplayName: "Alex", body: key, originServerTs: timestamp,
-                              deliveryStatus: status, isRedacted: redacted, replyPreview: reply)
+                              deliveryStatus: status, isRedacted: redacted, replyToEventId: replyTo, replyPreview: reply)
     }
 
     private var utcCalendar: Calendar {
@@ -1378,6 +1379,30 @@ extension ConversationSceneLifecycleTests {
         let messages = [first, failed, afterFailed, redacted, afterRedacted, reply, sending]
         let items = ConversationTimelineGrouping.buildItems(messages: messages, calendar: utcCalendar)
         XCTAssertEqual(Array(items.dropFirst()), messages.map { .message($0, isGroupedContinuation: $0 == sending) })
+    }
+
+    func testReplyToEvictedParentStartsANewGroup() {
+        let first = timelineMessage("first", at: 1)
+        let reply = timelineMessage("reply", at: 2, replyTo: "$evicted")
+        XCTAssertNil(reply.replyPreview)
+        let items = ConversationTimelineGrouping.buildItems(messages: [first, reply], calendar: utcCalendar)
+        XCTAssertEqual(items.last, .message(reply, isGroupedContinuation: false))
+    }
+
+    func testReplyRequiresASentUnredactedMessageWithAnEventID() {
+        var message = timelineMessage("message", at: 1)
+        XCTAssertTrue(ChannelConversationModel.canReply(to: message))
+        message.isRedacted = true
+        XCTAssertFalse(ChannelConversationModel.canReply(to: message))
+        message.isRedacted = false
+        message.deliveryStatus = .failed
+        XCTAssertFalse(ChannelConversationModel.canReply(to: message))
+        message.deliveryStatus = .sending
+        XCTAssertFalse(ChannelConversationModel.canReply(to: message))
+        message.eventId = nil
+        XCTAssertFalse(ChannelConversationModel.canReply(to: message))
+        message.deliveryStatus = .sent
+        XCTAssertFalse(ChannelConversationModel.canReply(to: message))
     }
 
     func testUndatedRunsAndRecurringDaysKeepDistinctScrollTargets() {
@@ -1465,14 +1490,64 @@ extension ConversationSceneLifecycleTests {
                                                     newAppendedCount: 1, isOwnMessage: true), ConversationJumpState())
     }
 
-    func testAppendedTailCountIgnoresBackfillAndHandlesCapacityEviction() {
-        // Initial load (previousLastKey == nil) never inflates unread count.
-        XCTAssertEqual(ConversationJumpState.appendedTailCount(previousLastKey: nil, messageKeys: ["a", "b"]), 0)
-        // Prepending historical backfill does not advance tail.
-        XCTAssertEqual(ConversationJumpState.appendedTailCount(previousLastKey: "b", messageKeys: ["old", "a", "b"]), 0)
-        // Sliding window at 250-item cap: head evicted while 2 new messages appended at tail.
-        XCTAssertEqual(ConversationJumpState.appendedTailCount(previousLastKey: "b", messageKeys: ["b", "c", "d"]), 2)
-        // Previous tail evicted entirely: count all visible items.
-        XCTAssertEqual(ConversationJumpState.appendedTailCount(previousLastKey: "evicted", messageKeys: ["x", "y"]), 2)
+    func testTrailingFailedSendDoesNotHideAppendsOrCountDeletionAndBackfill() {
+        let a = timelineMessage("A", at: 1)
+        let b = timelineMessage("B", at: 2)
+        let c = timelineMessage("C", at: 3)
+        let failed = timelineMessage("F", at: 4, status: .failed)
+        let old = timelineMessage("OLD", at: 0)
+        let keys = ConversationJumpState.acknowledgedKeys(in:)
+        let previousTail = keys([a, b, failed]).last
+        XCTAssertEqual(previousTail, "B")
+
+        let count = ConversationJumpState.appendedAcknowledgedCount(previousLastKey:acknowledgedKeys:)
+        XCTAssertEqual(count(nil, keys([a, b, failed])), 0)
+        XCTAssertEqual(count(previousTail, keys([a, b, c, failed])), 1)
+        XCTAssertEqual(count(previousTail, keys([a, b])), 0)
+        XCTAssertEqual(count(previousTail, keys([old, a, b, failed])), 0)
+    }
+
+    func testAcknowledgedTailCountsOnlyAppendsAtCapacity() {
+        let rows = (0...250).map { timelineMessage(String($0), at: Int64($0)) }
+        let failed = timelineMessage("F", at: 500, status: .failed)
+        let keys = ConversationJumpState.acknowledgedKeys(in:)
+        let previousTail = keys(Array(rows.prefix(249)) + [failed]).last
+        let current = keys(Array(rows.suffix(249)) + [failed])
+        XCTAssertEqual(ConversationJumpState.appendedAcknowledgedCount(
+            previousLastKey: previousTail, acknowledgedKeys: current
+        ), 2)
+        XCTAssertEqual(ConversationJumpState.appendedAcknowledgedCount(
+            previousLastKey: "evicted", acknowledgedKeys: current
+        ), 249)
+    }
+
+    func testLocalSendScrollRevisionAdvancesOnlyWhenSendOrRetryEnqueues() async throws {
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = ChannelConversationModel(scope: try scope(), transport: transport)
+        closeAtTearDown(model, transport)
+        await model.bootstrap()
+        XCTAssertEqual(model.localSendScrollRevision, 0)
+
+        // Blank composer returns early without mutating messages or advancing the scroll revision.
+        model.composerText = "   "
+        await model.sendComposerMessage()
+        XCTAssertEqual(model.localSendScrollRevision, 0)
+
+        // Failing send still enqueues the local row and advances the scroll revision once.
+        await transport.failSends(true)
+        model.composerText = "Bonjour"
+        await model.sendComposerMessage()
+        XCTAssertEqual(model.localSendScrollRevision, 1)
+        let txnId = try XCTUnwrap(model.messages.last?.transactionId)
+
+        // Unknown transaction id does not advance the revision.
+        await model.retryFailedMessage(transactionId: "unknown-txn")
+        XCTAssertEqual(model.localSendScrollRevision, 1)
+
+        // Valid retry re-enqueues the row at the tail and advances the revision.
+        await transport.failSends(false)
+        await model.retryFailedMessage(transactionId: txnId)
+        XCTAssertEqual(model.localSendScrollRevision, 2)
     }
 }

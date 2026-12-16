@@ -88,6 +88,8 @@ final class ChannelConversationModel: ObservableObject {
     @Published private(set) var isForeground = true
     @Published private(set) var plaintextAllowed = false
     @Published private(set) var messages: [MatrixTimelineMessage] = []
+    /// Incremented synchronously after a local send or failed-send retry mutates `messages`.
+    @Published private(set) var localSendScrollRevision: Int = 0
     @Published var composerText: String = ""
     @Published var activeReplyTarget: MatrixTimelineMessage?
     @Published private(set) var stagedAttachments: [AttachmentUploadPayload] = []
@@ -247,8 +249,12 @@ final class ChannelConversationModel: ObservableObject {
                            attributes: [.accessibilitySpeechQueueAnnouncement: true])
     }
 
-    static func canReact(to message: MatrixTimelineMessage) -> Bool {
+    static func canReply(to message: MatrixTimelineMessage) -> Bool {
         !message.isRedacted && message.deliveryStatus == .sent && message.eventId != nil
+    }
+
+    static func canReact(to message: MatrixTimelineMessage) -> Bool {
+        canReply(to: message)
     }
 
     var hasLiveTransport: Bool {
@@ -609,6 +615,7 @@ final class ChannelConversationModel: ObservableObject {
             nowMs: nowMs
         )
         messages = reducer.messages
+        localSendScrollRevision &+= 1
         outbounds[mintedTxn] = FailedSend(
             transactionId: mintedTxn,
             senderUserId: reducer.ownUserId,
@@ -640,6 +647,7 @@ final class ChannelConversationModel: ObservableObject {
         // same key.
         putBack(failed, as: .sending)
         messages = reducer.messages
+        localSendScrollRevision &+= 1
         await performOutboundSend(
             transactionId: transactionId,
             body: failed.body,
@@ -991,7 +999,12 @@ struct ChannelConversationView: View {
     @Environment(\.timeZone) private var timeZone
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var jumpState = ConversationJumpState()
-    @State private var lastObservedTailKey: String?
+    @State private var lastObservedLocalSendRevision = 0
+    @State private var isTopicExpanded = false
+    @State private var isProgrammaticBottomScroll = false
+    @State private var isBottomSentinelVisible = false
+    @FocusState private var composerFocused: Bool
+    @State private var lastObservedKeys: [String] = []
     @State private var actionMessageKey: String?
     @State private var copiedFromSheet = false
     @State private var copyToastID: UUID?
@@ -1027,24 +1040,26 @@ struct ChannelConversationView: View {
         .foregroundStyle(palette.ink)
         .background(palette.page.ignoresSafeArea())
         .tint(palette.action)
-        .sheet(item: Binding(
-            get: { actionMessage },
-            set: { if $0 == nil { actionMessageKey = nil } }
+        .sheet(isPresented: Binding(
+            get: { actionMessage != nil },
+            set: { if !$0 { actionMessageKey = nil } }
         ), onDismiss: {
             actionMessageKey = nil
             if copiedFromSheet {
                 copiedFromSheet = false
                 withAnimation(Self.timelineSpring(reduceMotion: reduceMotion)) { copyToastID = UUID() }
             }
-        }) { message in
-            MessageActionSheet(
-                message: message, channelName: model.scope.channelName,
-                canReact: ChannelConversationModel.canReact(to: message),
-                onSelectEmoji: { toggleReaction($0, on: message) },
-                onReply: { model.selectReplyTarget(message) },
-                onCopyText: MessageActionSheet.copyAction(for: message) { copiedFromSheet = true },
-                onDismiss: { actionMessageKey = nil }
-            )
+        }) {
+            if let message = actionMessage {
+                MessageActionSheet(
+                    message: message, channelName: model.scope.channelName,
+                    canReact: ChannelConversationModel.canReact(to: message) && model.canCompose,
+                    onSelectEmoji: { toggleReaction($0, on: message) },
+                    onReply: ChannelConversationModel.canReply(to: message) ? { model.selectReplyTarget(message) } : nil,
+                    onCopyText: MessageActionSheet.copyAction(for: message) { copiedFromSheet = true },
+                    onDismiss: { actionMessageKey = nil }
+                )
+            }
         }
         .onAppear { model.startSyncLoop() }
         .onDisappear {
@@ -1123,11 +1138,21 @@ struct ChannelConversationView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                 if !model.scope.channelTopic.isEmpty {
-                    Text(verbatim: model.scope.channelTopic)
-                        .koderaTextStyle(.footnote)
-                        .foregroundStyle(palette.ink2)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        withAnimation(Self.timelineSpring(reduceMotion: reduceMotion)) {
+                            isTopicExpanded.toggle()
+                        }
+                    } label: {
+                        Text(verbatim: model.scope.channelTopic)
+                            .koderaTextStyle(.footnote)
+                            .foregroundStyle(palette.ink2)
+                            .lineLimit(isTopicExpanded ? nil : (dynamicTypeSize.isAccessibilitySize ? 3 : 2))
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: model.scope.channelTopic))
                 }
             }
         }
@@ -1139,6 +1164,7 @@ struct ChannelConversationView: View {
         var localCalendar = calendar
         localCalendar.timeZone = timeZone
         let items = ConversationTimelineGrouping.buildItems(messages: model.messages, now: now, calendar: localCalendar)
+        let acknowledgedKeys = ConversationJumpState.acknowledgedKeys(in: model.messages)
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -1154,6 +1180,7 @@ struct ChannelConversationView: View {
                             ConversationMessageRow(
                                 message: message,
                                 isGroupedContinuation: grouped,
+                                canToggleReactions: model.canCompose,
                                 canRetrySend: model.canRetrySend(transactionId: message.transactionId),
                                 failedSendHint: model.failedSendHint(transactionId: message.transactionId),
                                 canDeleteFailedSend: model.canDeleteFailedSend,
@@ -1197,49 +1224,67 @@ struct ChannelConversationView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onAppear {
-                lastObservedTailKey = model.messages.last?.key
+                lastObservedKeys = acknowledgedKeys
+                lastObservedLocalSendRevision = model.localSendScrollRevision
                 if jumpState.isAtBottom, !model.messages.isEmpty {
                     proxy.scrollTo(Self.bottomSentinelID, anchor: .bottom)
                 }
             }
-            .onChange(of: model.messages.last?.key) { latestKey in
-                let previousTail = lastObservedTailKey
-                lastObservedTailKey = latestKey
-                guard let latestKey, let last = model.messages.last else {
-                    jumpState = ConversationJumpState()
-                    return
-                }
-                if previousTail == nil {
-                    // Initial load: land at bottom without counting historical items as unread.
+            .onChange(of: acknowledgedKeys.last) { latestKey in
+                // A previously sending tail can fail in the same update that brings new messages.
+                let survivingKeys = Set(acknowledgedKeys)
+                let previousTail = lastObservedKeys.last(where: survivingKeys.contains) ?? lastObservedKeys.last
+                lastObservedKeys = acknowledgedKeys
+                let isLocalSend = model.localSendScrollRevision != lastObservedLocalSendRevision
+                guard latestKey != nil, !isLocalSend else { return }
+                guard let previousTail else {
                     jumpState = ConversationJumpState()
                     proxy.scrollTo(Self.bottomSentinelID, anchor: .bottom)
                     return
                 }
-                let appended = ConversationJumpState.appendedTailCount(
-                    previousLastKey: previousTail,
-                    messageKeys: model.messages.map(\.key)
+                let appended = ConversationJumpState.appendedAcknowledgedCount(
+                    previousLastKey: previousTail, acknowledgedKeys: acknowledgedKeys
                 )
                 guard appended > 0 else { return }
-                let isLocalSend = last.deliveryStatus == .sending
                 jumpState = .reduce(current: jumpState, isNowAtBottom: jumpState.isAtBottom,
-                                    newAppendedCount: appended, isOwnMessage: isLocalSend)
-                if jumpState.isAtBottom {
-                    scrollToBottom(proxy: proxy)
-                }
+                                    newAppendedCount: appended, isOwnMessage: false)
+                if jumpState.isAtBottom { scrollToBottom(proxy: proxy) }
+            }
+            .onChange(of: model.localSendScrollRevision) { revision in
+                lastObservedLocalSendRevision = revision
+                guard !model.messages.isEmpty else { return }
+                jumpState = ConversationJumpState()
+                scrollToBottom(proxy: proxy)
+            }
+            .onChange(of: model.messages.isEmpty) { empty in
+                if empty { jumpState = ConversationJumpState() }
             }
             .overlay(alignment: .bottomTrailing) {
                 if jumpState.shouldShowJumpButton, !model.messages.isEmpty {
+                    let overlayShadow = KCard<EmptyView>
+                        .resolvedElevation(kodera: kodera, colorScheme: colorScheme).overlay.first
                     Button {
                         scrollToBottom(proxy: proxy)
-                        bottomVisibilityChanged(true)
                     } label: {
                         KIcon(.chevronDown)
                             .foregroundStyle(palette.ink)
                             .kHitTarget()
-                            .background(palette.elevated, in: Circle())
+                            .background {
+                                if let overlayShadow {
+                                    Circle()
+                                        .fill(palette.elevated)
+                                        .shadow(
+                                            color: overlayShadow.color,
+                                            radius: overlayShadow.blur / 2,
+                                            x: overlayShadow.offsetX,
+                                            y: overlayShadow.offsetY
+                                        )
+                                } else {
+                                    Circle().fill(palette.elevated)
+                                }
+                            }
                             .overlay {
-                                Circle().strokeBorder(palette.borderSoft,
-                                                      lineWidth: kodera.metrics.hairline(displayScale: displayScale))
+                                Circle().strokeBorder(palette.borderStrong, lineWidth: 1)
                             }
                             .overlay(alignment: .topTrailing) {
                                 if jumpState.unreadBelowCount > 0 {
@@ -1274,12 +1319,32 @@ struct ChannelConversationView: View {
     private static let bottomSentinelID = "timeline-bottom-sentinel"
 
     private func scrollToBottom(proxy: ScrollViewProxy) {
-        withAnimation(Self.timelineSpring(reduceMotion: reduceMotion)) {
-            proxy.scrollTo(Self.bottomSentinelID, anchor: .bottom)
+        let scroll = { proxy.scrollTo(Self.bottomSentinelID, anchor: .bottom) }
+        // Retarget an in-flight animation without starting a second completion handler.
+        if isProgrammaticBottomScroll {
+            scroll()
+        } else if reduceMotion {
+            scroll()
+            jumpState = ConversationJumpState()
+        } else if #available(iOS 17, *) {
+            isProgrammaticBottomScroll = true
+            withAnimation(Self.timelineSpring(reduceMotion: false), completionCriteria: .removed) {
+                scroll()
+            } completion: {
+                isProgrammaticBottomScroll = false
+                bottomVisibilityChanged(isBottomSentinelVisible)
+            }
+        } else if jumpState.isAtBottom {
+            // iOS 16 has no animation completion to reconcile a transient sentinel disappearance.
+            scroll()
+        } else {
+            withAnimation(Self.timelineSpring(reduceMotion: false)) { scroll() }
         }
     }
 
     private func bottomVisibilityChanged(_ visible: Bool) {
+        isBottomSentinelVisible = visible
+        guard visible || !isProgrammaticBottomScroll else { return }
         jumpState = .reduce(current: jumpState, isNowAtBottom: visible, newAppendedCount: 0, isOwnMessage: false)
     }
 
@@ -1473,17 +1538,25 @@ struct ChannelConversationView: View {
                 .accessibilityLabel(Text("conversation.attach_action"))
 
                 let fieldShape = RoundedRectangle(cornerRadius: KoderaTokens.Radius.xl)
-                TextField("conversation.composer_placeholder", text: $model.composerText, axis: .vertical)
+                TextField(text: $model.composerText,
+                          prompt: Text("conversation.composer_placeholder")
+                            .foregroundColor(model.isComposerAvailable ? palette.placeholder : palette.onDisabled),
+                          axis: .vertical) { EmptyView() }
+                    .focused($composerFocused)
+                    .foregroundStyle(model.isComposerAvailable ? palette.ink : palette.onDisabled)
                     .koderaTextStyle(.body)
                     .lineLimit(1...KoderaTokens.Mobile.Composer.maxLines)
                     .padding(.horizontal, KoderaTokens.Space.s3)
                     .padding(.vertical, KoderaTokens.Space.s2)
                     .frame(minHeight: KoderaTokens.Mobile.Composer.minHeight)
-                    .background(palette.sunken, in: fieldShape)
+                    .background(model.isComposerAvailable ? palette.sunken : palette.disabled, in: fieldShape)
                     .overlay {
-                        fieldShape.strokeBorder(palette.borderInput,
+                        fieldShape.strokeBorder(model.isComposerAvailable ? palette.borderInput : palette.borderSoft,
                                                 lineWidth: kodera.metrics.hairline(displayScale: displayScale))
                     }
+                    .frame(minHeight: KoderaTokens.Mobile.HitTarget.minimum)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded { composerFocused = true })
                     .disabled(!model.isComposerAvailable)
                     .accessibilityLabel(Text("conversation.composer_label"))
 
@@ -1553,6 +1626,7 @@ struct ChannelConversationView: View {
 struct ConversationMessageRow: View {
     let message: MatrixTimelineMessage
     var isGroupedContinuation = false
+    var canToggleReactions: Bool = true
     let canRetrySend: Bool
     let failedSendHint: ChannelConversationModel.FailedSendHint?
     let canDeleteFailedSend: Bool
@@ -1569,8 +1643,8 @@ struct ConversationMessageRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.kodera) private var kodera
     @Environment(\.displayScale) private var displayScale
-    @State private var swipeOffset: CGFloat = 0
-    @State private var didTriggerSwipeHaptic = false
+    @GestureState private var swipeOffset: CGFloat = 0
+    @GestureState private var didTriggerSwipeHaptic = false
 
     private let swipeReplyThreshold: CGFloat = 48.0
 
@@ -1750,55 +1824,50 @@ struct ConversationMessageRow: View {
     }
 
     private var deliveredOrSendingRow: some View {
-        let formattedTime = ConversationTimelineGrouping.formatMessageTime(
-            originServerTs: message.originServerTs, locale: locale, timeZone: timeZone
-        )
-        let continuationAttribution = formattedTime.map { "\(message.senderDisplayName), \($0)" }
-            ?? message.senderDisplayName
+        let canReply = ChannelConversationModel.canReply(to: message)
         return HStack(alignment: .top, spacing: KoderaTokens.Space.s2) {
             if isGroupedContinuation {
                 Color.clear
                     .frame(width: KoderaTokens.Mobile.Avatar.sm, height: KoderaTokens.Mobile.Avatar.sm)
-                    .accessibilityElement()
-                    .accessibilityLabel(Text(verbatim: continuationAttribution))
+                    .accessibilityHidden(true)
             } else {
                 KAvatar(name: message.senderDisplayName, identity: message.sender, size: .sm, isDecorative: true)
             }
-            messageColumn.frame(maxWidth: .infinity, alignment: .leading)
+            messageColumn
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .simultaneousGesture(LongPressGesture().onEnded { _ in
+                    guard !message.isRedacted && message.deliveryStatus != .failed && swipeOffset == 0 else { return }
+                    onOpenActions()
+                })
             if !message.isRedacted && message.deliveryStatus != .failed {
-                KIconButton(.more, accessibilityLabel: Text("conversation.message_actions"), action: onOpenActions)
+                let actions = String(localized: "conversation.message_actions")
+                KIconButton(.more, accessibilityLabel: Text(verbatim: "\(message.senderDisplayName), \(actions)"),
+                            action: onOpenActions)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
-        .offset(x: swipeOffset)
-        .simultaneousGesture(
-            LongPressGesture()
-                .onEnded { _ in
-                    guard !message.isRedacted && message.deliveryStatus != .failed else { return }
-                    onOpenActions()
-                }
-        )
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 20, coordinateSpace: .local)
-                .onChanged { value in
-                    guard !message.isRedacted, value.translation.width > 0,
-                          abs(value.translation.width) > abs(value.translation.height) else {
-                        return
-                    }
-                    swipeOffset = min(value.translation.width, KoderaTokens.Space.s12)
-                    if swipeOffset >= swipeReplyThreshold && !didTriggerSwipeHaptic {
-                        didTriggerSwipeHaptic = true
-                        onReply()
-                    }
-                }
-                .onEnded { _ in
-                    didTriggerSwipeHaptic = false
-                    withAnimation(ChannelConversationView.timelineSpring(reduceMotion: reduceMotion)) {
-                        swipeOffset = 0
-                    }
-                }
-        )
+        .offset(x: canReply ? swipeOffset : 0)
+        .animation(swipeOffset == 0 ? ChannelConversationView.timelineSpring(reduceMotion: reduceMotion) : nil,
+                   value: swipeOffset == 0)
+        .simultaneousGesture(swipeToReply(enabled: canReply), including: canReply ? .all : .subviews)
+        .onChange(of: didTriggerSwipeHaptic) { triggered in
+            if triggered, canReply { onReply() }
+        }
+    }
+
+    private func swipeToReply(enabled: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 20)
+            .updating($swipeOffset) { value, offset, _ in
+                guard enabled, value.translation.width > abs(value.translation.height) else { return }
+                offset = min(value.translation.width, KoderaTokens.Space.s12)
+            }
+            .updating($didTriggerSwipeHaptic) { value, triggered, _ in
+                guard enabled, !triggered, value.translation.width >= swipeReplyThreshold,
+                      value.translation.width > abs(value.translation.height) else { return }
+                triggered = true
+            }
     }
 
     private var messageColumn: some View {
@@ -1829,6 +1898,15 @@ struct ConversationMessageRow: View {
                 Text("conversation.redacted_placeholder")
                     .font(NativeTypography.body)
                     .foregroundStyle(palette.ink3)
+            } else if isGroupedContinuation {
+                let time = ConversationTimelineGrouping.formatMessageTime(
+                    originServerTs: message.originServerTs, locale: locale, timeZone: timeZone
+                )
+                let parts = [message.senderDisplayName, time, message.body] + message.attachments.map(\.filename)
+                let label = parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+                VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) { messageContent }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(verbatim: label))
             } else {
                 messageContent
             }
@@ -1860,6 +1938,7 @@ struct ConversationMessageRow: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .disabled(!(ChannelConversationModel.canReact(to: message) && canToggleReactions))
                             .accessibilityLabel(Text(verbatim: "\(reaction.key) \(reaction.count)"))
                             .accessibilityValue(
                                 Text(LocalizedStringKey(

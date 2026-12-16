@@ -68,7 +68,7 @@ final class Phase1FoundationTests: XCTestCase {
     }
 
     func testKIconRegistryResolvesEverySFSymbolAndHitTargetClampsMinimum() {
-        XCTAssertEqual(KIconName.allCases.count, 29)
+        XCTAssertEqual(KIconName.allCases.count, 30)
         for icon in KIconName.allCases {
             XCTAssertNotNil(
                 UIImage(systemName: icon.systemName),
