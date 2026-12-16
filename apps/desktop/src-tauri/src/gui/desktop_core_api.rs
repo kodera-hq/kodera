@@ -345,17 +345,21 @@ pub(super) fn execute_at_origin(raw: &str, origin: &str) -> Result<Value, String
     execute_reserved(raw, origin, &guard)
 }
 
-fn sanitize_child_environment(command: &mut Command) {
-    command.env_clear();
-    if let Some(value) = std::env::var_os("PATH") {
-        command.env("PATH", value);
+fn curl_command(origin: &str) -> Command {
+    let mut command = crate::system_curl::command();
+    // Only the in-process test server may use HTTP; production always requires HTTPS.
+    if cfg!(test) && origin.starts_with("http://127.0.0.1:") {
+        command.args(["--proto", "=http"]);
     }
-    #[cfg(windows)]
-    for name in ["SYSTEMROOT", "SystemDrive"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+    command.args([
+        "--max-time",
+        "15",
+        "--max-filesize",
+        "2097152",
+        "--config",
+        "-",
+    ]);
+    command
 }
 
 // Each request owns a private directory and an exclusively created header file.
@@ -460,20 +464,8 @@ pub(super) fn execute_reserved(
     if body.is_some() {
         input.push_str("data-binary = \"@-\"\n");
     }
-    #[cfg(target_os = "windows")]
-    let executable = "curl.exe";
-    #[cfg(not(target_os = "windows"))]
-    let executable = "curl";
-    let protocol = if cfg!(test) && origin.starts_with("http://127.0.0.1:") {
-        "=http"
-    } else {
-        "=https"
-    };
-    // No --location: 3xx responses are returned for refusal, never followed. --disable
-    // must be first to ignore user curlrc, and proxies are disabled to avoid ambient routing.
-    let mut command = Command::new(executable);
-    sanitize_child_environment(&mut command);
-    command.arg("--disable");
+    // 3xx responses are returned for refusal, never followed.
+    let mut command = curl_command(origin);
     if request.method == "HEAD" {
         command.args([
             "--head",
@@ -483,23 +475,6 @@ pub(super) fn execute_reserved(
     }
     let (mut stdin, stdout) = guard.register(|state| {
         let mut child = command
-            .args([
-                "--silent",
-                "--globoff",
-                "--noproxy",
-                "*",
-                "--proto",
-                protocol,
-                "--tlsv1.2",
-                "--connect-timeout",
-                "5",
-                "--max-time",
-                "15",
-                "--max-filesize",
-                "2097152",
-                "--config",
-                "-",
-            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -768,35 +743,8 @@ mod tests {
     }
 
     #[test]
-    fn curl_environment_contains_only_explicit_os_lookup_variables() {
-        let mut command = Command::new(if cfg!(windows) { "cmd.exe" } else { "env" });
-        for name in [
-            "SSLKEYLOGFILE",
-            "CURL_CA_BUNDLE",
-            "SSL_CERT_FILE",
-            "LD_PRELOAD",
-            "HTTPS_PROXY",
-        ] {
-            command.env(name, "synthetic-refused");
-        }
-        sanitize_child_environment(&mut command);
-        let allowed = if cfg!(windows) {
-            vec!["PATH", "SYSTEMROOT", "SystemDrive"]
-        } else {
-            vec!["PATH"]
-        };
-        assert!(command
-            .get_envs()
-            .all(|(key, _)| allowed.iter().any(|name| key.eq_ignore_ascii_case(name))));
-        #[cfg(not(windows))]
-        {
-            let output = command.output().unwrap();
-            assert!(output.status.success());
-            assert!(String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
-                .all(|line| line.starts_with("PATH=")));
-        }
+    fn curl_environment_has_no_inherited_lookup_proxy_or_configuration() {
+        crate::system_curl::assert_hardened(&curl_command("https://core.example.org"));
     }
 
     #[test]

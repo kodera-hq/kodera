@@ -102,40 +102,72 @@ fn validate_browser_url(url: &str) -> NativeResult<()> {
     validate_docs_host(host).map_err(|_| "oidc_invalid_url".to_string())
 }
 
+impl StdOidcHttpClient {
+    fn command(url: &str) -> Command {
+        let mut command = crate::system_curl::command();
+        command.args([
+            "--max-time",
+            "15",
+            "--header",
+            "Content-Type: application/x-www-form-urlencoded",
+            "--data-binary",
+            "@-",
+            "-w",
+            "\\n%{http_code}",
+            "--",
+            url,
+        ]);
+        command
+    }
+}
+
+#[test]
+fn oidc_transport_uses_hardened_system_curl() {
+    let command = StdOidcHttpClient::command("https://auth.example.org/token");
+    crate::system_curl::assert_hardened(&command);
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert!(args.windows(2).any(|args| args == ["--max-time", "15"]));
+    assert!(args.windows(2).any(|args| args == ["--data-binary", "@-"]));
+    assert!(args
+        .windows(2)
+        .any(|args| args == ["-w", "\\n%{http_code}"]));
+    assert!(args.iter().all(|arg| !arg.as_bytes().contains(&b'\n')));
+    assert_eq!(
+        &args[args.len() - 2..],
+        ["--", "https://auth.example.org/token"]
+    );
+    let leading_dash = StdOidcHttpClient::command("-untrusted-url");
+    let args: Vec<_> = leading_dash
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert_eq!(&args[args.len() - 2..], ["--", "-untrusted-url"]);
+}
+
+#[test]
+fn oidc_system_curl_renders_escaped_write_out_newline() {
+    // A URL without a host fails locally; curl still renders the status suffix without network I/O.
+    let output = StdOidcHttpClient::command("https://")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"\n000");
+}
+
 impl NativeOidcHttpClient for StdOidcHttpClient {
     fn post_form(&self, url: &str, body: &str) -> NativeResult<NativeOidcHttpResponse> {
         validate_browser_url(url)?;
-        #[cfg(not(target_os = "windows"))]
-        let (mut command, input) = {
-            let mut command = Command::new("curl");
-            command.args([
-                "--disable",
-                "--silent",
-                "--show-error",
-                "--proto",
-                "=https",
-                "--tlsv1.2",
-                "--max-time",
-                "15",
-                "--header",
-                "Content-Type: application/x-www-form-urlencoded",
-                "--data-binary",
-                "@-",
-                "-w",
-                "\n%{http_code}",
-                url,
-            ]);
-            (command, Zeroizing::new(body.to_owned()))
-        };
-        #[cfg(target_os = "windows")]
-        let (mut command, input) = {
-            let mut command = Command::new("powershell.exe");
-            command.args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $u=[Console]::In.ReadLine(); $b=[Console]::In.ReadToEnd(); try { $r=Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 15 -Method Post -Uri $u -ContentType 'application/x-www-form-urlencoded' -Body $b; [Console]::Out.Write($r.Content); [Console]::Out.Write([char]10); [Console]::Out.Write([int]$r.StatusCode) } catch { if ($null -eq $_.Exception.Response) { exit 1 }; $r=$_.Exception.Response; $s=New-Object IO.StreamReader($r.GetResponseStream()); [Console]::Out.Write($s.ReadToEnd()); [Console]::Out.Write([char]10); [Console]::Out.Write([int]$r.StatusCode) }"]);
-            (command, Zeroizing::new(format!("{url}\n{body}")))
-        };
+        let mut command = Self::command(url);
+        let input = Zeroizing::new(body.to_owned());
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // Discard diagnostics so error bodies or proxy details cannot reach inherited logs.
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "oidc_transport".to_string())?;

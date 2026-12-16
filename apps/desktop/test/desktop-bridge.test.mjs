@@ -534,6 +534,19 @@ test('multi-OS packaging planner covers macOS, Linux, and Windows without leakin
   assert.equal(runDesktopCli(['package', '--target', 'macos', '--dry-run']), 0);
 });
 
+function isCiEnabled(value) {
+  return Boolean(value) && !['0', 'false', 'no'].includes(value.toLowerCase());
+}
+
+test('CI detection requires a binary for every non-empty value except explicit false values', () => {
+  for (const value of ['true', 'TRUE', '1', 'yes', 'YES', 'on', 'build']) {
+    assert.equal(isCiEnabled(value), true, `CI=${value}`);
+  }
+  for (const value of [undefined, '', '0', 'false', 'FALSE', 'False', 'no', 'NO', 'No']) {
+    assert.equal(isCiEnabled(value), false, `CI=${value}`);
+  }
+});
+
 test('compiled kodera-desktop binary passes --self-check and --ipc-stdio round-trip when present', (t) => {
   const targetDir =
     process.env.CARGO_TARGET_DIR
@@ -545,6 +558,11 @@ test('compiled kodera-desktop binary passes --self-check and --ipc-stdio round-t
   ];
   const binPath = candidates.find((candidate) => existsSync(candidate));
   if (!binPath) {
+    assert.equal(
+      isCiEnabled(process.env.CI),
+      false,
+      `kodera-desktop debug binary must be built before CI smoke tests (searched: ${candidates.join(', ')})`,
+    );
     t.skip('kodera-desktop debug binary not built in current environment');
     return;
   }
