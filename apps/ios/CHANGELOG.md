@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Welcome now opens a dedicated workspace search screen with an inline clear action, post-submit format guidance kept visible above the keyboard, locked back navigation while a workspace sign-in is in flight, pending join-link handling, and local recent workspaces verified again before sign-in.
+
 - Channels now open with back navigation, including a swipe to return. Leaving a channel or changing accounts or workspaces clears its navigation and stops its updates.
 - Incoming workspace links route through the navigation shell once signed in and ready, and unsupported mobile or other-workspace links show a dismissible notice.
 - Around me clears names and notes when members leave its roster and explains who can see a presence note.
