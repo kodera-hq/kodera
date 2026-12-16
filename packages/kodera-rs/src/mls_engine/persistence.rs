@@ -256,6 +256,7 @@ impl OpenMlsSession {
     /// the host can persist a rollback/aborted state until an eviction Commit
     /// removes that leaf. Outbound sealing and secret export remain blocked.
     #[cfg(any(
+        feature = "native-crypto",
         test,
         all(
             feature = "browser-bindings",

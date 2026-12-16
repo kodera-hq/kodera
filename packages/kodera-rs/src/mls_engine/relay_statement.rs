@@ -749,6 +749,7 @@ pub fn build_verification_statement(
 }
 
 #[cfg(any(
+    feature = "native-crypto",
     test,
     all(
         feature = "browser-bindings",
@@ -770,6 +771,7 @@ pub(crate) enum RoomRelayStatement<'a> {
 }
 
 #[cfg(any(
+    feature = "native-crypto",
     test,
     all(
         feature = "browser-bindings",

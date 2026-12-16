@@ -141,6 +141,21 @@ pub struct MlsDeviceWrite<'a> {
     pub initial_room: Option<InitialMlsRoomWrite<'a>>,
 }
 
+/// Encrypted candidate records only; the owning driver supplies the atomic durable CAS.
+#[cfg(feature = "native-crypto")]
+pub(crate) struct PreparedInitialRoomWrite {
+    pub(crate) expected: u64,
+    pub(crate) generation: u64,
+    pub(crate) device: Vec<u8>,
+    pub(crate) initial: Vec<u8>,
+}
+#[cfg(feature = "native-crypto")]
+impl fmt::Debug for PreparedInitialRoomWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PreparedInitialRoomWrite([redacted])")
+    }
+}
+
 pub struct MlsDeviceWrappingKeys<'a> {
     pub device: &'a [u8; 32],
     pub room: &'a [u8; 32],
@@ -472,6 +487,14 @@ impl OpenMlsDevice {
         keys: MlsDeviceWrappingKeys<'_>,
         store: &mut impl MlsDeviceStore,
     ) -> Result<OpenMlsSession, NativeCryptoError> {
+        let staged = self.prepare_creator_session(scope)?;
+        self.persist_session(staged, None, keys, store).await
+    }
+
+    fn prepare_creator_session(
+        &self,
+        scope: NativeRoomScope,
+    ) -> Result<StagedSession, NativeCryptoError> {
         self.check_scope(&scope)?;
         let provider = RestoringProvider::new();
         self.signer
@@ -498,7 +521,7 @@ impl OpenMlsDevice {
             group,
             authorised: HashSet::from([self.device_key()]),
         }));
-        self.persist_session(staged, None, keys, store).await
+        Ok(staged)
     }
 
     pub async fn join_and_persist(
@@ -507,6 +530,15 @@ impl OpenMlsDevice {
         keys: MlsDeviceWrappingKeys<'_>,
         store: &mut impl MlsDeviceStore,
     ) -> Result<OpenMlsSession, NativeCryptoError> {
+        let (staged, consumed) = self.prepare_welcome_session(input)?;
+        self.persist_session(staged, Some(consumed), keys, store)
+            .await
+    }
+
+    fn prepare_welcome_session(
+        &self,
+        input: PendingMlsWelcome<'_>,
+    ) -> Result<(StagedSession, PendingMlsPackageId), NativeCryptoError> {
         self.check_scope(&input.scope)?;
         if input.welcome.is_empty()
             || input.welcome.len() > MAX_HANDSHAKE_BYTES
@@ -563,8 +595,7 @@ impl OpenMlsDevice {
             authorised: input.authorised,
         }));
         staged.session().check_members(&staged.session().group)?;
-        self.persist_session(staged, Some(input.package), keys, store)
-            .await
+        Ok((staged, input.package))
     }
 
     fn check_scope(&self, scope: &NativeRoomScope) -> Result<(), NativeCryptoError> {
@@ -578,13 +609,12 @@ impl OpenMlsDevice {
         Ok(())
     }
 
-    async fn persist_session(
-        &mut self,
-        staged: StagedSession,
+    fn prepare_initial_checkpoints(
+        &self,
+        staged: &StagedSession,
         consumed: Option<PendingMlsPackageId>,
         keys: MlsDeviceWrappingKeys<'_>,
-        store: &mut impl MlsDeviceStore,
-    ) -> Result<OpenMlsSession, NativeCryptoError> {
+    ) -> Result<(u64, SealedMlsDeviceState, SealedMlsState), NativeCryptoError> {
         let generation = self.next_generation()?;
         let records = self
             .pending
@@ -592,8 +622,60 @@ impl OpenMlsDevice {
             .filter(|p| Some(p.id) != consumed)
             .collect::<Vec<_>>();
         let device = self.seal_device(generation, self.admitted.as_ref(), &records, keys.device)?;
+        let room = staged.session().seal_checkpoint(1, keys.room)?;
+        Ok((generation, device, room))
+    }
+
+    /// Prepare without advancing this device or calling an asynchronous store. The native
+    /// owner installs the resulting device checkpoint and room anchor in one synchronous CAS.
+    #[cfg(feature = "native-crypto")]
+    pub(crate) fn prepare_create_room(
+        &self,
+        scope: NativeRoomScope,
+        keys: MlsDeviceWrappingKeys<'_>,
+    ) -> Result<(OpenMlsSession, PreparedInitialRoomWrite), NativeCryptoError> {
+        let staged = self.prepare_creator_session(scope)?;
+        self.prepare_native_initial_room(staged, None, keys)
+    }
+
+    #[cfg(feature = "native-crypto")]
+    pub(crate) fn prepare_join_room(
+        &self,
+        input: PendingMlsWelcome<'_>,
+        keys: MlsDeviceWrappingKeys<'_>,
+    ) -> Result<(OpenMlsSession, PreparedInitialRoomWrite), NativeCryptoError> {
+        let (staged, consumed) = self.prepare_welcome_session(input)?;
+        self.prepare_native_initial_room(staged, Some(consumed), keys)
+    }
+
+    #[cfg(feature = "native-crypto")]
+    fn prepare_native_initial_room(
+        &self,
+        staged: StagedSession,
+        consumed: Option<PendingMlsPackageId>,
+        keys: MlsDeviceWrappingKeys<'_>,
+    ) -> Result<(OpenMlsSession, PreparedInitialRoomWrite), NativeCryptoError> {
+        let (generation, device, room) =
+            self.prepare_initial_checkpoints(&staged, consumed, keys)?;
+        let write = PreparedInitialRoomWrite {
+            expected: self.generation,
+            generation,
+            device: device.as_bytes().to_vec(),
+            initial: room.as_bytes().to_vec(),
+        };
+        Ok((staged.accept(), write))
+    }
+
+    async fn persist_session(
+        &mut self,
+        staged: StagedSession,
+        consumed: Option<PendingMlsPackageId>,
+        keys: MlsDeviceWrappingKeys<'_>,
+        store: &mut impl MlsDeviceStore,
+    ) -> Result<OpenMlsSession, NativeCryptoError> {
+        let (generation, device, room) =
+            self.prepare_initial_checkpoints(&staged, consumed, keys)?;
         let session = staged.session();
-        let room = session.seal_checkpoint(1, keys.room)?;
         self.persist(
             &device,
             Some(InitialMlsRoomWrite {

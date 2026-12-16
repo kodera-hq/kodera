@@ -15,6 +15,7 @@ const MAX_EPOCHS: usize = 4096;
 
 #[cfg(any(
     test,
+    feature = "native-crypto",
     all(
         feature = "browser-bindings",
         target_arch = "wasm32",
@@ -38,6 +39,7 @@ fn fresh_salted_pickle_key(
 
 #[cfg(any(
     test,
+    feature = "native-crypto",
     all(
         feature = "browser-bindings",
         target_arch = "wasm32",
@@ -164,6 +166,7 @@ impl MegolmEpochSender {
 
     #[cfg(any(
         test,
+        feature = "native-crypto",
         all(
             feature = "browser-bindings",
             target_arch = "wasm32",
@@ -185,6 +188,7 @@ impl MegolmEpochSender {
 
     #[cfg(any(
         test,
+        feature = "native-crypto",
         all(
             feature = "browser-bindings",
             target_arch = "wasm32",
@@ -298,6 +302,7 @@ impl MegolmEpochReceiver {
 
     #[cfg(any(
         test,
+        feature = "native-crypto",
         all(
             feature = "browser-bindings",
             target_arch = "wasm32",
@@ -322,6 +327,7 @@ impl MegolmEpochReceiver {
 
     #[cfg(any(
         test,
+        feature = "native-crypto",
         all(
             feature = "browser-bindings",
             target_arch = "wasm32",
