@@ -7,6 +7,7 @@ struct YouScreen: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage(ThemePreference.storageKey) private var themePreference: ThemePreference = .defaultPreference
     @State private var showsAppearance = false
+    @State private var showsAccountDeletion = false
 
     let member: OrganisationChannelsLoader.Member
     let hasLoadedWorkspace: Bool
@@ -15,6 +16,7 @@ struct YouScreen: View {
     let onCheckMemberAgain: () -> Void
     let onSignOutWorkspace: () -> Void
     let onSignOut: () -> Void
+    var onRequestAccountDeletion: ((String?, UUID) async -> Result<AccountDeletionReceipt, CoreSafetyError>)? = nil
 #if DEBUG
     var onOpenDiagnostics: (() -> Void)? = nil
 #endif
@@ -63,6 +65,11 @@ struct YouScreen: View {
         .background(palette.page.ignoresSafeArea())
         .sheet(isPresented: $showsAppearance) {
             AppearanceScreen()
+        }
+        .sheet(isPresented: $showsAccountDeletion) {
+            if let onRequestAccountDeletion {
+                AccountDeletionSheet(onSubmit: onRequestAccountDeletion, onDismiss: { showsAccountDeletion = false })
+            }
         }
     }
 
@@ -134,6 +141,13 @@ struct YouScreen: View {
                 }
                 signOutRow
                     .accessibilityHint(Text("session.sign_out_hint"))
+                if onRequestAccountDeletion != nil {
+                    KListDivider()
+                    KSettingsRow(title: String(localized: "safety.delete.title"), role: .destructive) {
+                        showsAccountDeletion = true
+                    }
+                    .accessibilityHint(Text("safety.delete.hint"))
+                }
             }
             if hasLoadedWorkspace, let workspaceSignOutNotice {
                 KBanner(

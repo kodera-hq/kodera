@@ -88,6 +88,9 @@ struct SignedInView: View {
            conversation.scope.organisationId == ref.organisationId,
            conversation.scope.channelId == ref.channelId {
             ChannelConversationView(model: conversation, onBack: router.popChannel)
+                .environment(\.safetyReportActions, SafetyReportActions(submission: { [weak session] message in
+                    session?.reportSubmission(for: message)
+                }))
                 .background(ChannelBackGesture())
                 .toolbar(.hidden, for: .navigationBar)
                 .toolbar(.hidden, for: .tabBar)
@@ -168,7 +171,10 @@ struct SignedInView: View {
             onReloadMember: session.reloadMember,
             onCheckMemberAgain: session.checkMemberAgain,
             onSignOutWorkspace: session.signOutWorkspace,
-            onSignOut: session.signOut
+            onSignOut: session.signOut,
+            onRequestAccountDeletion: { reason, key in
+                await session.requestAccountDeletion(reason: reason, idempotencyKey: key)
+            }
         )
 #if DEBUG
         return diagnosticsEntry(screen)
