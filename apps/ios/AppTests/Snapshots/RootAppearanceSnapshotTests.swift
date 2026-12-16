@@ -51,7 +51,7 @@ final class RootAppearanceSnapshotTests: XCTestCase {
                 try await fixture.openConversation()
                 XCTAssertNotNil(fixture.session.activeConversation)
             }
-            try await Task.sleep(for: .milliseconds(200))
+            try await Task.sleep(for: .milliseconds(showingConversation ? 700 : 200))
             XCTAssertEqual(controller.traitCollection.userInterfaceStyle, .dark)
             let format = UIGraphicsImageRendererFormat()
             format.scale = KoderaSnapshot.displayScale

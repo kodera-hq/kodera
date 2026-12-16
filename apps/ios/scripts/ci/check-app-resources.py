@@ -358,6 +358,21 @@ def association_findings(root):
     return errors
 
 
+def universal_link_host_findings(info, entitlements):
+    """Keep parser admission aligned with the signed Universal Link hosts."""
+    hosts = info.get("KoderaUniversalLinkHosts") if isinstance(info, dict) else None
+    domains = entitlements.get("com.apple.developer.associated-domains") if isinstance(entitlements, dict) else None
+    if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+        return ["Info.plist KoderaUniversalLinkHosts must match the applinks hosts in App/Kodera.entitlements"]
+    applinks = {
+        domain[len("applinks:"):].split("?mode=", 1)[0].lower()
+        for domain in domains if isinstance(domain, str) and domain.startswith("applinks:")
+    } if isinstance(domains, list) else set()
+    if not applinks or {host.lower() for host in hosts} != applinks:
+        return ["Info.plist KoderaUniversalLinkHosts must match the applinks hosts in App/Kodera.entitlements"]
+    return []
+
+
 def png_chunk_types(raw):
     """Chunk types in file order, or None when the bytes are not a well-formed PNG."""
     if raw[:8] != PNG_SIGNATURE:
@@ -730,6 +745,12 @@ def findings(root):
 
     try:
         info = plistlib.loads(read_bytes(app / "Info.plist"))
+        try:
+            entitlements = plistlib.loads(read_bytes(root / APP_ENTITLEMENTS))
+        except (Unreadable, plistlib.InvalidFileException, ValueError, ExpatError):
+            entitlements = None
+        if entitlements is not None:
+            errors += universal_link_host_findings(info, entitlements)
     except plistlib.InvalidFileException as exc:
         raise Unreadable(f"App/Info.plist is not a valid property list: {exc}") from exc
     fonts = read_json(app / "Resources/Fonts/manifest.json").get("fonts", [])

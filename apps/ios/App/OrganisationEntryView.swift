@@ -14,6 +14,7 @@ struct OrganisationEntryView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var session: AppSessionModel
+    @ObservedObject private var router: AppRouter
     @StateObject private var model: OrganisationEntryModel
     @FocusState private var isOrganisationFocused: Bool
     @State private var heroVisible = false
@@ -25,7 +26,14 @@ struct OrganisationEntryView: View {
 
     init(session: AppSessionModel) {
         self.session = session
+        self.router = session.router
         _model = StateObject(wrappedValue: OrganisationEntryModel(configuration: session.configuration))
+    }
+
+    private func prefillJoinLink() {
+        guard !model.isLocked, let slug = router.consumePendingJoinSlug() else { return }
+        model.otherWorkspaceExpandedInput = true
+        model.slugInput = slug
     }
 
     private var palette: KoderaTokens.Palette {
@@ -73,15 +81,27 @@ struct OrganisationEntryView: View {
                     if isOrganisationFocused { keepSearchVisible(proxy) }
                 }
             }
-            .safeAreaInset(edge: .top) { SignOutFinishingBanner(session: session) }
+            .safeAreaInset(edge: .top) {
+                VStack(spacing: KoderaTokens.Space.s2) {
+                    SignOutFinishingBanner(session: session)
+                    if let key = router.deepLinkNoticeKey {
+                        KBanner(NSLocalizedString(key, comment: ""), tone: .info,
+                                actionLabel: Text("kit.sheet.close"),
+                                announcesOnAppear: true,
+                                onAction: router.dismissDeepLinkNotice)
+                    }
+                }
+            }
             .background(palette.page.ignoresSafeArea())
             .tint(palette.action)
             .toolbar(.hidden, for: .navigationBar)
         }
         .onAppear {
             model.activate()
+            prefillJoinLink()
             revealHero()
         }
+        .onChange(of: router.pendingDeepLink) { _ in prefillJoinLink() }
         .onDisappear { model.deactivate() }
         .onChange(of: scenePhase) { phase in
             if phase == .background { model.deactivate() }

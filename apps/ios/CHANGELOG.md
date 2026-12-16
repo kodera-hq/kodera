@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Channels now open with back navigation, including a swipe to return. Leaving a channel or changing accounts or workspaces clears its navigation and stops its updates.
+- Incoming workspace links route through the navigation shell once signed in and ready, and unsupported mobile or other-workspace links show a dismissible notice.
 - Around me clears names and notes when members leave its roster and explains who can see a presence note.
 - Channels stay closed until workspace setup is ready. Ended message access offers no retry controls, and workspace sign-out notices clear when a session ends or changes.
 

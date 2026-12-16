@@ -505,10 +505,18 @@ association_selftests() {
 import pathlib, plistlib, runpy, sys, tempfile
 
 check, root = sys.argv[1], pathlib.Path(sys.argv[2])
-gate = runpy.run_path(check, run_name="association_selftest")["association_findings"]
+checks = runpy.run_path(check, run_name="association_selftest")
+gate = checks["association_findings"]
+link_gate = checks["universal_link_host_findings"]
 project = (root / "project.yml").read_text()
 entitlements = plistlib.loads((root / "App/Kodera.entitlements").read_bytes())
 domains = "com.apple.developer.associated-domains"
+info = plistlib.loads((root / "App/Info.plist").read_bytes())
+assert link_gate(info, entitlements) == [], "the current Universal Link hosts were refused"
+normalized = {**info, "KoderaUniversalLinkHosts": [host.upper() for host in info["KoderaUniversalLinkHosts"]]}
+mode_domains = {**entitlements, domains: [domain + "?mode=developer" if domain.startswith("applinks:") else domain
+                                        for domain in entitlements[domains]]}
+assert link_gate(normalized, mode_domains) == [], "case and mode normalization were refused"
 cases = [
     ("missing entitlement file", "missing", None, "regular, nonsymlink", 1),
     ("malformed entitlement plist", "malformed", None, "valid associated-domains plist", 1),
@@ -556,7 +564,7 @@ with tempfile.TemporaryDirectory(prefix="ios-association-selftest-") as scratch:
     write(entitlements, project)
     assert gate(test_root) == [], "restored association source was refused"
 assert len(cases) == 22, "association refusal coverage changed"
-print("association self-test passed: 22 refusals and 2 positive cases")
+print("association self-test passed: 22 refusals and 4 positive cases")
 PY
 }
 
@@ -812,6 +820,10 @@ expect_refusal "a font that drifted from its manifest" 1 \
 fresh; rm -- "$work/App/Resources/Licenses/OFL-inter.txt"
 expect_refusal "a missing licence notice" 1 \
   "expected 2 OFL font licence notices in Resources/Licenses, found 1"
+
+fresh; edit_plist Info.plist 'd["KoderaUniversalLinkHosts"] = ["community.kodera.io"]'
+expect_refusal "Universal Link admission drifting from signed hosts" 1 \
+  "Info.plist KoderaUniversalLinkHosts must match the applinks hosts in App/Kodera.entitlements"
 
 # ── Info.plist capabilities and deployment ────────────────────────────────
 fresh; edit_plist Info.plist 'del d["NSBluetoothAlwaysUsageDescription"]'
@@ -1461,6 +1473,6 @@ fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=172
+expected_cases=173
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

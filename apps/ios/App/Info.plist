@@ -31,6 +31,11 @@
 	<string>3</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>KoderaUniversalLinkHosts</key>
+	<array>
+		<string>community.kodera.io</string>
+		<string>app.kodera.io</string>
+	</array>
 	<key>KoderaClientID</key>
 	<string>$(KODERA_IOS_CLIENT_ID)</string>
 	<key>KoderaConsoleOrigin</key>
