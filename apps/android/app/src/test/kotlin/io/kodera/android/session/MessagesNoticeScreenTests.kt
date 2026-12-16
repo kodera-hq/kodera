@@ -103,6 +103,8 @@ class MessagesNoticeScreenTests : DebugComposeTest() {
         transport.failure = notice
         controller.refreshSync()
         assertEquals(notice, controller.messagesNotice)
+        assertEquals(ConversationTimelineState.UNAVAILABLE, controller.timelineState)
+        assertTrue(controller.composerEnabled)
         compose.setContent { KoderaTheme { ChannelConversationScreen(controller, onBack = {}) } }
         return controller to transport
     }
@@ -111,6 +113,7 @@ class MessagesNoticeScreenTests : DebugComposeTest() {
     @Test fun accessEndedInALoadedConfidentialChannelIsShownWithNoAction() {
         val (controller, transport) = renderLoadedConfidential(MatrixClientError.ACCESS_ENDED)
         compose.onNodeWithText("Vous n’avez plus accès à cet espace.").assertIsDisplayed()
+        compose.onAllNodesWithText("Aucun message dans ce salon pour l’instant.").assertCountEquals(0)
         compose.onAllNodesWithText("L’envoi n’est pas encore possible ici sur mobile.", substring = true).assertCountEquals(0)
         compose.onAllNodesWithText("Réessayer").assertCountEquals(0)
         compose.onAllNodesWithText("Actualiser").assertCountEquals(0)
@@ -124,6 +127,7 @@ class MessagesNoticeScreenTests : DebugComposeTest() {
     @Test fun openMessagesInALoadedConfidentialChannelIsOffered() {
         val (controller, transport) = renderLoadedConfidential(MatrixClientError.OPEN_MESSAGES_REQUIRED)
         compose.onNodeWithText("L’envoi n’est pas encore possible ici sur mobile.", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithText("Aucun message dans ce salon pour l’instant.").assertCountEquals(0)
         compose.onNodeWithText("Ouvrir les messages").assertIsDisplayed().performClick()
         compose.waitForIdle()
         assertEquals(1, transport.memberActions)

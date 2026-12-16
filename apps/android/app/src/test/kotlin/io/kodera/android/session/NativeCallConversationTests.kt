@@ -177,7 +177,7 @@ class NativeCallConversationTests {
         controller.clear()
     }
 
-    @Test fun refreshFailureAfterAnEmptyLoadKeepsTheLoadedStateDuringRetry() {
+    @Test fun refreshFailureAfterAnEmptyLoadSuppressesTheEmptyStateUntilRecovery() {
         val transport = ConversationCallTransport()
         val queue = mutableListOf<Runnable>()
         val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
@@ -188,17 +188,22 @@ class NativeCallConversationTests {
         controller.refreshSync()
         assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
         queue.removeAt(0).run()
-        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertEquals(ConversationTimelineState.UNAVAILABLE, controller.timelineState)
         assertTrue(controller.hasRefreshFailure)
         assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+        assertEquals(R.string.conversation_status_refresh_failed, controller.headerStatusRes)
+        assertTrue(controller.composerEnabled)
+        controller.updateComposerText("Draft")
+        assertFalse(controller.canSend)
         controller.refreshSync()
-        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertEquals(ConversationTimelineState.UNAVAILABLE, controller.timelineState)
         assertTrue(controller.hasRefreshFailure)
         assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
         transport.failure = null
         queue.removeAt(0).run()
         assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
         assertFalse(controller.hasRefreshFailure)
+        assertTrue(controller.canSend)
         assertNull(controller.syncStatusRes)
         assertNull(controller.headerStatusRes)
         assertEquals(4_000L, controller.nextRefreshDelayMillis)
