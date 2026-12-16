@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use clearer English and French labels to open Around Me, and proportional text for nearby names, badges, counts, and visibility durations.
+
 - Give workspace search its own screen with post-submit format guidance, preserve the selected workspace across sign-in round-trips and clear it after signing in, reopen repeated workspace join links after Back, disable search until discovery is available, and offer up to five sanitized local recent workspaces verified again before sign-in.
 
 - Keep incoming workspace links in the current app instance during sign-in, and avoid reopening old links from Recents. Show unsupported workspace sections clearly, keep notices below the status bar, and clear entry notices when starting sign-in.
