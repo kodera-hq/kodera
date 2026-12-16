@@ -4422,13 +4422,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Seules les personnes visibles autour de vous la voient."
+            "value": "Seuls les membres de l’espace actuellement visibles dans Autour de moi la voient."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Only people who are visible around you can see it."
+            "value": "Only workspace members currently visible in Around me can see it."
           }
         }
       }

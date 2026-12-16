@@ -111,6 +111,95 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
         XCTAssertTrue(session.peers.isEmpty)
     }
 
+    func testRosterDepartureRemovesBrokerOnlyPeersButResolveDoesNotReconcile() throws {
+        let session = VoluntaryProximityRadioSession(gattDriver: MockGattDriver(), bonjourDriver: MockBonjourDriver())
+        let now: UInt64 = 1_800_000
+        try session.provision(organisationId: orgId, workspaceMasterKey: masterKey, deviceSeed: aliceSeed)
+        try session.grantForegroundConsent()
+        try session.startVoluntarySession(nowUnixSeconds: now)
+        let departed = ProximityBrokerPeer(handle: "bob", statusNote: "Here", rollingPseudonym: "0123456789abcdef",
+            transport: "ble", distanceBand: "near", expiresInSeconds: 900, expiresAt: now + 900)
+        let active = ProximityBrokerPeer(handle: "carol", statusNote: "", rollingPseudonym: "fedcba9876543210",
+            transport: "ble", distanceBand: "ambient", expiresInSeconds: 900, expiresAt: now + 900)
+        session.mergeBrokerPeers([departed, active], nowUnixSeconds: now, reconcileRoster: true)
+        session.mergeBrokerPeers([], nowUnixSeconds: now + 1)
+        session.mergeBrokerPeers([active], nowUnixSeconds: now + 2, reconcileRoster: false)
+        XCTAssertEqual(Set(session.peers.map(\.id)), [departed.rollingPseudonym, active.rollingPseudonym])
+        session.mergeBrokerPeers([active], nowUnixSeconds: now + 3, reconcileRoster: true)
+        XCTAssertEqual(session.peers.map(\.id), [active.rollingPseudonym])
+        session.mergeBrokerPeers([], nowUnixSeconds: now + 4, reconcileRoster: true)
+        XCTAssertTrue(session.peers.isEmpty)
+    }
+
+    func testDepartureAndExpiryScrubLocallyObservedBleAndBonjourMetadata() throws {
+        for viaBonjour in [false, true] {
+            for reconcile in [false, true] {
+                let session = VoluntaryProximityRadioSession(gattDriver: MockGattDriver(), bonjourDriver: MockBonjourDriver())
+                let now: UInt64 = 1_800_000
+                try session.provision(organisationId: orgId, workspaceMasterKey: masterKey, deviceSeed: aliceSeed)
+                try session.grantForegroundConsent()
+                try session.startVoluntarySession(nowUnixSeconds: now)
+                let token = try EphemeralHkdfTokenCodec.mint(organisationId: orgId, workspaceMasterKey: masterKey,
+                    deviceSeed: bobSeed, nowUnixSeconds: now)
+                let local: DiscoveredProximityPeer
+                if viaBonjour {
+                    let record = try BonjourProximityTxtCodec.Record(epoch: token.epoch, token: token.raw, quicPort: 7443)
+                    local = try session.ingestBonjourTxtObservation(entries: record.toDictionary(), nowUnixSeconds: now)
+                } else {
+                    local = try session.ingestBleObservation(tokenData: token.raw, rssiDbm: -48, nowUnixSeconds: now)
+                }
+                let broker = ProximityBrokerPeer(handle: "bob", statusNote: "Private note", rollingPseudonym: local.id,
+                    transport: viaBonjour ? "mdns_quic" : "ble", distanceBand: "ambient", expiresInSeconds: 60, expiresAt: now + 60)
+                session.mergeBrokerPeers([broker], nowUnixSeconds: now)
+                XCTAssertEqual(session.peers.first?.handle, "bob")
+                session.mergeBrokerPeers([], nowUnixSeconds: now + (reconcile ? 1 : 61), reconcileRoster: reconcile)
+                let scrubbed = try XCTUnwrap(session.peers.first)
+                XCTAssertEqual(scrubbed.id, local.id)
+                XCTAssertEqual(scrubbed.handle, "prox-\(local.id.prefix(8))")
+                XCTAssertEqual(scrubbed.statusNote, "")
+                XCTAssertEqual(scrubbed.rssiDbm, local.rssiDbm)
+                XCTAssertEqual(scrubbed.viaBonjourLan, local.viaBonjourLan)
+                XCTAssertEqual(scrubbed.observedAtUnixSeconds, local.observedAtUnixSeconds)
+                XCTAssertEqual(session.observedTokens.first?.beaconTokenHex, token.tokenHex)
+                // The expired/departed broker no longer owns metadata on this local observation.
+                let next = try EphemeralHkdfTokenCodec.mint(organisationId: orgId, workspaceMasterKey: masterKey,
+                    deviceSeed: bobSeed, nowUnixSeconds: now + 62, counter: 1)
+                _ = try session.ingestBleObservation(tokenData: next.raw, rssiDbm: -48, peerNote: "Local note", nowUnixSeconds: now + 62)
+                session.mergeBrokerPeers([], nowUnixSeconds: now + 63, reconcileRoster: true)
+                XCTAssertEqual(session.peers.count, 1)
+                XCTAssertEqual(session.peers.first?.handle, "prox-\(local.id.prefix(8))")
+                XCTAssertEqual(session.peers.first?.statusNote, "")
+            }
+        }
+    }
+
+    func testReconciliationAdmitsOnlyValidPeersInsideTheFirst512Entries() throws {
+        let session = VoluntaryProximityRadioSession(gattDriver: MockGattDriver(), bonjourDriver: MockBonjourDriver())
+        let now: UInt64 = 1_800_000
+        try session.provision(organisationId: orgId, workspaceMasterKey: masterKey, deviceSeed: aliceSeed)
+        try session.grantForegroundConsent()
+        try session.startVoluntarySession(nowUnixSeconds: now)
+        let peer = ProximityBrokerPeer(handle: "bob", statusNote: "Here", rollingPseudonym: "0123456789abcdef",
+            transport: "ble", distanceBand: "near", expiresInSeconds: 900, expiresAt: now + 900)
+        let invalid: [ProximityBrokerPeer] = [
+            ProximityBrokerPeer(handle: "bob", statusNote: "", rollingPseudonym: peer.rollingPseudonym,
+                transport: "ble", distanceBand: "invalid", expiresInSeconds: 900, expiresAt: now + 900),
+            ProximityBrokerPeer(handle: "bob", statusNote: "", rollingPseudonym: peer.rollingPseudonym,
+                transport: "ble", distanceBand: "near", expiresInSeconds: 0, expiresAt: now + 900),
+            ProximityBrokerPeer(handle: "bob", statusNote: "", rollingPseudonym: peer.rollingPseudonym,
+                transport: "ble", distanceBand: "near", expiresInSeconds: 900, expiresAt: now),
+        ]
+        let overflowRoster: [ProximityBrokerPeer] = Array(repeating: invalid[0], count: 512) + [peer]
+        var rosters: [[ProximityBrokerPeer]] = invalid.map { [$0] }
+        rosters.append(overflowRoster)
+        for roster in rosters {
+            session.mergeBrokerPeers([peer], nowUnixSeconds: now)
+            XCTAssertEqual(session.peers.count, 1)
+            session.mergeBrokerPeers(roster, nowUnixSeconds: now + 1, reconcileRoster: true)
+            XCTAssertTrue(session.peers.isEmpty)
+        }
+    }
+
     func testCurrentEpochLeaseMatchesSharedFrozenWireAndCannotAuthorizeFutureEpoch() throws {
         var root = URL(fileURLWithPath: #filePath)
         for _ in 0..<7 { root.deleteLastPathComponent() }

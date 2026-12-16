@@ -1114,17 +1114,37 @@ public final class VoluntaryProximityRadioSession: WorkspacePreferencesObservabl
         return peer
     }
 
-    public func mergeBrokerPeers(_ brokerPeers: [ProximityBrokerPeer], nowUnixSeconds: UInt64 = ProximityBounds.currentUnixSeconds()) {
+    private func scrubBrokerMetadata(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        for id in ids { brokerExpiries.removeValue(forKey: id) }
+        peers = peers.compactMap { peer in
+            guard ids.contains(peer.id) else { return peer }
+            guard observedPeerTokens[peer.id] != nil else { return nil }
+            return DiscoveredProximityPeer(id: peer.id, handle: "prox-\(peer.id.prefix(8))", statusNote: "",
+                distanceBand: peer.distanceBand, viaBonjourLan: peer.viaBonjourLan,
+                rssiDbm: peer.rssiDbm, observedAtUnixSeconds: peer.observedAtUnixSeconds)
+        }
+    }
+
+    public func mergeBrokerPeers(_ brokerPeers: [ProximityBrokerPeer],
+                                 nowUnixSeconds: UInt64 = ProximityBounds.currentUnixSeconds(),
+                                 reconcileRoster: Bool = false) {
         evaluateExpiry(nowUnixSeconds: nowUnixSeconds)
         guard isSessionActive, isForegroundActive, hasForegroundConsent, organisationId != nil else { return }
         let expired = Set(brokerExpiries.filter { $0.value <= nowUnixSeconds }.map(\.key))
-        peers.removeAll { expired.contains($0.id) && observedPeerTokens[$0.id] == nil }
-        brokerExpiries = brokerExpiries.filter { $0.value > nowUnixSeconds }
-        for broker in brokerPeers.prefix(512) {
-            guard broker.expiresAt > nowUnixSeconds, broker.expiresInSeconds > 0,
-                  broker.rollingPseudonym.utf8.count == 16,
-                  broker.rollingPseudonym.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                  let band = ProximityRadioDistanceBand(rawValue: broker.distanceBand) else { continue }
+        scrubBrokerMetadata(expired)
+        let admitted = brokerPeers.prefix(512).filter { broker in
+            broker.expiresAt > nowUnixSeconds && broker.expiresInSeconds > 0 &&
+                broker.rollingPseudonym.utf8.count == 16 &&
+                broker.rollingPseudonym.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } &&
+                ProximityRadioDistanceBand(rawValue: broker.distanceBand) != nil
+        }
+        if reconcileRoster {
+            let activeBrokerIds = Set(admitted.map(\.rollingPseudonym))
+            scrubBrokerMetadata(Set(brokerExpiries.keys).subtracting(activeBrokerIds))
+        }
+        for broker in admitted {
+            guard let band = ProximityRadioDistanceBand(rawValue: broker.distanceBand) else { continue }
             let existing = peers.first { $0.id == broker.rollingPseudonym }
             guard existing != nil || peers.count < Self.maxTrackedPeers else { continue }
             brokerExpiries[broker.rollingPseudonym] = min(broker.expiresAt, nowUnixSeconds + min(broker.expiresInSeconds, 7200))

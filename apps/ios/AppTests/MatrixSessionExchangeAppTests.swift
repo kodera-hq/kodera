@@ -258,16 +258,16 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         let conversation = try openFirstChannel(harness)
         try await loadThroughTheLoop(conversation)
         XCTAssertTrue(conversation.loadFailed)
-        XCTAssertEqual(conversation.loadNotice, .init(textKey: "messages.access_ended", actionKey: "conversation.load_retry"))
+        XCTAssertEqual(conversation.loadNotice, .init(textKey: "messages.access_ended", actionKey: nil))
         XCTAssertNil(try harness.vault.open(binding("atelier.kodera.test")).session)
         XCTAssertEqual(try harness.vault.open(annexe).session?.accessToken, "mat_annexe")
         XCTAssertNotNil(try harness.grants.load())
         guard case .signedIn = harness.model.phase else { return XCTFail("the Core session ended") }
 
-        // Try again and a reopened channel never send the refused session again.
+        // A programmatic reload and a reopened channel never send the refused session again.
         let staleUses = harness.scenario.bearers.filter { $0 == "Bearer mat_exchanged" }.count
         conversation.reload()
-        try await until("Try again returns") { !conversation.isSyncLoopRunning && conversation.loadFailed }
+        try await until("programmatic reload returns") { !conversation.isSyncLoopRunning && conversation.loadFailed }
         harness.model.closeChannel()
         let reopened = try openFirstChannel(harness)
         try await loadThroughTheLoop(reopened)
@@ -280,10 +280,10 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
     // MARK: What the member reads
 
     func testTheExchangeNoticesAreShownInFrenchAndEnglish() async throws {
-        let expected: [(ExchangeAppScenario.Options, Bool, String?, String, [String: (String?, String)])] = [
-            (.init(exchangeStatuses: [403]), false, "messages.access_ended", "conversation.load_retry",
-             ["en": ("You no longer have access to this workspace.", "Try again"),
-              "fr": ("Vous n’avez plus accès à cet espace de travail.", "Réessayer")]),
+        let expected: [(ExchangeAppScenario.Options, Bool, String?, String?, [String: (String?, String?)])] = [
+            (.init(exchangeStatuses: [403]), false, "messages.access_ended", nil,
+             ["en": ("You no longer have access to this workspace.", nil),
+              "fr": ("Vous n’avez plus accès à cet espace de travail.", nil)]),
             (.init(exchangeStatuses: [404]), false, "messages.not_available", "conversation.load_retry",
              ["en": ("Messages are not available yet.", "Try again"),
               "fr": ("Les messages ne sont pas encore disponibles.", "Réessayer")]),
@@ -303,7 +303,7 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
             XCTAssertEqual(conversation.loadNotice, .init(textKey: textKey, actionKey: actionKey), "\(options)")
             for (language, strings) in rendered {
                 XCTAssertEqual(textKey.flatMap { localized($0, language) }, strings.0, "\(options) \(language)")
-                XCTAssertEqual(localized(actionKey, language), strings.1, "\(options) \(language)")
+                XCTAssertEqual(actionKey.flatMap { localized($0, language) }, strings.1, "\(options) \(language)")
             }
             XCTAssertEqual(harness.ssoPrompts.value, 0)
             harness.model.closeChannel()
@@ -464,10 +464,10 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         XCTAssertEqual(harness.scenario.exchangeBodies.count, exchanges)
         XCTAssertNotNil(try harness.grants.load())
         guard case .signedIn = harness.model.phase else { return XCTFail("the Core session ended") }
-        // The member's own Try again is the only way back: one fresh exchange, never the refused session.
+        // An explicit programmatic reload can request one fresh exchange, never the refused session.
         let staleUses = harness.scenario.bearers.filter { $0 == "Bearer mat_exchanged" }.count
         conversation.reload()
-        try await until("Try again returns") { harness.scenario.exchangeBodies.count == exchanges + 1 && !conversation.isSyncLoopRunning }
+        try await until("programmatic reload returns") { harness.scenario.exchangeBodies.count == exchanges + 1 && !conversation.isSyncLoopRunning }
         XCTAssertEqual(harness.scenario.bearers.filter { $0 == "Bearer mat_exchanged" }.count, staleUses)
         XCTAssertEqual(harness.ssoPrompts.value, 0)
     }
