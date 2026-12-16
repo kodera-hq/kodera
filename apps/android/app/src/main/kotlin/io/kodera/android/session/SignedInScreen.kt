@@ -60,6 +60,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.CompositionLocalProvider
+import io.kodera.android.ui.screens.LocalSafetyReportActions
+import io.kodera.android.ui.screens.LocalAccountDeletionAttempts
+import io.kodera.android.ui.screens.LocalAbuseReportAttempts
+import io.kodera.android.ui.screens.SafetyReportActions
+import io.kodera.android.client.AccountDeletionReceipt
+import io.kodera.android.client.SafetyOutcome
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -158,8 +165,13 @@ fun SignedInScreen(
     onSignOutWorkspace: ((String) -> Unit)? = null,
     workspaceSignOutNotice: Int? = null,
     appRouter: AppRouter? = null,
+    onRequestAccountDeletion: ((String?, String,
+        (SafetyOutcome<AccountDeletionReceipt>) -> Unit) -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val safetyController = SessionController.safetyController(member, workspace)
+    val deletionSubmit = onRequestAccountDeletion ?: safetyController?.let { it::requestAccountDeletion }
+    val reportActions = remember(safetyController) { safetyController?.let { SafetyReportActions(it::reportSubmission) } }
     val reduceMotion = LocalKoderaReduceMotion.current
     // One owner for the #proximity presence: switching tabs or opening a conversation keeps it alive, and
     // only leaving the signed-in shell itself ends it. An Activity recreated for a configuration change
@@ -240,10 +252,15 @@ fun SignedInScreen(
                 label = "signedInSurfaceTransition",
             ) { targetConversation ->
                 if (targetConversation != null && onCloseChannel != null) {
-                    ChannelConversationScreen(
-                        controller = targetConversation,
-                        onBack = navigateBack,
-                    )
+                    CompositionLocalProvider(
+                        LocalSafetyReportActions provides reportActions,
+                        LocalAbuseReportAttempts provides safetyController?.let { it::abuseReportAttempt },
+                    ) {
+                        ChannelConversationScreen(
+                            controller = targetConversation,
+                            onBack = navigateBack,
+                        )
+                    }
                     return@AnimatedContent
                 }
                 val palette = LocalKoderaPalette.current
@@ -316,19 +333,23 @@ fun SignedInScreen(
                                     }
                                 }
                                 WorkspaceTab.PROFILE -> tabState.SaveableStateProvider(WorkspaceTab.PROFILE.name) {
-                                    YouScreen(
-                                        member = presentation.member,
-                                        onRetry = onRetry,
-                                        onCheckAgain = onCheckAgain,
-                                        onSignOut = onSignOut,
-                                        onSignOutWorkspace = onSignOutWorkspace
-                                            ?.takeIf { workspace is WorkspaceViewState.Loaded }
-                                            ?.let { signOutWorkspace ->
-                                                { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
-                                            },
-                                        workspaceSignOutNotice = workspaceSignOutNotice,
-                                        onDiagnostics = { router.openDiagnostics() },
-                                    )
+                                    CompositionLocalProvider(LocalAccountDeletionAttempts provides
+                                        safetyController?.takeIf { onRequestAccountDeletion == null }?.let { it::accountDeletionAttempt }) {
+                                        YouScreen(
+                                            member = presentation.member,
+                                            onRetry = onRetry,
+                                            onCheckAgain = onCheckAgain,
+                                            onSignOut = onSignOut,
+                                            onRequestAccountDeletion = deletionSubmit,
+                                            onSignOutWorkspace = onSignOutWorkspace
+                                                ?.takeIf { workspace is WorkspaceViewState.Loaded }
+                                                ?.let { signOutWorkspace ->
+                                                    { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
+                                                },
+                                            workspaceSignOutNotice = workspaceSignOutNotice,
+                                            onDiagnostics = { router.openDiagnostics() },
+                                        )
+                                    }
                                 }
                             }
                         }

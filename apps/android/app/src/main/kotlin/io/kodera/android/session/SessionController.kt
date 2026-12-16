@@ -26,6 +26,7 @@ import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.kodera.android.DevelopmentBuild
@@ -46,6 +47,16 @@ import io.kodera.android.client.AccessTokenException
 import io.kodera.android.client.ChannelConversationTransport
 import io.kodera.android.client.CoreMeClient
 import io.kodera.android.client.CoreRequester
+import io.kodera.android.client.CoreSafetyClient
+import io.kodera.android.client.MatrixTimelineMessage
+import io.kodera.android.client.MatrixDeliveryStatus
+import io.kodera.android.ui.screens.ReportMessageSubmission
+import io.kodera.android.ui.screens.SafetyAttemptState
+import io.kodera.android.client.AccountDeletionReceipt
+import io.kodera.android.client.AccountDeletionStatus
+import io.kodera.android.client.AbuseReportReceipt
+import io.kodera.android.client.SafetyFailure
+import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.client.CoreWorkspaceClient
 import io.kodera.android.client.CoreProximityClient
 import io.kodera.android.client.KoderaSignInService
@@ -290,6 +301,12 @@ class SessionController internal constructor(
     private val fetchTenant: (CoreTenantClient, String) -> TenantResolution = CoreTenantClient::resolve,
     /** Flushes a directory's entries to the storage device. Tests inject a failure. */
     private val syncDirectory: (java.nio.file.Path) -> Unit = ::syncDirectoryChannel,
+    private val requestDeletion: (CoreSafetyClient, String?, String) -> SafetyOutcome<AccountDeletionReceipt> =
+        { client, reason, key -> client.requestAccountDeletion(reason, key) },
+    private val requestReport: (CoreSafetyClient, String, String, String, String, String?, String?) -> SafetyOutcome<AbuseReportReceipt> =
+        CoreSafetyClient::reportAbuse,
+    /** Optional verified directory lookup. Absence means message reporting is hidden. */
+    private val reportMembershipId: ((organisationId: String, sender: String) -> String?)? = null,
 ) : AutoCloseable {
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
@@ -361,6 +378,42 @@ class SessionController internal constructor(
     /** Detached grants stay usable only in memory until all of their device revocations finish. */
     // False while sealing, releasing push registrations or recovering the local grant.
     private val pendingSignOutOwners = java.util.concurrent.ConcurrentHashMap<AcceptedOwner, Boolean>()
+    var requestingAccountDeletion by mutableStateOf(false)
+        private set
+    @Volatile private var requestingAccountDeletionOnWorker = false
+
+    private fun updateRequestingAccountDeletion(value: Boolean) {
+        requireMain()
+        requestingAccountDeletionOnWorker = value
+        requestingAccountDeletion = value
+    }
+
+    private class SafetyAttempt<T>(val owner: AcceptedOwner, val organisationId: String? = null) {
+        var state by mutableStateOf(SafetyAttemptState<T>())
+            private set
+        private val completions = mutableListOf<(SafetyOutcome<T>) -> Unit>()
+
+        /** Join active work or replay a terminal result. Retryable results admit an explicit retry. */
+        fun attach(completion: (SafetyOutcome<T>) -> Unit): Boolean {
+            val outcome = state.outcome
+            if (outcome == null) completions.add(completion)
+            else if (outcome is SafetyOutcome.Refused && outcome.error.isRetryable) return false
+            else completion(outcome)
+            return true
+        }
+
+        fun finish(outcome: SafetyOutcome<T>) {
+            state = SafetyAttemptState(outcome)
+            val listeners = completions.toList()
+            completions.clear()
+            listeners.forEach { listener -> runCatching { listener(outcome) } }
+        }
+    }
+
+    private val deletionAttempts = mutableStateMapOf<String, SafetyAttempt<AccountDeletionReceipt>>()
+    private val reportAttempts = mutableStateMapOf<String, SafetyAttempt<AbuseReportReceipt>>()
+    internal fun accountDeletionAttempt(key: String): SafetyAttemptState<AccountDeletionReceipt>? = deletionAttempts[key]?.state
+    internal fun abuseReportAttempt(key: String): SafetyAttemptState<AbuseReportReceipt>? = reportAttempts[key]?.state
     private var fullSignOutRunning by mutableStateOf(false)
     private var signOutRetryRunning by mutableStateOf(false)
     @Volatile private var retryVaultSignOut: (() -> Boolean)? = null
@@ -534,7 +587,7 @@ class SessionController internal constructor(
     /** Whether this build can sign in at all; when false, entry says sign-in is not offered yet. */
     val signInConfigured: Boolean get() = service != null
     val canSignIn: Boolean get() = !closed && service != null && phase == SessionPhase.SignedOut && runningSignIn == null &&
-        !fullSignOutRunning && !signOutRetryRunning
+        !fullSignOutRunning && !signOutRetryRunning && !requestingAccountDeletion
     val developmentIssuer: String? get() = deployment.developmentIssuer
     /** The validated Console origin this build names, or null. Held only: no screen opens it. */
     val consoleOrigin: String? get() = deployment.consoleOrigin
@@ -938,6 +991,139 @@ class SessionController internal constructor(
 
     private fun signOutOriginMatches(endpoint: String, server: String, origin: String): Boolean =
         MatrixSessionExchangeEndpoint.validate(endpoint.removeSuffix("/sign-out"), server)?.homeserverOrigin == origin
+
+    /** Main-thread admission; the worker's answer can retire only the owner that submitted it. */
+    fun requestAccountDeletion(
+        reason: String?,
+        idempotencyKey: String,
+        completion: (SafetyOutcome<AccountDeletionReceipt>) -> Unit,
+    ) {
+        requireMain()
+        val owner = generation
+        val existing = deletionAttempts[idempotencyKey]
+        if (existing != null && (existing.state.outcome == null || existing.owner === owner) && existing.attach(completion)) return
+        if (closed || phase !is SessionPhase.SignedIn || owner == null) { completion(SafetyOutcome.SignedOut); return }
+        val attempt = SafetyAttempt<AccountDeletionReceipt>(owner).also { it.attach(completion) }
+        deletionAttempts[idempotencyKey] = attempt
+        if (requestingAccountDeletionOnWorker) { attempt.finish(SafetyOutcome.Refused(SafetyFailure.Unavailable)); return }
+        val requester = core?.requester ?: run { attempt.finish(SafetyOutcome.Refused(SafetyFailure.Unavailable)); return }
+        updateRequestingAccountDeletion(true)
+        try {
+            workers.execute {
+                val outcome = runCatching { requestDeletion(CoreSafetyClient(requester), reason, idempotencyKey) }
+                    .getOrElse { SafetyOutcome.Refused(SafetyFailure.ProtocolViolation) }
+                try {
+                    main.execute {
+                        val delivered = try {
+                            if (closed || generation !== owner || phase !is SessionPhase.SignedIn) {
+                                SafetyOutcome.SignedOut
+                            } else if (outcome is SafetyOutcome.Accepted) {
+                                if (outcome.receipt.status == AccountDeletionStatus.Failed) {
+                                    SafetyOutcome.Refused(SafetyFailure.Rejected)
+                                } else {
+                                    // No workspace authorisation is awaited. Sign-out invalidates its fences.
+                                    runCatching { signOut() }
+                                    if (phase is SessionPhase.SignedIn && (generation === owner || generation == null)) {
+                                        // A marker/storage refusal must never leave a deleted account usable.
+                                        try { leaveEndedSession() }
+                                        catch (_: java.util.concurrent.RejectedExecutionException) { /* Local fencing precedes cleanup. */ }
+                                        try { workers.execute { runCatching { owner.signOut() } } }
+                                        catch (_: java.util.concurrent.RejectedExecutionException) { /* Already fenced locally. */ }
+                                    }
+                                    outcome
+                                }
+                            } else outcome
+                        } finally {
+                            // Re-entrant callbacks and Compose reads must see both flags cleared.
+                            updateRequestingAccountDeletion(false)
+                        }
+                        attempt.finish(delivered)
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    // The main executor is shutting down; never strand worker-side admission/SSO.
+                    requestingAccountDeletionOnWorker = false
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            updateRequestingAccountDeletion(false)
+            attempt.finish(SafetyOutcome.Refused(SafetyFailure.Unavailable))
+        }
+    }
+
+    /** A verified, conversation-bound submission; no directory lookup means no report action. */
+    internal fun reportSubmission(message: MatrixTimelineMessage): ReportMessageSubmission? {
+        requireMain()
+        val conversation = activeConversation ?: return null
+        val requester = core?.requester ?: return null
+        val owner = generation ?: return null
+        val ownUserId = activeMatrixSession?.userId ?: return null
+        val scope = conversation.scope
+        val eventId = message.eventId ?: return null
+        val membershipId = reportMembershipId?.invoke(scope.organisationId, message.sender) ?: return null
+        if (!TrustPolicy.canonicalNonNilUUID(membershipId) || !TrustPolicy.canonicalNonNilUUID(scope.organisationId) ||
+            !TrustPolicy.canonicalNonNilUUID(scope.channelId) || eventId.isBlank() || message.sender == ownUserId) return null
+        fun current(): Boolean = !closed && phase is SessionPhase.SignedIn && !requestingAccountDeletion &&
+            generation === owner && core?.requester === requester && !requester.isClosed &&
+            activeConversation === conversation && !conversation.fence.isInvalidated &&
+            conversation.messagesNotice != MatrixClientError.ACCESS_ENDED &&
+            (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId == scope.organisationId &&
+            reportMembershipId.invoke(scope.organisationId, message.sender) == membershipId &&
+            conversation.messages.any { it.eventId == eventId && it.sender == message.sender &&
+                !it.isRedacted && it.deliveryStatus == MatrixDeliveryStatus.SENT }
+        if (!current() || message.isRedacted || message.deliveryStatus != MatrixDeliveryStatus.SENT) return null
+        return { reason, key, completion ->
+            requireMain()
+            val existing = reportAttempts[key]
+            if (existing != null && existing.owner === owner && existing.organisationId == scope.organisationId &&
+                existing.attach(completion)) Unit
+            else if (!current()) {
+                val refused = SafetyAttempt<AbuseReportReceipt>(owner, scope.organisationId).also { it.attach(completion) }
+                reportAttempts[key] = refused
+                refused.finish(SafetyOutcome.Refused(SafetyFailure.Forbidden))
+            }
+            else reportAbuse(membershipId, scope.channelId, eventId, reason, key, completion)
+        }
+    }
+
+    /** The caller supplies a verified Core membership; Core rechecks target and channel visibility. */
+    fun reportAbuse(
+        membershipId: String,
+        channelId: String?,
+        eventId: String?,
+        reason: String,
+        idempotencyKey: String,
+        completion: (SafetyOutcome<AbuseReportReceipt>) -> Unit,
+    ) {
+        requireMain()
+        val owner = generation
+        val organisationId = activeMemberOrganisation?.id
+        val requester = core?.requester
+        val existing = reportAttempts[idempotencyKey]
+        if (existing != null && (existing.state.outcome == null ||
+                (existing.owner === owner && existing.organisationId == organisationId)) &&
+            existing.attach(completion)) return
+        if (owner == null) {
+            completion(SafetyOutcome.Refused(SafetyFailure.Forbidden)); return
+        }
+        val attempt = SafetyAttempt<AbuseReportReceipt>(owner, organisationId).also { it.attach(completion) }
+        reportAttempts[idempotencyKey] = attempt
+        if (closed || requestingAccountDeletion || phase !is SessionPhase.SignedIn || organisationId == null || requester == null) {
+            attempt.finish(SafetyOutcome.Refused(SafetyFailure.Forbidden)); return
+        }
+        try {
+            workers.execute {
+                val outcome = runCatching { requestReport(CoreSafetyClient(requester), organisationId, membershipId, reason,
+                    idempotencyKey, channelId, eventId) }
+                    .getOrElse { SafetyOutcome.Refused(SafetyFailure.ProtocolViolation) }
+                main.execute {
+                    attempt.finish(if (!closed && generation === owner && phase is SessionPhase.SignedIn &&
+                        activeMemberOrganisation?.id == organisationId) outcome else SafetyOutcome.SignedOut)
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            attempt.finish(SafetyOutcome.Refused(SafetyFailure.Unavailable))
+        }
+    }
 
     fun signOut() {
         requireMain()
@@ -1852,7 +2038,7 @@ class SessionController internal constructor(
      */
     fun openChannel(channel: WorkspaceChannel, organisationId: String) {
         requireMain()
-        if (closed || phase !is SessionPhase.SignedIn || member !is MemberState.Loaded) return
+        if (closed || requestingAccountDeletion || phase !is SessionPhase.SignedIn || member !is MemberState.Loaded) return
         val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return
         if (snapshot.organisationId != organisationId || snapshot.state != WorkspaceState.INITIALISED ||
             snapshot.setup.state != WorkspaceSetupState.READY) return
@@ -2091,6 +2277,7 @@ class SessionController internal constructor(
         cancelExchange: Boolean = false,
         storedDeviceId: String? = null,
     ): MatrixChannelConversationTransport? {
+        if (requestingAccountDeletionOnWorker) return null
         val clients = core ?: return null
         val requester = clients.requester
         val owner = generation ?: return null
@@ -2132,8 +2319,13 @@ class SessionController internal constructor(
                 override fun authorize(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant = authorize(request) {}
 
                 override fun authorize(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
-                    if (vaultReadFailed.get()) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
-                    return ssoAuthorizer.authorize(request, beforePresent)
+                    if (vaultReadFailed.get() || requestingAccountDeletionOnWorker || !isActive())
+                        throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+                    return ssoAuthorizer.authorize(request) {
+                        if (requestingAccountDeletionOnWorker || !isActive())
+                            throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+                        beforePresent()
+                    }
                 }
             },
             loadVault = { _, _ ->
@@ -3201,6 +3393,11 @@ class SessionController internal constructor(
 
     companion object {
         @Volatile private var instance: SessionController? = null
+
+        /** Reuse the published owner only; standalone UI hosts never create a session or touch storage. */
+        internal fun safetyController(member: MemberState, workspace: WorkspaceViewState): SessionController? =
+            instance?.takeIf { !it.closed && it.phase is SessionPhase.SignedIn &&
+                it.member === member && it.workspace === workspace }
 
         /** The transport's `PersistedMatrixSession` view of an `app` record; any other role is refused. */
         internal fun persistedSession(record: MatrixSessionRecord, account: VaultAccount): PersistedMatrixSession {
