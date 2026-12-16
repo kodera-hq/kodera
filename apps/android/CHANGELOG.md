@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Conversations keep your reading position, unread count, and open message actions through rotation. New posts are counted even when a failed send is pinned below them, and sending takes you to the latest message. Date labels update at midnight and when the time zone changes.
+- Message actions and attachments reflect their availability. Replies to older posts keep their author header, TalkBack identifies continuation messages and their actions, and long channel topics leave room for the timeline at large text sizes.
+
 - In channel conversations, long-press a message or tap its actions button to reply, react, copy text, or share. The composer groups reply and attachment previews above the input. While reading older messages, see how many have arrived and jump to the latest with one tap.
 
 - Channel conversations now show local date separators, message times, and one author header for consecutive messages from the same person within five minutes. The channel header and timeline loading, empty, and retry states use shared Android controls.
