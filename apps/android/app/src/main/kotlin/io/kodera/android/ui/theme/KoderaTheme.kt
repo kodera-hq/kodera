@@ -30,6 +30,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.kodera.android.settings.UiPreferencesStore
@@ -233,6 +234,7 @@ internal fun CielBadgePill(
     containerColor: Color,
     contentColor: Color,
     modifier: Modifier = Modifier,
+    textStyle: TextStyle = NativeTypography.caption,
 ) {
     val palette = LocalKoderaPalette.current
     Surface(
@@ -248,7 +250,7 @@ internal fun CielBadgePill(
                 vertical = KoderaTokens.Space.s1,
             ),
         ) {
-            Text(text = label, style = NativeTypography.caption, color = contentColor)
+            Text(text = label, style = textStyle, color = contentColor)
         }
     }
 }

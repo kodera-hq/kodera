@@ -287,7 +287,7 @@
     <string name="proximity_voluntary_band_near">Near</string>
     <string name="proximity_voluntary_band_ambient">Further away</string>
     <string name="proximity_voluntary_lan_badge">Same network</string>
-    <string name="proximity_voluntary_open_thread">Open #proximity</string>
+    <string name="proximity_voluntary_open_thread">Open Around Me</string>
     <string name="proximity_voluntary_preparing">Turning on…</string>
     <string name="proximity_voluntary_bootstrap_unavailable">Around me isn’t available in this workspace.</string>
     <string name="proximity_voluntary_radio_unavailable">Bluetooth isn’t available. Turn it on, then try again.</string>

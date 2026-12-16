@@ -263,7 +263,7 @@ fun ProximityVoluntaryCheckInScreen(
                     ) {
                         Text(
                             text = stringResource(ProximityVoluntaryPresentation.durationLabelRes(preset)),
-                            style = NativeTypography.monoCaption,
+                            style = NativeTypography.mobile.caption,
                         )
                     }
                 }
@@ -352,7 +352,8 @@ fun ProximityVoluntaryCheckInScreen(
             )
             if (controller.peers.isNotEmpty()) {
                 CielBadgePill(label = controller.peers.size.toString(), containerColor = palette.accentSoft,
-                    contentColor = palette.accentInk, modifier = Modifier.clearAndSetSemantics {})
+                    contentColor = palette.accentInk, modifier = Modifier.clearAndSetSemantics {},
+                    textStyle = NativeTypography.mobile.footnote)
             }
         }
 
@@ -397,7 +398,7 @@ private fun LiveBadge(active: Boolean, announce: Boolean) {
             horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
         ) {
             Box(Modifier.size(KoderaTokens.Space.s2).background(if (active) palette.ok else palette.ink3, CircleShape))
-            Text(stringResource(label), style = NativeTypography.caption,
+            Text(stringResource(label), style = NativeTypography.mobile.footnote,
                 color = if (active) palette.okInk else palette.ink2)
         }
     }
@@ -459,7 +460,7 @@ private fun ProximityRadarBeacon(active: Boolean, peerCount: Int, pulsePeriodMil
         if (active && peerCount > 0) {
             Box(modifier = Modifier.size(coreDiameter), contentAlignment = Alignment.TopEnd) {
                 Surface(color = palette.action, contentColor = palette.onInverse, shape = RoundedCornerShape(KoderaTokens.Radius.full)) {
-                    Text(peerCount.toString(), style = NativeTypography.monoCaption, color = palette.onInverse,
+                    Text(peerCount.toString(), style = NativeTypography.mobile.caption, color = palette.onInverse,
                         modifier = Modifier.padding(horizontal = KoderaTokens.Space.s1 + KoderaTokens.Space.s1 / 2))
                 }
             }
@@ -487,7 +488,7 @@ private fun PeerRadarCard(peer: DiscoveredProximityPeer) {
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
                 ) {
-                    Text(text = peer.handle, style = NativeTypography.monoBody, color = palette.ink)
+                    Text(text = peer.handle, style = NativeTypography.mobile.author, color = palette.ink)
                     if (peer.statusNote.isNotEmpty()) {
                         Text(text = peer.statusNote, style = NativeTypography.caption, color = palette.ink2)
                     }
@@ -499,12 +500,14 @@ private fun PeerRadarCard(peer: DiscoveredProximityPeer) {
                             label = stringResource(ProximityVoluntaryPresentation.distanceBadgeLabelRes(peer)),
                             containerColor = palette.accentSoft,
                             contentColor = palette.accentInk,
+                            textStyle = NativeTypography.mobile.footnote,
                         )
                         if (peer.viaMdnsLan) {
                             CielBadgePill(
                                 label = stringResource(R.string.proximity_voluntary_lan_badge),
                                 containerColor = palette.t1Bg,
                                 contentColor = palette.t1Fg,
+                                textStyle = NativeTypography.mobile.footnote,
                             )
                         }
                     }

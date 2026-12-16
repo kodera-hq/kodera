@@ -2,13 +2,34 @@ package io.kodera.android.proximity
 
 import io.kodera.android.R
 import io.kodera.tokens.KoderaTokens
+import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.w3c.dom.Element
 
 class ProximityVoluntaryPresentationTests {
+    @Test
+    fun openThreadLabelsUsePlainNamesInEnglishAndFrench() {
+        val labels = mapOf("values" to "Open Around Me", "values-fr" to "Ouvrir À proximité")
+        for ((directory, expectedLabel) in labels) {
+            val file = File("src/main/res/$directory/strings.xml")
+            val nodes = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
+                .getElementsByTagName("string")
+            val strings = (0 until nodes.length).map { nodes.item(it) as Element }
+                .associate { it.getAttribute("name") to it.textContent }
+            assertEquals("$directory open-thread label", expectedLabel, strings["proximity_voluntary_open_thread"])
+            for ((name, value) in strings) {
+                for (slug in listOf("#proximity", "#urgence")) {
+                    assertFalse("$directory/$name exposes $slug", value.contains(slug, ignoreCase = true))
+                }
+            }
+        }
+    }
+
     private fun peer(rssiDbm: Int?, band: ProximityDistanceBand = ProximityDistanceBand.NEAR, viaLan: Boolean = false) =
         DiscoveredProximityPeer(
             id = "peer-1", handle = "ada", statusNote = "", distanceBand = band,
