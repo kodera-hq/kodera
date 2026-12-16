@@ -8,6 +8,40 @@ import KoderaDomain
 @testable import KoderaClient
 
 @MainActor
+private final class PendingCommunityLookup {
+    let entered = XCTestExpectation(description: "Community lookup is waiting")
+    private var continuation: CheckedContinuation<AnonymousDiscoveryOutcome, Never>?
+
+    func lookup() async -> AnonymousDiscoveryOutcome {
+        await withCheckedContinuation {
+            continuation = $0
+            entered.fulfill()
+        }
+    }
+
+    func answer(_ outcome: AnonymousDiscoveryOutcome) {
+        let pending = continuation
+        continuation = nil
+        pending?.resume(returning: outcome)
+    }
+}
+
+@MainActor
+private struct DeferredJoinLinkProbe: View {
+    let session: AppSessionModel
+    let entry: OrganisationEntryModel
+    @ObservedObject var router: AppRouter
+    let observedLink: XCTestExpectation
+
+    var body: some View {
+        OrganisationEntryView(session: session, model: entry)
+            .onChange(of: router.pendingDeepLink) { pending in
+                if pending != nil { observedLink.fulfill() }
+            }
+    }
+}
+
+@MainActor
 final class AppRouterAndDeepLinkTests: XCTestCase {
     private let hosts: Set<String> = ["app.kodera.test"]
     private let channelId = "33333333-3333-4333-8333-333333333333"
@@ -330,13 +364,18 @@ final class AppRouterAndDeepLinkTests: XCTestCase {
 
     func testSignedOutJoinLinkPrefillsOncePreservesEditsAndDoesNotLeakAcrossSignIn() async throws {
         let harness = try await MatrixExchangeAppFixture.open(self, off, launchOnly: true)
+        let suiteName = "JoinLinkTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let entry = OrganisationEntryModel(configuration: harness.model.configuration,
+            recentWorkspacesStore: RecentWorkspacesStore(defaults: defaults))
         let router = harness.model.router
         let url = try XCTUnwrap(URL(string: "https://app.kodera.test/join/annexe"))
         router.handleIncomingURL(url, allowedHosts: hosts)
         func fields(in view: UIView) -> [UITextField] {
             (view as? UITextField).map { [$0] } ?? view.subviews.flatMap { fields(in: $0) }
         }
-        try await withPhase1HostedView(OrganisationEntryView(session: harness.model)) { host in
+        try await withPhase1HostedView(OrganisationEntryView(session: harness.model, model: entry)) { host in
             try await MatrixExchangeAppFixture.wait("join link fills workspace search") {
                 fields(in: host.view).contains { $0.text == "annexe" }
             }
@@ -363,6 +402,168 @@ final class AppRouterAndDeepLinkTests: XCTestCase {
         XCTAssertEqual(harness.model.loadedOrganisationSlug, "atelier")
         XCTAssertNil(router.pendingDeepLink)
         XCTAssertNil(router.deepLinkNoticeKey)
+    }
+
+    func testJoinUniversalLinkPushesWorkspaceScreenInLightDarkAndAX3() async throws {
+        let harness = try await MatrixExchangeAppFixture.open(self, off, launchOnly: true)
+        let variants: [(KoderaTokens.Theme, ColorScheme, DynamicTypeSize)] = [
+            (.light, .light, .large), (.dark, .dark, .large), (.dark, .dark, .accessibility3)
+        ]
+        for (theme, colorScheme, size) in variants {
+            let suiteName = "JoinWorkspaceHostedTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let store = RecentWorkspacesStore(defaults: defaults)
+            store.record(slug: "atelier", displayName: "Atelier")
+            let entry = OrganisationEntryModel(configuration: harness.model.configuration,
+                recentWorkspacesStore: store)
+            let root = OrganisationEntryView(session: harness.model, model: entry)
+                .koderaTheme(KoderaTheme(theme: theme))
+                .environment(\.colorScheme, colorScheme)
+                .environment(\.dynamicTypeSize, size)
+            try await withPhase1HostedView(root) { host in
+                defer { host.view.endEditing(true) }
+                harness.model.router.handleIncomingURL(
+                    try XCTUnwrap(URL(string: "https://app.kodera.test/join/samourai")), allowedHosts: hosts)
+                try await MatrixExchangeAppFixture.wait("the join link pushes the workspace screen") {
+                    entry.isOtherWorkspaceExpanded && entry.organisationSlug == "samourai"
+                        && self.channelNavigation(in: host)?.viewControllers.count == 2
+                }
+                let navigation = try XCTUnwrap(channelNavigation(in: host))
+                func fields(in view: UIView) -> [UITextField] {
+                    (view as? UITextField).map { [$0] } ?? view.subviews.flatMap { fields(in: $0) }
+                }
+                try await MatrixExchangeAppFixture.wait("the pushed field receives focus") {
+                    fields(in: host.view).contains { $0.text == "samourai" && $0.isFirstResponder }
+                }
+                host.view.layoutIfNeeded()
+                let field = try XCTUnwrap(fields(in: host.view).first { $0.text == "samourai" })
+                XCTAssertEqual(fields(in: host.view).count, 1)
+                XCTAssertFalse(navigation.navigationBar.isHidden)
+                XCTAssertFalse(try XCTUnwrap(navigation.topViewController).navigationItem.hidesBackButton)
+                XCTAssertGreaterThan(field.bounds.height, 0)
+                XCTAssertGreaterThanOrEqual(field.convert(field.bounds, to: host.view).minY, host.view.safeAreaInsets.top)
+                XCTAssertEqual(entry.presentation, .ready, "A join link only prefills; it grants no authority")
+                XCTAssertNil(entry.selected)
+                XCTAssertNil(entry.lookupTask)
+                XCTAssertNil(harness.model.router.pendingDeepLink)
+                XCTAssertEqual(harness.model.phase, .signedOut)
+                XCTAssertEqual(entry.recentWorkspaces, [RecentWorkspace(slug: "atelier", displayName: "Atelier")])
+            }
+        }
+    }
+
+    func testHostedWorkspaceAttemptLocksNativePopUntilItEnds() async throws {
+        let harness = try await MatrixExchangeAppFixture.open(self, off, launchOnly: true)
+        let suiteName = "WorkspacePopTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let entry = OrganisationEntryModel(configuration: harness.model.configuration,
+            recentWorkspacesStore: RecentWorkspacesStore(defaults: defaults))
+        let organisation = AnonymousOrganisationMetadata(
+            organisationId: MatrixExchangeAppFixture.orgId, organisationSlug: "atelier",
+            displayName: "Atelier", realm: "atelier", issuer: MatrixExchangeAppFixture.issuer,
+            openidConfigurationURL: MatrixExchangeAppFixture.issuer + "/.well-known/openid-configuration")
+        try await withPhase1HostedView(OrganisationEntryView(session: harness.model, model: entry)) { host in
+            defer { host.view.endEditing(true); entry.endAttempt() }
+            @MainActor func findNavigation(in controller: UIViewController) -> UINavigationController? {
+                if let navigation = controller as? UINavigationController { return navigation }
+                for child in controller.children {
+                    if let navigation = findNavigation(in: child) { return navigation }
+                }
+                return nil
+            }
+            try await MatrixExchangeAppFixture.wait("the entry navigation has its UIKit delegate") {
+                findNavigation(in: host)?.interactivePopGestureRecognizer?.delegate != nil
+            }
+            let navigation = try XCTUnwrap(findNavigation(in: host))
+            let popGesture = try XCTUnwrap(navigation.interactivePopGestureRecognizer)
+            let originalDelegate = try XCTUnwrap(popGesture.delegate)
+            entry.otherWorkspaceExpandedInput = true
+            try await MatrixExchangeAppFixture.wait("workspace edge gesture is ready") {
+                navigation.viewControllers.count == 2 && navigation.transitionCoordinator == nil
+                    && popGesture.isEnabled && popGesture.delegate?.gestureRecognizerShouldBegin?(popGesture) == true
+            }
+            XCTAssertTrue(popGesture.delegate === originalDelegate,
+                          "Unlocked workspace navigation must keep UIKit's original delegate")
+            let originalEnabled = popGesture.isEnabled
+            entry.beginAttempt(.organisation(organisation))
+            try await MatrixExchangeAppFixture.wait("workspace attempt locks the native pop gesture") {
+                !popGesture.isEnabled && popGesture.delegate?.gestureRecognizerShouldBegin?(popGesture) == false
+            }
+            XCTAssertFalse(popGesture.isEnabled)
+            XCTAssertFalse(popGesture.delegate === originalDelegate)
+            XCTAssertEqual(popGesture.delegate?.gestureRecognizerShouldBegin?(popGesture), false)
+            entry.otherWorkspaceExpandedInput = false
+            XCTAssertTrue(entry.isOtherWorkspaceExpanded)
+            XCTAssertEqual(navigation.viewControllers.count, 2)
+            entry.endAttempt()
+            try await MatrixExchangeAppFixture.wait("ending the attempt restores the original UIKit delegate") {
+                popGesture.delegate === originalDelegate && popGesture.isEnabled == originalEnabled
+            }
+            XCTAssertTrue(popGesture.delegate === originalDelegate)
+            XCTAssertEqual(popGesture.isEnabled, originalEnabled)
+            XCTAssertEqual(popGesture.delegate?.gestureRecognizerShouldBegin?(popGesture), true)
+            entry.otherWorkspaceExpandedInput = false
+            try await MatrixExchangeAppFixture.wait("workspace can be closed after the attempt") {
+                navigation.viewControllers.count == 1 && navigation.transitionCoordinator == nil
+            }
+            XCTAssertTrue(popGesture.delegate === originalDelegate)
+            entry.otherWorkspaceExpandedInput = true
+            try await MatrixExchangeAppFixture.wait("workspace can be pushed again") {
+                navigation.viewControllers.count == 2 && navigation.transitionCoordinator == nil
+                    && popGesture.delegate?.gestureRecognizerShouldBegin?(popGesture) == true
+            }
+            XCTAssertTrue(popGesture.delegate === originalDelegate)
+            entry.otherWorkspaceExpandedInput = false
+            try await MatrixExchangeAppFixture.wait("workspace can be popped again") {
+                navigation.viewControllers.count == 1 && navigation.transitionCoordinator == nil
+            }
+            XCTAssertTrue(popGesture.delegate === originalDelegate,
+                          "Repeated navigation must never clear or replace UIKit's delegate")
+        }
+    }
+
+    func testJoinLinkWaitsForCommunityAttemptThenPrefillsWithoutAnotherLink() async throws {
+        let harness = try await MatrixExchangeAppFixture.open(self, off, launchOnly: true)
+        let suiteName = "DeferredJoinTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let lookup = PendingCommunityLookup()
+        let entry = OrganisationEntryModel(configuration: harness.model.configuration,
+            communityLookup: { _ in await lookup.lookup() },
+            recentWorkspacesStore: RecentWorkspacesStore(defaults: defaults))
+        let router = harness.model.router
+        let observedLink = expectation(description: "join link observed while Community is locked")
+        let root = DeferredJoinLinkProbe(session: harness.model, entry: entry,
+                                        router: router, observedLink: observedLink)
+        try await withPhase1HostedView(root) { host in
+            defer { lookup.answer(.cancelled); host.view.endEditing(true) }
+            entry.slugInput = "original"
+            try await MatrixExchangeAppFixture.wait("workspace discovery is active") { entry.canLookup }
+            entry.beginAttempt(.community(.enter))
+            entry.startCommunityAccess { _, _ in XCTFail("Failed discovery must not start sign-in") }
+            let running = try XCTUnwrap(entry.quickEntryTask)
+            await fulfillment(of: [lookup.entered], timeout: 5)
+            router.handleIncomingURL(try XCTUnwrap(URL(string: "https://app.kodera.test/join/annexe")),
+                                     allowedHosts: hosts)
+            await fulfillment(of: [observedLink], timeout: 5)
+            XCTAssertTrue(entry.isLocked)
+            XCTAssertTrue(entry.quickEntryBusy)
+            XCTAssertEqual(router.pendingDeepLink, .joinWorkspace(organisationSlug: "annexe"))
+            XCTAssertFalse(entry.isOtherWorkspaceExpanded)
+            XCTAssertEqual(entry.organisationSlug, "original")
+            lookup.answer(.failure(.transport(.offline)))
+            await running.value
+            try await MatrixExchangeAppFixture.wait("the finished attempt consumes the deferred join link") {
+                !entry.isLocked && entry.isOtherWorkspaceExpanded && entry.organisationSlug == "annexe"
+                    && router.pendingDeepLink == nil && self.channelNavigation(in: host) != nil
+            }
+            XCTAssertNil(entry.lookupTask, "A join link only prefills the search")
+            XCTAssertNil(entry.signInOrganisation)
+            XCTAssertNil(router.consumePendingJoinSlug())
+            XCTAssertEqual(harness.model.phase, .signedOut)
+        }
     }
 
     func testConsumingJoinSlugLeavesChannelLinksPending() async throws {
@@ -395,7 +596,8 @@ final class AppRouterAndDeepLinkTests: XCTestCase {
         for language in ["en", "fr"] {
             let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"))
             let bundle = try XCTUnwrap(Bundle(path: path))
-            for key in ["deeplink.other_workspace", "deeplink.unsupported", "kit.sheet.close"] {
+            for key in ["deeplink.other_workspace", "deeplink.unsupported", "kit.sheet.close",
+                        "welcome.recent_workspaces", "welcome.recent_clear", "welcome.community_enter_hint"] {
                 XCTAssertNotEqual(bundle.localizedString(forKey: key, value: nil, table: nil), key)
             }
         }

@@ -1,6 +1,84 @@
+import Foundation
 import SwiftUI
 import KoderaAuth
 import KoderaClient
+
+struct RecentWorkspace: Equatable, Hashable, Codable, Sendable {
+    let slug: String
+    let displayName: String
+}
+
+/// Local navigation hints only. Selecting one always repeats Core discovery.
+@MainActor
+struct RecentWorkspacesStore {
+    private let defaults: UserDefaults
+    private let key = "kodera.recent_workspaces.v1"
+    private let maxPayloadBytes = 4096
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func load() -> [RecentWorkspace] {
+        guard let data = defaults.data(forKey: key),
+              data.count <= maxPayloadBytes,
+              let decoded = try? JSONDecoder().decode([RecentWorkspace].self, from: data) else {
+            if defaults.object(forKey: key) != nil { clear() }
+            return []
+        }
+        var seen = Set<String>()
+        let entries = decoded.compactMap { entry -> RecentWorkspace? in
+            guard let clean = sanitized(entry), seen.insert(clean.slug).inserted else { return nil }
+            return clean
+        }
+        let bounded = Array(entries.prefix(5))
+        if bounded != decoded { save(bounded) }
+        return bounded
+    }
+
+    @discardableResult
+    func record(slug: String, displayName: String) -> [RecentWorkspace] {
+        let entries = load()
+        guard let entry = sanitized(RecentWorkspace(slug: slug, displayName: displayName)) else { return entries }
+        let updated = Array(([entry] + entries.filter { $0.slug != slug }).prefix(5))
+        save(updated)
+        return updated
+    }
+
+    func clear() { defaults.removeObject(forKey: key) }
+
+    private func sanitized(_ entry: RecentWorkspace) -> RecentWorkspace? {
+        guard OrganisationEntryModel.canonicalSlug(entry.slug) else { return nil }
+        let printable = String(String.UnicodeScalarView(entry.displayName.unicodeScalars.filter {
+            switch $0.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: false
+            default: true
+            }
+        })).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        var name = ""
+        var byteCount = 0
+        for character in printable.prefix(80) {
+            let count = String(character).utf8.count
+            guard byteCount + count <= 240 else { break }
+            name.append(character)
+            byteCount += count
+        }
+        return RecentWorkspace(slug: entry.slug, displayName: name.isEmpty ? entry.slug : name)
+    }
+
+    private func save(_ entries: [RecentWorkspace]) {
+        var bounded = entries
+        while !bounded.isEmpty {
+            guard let data = try? JSONEncoder().encode(bounded) else { clear(); return }
+            if data.count <= maxPayloadBytes {
+                defaults.set(data, forKey: key)
+                return
+            }
+            bounded.removeLast()
+        }
+        clear()
+    }
+}
 
 @MainActor
 final class OrganisationEntryModel: ObservableObject {
@@ -40,10 +118,12 @@ final class OrganisationEntryModel: ObservableObject {
     @Published private(set) var quickEntryBusy = false
     @Published private(set) var quickEntryErrorKey: String? = nil
     /// The attempt this screen started, from the tap until it has fully returned (a cancelled one included).
-    /// While it is set, the form is locked: no search, no edit, no selection, and the disclosure holding a
+    /// While it is set, the form is locked: no search, no edit, no selection, and the destination holding a
     /// workspace attempt stays open, so its busy button and Cancel stay visible and reachable.
     @Published private(set) var attempt: StartButton?
     @Published private(set) var isOtherWorkspaceExpanded = false
+    @Published private(set) var recentWorkspaces: [RecentWorkspace]
+    private let recentWorkspacesStore: RecentWorkspacesStore
     /// The canonical slug of the public Community organisation. A slug, not an origin: discovery
     /// still resolves its realm and issuer, and admits that issuer against the configured origins.
     static let communitySlug = "community"
@@ -65,10 +145,13 @@ final class OrganisationEntryModel: ObservableObject {
     private let searchLookup: SearchLookup?
 
     init(configuration: AppConfiguration, communityLookup: CommunityLookup? = nil,
-         searchLookup: SearchLookup? = nil) {
+         searchLookup: SearchLookup? = nil,
+         recentWorkspacesStore: RecentWorkspacesStore = RecentWorkspacesStore()) {
         self.configuration = configuration
         self.communityLookup = communityLookup
         self.searchLookup = searchLookup
+        self.recentWorkspacesStore = recentWorkspacesStore
+        self.recentWorkspaces = recentWorkspacesStore.load()
         if configuration.discoveryConfiguration == nil { present(.notConfigured) }
     }
 
@@ -81,6 +164,10 @@ final class OrganisationEntryModel: ObservableObject {
     var canLookup: Bool {
         isActive && client != nil && !isLoading && !isLocked && normalizedQuery != nil
     }
+    /// Invalid non-empty input can be submitted so Search explains the input rules.
+    var canSubmitSearch: Bool {
+        !organisationSlug.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isLoading && !isLocked
+    }
     /// An attempt runs or a cancelled one returns: the form takes no input.
     var isLocked: Bool { attempt != nil }
     /// The organisation the workspace sign-in button is for: the running attempt's while one runs, whatever
@@ -89,7 +176,7 @@ final class OrganisationEntryModel: ObservableObject {
         if case let .organisation(organisation)? = attempt { return organisation }
         return selected
     }
-    /// The disclosure binds through this key path, for the same reason as `slugInput`. It does not close while
+    /// Navigation binds through this key path, for the same reason as `slugInput`. It does not close while
     /// it holds the running attempt's busy button and Cancel.
     var otherWorkspaceExpandedInput: Bool {
         get { isOtherWorkspaceExpanded }
@@ -277,6 +364,7 @@ final class OrganisationEntryModel: ObservableObject {
             guard let self, !Task.isCancelled, self.isActive, self.currentTicket == ticket else { return }
             self.currentTicket = nil
             self.stateMachine.receive(outcome, for: ticket)
+            self.recordSelection()
             self.publish()
             self.lookupTask = nil
         }
@@ -382,8 +470,31 @@ final class OrganisationEntryModel: ObservableObject {
 
     func select(organisationId: String) {
         guard !isLocked else { return }
-        do { try stateMachine.select(organisationId: organisationId); publish() }
+        do {
+            try stateMachine.select(organisationId: organisationId)
+            recordSelection()
+            publish()
+        }
         catch { present(.protocolViolation) }
+    }
+
+    func selectRecentWorkspace(_ recent: RecentWorkspace) {
+        guard !isLocked, Self.canonicalSlug(recent.slug) else { return }
+        slugInput = recent.slug
+        lookup()
+    }
+
+    func clearRecentWorkspaces() {
+        guard !isLocked else { return }
+        recentWorkspacesStore.clear()
+        recentWorkspaces = []
+    }
+
+    private func recordSelection() {
+        guard case let .selected(organisation) = stateMachine.value else { return }
+        recentWorkspaces = recentWorkspacesStore.record(
+            slug: organisation.organisationSlug, displayName: organisation.displayName
+        )
     }
 
     func reset() {

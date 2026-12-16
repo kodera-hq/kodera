@@ -44,6 +44,31 @@ private final class Verified {
     var organisations: [String] = []
 }
 
+private final class RecentDefaultsSpy: UserDefaults, @unchecked Sendable {
+    private let lock = NSLock()
+    private var writes = 0
+    private var removals = 0
+    private var removing = false
+
+    var mutationCount: Int { lock.withLock { writes + removals } }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        lock.withLock {
+            if !removing { writes += 1 }
+        }
+        super.set(value, forKey: defaultName)
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        lock.withLock {
+            removals += 1
+            removing = true
+        }
+        defer { lock.withLock { removing = false } }
+        super.removeObject(forKey: defaultName)
+    }
+}
+
 @MainActor
 final class OrganisationEntryModelTests: XCTestCase {
     private func configuration() -> AppConfiguration {
@@ -79,7 +104,8 @@ final class OrganisationEntryModelTests: XCTestCase {
         )
     }
 
-    private func model(_ script: ScriptedLookup, search: ScriptedLookup? = nil) -> OrganisationEntryModel {
+    private func model(_ script: ScriptedLookup, search: ScriptedLookup? = nil,
+                       recentWorkspacesStore: RecentWorkspacesStore? = nil) -> OrganisationEntryModel {
         var searchLookup: OrganisationEntryModel.SearchLookup?
         if let search {
             searchLookup = { @Sendable (query: DiscoveryQuery) async -> AnonymousDiscoveryOutcome in
@@ -89,9 +115,13 @@ final class OrganisationEntryModelTests: XCTestCase {
                 }
             }
         }
+        let suiteName = "OrganisationEntryModelTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suiteName)!
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let model = OrganisationEntryModel(configuration: configuration(),
                                            communityLookup: { await script.lookup($0) },
-                                           searchLookup: searchLookup)
+                                           searchLookup: searchLookup,
+                                           recentWorkspacesStore: recentWorkspacesStore ?? RecentWorkspacesStore(defaults: defaults))
         model.activate()
         return model
     }
@@ -115,6 +145,7 @@ final class OrganisationEntryModelTests: XCTestCase {
         model.updateSlug("atelier")
         model.lookup()
         XCTAssertTrue(model.isLoading)
+        XCTAssertFalse(model.canSubmitSearch)
         let running = try XCTUnwrap(model.lookupTask)
         await fulfillment(of: [search.entered], timeout: 5)
         model.beginAttempt(.community(.enter))
@@ -123,6 +154,7 @@ final class OrganisationEntryModelTests: XCTestCase {
         XCTAssertFalse(model.isLoading, "a manual search kept running beside the Community attempt")
         XCTAssertEqual(model.presentation, .cancelled)
         XCTAssertFalse(model.canLookup)
+        XCTAssertFalse(model.canSubmitSearch)
         model.lookup()
         XCTAssertFalse(model.isLoading, "a manual search started during the attempt")
         XCTAssertEqual(search.slugs, ["atelier"])
@@ -280,7 +312,7 @@ final class OrganisationEntryModelTests: XCTestCase {
     /// fill in the light and dark palettes; busy and waiting look different.
     func testStartButtonLabelsMeetAAContrastInEveryStateAndPalette() {
         let palettes: [(String, KoderaTokens.Palette)] = [("light", KoderaTokens.light), ("dark", KoderaTokens.dark)]
-        let kinds: [StartButtonStyle.Kind] = [.prominent, .secondary]
+        let kinds: [StartButtonStyle.Kind] = [.prominent, .secondary, .link]
         let phases: [StartButtonStyle.Phase] = [.busy, .waiting, .ready]
         for (name, palette) in palettes {
             for kind in kinds {
@@ -306,6 +338,335 @@ final class OrganisationEntryModelTests: XCTestCase {
         }
         XCTAssertTrue(OrganisationEntryView.stacksControls(at: .accessibility3))
         XCTAssertFalse(OrganisationEntryView.stacksControls(at: .xxxLarge))
+    }
+
+    private func recentDefaults() throws -> (name: String, defaults: UserDefaults) {
+        let name = "RecentWorkspacesTests." + UUID().uuidString
+        return (name, try XCTUnwrap(UserDefaults(suiteName: name)))
+    }
+
+    func testRecentStoreMaintainsMRUOrderDeduplicatesCapsAndClears() throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        XCTAssertTrue(store.load().isEmpty)
+        for index in 1...7 {
+            store.record(slug: "space0\(index)", displayName: "Workspace \(index)")
+        }
+        XCTAssertEqual(store.load().map(\.slug), ["space07", "space06", "space05", "space04", "space03"])
+        let updated = store.record(slug: "space04", displayName: "Renamed workspace")
+        XCTAssertEqual(updated.map(\.slug), ["space04", "space07", "space06", "space05", "space03"])
+        XCTAssertEqual(updated.first?.displayName, "Renamed workspace")
+        XCTAssertEqual(RecentWorkspacesStore(defaults: defaults).load(), updated)
+        store.clear()
+        XCTAssertTrue(store.load().isEmpty)
+        XCTAssertNil(defaults.object(forKey: "kodera.recent_workspaces.v1"))
+    }
+
+    func testRecentStoreRejectsInvalidAndNonCanonicalSlugsOnSaveAndLoad() throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        let valid = RecentWorkspace(slug: "atelier", displayName: "Atelier")
+        let invalid = ["", "abc", "Atelier", " atelier", "atelier ", "-atelier", "atelier-",
+                       "ate_lier", "ate lier", "atelïer", "atelier\n", String(repeating: "a", count: 21),
+                       "atelier.example", "https://atelier.test", "ada@atelier.test"]
+        store.record(slug: valid.slug, displayName: valid.displayName)
+        for slug in invalid {
+            XCTAssertEqual(store.record(slug: slug, displayName: "Ignored"), [valid], slug)
+        }
+        let poisoned = invalid.map { RecentWorkspace(slug: $0, displayName: "Ignored") } + [valid, valid]
+        defaults.set(try JSONEncoder().encode(poisoned), forKey: "kodera.recent_workspaces.v1")
+        XCTAssertEqual(store.load(), [valid])
+        let stored = try XCTUnwrap(defaults.data(forKey: "kodera.recent_workspaces.v1"))
+        XCTAssertEqual(try JSONDecoder().decode([RecentWorkspace].self, from: stored), [valid])
+    }
+
+    func testRecentStoreFailsClosedOnCorruptJSONAndWrongTypes() throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        for raw in ["{broken", "null", "{}", "[{\"slug\":\"atelier\"}]", "[42]"] {
+            defaults.set(Data(raw.utf8), forKey: "kodera.recent_workspaces.v1")
+            XCTAssertTrue(store.load().isEmpty)
+            XCTAssertNil(defaults.object(forKey: "kodera.recent_workspaces.v1"))
+        }
+        defaults.set("wrong storage type", forKey: "kodera.recent_workspaces.v1")
+        XCTAssertTrue(store.load().isEmpty)
+        XCTAssertNil(defaults.object(forKey: "kodera.recent_workspaces.v1"))
+    }
+
+    func testRecentStoreSanitizesNamesOnSaveAndLoadAndBoundsLoadedHistory() throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        XCTAssertEqual(store.record(slug: "atelier", displayName: "\0At\nel\tier\u{7F}").first?.displayName, "Atelier")
+        XCTAssertEqual(store.record(slug: "atelier", displayName: " \n\t ").first?.displayName, "atelier")
+        let longName = String(repeating: "é", count: 100)
+        XCTAssertEqual(store.record(slug: "atelier", displayName: longName).first?.displayName, String(longName.prefix(80)))
+        let raw = (1...7).map { RecentWorkspace(slug: "space0\($0)", displayName: "\0" + longName + "\n") }
+        defaults.set(try JSONEncoder().encode(raw), forKey: "kodera.recent_workspaces.v1")
+        let loaded = store.load()
+        XCTAssertEqual(loaded.map(\.slug), ["space01", "space02", "space03", "space04", "space05"])
+        XCTAssertTrue(loaded.allSatisfy { $0.displayName == String(longName.prefix(80)) })
+        defaults.set(try JSONEncoder().encode([RecentWorkspace(slug: "atelier", displayName: "\0\n\t")]),
+                     forKey: "kodera.recent_workspaces.v1")
+        XCTAssertEqual(store.load(), [RecentWorkspace(slug: "atelier", displayName: "atelier")])
+    }
+
+    func testRecentStoreBoundsCombiningMarkNamesAndRoundTripsThePayload() throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        let combiningCharacter = "a" + String(repeating: "\u{0301}", count: 40)
+        let boundedName = String(repeating: combiningCharacter, count: 2)
+        let zalgoName = String(repeating: combiningCharacter, count: 80)
+        let oversizedCharacter = "a" + String(repeating: "\u{0301}", count: 3000)
+        XCTAssertEqual(oversizedCharacter.count, 1)
+        XCTAssertGreaterThan(try JSONEncoder().encode([
+            RecentWorkspace(slug: "atelier", displayName: oversizedCharacter)
+        ]).count, 4096)
+        for index in 1...5 {
+            let entries = store.record(slug: "space0\(index)", displayName: zalgoName)
+            XCTAssertEqual(entries.first?.displayName, boundedName,
+                           "The byte limit must preserve whole combining characters")
+            XCTAssertTrue(entries.allSatisfy { $0.displayName.count <= 80 && $0.displayName.utf8.count <= 240 })
+            let data = try XCTUnwrap(defaults.data(forKey: "kodera.recent_workspaces.v1"))
+            XCTAssertLessThanOrEqual(data.count, 4096)
+            XCTAssertEqual(try JSONDecoder().decode([RecentWorkspace].self, from: data), entries)
+            XCTAssertEqual(RecentWorkspacesStore(defaults: defaults).load(), entries)
+        }
+        let entries = store.record(slug: "atelier", displayName: oversizedCharacter)
+        XCTAssertEqual(entries.first?.displayName, "atelier",
+                       "A single character exceeding the byte limit must use the slug fallback")
+        let data = try XCTUnwrap(defaults.data(forKey: "kodera.recent_workspaces.v1"))
+        XCTAssertLessThanOrEqual(data.count, 4096)
+        XCTAssertEqual(RecentWorkspacesStore(defaults: defaults).load(), entries)
+    }
+
+    func testRecentStoreStripsHiddenFormattingAndSeparatorsAndCollapsesWhitespace() throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        let dirty = RecentWorkspace(slug: "atelier",
+            displayName: "  At\u{202E}\u{200B}e\u{200D}l\u{FEFF}ier\u{2028}\u{2029}\0\u{7F}   Coop\u{00A0}  team  ")
+        let clean = RecentWorkspace(slug: "atelier", displayName: "Atelier Coop team")
+        XCTAssertEqual(store.record(slug: dirty.slug, displayName: dirty.displayName), [clean])
+        defaults.set(try JSONEncoder().encode([dirty]), forKey: "kodera.recent_workspaces.v1")
+        XCTAssertEqual(store.load(), [clean])
+        let data = try XCTUnwrap(defaults.data(forKey: "kodera.recent_workspaces.v1"))
+        XCTAssertEqual(try JSONDecoder().decode([RecentWorkspace].self, from: data), [clean])
+    }
+
+    func testRecentStoreRejectsPayloadsAbove4096Bytes() throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        let entries = [RecentWorkspace(slug: "atelier", displayName: "Atelier")]
+        var data = try JSONEncoder().encode(entries)
+        data.append(Data(repeating: 0x20, count: 4096 - data.count))
+        defaults.set(data, forKey: "kodera.recent_workspaces.v1")
+        XCTAssertEqual(store.load(), entries)
+        data.append(0x20)
+        XCTAssertEqual(data.count, 4097)
+        defaults.set(data, forKey: "kodera.recent_workspaces.v1")
+        XCTAssertTrue(store.load().isEmpty)
+        XCTAssertNil(defaults.object(forKey: "kodera.recent_workspaces.v1"))
+    }
+
+    func testRecentStoreCleanLoadsMakeNoRedundantDefaultsWrites() throws {
+        let name = "RecentDefaultsSpyTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(RecentDefaultsSpy(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        XCTAssertTrue(store.load().isEmpty)
+        XCTAssertTrue(store.load().isEmpty)
+        XCTAssertEqual(defaults.mutationCount, 0)
+        let entries = [RecentWorkspace(slug: "atelier", displayName: "Atelier")]
+        defaults.set(try JSONEncoder().encode(entries), forKey: "kodera.recent_workspaces.v1")
+        let before = defaults.mutationCount
+        XCTAssertEqual(store.load(), entries)
+        XCTAssertEqual(store.load(), entries)
+        XCTAssertEqual(defaults.mutationCount, before)
+        defaults.set(Data("{broken".utf8), forKey: "kodera.recent_workspaces.v1")
+        let beforeRepair = defaults.mutationCount
+        XCTAssertTrue(store.load().isEmpty)
+        XCTAssertEqual(defaults.mutationCount, beforeRepair + 1)
+        XCTAssertTrue(store.load().isEmpty)
+        XCTAssertEqual(defaults.mutationCount, beforeRepair + 1)
+    }
+
+    func testRecentStoreSerializesOnlySlugAndDisplayName() throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        store.record(slug: "atelier", displayName: "Atelier")
+        let data = try XCTUnwrap(defaults.data(forKey: "kodera.recent_workspaces.v1"))
+        let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: String]])
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(Set(try XCTUnwrap(entries.first).keys), Set(["slug", "displayName"]))
+        let serialized = String(decoding: data, as: UTF8.self).lowercased()
+        for forbidden in ["issuer", "url", "email", "token"] {
+            XCTAssertFalse(serialized.contains(forbidden))
+        }
+    }
+
+    func testOnlyVerifiedDiscoverySelectionsBecomeRecentWorkspaces() async throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        let search = ScriptedLookup()
+        let model = model(ScriptedLookup(), search: search, recentWorkspacesStore: store)
+        defer { model.deactivate() }
+        model.slugInput = "atelier"
+        XCTAssertTrue(model.recentWorkspaces.isEmpty, "Typing is not discovery")
+        model.lookup()
+        var running = try XCTUnwrap(model.lookupTask)
+        search.answer(.result(.noMatch))
+        await running.value
+        XCTAssertTrue(model.recentWorkspaces.isEmpty)
+        model.lookup()
+        running = try XCTUnwrap(model.lookupTask)
+        search.answer(.failure(.transport(.offline)))
+        await running.value
+        XCTAssertTrue(model.recentWorkspaces.isEmpty)
+        model.lookup()
+        running = try XCTUnwrap(model.lookupTask)
+        search.answer(.result(.multiple([workspace(), community()])))
+        await running.value
+        XCTAssertTrue(model.recentWorkspaces.isEmpty, "Candidates have not been selected")
+        model.select(organisationId: workspace().organisationId)
+        let atelier = RecentWorkspace(slug: "atelier", displayName: "Atelier")
+        XCTAssertEqual(model.recentWorkspaces, [atelier])
+        XCTAssertEqual(store.load(), [atelier])
+        model.reset()
+        XCTAssertEqual(model.recentWorkspaces, [atelier])
+        model.slugInput = "community"
+        model.lookup()
+        running = try XCTUnwrap(model.lookupTask)
+        search.answer(.result(.single(community())))
+        await running.value
+        XCTAssertEqual(model.recentWorkspaces, [RecentWorkspace(slug: "community", displayName: "Community"), atelier])
+        XCTAssertEqual(store.load(), model.recentWorkspaces)
+    }
+
+    func testCancelledDiscoveryNeverRecordsItsLateSelection() async throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let search = ScriptedLookup()
+        let model = model(ScriptedLookup(), search: search, recentWorkspacesStore: RecentWorkspacesStore(defaults: defaults))
+        defer { model.deactivate() }
+        model.slugInput = "atelier"
+        model.lookup()
+        let running = try XCTUnwrap(model.lookupTask)
+        model.cancelLookup()
+        search.answer(.result(.single(workspace())))
+        await running.value
+        XCTAssertTrue(model.recentWorkspaces.isEmpty)
+        XCTAssertNil(defaults.object(forKey: "kodera.recent_workspaces.v1"))
+    }
+
+    func testSelectingARecentWorkspaceRepeatsDiscoveryAndClearingHonorsTheAttemptLock() async throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        let recent = RecentWorkspace(slug: "atelier", displayName: "Previously named workspace")
+        store.record(slug: recent.slug, displayName: recent.displayName)
+        let search = ScriptedLookup()
+        let model = model(ScriptedLookup(), search: search, recentWorkspacesStore: store)
+        defer { model.deactivate() }
+        XCTAssertEqual(model.recentWorkspaces, [recent])
+        model.slugInput = "community"
+        model.selectRecentWorkspace(recent)
+        XCTAssertEqual(model.organisationSlug, "atelier")
+        XCTAssertTrue(model.isLoading)
+        XCTAssertNil(model.signInOrganisation, "A local hint cannot supply sign-in authority")
+        let running = try XCTUnwrap(model.lookupTask)
+        search.answer(.result(.single(workspace())))
+        await running.value
+        XCTAssertEqual(search.slugs, ["atelier"])
+        XCTAssertEqual(model.signInOrganisation, workspace())
+        XCTAssertEqual(model.recentWorkspaces, [RecentWorkspace(slug: "atelier", displayName: "Atelier")])
+        model.beginAttempt(.organisation(workspace()))
+        model.selectRecentWorkspace(RecentWorkspace(slug: "community", displayName: "Community"))
+        model.clearRecentWorkspaces()
+        XCTAssertEqual(model.organisationSlug, "atelier")
+        XCTAssertEqual(store.load().count, 1)
+        XCTAssertEqual(model.recentWorkspaces.count, 1)
+        XCTAssertNil(model.lookupTask)
+        model.endAttempt()
+        model.clearRecentWorkspaces()
+        XCTAssertTrue(model.recentWorkspaces.isEmpty)
+        XCTAssertTrue(store.load().isEmpty)
+    }
+
+    func testInvalidInputIsPresentedOnlyOnSubmitAndEditingClearsIt() throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let search = ScriptedLookup()
+        let model = model(ScriptedLookup(), search: search, recentWorkspacesStore: RecentWorkspacesStore(defaults: defaults))
+        defer { model.deactivate() }
+        XCTAssertEqual(model.presentation, .ready)
+        model.slugInput = "ab"
+        XCTAssertEqual(model.presentation, .ready)
+        XCTAssertFalse(model.canLookup)
+        XCTAssertTrue(model.canSubmitSearch)
+        model.lookup()
+        XCTAssertEqual(model.presentation, .invalidInput)
+        XCTAssertEqual(model.messageKey, "discovery.input_rules")
+        XCTAssertNil(model.lookupTask)
+        model.slugInput = "abc"
+        XCTAssertEqual(model.presentation, .ready, "Editing clears the error even before the input is valid")
+        XCTAssertTrue(search.slugs.isEmpty)
+        XCTAssertTrue(model.recentWorkspaces.isEmpty)
+    }
+
+    func testSearchSubmissionAcceptsInvalidNonEmptyInputAndExplainsIt() {
+        let model = model(ScriptedLookup())
+        defer { model.deactivate() }
+        for empty in ["", " \n\t "] {
+            model.slugInput = empty
+            XCTAssertFalse(model.canSubmitSearch)
+            XCTAssertFalse(model.canLookup)
+        }
+        for invalid in ["ab", "my_org", "  ab  "] {
+            model.slugInput = invalid
+            XCTAssertTrue(model.canSubmitSearch)
+            XCTAssertFalse(model.canLookup)
+            model.lookup()
+            XCTAssertEqual(model.presentation, .invalidInput)
+            XCTAssertEqual(model.messageKey, "discovery.input_rules")
+            XCTAssertNil(model.lookupTask)
+        }
+        model.beginAttempt(.community(.enter))
+        XCTAssertFalse(model.canSubmitSearch)
+        model.endAttempt()
+        XCTAssertTrue(model.canSubmitSearch)
+        model.deactivate()
+        XCTAssertTrue(model.canSubmitSearch)
+        model.lookup()
+        XCTAssertEqual(model.presentation, .notConfigured)
+    }
+
+    func testRecentWorkspaceCannotReuseAuthorityWhenDiscoveryNoLongerFindsIt() async throws {
+        let (name, defaults) = try recentDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = RecentWorkspacesStore(defaults: defaults)
+        let search = ScriptedLookup()
+        let model = model(ScriptedLookup(), search: search, recentWorkspacesStore: store)
+        defer { model.deactivate() }
+        try await select(model, search)
+        let recent = try XCTUnwrap(model.recentWorkspaces.first)
+        model.selectRecentWorkspace(recent)
+        XCTAssertTrue(model.isLoading)
+        XCTAssertNil(model.signInOrganisation)
+        let running = try XCTUnwrap(model.lookupTask)
+        search.answer(.result(.noMatch))
+        await running.value
+        XCTAssertEqual(search.slugs, ["atelier", "atelier"])
+        XCTAssertEqual(model.presentation, .noOrganisation)
+        XCTAssertNil(model.signInOrganisation)
+        XCTAssertEqual(store.load(), [recent], "History is only a navigation hint")
     }
 
     private static func components(_ color: Color) -> [CGFloat] {
