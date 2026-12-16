@@ -31,6 +31,8 @@ pub const MIN_KVKB1_PASSPHRASE_ITERATIONS: u32 = 600_000;
 pub const MAX_KVKB1_PASSPHRASE_ITERATIONS: u32 = 2_000_000;
 /// Maximum exact IEEE-754 JSON integer (`2^53 - 1`).
 pub const MAX_KVKB1_EPOCH: u64 = (1 << 53) - 1;
+/// Narrower epoch bound shared with Web mobile identity transfer.
+pub const MAX_MOBILE_KVKB1_EPOCH: u64 = 0xffff_ffff;
 
 /// Key-derivation mode declared in the `KVKB1` header and bound in AES-GCM AAD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,7 @@ pub enum KeyBackupError {
     CapsuleBounds,
     InvalidMagic,
     InvalidHeader,
+    AuthenticationFailed,
     InvalidPrincipal,
     InvalidEpoch,
     InvalidKdfParameters,
@@ -77,6 +80,7 @@ impl fmt::Display for KeyBackupError {
         let label = match self {
             Self::CapsuleBounds => "capsule size outside permitted bounds",
             Self::InvalidMagic => "missing KVKB1 magic header",
+            Self::AuthenticationFailed => "key backup authentication failed",
             Self::InvalidHeader => "non-canonical or malformed KVKB1 JSON header",
             Self::InvalidPrincipal => "invalid organisation or account identifier",
             Self::InvalidEpoch => "invalid backup epoch integer",
@@ -401,6 +405,50 @@ pub fn validate_relay_kvkb1_capsule(
     Ok(parsed)
 }
 
+/// Inspect untrusted metadata before invoking the host's OS-native PBKDF2.
+/// No password, secret or cryptographic work is required by this entry point.
+pub fn inspect_kvkb1_capsule_header(
+    capsule: &[u8],
+    expected_organisation_id: &str,
+    expected_account_id: &str,
+    expected_epoch: u64,
+) -> Result<ParsedKeyBackupHeader, KeyBackupError> {
+    validate_relay_kvkb1_capsule(
+        capsule,
+        expected_organisation_id,
+        expected_account_id,
+        expected_epoch,
+    )
+}
+
+/// Seal with the narrower Web-compatible mobile epoch bound.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "openmls-engine")]
+pub fn seal_mobile_kvkb1_capsule_with_secret(
+    organisation_id: &str,
+    account_id: &str,
+    backup_epoch: u64,
+    kdf_kind: KeyBackupKdfKind,
+    iterations: u32,
+    secret_material: &[u8; 32],
+    explicit_salt: Option<[u8; 16]>,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, KeyBackupError> {
+    if backup_epoch > MAX_MOBILE_KVKB1_EPOCH {
+        return Err(KeyBackupError::InvalidEpoch);
+    }
+    seal_kvkb1_capsule_with_secret(
+        organisation_id,
+        account_id,
+        backup_epoch,
+        kdf_kind,
+        iterations,
+        secret_material,
+        explicit_salt,
+        plaintext,
+    )
+}
+
 /// Seals plaintext into a canonical `KVKB1` archive using RFC 5869 `HKDF-SHA-256`
 /// and `AES-256-GCM` over the exact 7-element canonical header AAD.
 ///
@@ -546,7 +594,7 @@ pub fn open_kvkb1_capsule_with_secret(
             plain.as_mut_slice().into(),
             &tag,
         )
-        .map_err(|_| KeyBackupError::InvalidHeader)?;
+        .map_err(|_| KeyBackupError::AuthenticationFailed)?;
     Ok(plain)
 }
 
@@ -785,8 +833,9 @@ mod tests {
             payload
         );
 
-        assert!(
-            open_kvkb1_capsule_with_secret(&capsule, ORG_ID, USER_ID, 3, &[0x78u8; 32]).is_err()
+        assert_eq!(
+            open_kvkb1_capsule_with_secret(&capsule, ORG_ID, USER_ID, 3, &[0x78u8; 32]),
+            Err(KeyBackupError::AuthenticationFailed)
         );
         assert!(open_kvkb1_capsule_with_secret(&capsule, ORG_ID, USER_ID, 4, &secret).is_err());
 

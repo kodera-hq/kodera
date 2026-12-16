@@ -29,13 +29,17 @@ mod native_scope;
 pub use native_scope::{NativeCryptoError, NativeRoomScope, MAX_NATIVE_MESSAGE_BYTES};
 
 pub mod key_backup;
-#[cfg(feature = "openmls-engine")]
-pub use key_backup::{open_kvkb1_capsule_with_secret, seal_kvkb1_capsule_with_secret};
 pub use key_backup::{
-    parse_kvkb1_capsule, validate_relay_kvkb1_capsule, KeyBackupError, KeyBackupKdfKind,
-    ParsedKeyBackupHeader, KVKB1_DOMAIN, KVKB1_MAGIC, KVKB1_VERSION, MAX_KVKB1_EPOCH,
-    MAX_KVKB1_HEADER_BYTES, MAX_KVKB1_PASSPHRASE_ITERATIONS, MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES,
-    MIN_KVKB1_CAPSULE_BYTES, MIN_KVKB1_CIPHERTEXT_BYTES, MIN_KVKB1_PASSPHRASE_ITERATIONS,
+    inspect_kvkb1_capsule_header, parse_kvkb1_capsule, validate_relay_kvkb1_capsule,
+    KeyBackupError, KeyBackupKdfKind, ParsedKeyBackupHeader, KVKB1_DOMAIN, KVKB1_MAGIC,
+    KVKB1_VERSION, MAX_KVKB1_EPOCH, MAX_KVKB1_HEADER_BYTES, MAX_KVKB1_PASSPHRASE_ITERATIONS,
+    MAX_MOBILE_KVKB1_EPOCH, MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES, MIN_KVKB1_CAPSULE_BYTES,
+    MIN_KVKB1_CIPHERTEXT_BYTES, MIN_KVKB1_PASSPHRASE_ITERATIONS,
+};
+#[cfg(feature = "openmls-engine")]
+pub use key_backup::{
+    open_kvkb1_capsule_with_secret, seal_kvkb1_capsule_with_secret,
+    seal_mobile_kvkb1_capsule_with_secret,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,10 +64,7 @@ pub use mobile_vault_v2::{
     VaultV2Error, SESSION_VAULT_V2_MAGIC,
 };
 
-#[cfg(all(
-    feature = "native-crypto",
-    any(test, all(target_arch = "wasm32", feature = "browser-bindings"))
-))]
+#[cfg(feature = "native-crypto")]
 pub(crate) mod device_http_record;
 
 mod proximity_beacon_v2;
@@ -129,12 +130,16 @@ mod browser_room_bindings;
     target_os = "unknown"
 ))]
 mod browser_room_host;
-#[cfg(all(
-    feature = "browser-bindings",
-    target_arch = "wasm32",
-    target_os = "unknown"
-))]
+// The byte-frozen codec retains helpers used only by the WASM adapter.
+#[cfg(feature = "native-crypto")]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod browser_room_state;
+#[cfg(feature = "native-crypto")]
+pub mod confidential_records;
+#[cfg(feature = "native-crypto")]
+pub mod confidential_room;
+#[cfg(feature = "native-crypto")]
+pub mod mobile_vault_envelope;
 #[cfg(all(
     feature = "browser-bindings",
     target_arch = "wasm32",

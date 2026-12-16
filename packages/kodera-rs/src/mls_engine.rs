@@ -31,6 +31,8 @@ mod persistence;
 pub use persistence::SealedMlsState;
 mod device;
 mod relay_statement;
+#[cfg(feature = "native-crypto")]
+pub(crate) use device::PreparedInitialRoomWrite;
 pub use device::{
     InitialMlsRoomWrite, MlsDeviceScope, MlsDeviceStore, MlsDeviceStoreError,
     MlsDeviceWrappingKeys, MlsDeviceWrite, OpenMlsDevice, PendingMlsPackageId, PendingMlsWelcome,
@@ -39,11 +41,7 @@ pub use device::{
 pub use relay_statement::{
     build_verification_statement, RelayAlgorithm, RelayId, RelayStatement, SignedRelayRequest,
 };
-#[cfg(all(
-    feature = "browser-bindings",
-    target_arch = "wasm32",
-    target_os = "unknown"
-))]
+#[cfg(feature = "native-crypto")]
 pub(crate) use relay_statement::{sign_room_relay_request, RoomRelayStatement};
 
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -390,6 +388,7 @@ impl OpenMlsSession {
     }
 
     #[cfg(any(
+        feature = "native-crypto",
         test,
         all(
             feature = "browser-bindings",
@@ -414,6 +413,7 @@ impl OpenMlsSession {
     }
 
     #[cfg(any(
+        feature = "native-crypto",
         test,
         all(
             feature = "browser-bindings",
@@ -429,6 +429,7 @@ impl OpenMlsSession {
     }
 
     #[cfg(any(
+        feature = "native-crypto",
         test,
         all(
             feature = "browser-bindings",

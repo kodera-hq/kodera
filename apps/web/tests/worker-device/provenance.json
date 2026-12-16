@@ -39,6 +39,14 @@
       "sha256": "490bfa95d4731ec5c38317fb3ade42a2a26bb0a10ba71efa4ecadc207f051878"
     },
     {
+      "path": "packages/kodera-rs/src/confidential_records.rs",
+      "sha256": "a457598fc931764210654b8c46c2fde626cce5de0098278071bce27592dc1028"
+    },
+    {
+      "path": "packages/kodera-rs/src/confidential_room.rs",
+      "sha256": "b234275bc5ca6f13d5750acddcf590c26eb2f26d2d4ab491097cc73f2d2f1692"
+    },
+    {
       "path": "packages/kodera-rs/src/device_http_record.rs",
       "sha256": "bc97df91faa6c82507c87114ce4c66676e03cf9322ff0784cb7124f5a514fd7d"
     },
@@ -48,27 +56,27 @@
     },
     {
       "path": "packages/kodera-rs/src/key_backup.rs",
-      "sha256": "6df9cd58e311b6b62b3d019c407e19273b773e1bf8bffb359c4ff7453940cf32"
+      "sha256": "f3503daa20a87c52d716abcbb3d3892e60aeca6d32a63a903b4b68ac02a275f5"
     },
     {
       "path": "packages/kodera-rs/src/lib.rs",
-      "sha256": "6182fac397bd0c58ef7693f42078718630a59e8e1cc9c13c58d39ac77fb48d62"
+      "sha256": "0384e8d13263a253fe8fe0dc1def3b017cfb6940d9b00fd800df26559f95732d"
     },
     {
       "path": "packages/kodera-rs/src/megolm_engine.rs",
-      "sha256": "87440b476152bf5e1ae4149210209069b57c522e41153a10b32f6032cfa02ba5"
+      "sha256": "dab287b82f6e18ae5c66cf8aa7518bfe8d1fa966f9dce8928fa4bedd50ee9d6d"
     },
     {
       "path": "packages/kodera-rs/src/mls_engine.rs",
-      "sha256": "d6c71b4c53c447a0b532fee0f3d71f2cf9731cc4c9e56ceb3d9abb7cf053d193"
+      "sha256": "f2f38ea93779c339c6b6db8089a7285564a12c5484995902263b6cf2789ff61b"
     },
     {
       "path": "packages/kodera-rs/src/mls_engine/device.rs",
-      "sha256": "0267933df6b5a26295b4da9e1cf3228c6800051e024d8b0e5ba56182ecdf72dd"
+      "sha256": "d18fe590398a63ab1c20254b80017bce06cb9011634c0fd10dfe8377b8b2be0c"
     },
     {
       "path": "packages/kodera-rs/src/mls_engine/persistence.rs",
-      "sha256": "02eee992178e597a25ace14bbefb2caecc451947709f263c2488f7b0b7ad30ce"
+      "sha256": "797e6b26dd143b175600c2f55b99d9557b0a2899a4e2d12d596304d218b72f35"
     },
     {
       "path": "packages/kodera-rs/src/mls_engine/provider_generation_tests.rs",
@@ -76,7 +84,7 @@
     },
     {
       "path": "packages/kodera-rs/src/mls_engine/relay_statement.rs",
-      "sha256": "29cb3b3e2601bdeafea7678d0ef255ce11536d43808d2eb1aba459d62ccecb3a"
+      "sha256": "6593b8ae89a82c964b8a1a6a462460efcdcf46533b6ddb855fdf9683f0681f55"
     },
     {
       "path": "packages/kodera-rs/src/mls_engine/session.rs",
@@ -89,6 +97,10 @@
     {
       "path": "packages/kodera-rs/src/mobile_ffi.rs",
       "sha256": "72ea8b65976beeebf25b76f98c211db775fb09ebbece441ba465cc29cb7d5921"
+    },
+    {
+      "path": "packages/kodera-rs/src/mobile_vault_envelope.rs",
+      "sha256": "4d5b44b8b88b68afd34deea5da0f57d6a85b2c28efd9fd90b046566f30bbdbf1"
     },
     {
       "path": "packages/kodera-rs/src/mobile_vault_v2.rs",
