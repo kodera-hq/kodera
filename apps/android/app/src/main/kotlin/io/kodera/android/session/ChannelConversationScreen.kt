@@ -1,5 +1,7 @@
 package io.kodera.android.session
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -14,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,29 +44,30 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -117,23 +121,33 @@ import io.kodera.android.ui.kit.KIcon
 import io.kodera.android.ui.kit.KIconButton
 import io.kodera.android.ui.kit.KIconName
 import io.kodera.android.ui.kit.KIconSize
+import io.kodera.android.ui.kit.KMentionBadge
 import io.kodera.android.ui.kit.KSkeleton
+import io.kodera.android.ui.kit.KToast
+import io.kodera.android.ui.kit.kFormatBadgeCount
+import io.kodera.android.ui.kit.kHitTarget
 import io.kodera.android.ui.screens.ConversationDayBucket
+import io.kodera.android.ui.screens.ConversationJumpState
 import io.kodera.android.ui.screens.ConversationTimelineItem
+import io.kodera.android.ui.screens.MessageActionSheet
+import io.kodera.android.ui.screens.appendedTailCount
 import io.kodera.android.ui.screens.buildConversationTimelineItems
 import io.kodera.android.ui.screens.formatConversationDateHeader
 import io.kodera.android.ui.screens.formatConversationMessageTime
-import io.kodera.android.ui.theme.CielBadgePill
+import io.kodera.android.ui.screens.isLazyListAtBottom
+import io.kodera.android.ui.screens.reduceJumpState
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
 import kotlin.math.roundToInt
@@ -1002,17 +1016,86 @@ fun ChannelConversationScreen(
         }
     }
 
-    val showLoadError = controller.timelineState == ConversationTimelineState.FAILED
-    LaunchedEffect(controller.messages.lastOrNull()?.key, showLoadError) {
-        if (timelineItems.isNotEmpty()) {
-            val leadingStateItems = if (showLoadError) 1 else 0
-            val targetIndex = leadingStateItems + timelineItems.lastIndex
-            if (reduceMotion) {
-                listState.scrollToItem(targetIndex)
-            } else {
-                listState.animateScrollToItem(targetIndex)
+    val tailKey = controller.messages.lastOrNull()?.key
+    val isAtBottom by remember(listState) {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            isLazyListAtBottom(layout.visibleItemsInfo.lastOrNull()?.index, layout.totalItemsCount)
+        }
+    }
+    var jumpState by remember(controller) { mutableStateOf(ConversationJumpState()) }
+    var lastObservedTailKey by remember(controller) { mutableStateOf<String?>(null) }
+    var jumpRequest by remember(controller) { mutableIntStateOf(0) }
+    val lastIndex = timelineItems.lastIndex + if (controller.timelineState == ConversationTimelineState.FAILED) 1 else 0
+
+    LaunchedEffect(controller, tailKey, jumpRequest) {
+        val previousTail = lastObservedTailKey
+        lastObservedTailKey = tailKey
+        if (tailKey == null) {
+            jumpState = ConversationJumpState()
+        } else {
+            val messages = controller.messages
+            val appended = appendedTailCount(previousTail, messages.map { it.key })
+            val localSend = messages.lastOrNull()?.deliveryStatus == MatrixDeliveryStatus.SENDING
+            // Decide whether to follow using the reader's position before this tail was laid out.
+            jumpState = reduceJumpState(jumpState, previousTail == null || jumpState.isAtBottom, appended, localSend)
+            if (jumpState.isAtBottom) {
+                // A manual drag can cancel the scroll. Keep observing the viewport afterwards.
+                coroutineScope {
+                    launch {
+                        if (reduceMotion) listState.scrollToItem(lastIndex) else listState.animateScrollToItem(lastIndex)
+                    }.join()
+                }
             }
         }
+        snapshotFlow { if (controller.messages.lastOrNull()?.key == tailKey) isAtBottom else null }.collect { atBottom ->
+            if (atBottom != null) jumpState = reduceJumpState(jumpState, atBottom, 0, false)
+        }
+    }
+
+    var actionMessageKey by remember(controller) { mutableStateOf<String?>(null) }
+    var showCopied by remember(controller) { mutableStateOf(false) }
+    val accessibility = LocalAccessibilityManager.current
+    LaunchedEffect(showCopied) {
+        if (showCopied) {
+            delay(accessibility?.calculateRecommendedTimeoutMillis(3_000L, containsText = true) ?: 3_000L)
+            showCopied = false
+        }
+    }
+    val actionMessage = actionMessageKey?.let { key ->
+        controller.messages.find { it.key == key && !it.isRedacted && it.deliveryStatus != MatrixDeliveryStatus.FAILED }
+    }
+    LaunchedEffect(actionMessageKey, actionMessage == null) {
+        if (actionMessageKey != null && actionMessage == null) {
+            actionMessageKey = null
+        }
+    }
+    if (actionMessage != null) {
+        fun copyMessageText() {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText(actionMessage.senderDisplayName, actionMessage.body))
+            showCopied = true
+        }
+
+        MessageActionSheet(
+            message = actionMessage,
+            canReact = ChannelConversationController.canReact(actionMessage),
+            onSelectEmoji = { emoji ->
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                controller.toggleReaction(actionMessage, emoji)
+            },
+            onReply = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                controller.selectReplyTarget(actionMessage)
+            },
+            onCopyText = if (actionMessage.body.isNotEmpty()) ::copyMessageText else null,
+            onShare = {
+                val text = ChannelConversationController.shareableText(actionMessage, controller.scope.channelName)
+                val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+                shareLauncher.launch(Intent.createChooser(intent, shareTitle))
+            },
+            onDismiss = { actionMessageKey = null },
+        )
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
@@ -1027,83 +1110,98 @@ fun ChannelConversationScreen(
             )
             HorizontalDivider(thickness = KoderaTokens.Mobile.Border.hairline, color = palette.borderSoft)
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = KoderaTokens.Space.s4),
-                contentPadding = PaddingValues(vertical = KoderaTokens.Space.s2),
-                verticalArrangement = Arrangement.spacedBy(
-                    0.dp, if (timelineItems.isEmpty()) Alignment.CenterVertically else Alignment.Top,
-                ),
-            ) {
-                when (controller.timelineState) {
-                    ConversationTimelineState.LOADING -> item(key = "state:loading") { ConversationLoadingState() }
-                    ConversationTimelineState.FAILED -> item(key = "state:failed") {
-                        KEmptyState(
-                            icon = KIconName.Warning,
-                            title = stringResource(controller.timelineErrorRes),
-                            actionLabel = controller.messagesActionRes?.let { stringResource(it) },
-                            actionEnabled = !controller.isSyncing,
-                            onAction = controller::retryByMember,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = KoderaTokens.Space.s4),
+                    contentPadding = PaddingValues(vertical = KoderaTokens.Space.s2),
+                    verticalArrangement = Arrangement.spacedBy(
+                        0.dp, if (timelineItems.isEmpty()) Alignment.CenterVertically else Alignment.Top,
+                    ),
+                ) {
+                    when (controller.timelineState) {
+                        ConversationTimelineState.LOADING -> item(key = "state:loading") { ConversationLoadingState() }
+                        ConversationTimelineState.FAILED -> item(key = "state:failed") {
+                            KEmptyState(
+                                icon = KIconName.Warning,
+                                title = stringResource(controller.timelineErrorRes),
+                                actionLabel = controller.messagesActionRes?.let { stringResource(it) },
+                                actionEnabled = !controller.isSyncing,
+                                onAction = controller::retryByMember,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+                        ConversationTimelineState.EMPTY -> item(key = "state:empty") {
+                            KEmptyState(icon = KIconName.Chat, title = stringResource(R.string.conversation_empty_timeline))
+                        }
+                        ConversationTimelineState.MESSAGES -> Unit
                     }
-                    ConversationTimelineState.EMPTY -> item(key = "state:empty") {
-                        KEmptyState(icon = KIconName.Chat, title = stringResource(R.string.conversation_empty_timeline))
+                    items(timelineItems, key = { item ->
+                        when (item) {
+                            is ConversationTimelineItem.DaySeparator -> item.id
+                            is ConversationTimelineItem.Message -> "message:${item.message.key}"
+                        }
+                    }) { item ->
+                        if (item is ConversationTimelineItem.DaySeparator) {
+                            ConversationDaySeparator(item.bucket)
+                        } else if (item is ConversationTimelineItem.Message) {
+                            val message = item.message
+                            ConversationMessageItem(
+                                message = message,
+                                isGroupedContinuation = item.isGroupedContinuation,
+                                canRetrySend = canRetrySend,
+                                failedSendHintRes = controller.failedSendHintRes,
+                                onDeleteSend = controller::deleteFailedMessage,
+                                onReply = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    controller.selectReplyTarget(message)
+                                },
+                                onOpenActions = {
+                                    showCopied = false
+                                    actionMessageKey = message.key
+                                },
+                                onSelectEmoji = { emoji ->
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    controller.toggleReaction(message, emoji)
+                                },
+                                onRetrySend = { txnId ->
+                                    controller.retryFailedMessage(txnId)
+                                },
+                            )
+                        }
                     }
-                    ConversationTimelineState.MESSAGES -> Unit
                 }
-                items(timelineItems, key = { item ->
-                    when (item) {
-                        is ConversationTimelineItem.DaySeparator -> item.id
-                        is ConversationTimelineItem.Message -> "message:${item.message.key}"
+                if (jumpState.shouldShowJumpButton && timelineItems.isNotEmpty()) {
+                    val jumpLabel = stringResource(R.string.conversation_jump_to_bottom)
+                    val unreadLabel = kFormatBadgeCount(jumpState.unreadBelowCount)
+                    Row(
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(KoderaTokens.Space.s4)
+                            .clip(CircleShape).background(palette.elevated)
+                            .border(KoderaTokens.Mobile.Border.hairline, palette.borderSoft, CircleShape)
+                            .clickable(role = Role.Button) {
+                                jumpState = ConversationJumpState()
+                                jumpRequest++
+                            }
+                            .semantics {
+                                contentDescription = jumpLabel
+                                unreadLabel?.let { stateDescription = it }
+                            }
+                            .kHitTarget().padding(horizontal = KoderaTokens.Space.s3),
+                        horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        KIcon(KIconName.ChevronDown, contentDescription = null, tint = palette.ink)
+                        KMentionBadge(jumpState.unreadBelowCount, modifier = Modifier.clearAndSetSemantics {})
                     }
-                }) { item ->
-                    if (item is ConversationTimelineItem.DaySeparator) {
-                        ConversationDaySeparator(item.bucket)
-                    } else if (item is ConversationTimelineItem.Message) {
-                        val message = item.message
-                        ConversationMessageItem(
-                            message = message,
-                            isGroupedContinuation = item.isGroupedContinuation,
-                            canRetrySend = canRetrySend,
-                            failedSendHintRes = controller.failedSendHintRes,
-                            onDeleteSend = controller::deleteFailedMessage,
-                            isReactionBarExpanded = controller.expandedReactionMessageKey == message.key,
-                            onReply = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                controller.selectReplyTarget(message)
-                            },
-                            onToggleReactionBar = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                controller.toggleReactionBar(message.key)
-                            },
-                            onSelectEmoji = { emoji ->
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                controller.toggleReaction(message, emoji)
-                            },
-                            onShare = {
-                                val text = ChannelConversationController.shareableText(
-                                    message = message,
-                                    channelName = controller.scope.channelName,
-                                )
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, text)
-                                }
-                                shareLauncher.launch(Intent.createChooser(sendIntent, shareTitle))
-                            },
-                            onRetrySend = { txnId ->
-                                controller.retryFailedMessage(txnId)
-                            },
-                        )
-                    }
+                }
+                if (showCopied) {
+                    KToast(stringResource(R.string.conversation_message_copied),
+                        modifier = Modifier.align(Alignment.TopCenter).padding(KoderaTokens.Space.s4))
                 }
             }
 
-            HorizontalDivider(color = palette.hairline)
             ConversationComposerBar(
                 controller = controller,
                 onPickAttachment = {
@@ -1328,11 +1426,9 @@ private fun ConversationMessageItem(
     canRetrySend: Boolean,
     failedSendHintRes: Int?,
     onDeleteSend: (String) -> Boolean,
-    isReactionBarExpanded: Boolean,
     onReply: () -> Unit,
-    onToggleReactionBar: () -> Unit,
+    onOpenActions: () -> Unit,
     onSelectEmoji: (String) -> Unit,
-    onShare: () -> Unit,
     onRetrySend: (String) -> Unit,
 ) {
     val spacing = if (isGroupedContinuation) KoderaTokens.Space.s1 else KoderaTokens.Space.s3
@@ -1347,6 +1443,8 @@ private fun ConversationMessageItem(
     val density = LocalDensity.current
     val maxSwipePx = with(density) { KoderaTokens.Space.s12.toPx() }
     val thresholdPx = maxSwipePx * 0.85f
+    val replyToCurrentMessage by rememberUpdatedState(onReply)
+    val openCurrentActions by rememberUpdatedState(onOpenActions)
     var dragOffsetPx by remember(message.key) { mutableFloatStateOf(0f) }
     var isDragging by remember(message.key) { mutableStateOf(false) }
     var didTriggerSwipe by remember(message.key) { mutableStateOf(false) }
@@ -1388,10 +1486,17 @@ private fun ConversationMessageItem(
                             dragOffsetPx = next
                             if (next >= thresholdPx && !didTriggerSwipe) {
                                 didTriggerSwipe = true
-                                onReply()
+                                replyToCurrentMessage()
                             }
                         },
                     )
+                }
+            }
+            .pointerInput(message.key, message.isRedacted) {
+                if (!message.isRedacted) {
+                    detectTapGestures(onLongPress = {
+                        if (!isDragging && dragOffsetPx == 0f) openCurrentActions()
+                    })
                 }
             }
             .padding(top = spacing),
@@ -1526,69 +1631,9 @@ private fun ConversationMessageItem(
                 }
             }
 
-            if (isReactionBarExpanded && reactionsAllowed) {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                ) {
-                    for (emoji in ReactionKeyValidator.QUICK_PALETTE) {
-                        Box(
-                            modifier = Modifier
-                                .widthIn(min = KoderaTokens.Space.s12)
-                                .heightIn(min = KoderaTokens.Space.s12)
-                                .clip(RoundedCornerShape(KoderaTokens.Radius.md))
-                                .background(palette.elevated)
-                                .semantics {
-                                    role = Role.Button
-                                    contentDescription = emoji
-                                }
-                                .clickable { onSelectEmoji(emoji) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(text = emoji, style = NativeTypography.heading)
-                        }
-                    }
-                }
-            }
-
-            if (!message.isRedacted) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                ) {
-                    TextButton(
-                        onClick = onReply,
-                        modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.conversation_reply_action),
-                            style = NativeTypography.caption,
-                            color = palette.ink2,
-                        )
-                    }
-                    TextButton(
-                        onClick = onToggleReactionBar,
-                        enabled = reactionsAllowed,
-                        modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.conversation_react_action),
-                            style = NativeTypography.caption,
-                            color = if (reactionsAllowed) palette.ink2 else palette.ink3,
-                        )
-                    }
-                    TextButton(
-                        onClick = onShare,
-                        modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.conversation_share_action),
-                            style = NativeTypography.caption,
-                            color = palette.ink2,
-                        )
-                    }
-                }
-            }
+        }
+        if (!message.isRedacted) {
+            KIconButton(KIconName.More, stringResource(R.string.conversation_message_actions), onOpenActions)
         }
     }
 }
@@ -1600,46 +1645,26 @@ private fun ConversationComposerBar(
     onSend: () -> Unit,
 ) {
     val palette = LocalKoderaPalette.current
+    HorizontalDivider(thickness = KoderaTokens.Mobile.Border.hairline, color = palette.borderSoft)
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.surface)
-            .padding(horizontal = KoderaTokens.Space.s4, vertical = KoderaTokens.Space.s3),
+        modifier = Modifier.fillMaxWidth().background(palette.surface)
+            .padding(horizontal = KoderaTokens.Space.s4, vertical = KoderaTokens.Space.s2),
         verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
     ) {
-        val replyTarget = controller.activeReplyTarget
-        if (replyTarget != null) {
+        controller.activeReplyTarget?.let { target ->
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(KoderaTokens.Radius.md))
-                    .background(palette.accentSoft)
-                    .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
+                modifier = Modifier.fillMaxWidth().background(palette.accentSoft, RoundedCornerShape(KoderaTokens.Radius.md))
+                    .padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
+                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.conversation_replying_to),
-                        style = NativeTypography.caption,
-                        color = palette.accentInk,
-                    )
-                    Text(
-                        text = "${replyTarget.senderDisplayName}: ${replyTarget.body}",
-                        style = NativeTypography.caption,
-                        color = palette.ink2,
-                    )
+                Box(Modifier.width(KoderaTokens.Space.s1).heightIn(min = KoderaTokens.Space.s8).background(palette.action))
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.conversation_replying_to), style = NativeTypography.mobile.caption, color = palette.accentInk)
+                    Text("${target.senderDisplayName}: ${target.body}", style = NativeTypography.mobile.caption,
+                        color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
-                TextButton(
-                    onClick = controller::clearReplyTarget,
-                    modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                ) {
-                    Text(
-                        text = stringResource(R.string.conversation_cancel_reply),
-                        style = NativeTypography.caption,
-                        color = palette.accentInk,
-                    )
-                }
+                KIconButton(KIconName.Close, stringResource(R.string.conversation_cancel_reply), controller::clearReplyTarget)
             }
         }
 
@@ -1650,27 +1675,12 @@ private fun ConversationComposerBar(
             ) {
                 controller.stagedAttachments.forEachIndexed { index, payload ->
                     Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(KoderaTokens.Radius.md))
-                            .background(palette.muted)
-                            .padding(start = KoderaTokens.Space.s3, end = KoderaTokens.Space.s1),
+                        modifier = Modifier.background(palette.muted, CircleShape).padding(start = KoderaTokens.Space.s3),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = "📎 ${payload.filename}",
-                            style = NativeTypography.monoCaption,
-                            color = palette.ink,
-                        )
-                        TextButton(
-                            onClick = { controller.removeStagedAttachment(index) },
-                            modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.conversation_remove_attachment),
-                                style = NativeTypography.caption,
-                                color = palette.ink2,
-                            )
-                        }
+                        Text(payload.filename, style = NativeTypography.mobile.caption, color = palette.ink)
+                        KIconButton(KIconName.Close, stringResource(R.string.conversation_remove_attachment),
+                            onClick = { controller.removeStagedAttachment(index) })
                     }
                 }
             }
@@ -1678,51 +1688,74 @@ private fun ConversationComposerBar(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Bottom,
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
         ) {
-            OutlinedButton(
-                onClick = onPickAttachment,
-                enabled = controller.composerEnabled,
-                modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
+            val attachLabel = stringResource(R.string.conversation_attach_action)
+            Box(
+                modifier = Modifier.kHitTarget().clip(CircleShape)
+                    .clickable(enabled = controller.composerEnabled, role = Role.Button, onClick = onPickAttachment)
+                    .semantics { contentDescription = attachLabel },
+                contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = stringResource(R.string.conversation_attach_action),
-                    style = NativeTypography.caption,
-                    color = palette.accentInk,
-                )
+                Box(
+                    modifier = Modifier.size(KoderaTokens.Mobile.Composer.attachSize)
+                        .background(if (controller.composerEnabled) palette.muted else palette.disabled, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KIcon(KIconName.Add, contentDescription = null,
+                        tint = if (controller.composerEnabled) palette.ink2 else palette.onDisabled)
+                }
             }
-            OutlinedTextField(
+            val fieldShape = RoundedCornerShape(KoderaTokens.Radius.xl)
+            val placeholder = stringResource(R.string.conversation_composer_placeholder)
+            val fieldContainer = if (controller.composerEnabled) palette.sunken else palette.disabled
+            val fieldBorder = if (controller.composerEnabled) palette.borderInput else palette.borderSoft
+            val fieldPlaceholder = if (controller.composerEnabled) palette.placeholder else palette.onDisabled
+            BasicTextField(
                 value = controller.composerText,
                 enabled = controller.composerEnabled,
                 onValueChange = controller::updateComposerText,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = KoderaTokens.Space.s12),
-                textStyle = NativeTypography.body,
-                placeholder = {
-                    Text(
-                        text = stringResource(R.string.conversation_composer_placeholder),
-                        style = NativeTypography.body,
-                        color = palette.placeholder,
-                    )
+                modifier = Modifier.weight(1f).heightIn(min = KoderaTokens.Mobile.HitTarget.minimum)
+                    .semantics { contentDescription = placeholder },
+                textStyle = NativeTypography.mobile.body.copy(color = if (controller.composerEnabled) palette.ink else palette.onDisabled),
+                cursorBrush = SolidColor(palette.action),
+                maxLines = KoderaTokens.Mobile.Composer.maxLines,
+                decorationBox = { input ->
+                    Box(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Mobile.HitTarget.minimum),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Mobile.Composer.minHeight)
+                                .background(fieldContainer, fieldShape)
+                                .border(KoderaTokens.Mobile.Border.hairline, fieldBorder, fieldShape)
+                                .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (controller.composerText.isEmpty()) {
+                                Text(placeholder, style = NativeTypography.mobile.body, color = fieldPlaceholder,
+                                    modifier = Modifier.clearAndSetSemantics {})
+                            }
+                            input()
+                        }
+                    }
                 },
-                minLines = 1,
-                maxLines = 6,
             )
-            Button(
-                onClick = onSend,
-                enabled = controller.canSend,
-                modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.action,
-                    contentColor = palette.onInverse,
-                ),
+            val sendLabel = stringResource(R.string.conversation_send_action)
+            Box(
+                modifier = Modifier.kHitTarget().clip(CircleShape)
+                    .clickable(enabled = controller.canSend, role = Role.Button, onClick = onSend)
+                    .semantics { contentDescription = sendLabel },
+                contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = stringResource(R.string.conversation_send_action),
-                    style = NativeTypography.emphasis,
-                )
+                Box(
+                    modifier = Modifier.size(KoderaTokens.Mobile.Composer.sendSize)
+                        .background(if (controller.canSend) palette.action else palette.disabled, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KIcon(KIconName.Send, contentDescription = null, tint = if (controller.canSend) palette.onInverse else palette.onDisabled)
+                }
             }
         }
     }
