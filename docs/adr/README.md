@@ -98,6 +98,7 @@ as [`GOVERNANCE.md`](../../GOVERNANCE.md#3-architectural-changes-docsrfcs) descr
 | Identifier | Decision |
 | :--- | :--- |
 | `FFI-ADR-0001` | [ADR-0001: Isolate generated native crypto bindings from the safe Rust core](../../packages/kodera-rs-ffi/docs/adr/0001-isolate-native-crypto-bridge.md) |
+| `FFI-ADR-0002` | [ADR-0002: Production confidential FFI and vault boundary](../../packages/kodera-rs-ffi/docs/adr/0002-production-confidential-ffi-and-vault-boundary.md) |
 
 <!-- adr-index:end -->
 

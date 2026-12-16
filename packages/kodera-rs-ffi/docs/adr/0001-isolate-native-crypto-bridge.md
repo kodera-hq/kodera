@@ -1,6 +1,6 @@
 # ADR-0001: Isolate generated native crypto bindings from the safe Rust core
 
-**Status:** Proposed
+**Status:** Accepted (amended by [FFI-ADR-0002](0002-production-confidential-ffi-and-vault-boundary.md) for the production host-secret and backup-secret crossing)
 **Exception owner:** Security Maintainers (Ring 0), responsible for export and dependency-upgrade review
 **Deciders:** the maintainers; bridge, boundary and size ceiling authorised by the project owner
 
@@ -11,8 +11,9 @@ The native clients need the same cryptographic engines as the browser.
 `#![forbid(unsafe_code)]`. Its empty `uniffi-bindings` feature supplies no ABI.
 The project owner's D-G1, D-G2 and D-G3 decisions select UniFFI with pinned
 Android JNA, a separate bridge crate, and an incremental ceiling of 20,000,000
-bytes per platform (Android per ABI, iOS after thinning). This record remains
-Proposed for review of the concrete boundary and spike evidence.
+bytes per platform (Android per ABI, iOS after thinning). The concrete spike
+boundary and its evidence are accepted; production qualification gates are
+carried forward normatively into FFI-ADR-0002, Decision §6.
 
 ## Decision
 
@@ -22,19 +23,25 @@ weaken its lint, move cryptography into adapters or enable its empty binding
 feature. Pin UniFFI to `=0.31.1` (MPL-2.0). Generate Swift and Kotlin together
 using that version. Swift uses the C ABI directly; Kotlin uses exactly
 `net.java.dev.jna:jna:5.19.1@aar`, with a strict version constraint when integrated
-(aligned with `io.livekit:livekit-android:2.31.0` / `livekit-ffi-android:0.13.2` so
-both native bridges share one pinned JNA runtime without transitive conflict).
+(anticipating alignment with `io.livekit:livekit-android:2.31.0` /
+`livekit-ffi-android:0.13.2` when both native bridges integrate).
+Neither LiveKit nor JNA is currently declared in
+`apps/android/app/build.gradle.kts:102-123` at `main@2905eae4`.
 JNA offers Apache-2.0 OR LGPL-2.1-or-later; select Apache-2.0 and preserve notices
 ([upstream licence](https://github.com/java-native-access/jna/blob/5.19.1/LICENSE)).
 
 The spike exports only an ephemeral probe: create software MLS credentials,
 encrypt/decrypt one Megolm message with a synthetic scope, return public data and
 the caller's plaintext. Delete this probe when the room API arrives; do not extend it.
-Long-lived secrets (private keys, seeds, session keys, pickle keys and recovery
-keys) never cross the ABI as arguments, record fields or return values; future
-state stays behind opaque Rust-owned objects. Plaintext is the only sensitive
-data allowed across. Input and returned plaintext live in `Zeroizing` on the Rust
-side until UniFFI lowering; its serialization copy, ABI buffers and foreign heaps
+For the spike, long-lived secrets (private keys, seeds, session keys, pickle keys
+and recovery keys) never cross the ABI as arguments, record fields or return
+values; future state stays behind opaque Rust-owned objects. Plaintext is the
+only sensitive data allowed across the spike ABI. For production, Decision §3
+of FFI-ADR-0002 explicitly amends this clause: only dedicated host-secret and
+backup-secret types may additionally cross Host → Rust, under its custody rules;
+identity seeds and private keys remain Rust-owned. Input and returned plaintext
+live in `Zeroizing` on the Rust side until UniFFI lowering; its serialization
+copy, ABI buffers and foreign heaps
 have no guaranteed erasure. The core re-exports its existing `Zeroizing` type so
 the bridge adds no dependency. No persistent object is exported. This is not the
 future room API, authenticated key delivery or secure storage.
@@ -50,9 +57,20 @@ source and does not claim that the entire dependency graph is unsafe-free.
 Both bridge crate roots carry `#![deny(unsafe_code)]`: the compiler refuses
 handwritten unsafe blocks and unmangled exports while accepting UniFFI's external macro expansion. The `core_keeps_unsafe_forbidden`
 test guards the core's crate-level lint, and the scaffolding tests exercise actual generated entry points and owned buffers.
-The proposed G-02 CI job must run these tests plus compile the core with
-`--forbid unsafe_code`. Workflow changes remain deferred for product-owner
-approval; the job proposal is in the lane handback, not in a workflow file.
+The active `native-crypto-bridge` job in
+`.github/workflows/ci-native-crypto-bridge.yml:54-90` runs G-02 tests and safety
+checks, mobile artifact builds, stripping and a 20,000,000-byte D-G3 artifact
+ceiling check. Its commands (CI selects Rust `+1.94.0`) are:
+
+```bash
+cargo test --locked -p kodera-rs -p kodera-rs-ffi --features kodera-rs/native-crypto
+cargo clippy --locked -p kodera-rs -p kodera-rs-ffi --all-targets --all-features -- -D warnings
+cargo rustc --locked -p kodera-rs --lib --features native-crypto -- --forbid unsafe_code
+```
+
+The build/strip commands and their measurement limits are recorded in
+[G-03 size provenance](../g03-size-provenance.md). The artifact ceiling is a
+regression check, not proof of the final incremental app budget.
 
 ## MPL-2.0 review
 
@@ -102,7 +120,9 @@ with bindgen disabled. Remove that exception when upstream replaces the parser.
 
 ## Size evidence
 
-Status: Measured locally on 2026-12-10; spike artifacts only.
+Status: Initial historical baseline measured on 2026-12-10, superseded for
+packaging and the JNA pin by the 2026-12-14 addendum and
+[G-03 size provenance](../g03-size-provenance.md); spike artifacts only.
 
 The workspace's `mobile-ffi` profile inherits release and requests `lto = true`,
 `opt-level = "z"`, `strip = "symbols"`, `panic = "abort"`, `codegen-units = 1`.
@@ -115,23 +135,24 @@ Android uses cargo-ndk 4.1.2 and NDK 27.1.12297006. Rust is 1.94.1.
 | iOS device arm64 static archive, before extra strip | 47,620,384 | Build archive, not the thinned/stripped measure |
 | iOS device arm64 static archive, after `xcrun strip -S` | 11,896,608 | Artifact below cap; not an app-size budget |
 | Android arm64-v8a stripped `.so` | 1,038,144 | Below cap, excluding JNA |
-| JNA 5.18.1 entire downloaded AAR (ZIP, all bundled ABIs) | 522,677 | Dependency download size, not app delta |
-| JNA arm64-v8a `libjnidispatch.so`, uncompressed | 176,520 | One ABI's native share |
-| JNA `classes.jar`, uncompressed from AAR | 220,845 | Before DEX conversion/shrinking |
-| Android arm64 bridge + JNA native + classes.jar | 1,435,509 | Artifact proxy below cap; excludes packaging and LiveKit |
-| Android armeabi-v7a / x86_64 bridge | Unmeasured | Rust targets absent; no targets installed in this lane |
+| JNA 5.18.1 entire downloaded AAR (ZIP, all bundled ABIs) | 522,677 | Historical pin only; superseded by 5.19.1 below |
+| JNA 5.18.1 arm64-v8a `libjnidispatch.so`, uncompressed | 176,520 | Historical native share; unchanged in 5.19.1 |
+| JNA 5.18.1 `classes.jar`, uncompressed from AAR | 220,845 | Historical, before DEX conversion/shrinking |
+| Android arm64 bridge + JNA 5.18.1 native + classes.jar | 1,435,509 | Historical artifact proxy; excludes packaging and LiveKit |
+| Android armeabi-v7a / x86_64 bridge | Unmeasured in initial baseline | Measured on 2026-12-14; see provenance |
 
 The iOS archive already contains only arm64 (`xcrun lipo -archs`); no universal
 archive or simulator contribution is counted. `strip -S` is required in addition
 to the Cargo profile because bundled standard-library objects contain debug
 data. `nm` confirms the generated probe and checksum exports survive stripping.
 Android's ELF header confirms AArch64 and its dynamic symbol table retains the
-same exports. No XCFramework or installed app was built.
+same exports. No XCFramework or installed app was built in that initial run.
 
-Reproduce the two builds using the [package commands](../../README.md), then
-measure with `stat -f '%z'`. Retrieve the pinned AAR from
-[Maven Central](https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.aar)
-and read ZIP entry `file_size` for the JNA native/class values. SHA-256:
+Reproduce the current builds using [G-03 size provenance](../g03-size-provenance.md),
+then measure with `stat -f '%z'`. Retrieve the approved pinned AAR from
+[Maven Central](https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.19.1/jna-5.19.1.aar)
+and read ZIP entry `file_size` for the JNA native/class values. The following
+SHA-256 values belong only to the initial 2026-12-10 baseline (JNA 5.18.1):
 
 ```text
 iOS stripped archive: 6167812be58a82a6757ece03e6b7b3ebedc17b8a409e2bff69eb116ff2f5c617
@@ -143,13 +164,17 @@ LiveKit's share is not measured here. Static archive bytes are not an installed
 app delta: final linking, dead stripping, platform frameworks, JNA classes and
 packaging change the result. LTO execution was not independently established
 for the mixed rlib/staticlib/cdylib build. Linking a minimal probe can discard core paths that the full room
-API will retain. These are round-1 measurements; round-2 plaintext protection
-changes have not been remeasured. G-03 must measure the final combined app
-delta and cannot treat this spike as proof of the complete 20 MB budget.
+API will retain. These initial measurements are historical; the 2026-12-14
+pure `--crate-type staticlib` LTO run measured the stripped iOS arm64 archive at
+**1,411,528 bytes (1.35 MiB)**, with simulator/XCFramework and multi-ABI Android
+packaging recorded in [G-03 size provenance](../g03-size-provenance.md).
+Both runs are spike-only lower bounds. Final D-G3 must be re-measured after
+G-04 replaces `crypto_probe`, with final combined app integration, against the
+20,000,000-byte incremental budget per platform; neither run proves it.
 
 ### Addendum (2026-12-14 — JNA 5.19.1 pin alignment)
 
-Authorised by `zôÖma` on 2026-12-14: the approved Android JNA coordinate moved from
+Authorised by the project owner on 2026-12-14: the approved Android JNA coordinate moved from
 `5.18.1@aar` to `5.19.1@aar` to match the transitive dependency pulled by
 `io.livekit:livekit-android:2.31.0` (`livekit-ffi-android:0.13.2` ->
 `net.java.dev.jna:jna:5.19.1`) and avoid a Gradle version conflict when both bridges
@@ -178,18 +203,23 @@ reproducible without installing a bindgen command globally. Bindgen's optional
 transitive dependencies stay out of mobile builds. Generated bindings and
 artifacts are disposable external scratch output, never versioned.
 
-Application integration, simulator slices/XCFramework assembly, installed-device
-execution, cross-client interoperability and protected persistence remain Deferred.
-A dedicated static boundary audit was completed in round 1; runtime security
-qualification and independent review of these corrections remain open.
+Independent security review of the boundary and its corrections is complete;
+this ratification closes that acceptance condition. Simulator slices and a
+two-slice XCFramework were measured in the 2026-12-14 spike. Application
+integration, installed-device execution, cross-client interoperability and
+protected persistence remain Planned, subject to FFI-ADR-0002's normative gates.
 
 App integration must build only the `mobile-ffi` profile, with bindgen disabled.
 Its panic-abort artifacts terminate the process on a Rust panic; error returns
 are the supported refusal path. In unwinding profiles UniFFI can expose panic
 text as an internal error. Panic and `expect` messages anywhere on exported paths
-must never contain secret material. G-03 exported paths require a panic-freedom
-review, including dependency entropy failures, before application integration.
+must never contain secret material. The production panic-freedom and runtime
+security qualification conditions are carried forward normatively into
+FFI-ADR-0002, Decision §6: zero panics on untrusted input or host callback
+failure, explicitly scoped fail-stop OS entropy failure, and crash-consistent
+restore. Acceptance of this spike does not certify future production exports.
 The Rust scaffolding tests do not compile or execute Swift/Kotlin bindings and
 do not test abort-on-panic behaviour. Lossy `CryptoFailure` mapping is sufficient
-only for this disposable probe; review typed refusals for the production API.
-Re-measure on surface, dependency or build-profile changes and before G-03.
+only for this disposable probe; the production API must implement the closed
+typed mapping in FFI-ADR-0002, Decision §6. Re-measure on surface, dependency or
+build-profile changes and for final post-G-04 D-G3 qualification.
