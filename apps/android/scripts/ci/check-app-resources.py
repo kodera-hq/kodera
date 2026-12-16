@@ -61,17 +61,27 @@ admitting value's name inside the debug source set.
 Usage: check-app-resources.py [REPOSITORY_ROOT]   (default: .)
        check-app-resources.py --merged MERGED_DEBUG_ANDROID_MANIFEST
        check-app-resources.py --merged-release MERGED_RELEASE_ANDROID_MANIFEST
+       check-app-resources.py [REPOSITORY_ROOT] --release-archive APK_OR_AAB
+With --release-archive alone, only the built archive is checked. With an
+explicit root or merged manifest, both checks run. REL-10 checks Gradle inputs
+and native library trees by default; the archive mode also checks native
+entries and DEX content without extracting files. Combined mode confirms both
+the source/merged-manifest check and the archive check in its success message.
 Exit 0: clean. Exit 1: findings, one `::error::` line each. Exit 2: an input
 could not be read, so nothing was decided.
 """
 
+import argparse
 import hashlib
 import json
+import lzma
+import os
 import re
 import sys
 import unicodedata
 import struct
 import zlib
+import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -405,11 +415,121 @@ def snapshot_findings(root):
     return errors
 
 
+# FFI-ADR-0002 §8: keep this gate closed until REL-10 counsel evidence,
+# MPL-2.0 source publication and export declarations are qualified together.
+# Shared declarations and version catalogues may feed release configurations;
+# conservatively refuse bridge references even when their use is indirect.
+REL10_DEPENDENCY = re.compile(
+    r"(?<![\w.])(?:net\.java\.dev\.jna(?![\w])|kodera[_-]rs[_-]ffi"
+    r"|io\.kodera\.crypto(?![A-Za-z0-9]))"
+)
+REL10_NATIVE_LIBRARIES = {"libkodera_rs_ffi.so", "libjnidispatch.so"}
+REL10_DEX_MARKERS = (b"Lio/kodera/crypto/", b"Lcom/sun/jna/", b"uniffi_kodera_rs_ffi_")
+REL10_READ_SIZE = 64 * 1024
+REL10_MAX_ENTRIES = 10_000
+REL10_MAX_DEX_BYTES = 128 * 1024 * 1024
+REL10_MAX_TOTAL_DEX_BYTES = 512 * 1024 * 1024
+REL10_REFUSAL = "REL-10 is open: native crypto bridge content is forbidden"
+
+
+def rel10_findings(root):
+    """Check build inputs and native drops, pruning generated and private trees."""
+    errors = []
+    gradle_files = set()
+    ignored = {"build", ".gradle", ".git", "captures"}
+
+    def walk_error(exc):
+        raise exc
+
+    try:
+        if root.is_symlink():
+            raise Unreadable(f"cannot inspect REL-10 source root {root}: symlink")
+        # Inspect names only here: never read arbitrary files (in particular .env).
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=walk_error):
+            dirnames[:] = sorted(name for name in dirnames if name not in ignored)
+            for name in dirnames:
+                path = Path(dirpath, name)
+                if path.is_symlink():
+                    raise Unreadable(f"cannot inspect REL-10 source directory {path}: symlink")
+            for filename in sorted(filenames):
+                path = Path(dirpath, filename)
+                name = filename.lower()
+                build_input = (name.endswith((".gradle", ".gradle.kts", ".versions.toml")) or (
+                    name.endswith((".kt", ".groovy")) and
+                    any(part in ("buildSrc", "build-logic") for part in path.relative_to(root).parts[:-1])))
+                if path.is_symlink() and (build_input or name.endswith((".so", ".aar", ".jar"))):
+                    raise Unreadable(f"cannot inspect REL-10 source input {path}: symlink")
+                if build_input:
+                    gradle_files.add(path)
+                if name in REL10_NATIVE_LIBRARIES or (
+                        name.endswith((".aar", ".jar")) and any(part in name for part in (
+                            "jna", "kodera-crypto", "kodera_crypto", "kodera-rs-ffi", "kodera_rs_ffi"))):
+                    errors.append(f"{path.relative_to(root)}: {REL10_REFUSAL}")
+        for path in sorted(gradle_files):
+            text = kotlin_without_comments(read_text(path), path.relative_to(root),
+                                           toml=path.name.endswith(".versions.toml"),
+                                           groovy=path.suffix == ".gradle" or path.suffix == ".groovy")
+            for match in REL10_DEPENDENCY.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: {REL10_REFUSAL} ({match.group()})")
+    except (JargonInvalid, OSError) as exc:
+        raise Unreadable(f"cannot inspect REL-10 source tree {root}: {exc}") from exc
+    return errors
+
+
+def release_archive_findings(path):
+    """Inspect every ABI and split/module DEX, using bounded streaming reads."""
+    errors = []
+    dex_count, total_dex_bytes = 0, 0
+    overlap = max(map(len, REL10_DEX_MARKERS)) - 1
+    try:
+        with zipfile.ZipFile(path) as archive:
+            entries = archive.infolist()
+            if len(entries) > REL10_MAX_ENTRIES:
+                raise Unreadable(f"REL-10 release archive {path} exceeds entry limit ({REL10_MAX_ENTRIES})")
+            for entry in entries:
+                normalized = entry.filename.replace("\\", "/")
+                name = normalized.rsplit("/", 1)[-1].lower()
+                if entry.is_dir():
+                    continue
+                if name in REL10_NATIVE_LIBRARIES:
+                    errors.append(f"{path}!{entry.filename}: {REL10_REFUSAL}")
+                if not name.endswith(".dex"):
+                    continue
+                dex_count += 1
+                dex_bytes = 0
+                found, tail = set(), b""
+                with archive.open(entry) as dex:
+                    while True:
+                        chunk = dex.read(REL10_READ_SIZE)
+                        dex_bytes += len(chunk)
+                        total_dex_bytes += len(chunk)
+                        if dex_bytes > REL10_MAX_DEX_BYTES:
+                            raise Unreadable(f"REL-10 release archive {path}!{entry.filename} exceeds DEX byte limit ({REL10_MAX_DEX_BYTES})")
+                        if total_dex_bytes > REL10_MAX_TOTAL_DEX_BYTES:
+                            raise Unreadable(f"REL-10 release archive {path} exceeds total DEX byte limit ({REL10_MAX_TOTAL_DEX_BYTES})")
+                        if not chunk:
+                            break
+                        window = tail + chunk
+                        found.update(marker for marker in REL10_DEX_MARKERS if marker in window)
+                        tail = window[-overlap:]
+                # Read to EOF even after a match so corruption is never clean.
+                for marker in REL10_DEX_MARKERS:
+                    if marker in found:
+                        errors.append(f"{path}!{entry.filename}: {REL10_REFUSAL} ({marker.decode('ascii')})")
+    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError,
+            NotImplementedError, EOFError, ValueError, zlib.error, lzma.LZMAError) as exc:
+        raise Unreadable(f"cannot inspect REL-10 release archive {path}: {exc}") from exc
+    if dex_count == 0 and not errors:
+        raise Unreadable(f"REL-10 release archive {path} contains no DEX entries")
+    return errors
+
+
 def findings(root):
     src = root / "app/src"
     main = src / "main"
     provenance = main / "assets/provenance"
-    errors = snapshot_findings(root)
+    errors = rel10_findings(root) + snapshot_findings(root)
 
     pin = read_json(provenance / "tokens.json")
     tokens = main / "kotlin/io/kodera/tokens/KoderaTokens.kt"
@@ -1055,8 +1175,12 @@ def jargon_catalogues(root):
     return keys, values
 
 
-def kotlin_without_comments(text, path):
-    """Keep strings (including nested interpolation), blank nested comments."""
+def kotlin_without_comments(text, path, *, toml=False, groovy=False):
+    """Keep strings (including nested interpolation), blank nested comments.
+
+    Gradle Groovy also has triple-single-quoted strings. Version catalogues
+    use hash comments and literal strings, without Kotlin interpolation.
+    """
     chars, i, line = list(text), 0, 1
 
     def fail():
@@ -1064,18 +1188,18 @@ def kotlin_without_comments(text, path):
 
     def comment():
         nonlocal i, line
-        if text.startswith("//", i):
+        if text.startswith("#" if toml else "//", i):
             while i < len(text) and text[i] != "\n":
                 chars[i] = " "
                 i += 1
             return True
-        if not text.startswith("/*", i):
+        if toml or not text.startswith("/*", i):
             return False
         depth = 1
         chars[i:i + 2] = "  "
         i += 2
         while i < len(text):
-            if text.startswith("/*", i):
+            if not groovy and text.startswith("/*", i):
                 depth += 1
                 chars[i:i + 2] = "  "
                 i += 2
@@ -1097,23 +1221,30 @@ def kotlin_without_comments(text, path):
         nonlocal i, line
         if text[i] not in ('"', "'"):
             return False
-        quote = '"""' if text.startswith('"""', i) else text[i]
+        quote = ('"""' if text.startswith('"""', i) else
+                 "'''" if (toml or groovy) and text.startswith("'''", i) else text[i])
         i += len(quote)
         while i < len(text):
             if text.startswith(quote, i):
-                if quote == '"""':
+                if len(quote) == 3:
                     # Kotlin closes at the final three quotes in a quote run;
                     # earlier quotes in that run belong to the raw string.
-                    while i < len(text) and text[i] == '"':
+                    while i < len(text) and text[i] == quote[0]:
                         i += 1
                 else:
                     i += len(quote)
                 return True
-            if quote != '"""' and text[i] == "\\":
-                if i + 1 >= len(text) or text[i + 1] in "\r\n":
+            escapes = ((len(quote) == 1 and not (toml and quote == "'")) or
+                       (groovy and quote in ('"""', "'''")) or (toml and quote == '"""'))
+            if escapes and text[i] == "\\":
+                if i + 1 >= len(text):
                     fail()
+                if text[i + 1] in "\r\n" and not (toml and quote == '"""'):
+                    fail()
+                if text[i + 1] == "\n":
+                    line += 1
                 i += 2
-            elif quote != "'" and text.startswith("${", i):
+            elif not toml and quote[0] != "'" and text.startswith("${", i):
                 i += 2
                 code(interpolation=True)
             else:
@@ -1178,16 +1309,31 @@ def jargon_references(root):
 
 
 def main(argv):
-    merged = len(argv) == 3 and argv[1] in ("--merged", "--merged-release")
-    if len(argv) > 2 and not merged:
-        print("usage: check-app-resources.py [REPOSITORY_ROOT] | --merged MANIFEST | --merged-release MANIFEST",
-              file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(prog=Path(argv[0]).name if argv else None,
+                                     description=__doc__.splitlines()[0])
+    parser.add_argument("root", nargs="?", metavar="REPOSITORY_ROOT")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--merged", metavar="MANIFEST")
+    modes.add_argument("--merged-release", metavar="MANIFEST")
+    parser.add_argument("--release-archive", metavar="APK_OR_AAB")
     try:
-        if merged:
-            errors = merged_findings(Path(argv[2]), release=argv[1] == "--merged-release")
-        else:
-            errors = findings(Path(argv[1] if len(argv) == 2 else "."))
+        args = parser.parse_args(argv[1:])
+        for name in ("root", "merged", "merged_release", "release_archive"):
+            if getattr(args, name) == "":
+                parser.error(f"{name.replace('_', '-')} must not be empty")
+        merged = args.merged if args.merged is not None else args.merged_release
+        if args.root is not None and merged is not None:
+            parser.error("a root cannot be combined with a merged manifest")
+    except SystemExit as exc:
+        return exc.code
+    try:
+        errors = []
+        if merged is not None:
+            errors += merged_findings(Path(merged), release=args.merged_release is not None)
+        elif args.root is not None or args.release_archive is None:
+            errors += findings(Path(args.root if args.root is not None else "."))
+        if args.release_archive is not None:
+            errors += release_archive_findings(Path(args.release_archive))
     except Unreadable as exc:
         print(f"::error::{exc}. Nothing was checked.")
         return 2
@@ -1199,7 +1345,14 @@ def main(argv):
     if errors:
         print(f"{len(errors)} app resource finding(s)")
         return 1
-    print("the merged manifest stays inside its allowlist" if merged else "app resources are complete and match their pins")
+    messages = []
+    if merged is not None:
+        messages.append("the merged manifest stays inside its allowlist")
+    elif args.root is not None or args.release_archive is None:
+        messages.append("app resources are complete and match their pins")
+    if args.release_archive is not None:
+        messages.append("REL-10 release archive contains no native crypto bridge")
+    print("; ".join(messages))
     return 0
 
 
