@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
@@ -29,6 +30,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
@@ -50,6 +52,7 @@ import io.kodera.android.settings.UiPreferencesRepository
 import io.kodera.android.ui.kit.KBanner
 import io.kodera.android.ui.kit.KBannerTone
 import io.kodera.android.ui.theme.KoderaTheme
+import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.LocalUiPreferences
 
 class MainActivity : ComponentActivity() {
@@ -120,6 +123,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         uiPreferences = UiPreferencesRepository.get(this)
         model = ViewModelProvider(this)[OrganisationEntryViewModel::class.java]
+        model.bindRecentStore(applicationContext)
         session = SessionController.get(this)
         session.attachPresenter(presenter)
         // A fresh instance cannot receive the result of a browser step an earlier one opened (its task
@@ -142,6 +146,7 @@ class MainActivity : ComponentActivity() {
             KoderaTheme(themeOverride = activeTheme) {
                 CompositionLocalProvider(LocalUiPreferences provides uiPreferences) {
                     val router = rememberAppRouter()
+                    var joinPrefillCount by rememberSaveable { mutableIntStateOf(0) }
                     val loaded = session.workspace as? WorkspaceViewState.Loaded
                     LaunchedEffect(session.phase, session.navigationFenceId, session.workspace, session.member,
                         session.navigationOrganisationSlug, deepLinkSequence, router.pendingDeepLink) {
@@ -152,6 +157,7 @@ class MainActivity : ComponentActivity() {
                         incomingDeepLink?.let(router::offer)
                         incomingDeepLink = null
                         if (session.phase is SessionPhase.SignedIn) {
+                            model.clear()
                             router.consume(session.workspace, session.navigationOrganisationSlug) { channel, organisation ->
                                 session.openChannel(channel, organisation)
                                 session.activeConversation?.scope?.let {
@@ -159,7 +165,7 @@ class MainActivity : ComponentActivity() {
                                 } == true
                             }
                         } else if (session.phase == SessionPhase.SignedOut) {
-                            router.consumeEntryJoin(model::updateSlug)
+                            router.consumeEntryJoin { slug -> model.updateSlug(slug); joinPrefillCount++ }
                         }
                     }
                     SignInBackHandler(session.phase, session::cancelSignIn)
@@ -198,7 +204,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
-                        else -> Column(Modifier.fillMaxSize()) {
+                        else -> Column(Modifier.fillMaxSize().background(LocalKoderaPalette.current.page)) {
                             if (router.unsupportedNotice) {
                                 KBanner(
                                     message = stringResource(R.string.deeplink_unsupported),
@@ -213,9 +219,12 @@ class MainActivity : ComponentActivity() {
                             }
                             Box(Modifier.weight(1f).fillMaxWidth()) {
                                 OrganisationEntryScreen(state = model.state, onSlugChanged = model::updateSlug,
+                                    joinPrefillEvent = joinPrefillCount,
                                     signOutFinishing = session.signOutFinishing, onSignOutRetry = session::retrySignOuts,
                                     onLookup = { model.lookup(session::clearEntryNotice) }, onClear = model::clear, onCancel = model::cancelLookup,
                                     onSelect = model::select,
+                                    onSelectRecent = { model.selectRecentWorkspace(it, session::clearEntryNotice) },
+                                    onClearRecents = model::clearRecentWorkspaces,
                                     signIn = SignInPanel(configured = session.signInConfigured, canSignIn = session.canSignIn,
                                         signingIn = session.phase == SessionPhase.SigningIn, cancelling = session.cancellingSignIn,
                                         developmentIssuer = session.developmentIssuer, notice = session.notice),

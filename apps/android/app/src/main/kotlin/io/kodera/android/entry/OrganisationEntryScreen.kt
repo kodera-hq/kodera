@@ -8,16 +8,8 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -40,17 +32,16 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -67,12 +58,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
@@ -84,14 +73,15 @@ import io.kodera.android.client.AnonymousDiscoveryState
 import io.kodera.android.client.AuthPrompt
 import io.kodera.android.client.DiscoveryPresentation
 import io.kodera.android.client.TransportFailure
+import io.kodera.android.ui.kit.KIconButton
+import io.kodera.android.ui.kit.KIconName
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 
 /**
- * Anonymous entry: one tap into Kodera Community (sign in, or create a Community account), and, folded below,
- * the manual search for another workspace by identifier, workspace address or work email.
+ * Anonymous entry: one tap into Kodera Community, or a pushed screen to find another workspace.
  */
 @Composable
 fun OrganisationEntryScreen(
@@ -108,25 +98,46 @@ fun OrganisationEntryScreen(
     onCancelSignIn: () -> Unit = {},
     /** One tap into Community: `null` signs in, [AuthPrompt.CREATE] opens account creation. */
     onCommunityAccess: (AuthPrompt?) -> Unit = {},
+    onSelectRecent: (RecentWorkspace) -> Unit = {},
+    onClearRecents: () -> Unit = {},
+    joinPrefillEvent: Int = 0,
 ) {
     val palette = LocalKoderaPalette.current
     val animate = rememberEntryShouldAnimate()
-    val focus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val message = stringResource(discoveryMessageId(state.discovery))
     val busy = state.quickEntryBusy || signIn.signingIn
     var start by rememberSaveable { mutableStateOf(EntryStart.COMMUNITY) }
     val busyStart = if (state.quickEntryBusy) {
         if (state.quickEntryPrompt == AuthPrompt.CREATE) EntryStart.CREATE else EntryStart.COMMUNITY
     } else start
+    var joinWorkspaceOpen by rememberSaveable { mutableStateOf(state.organisationSlug.isNotEmpty()) }
+    var previousSlug by remember { mutableStateOf(state.organisationSlug) }
+    var previousJoinPrefillEvent by rememberSaveable { mutableStateOf(joinPrefillEvent) }
+    LaunchedEffect(joinPrefillEvent) {
+        if (joinPrefillEvent > 0 && joinPrefillEvent != previousJoinPrefillEvent) joinWorkspaceOpen = true
+        previousJoinPrefillEvent = joinPrefillEvent
+    }
+    LaunchedEffect(state.organisationSlug) {
+        if (state.organisationSlug != previousSlug && state.organisationSlug.isNotEmpty()) joinWorkspaceOpen = true
+        previousSlug = state.organisationSlug
+    }
+    val workspaceAttempt = busyStart == EntryStart.MANUAL || busyStart == EntryStart.DEVELOPMENT
+    if (otherWorkspaceContentVisible(joinWorkspaceOpen, busy, busyStart) && (!busy || workspaceAttempt)) {
+        JoinWorkspaceScreen(
+            state = state, signIn = signIn, busyStart = busyStart,
+            onBack = { joinWorkspaceOpen = false }, onSlugChanged = onSlugChanged,
+            onLookup = onLookup, onClear = onClear, onCancel = onCancel, onSelect = onSelect,
+            onSignIn = { issuer, orgId, orgSlug ->
+                start = if (orgId != null) EntryStart.MANUAL else EntryStart.DEVELOPMENT
+                onSignIn(issuer, orgId, orgSlug)
+            },
+            onCancelSignIn = onCancelSignIn, onSelectRecent = onSelectRecent, onClearRecents = onClearRecents,
+            signOutFinishing = signOutFinishing, onSignOutRetry = onSignOutRetry,
+        )
+        return
+    }
     BackHandler(enabled = busy) { onCancelSignIn() }
-    val submit = { if (state.canLookup && (signIn.canSignIn || !signIn.configured) && !busy) { keyboard?.hide(); focusManager.clearFocus(); onLookup() } }
-    // Collapsed by default; text kept by the model reopens it, so a restored search is never hidden.
-    var otherOpen by rememberSaveable { mutableStateOf(state.organisationSlug.isNotEmpty()) }
-    var focusOnExpand by remember { mutableStateOf(false) }
-    val otherVisibility = remember { MutableTransitionState(otherOpen) }
-    otherVisibility.targetState = otherWorkspaceContentVisible(otherOpen, busy, busyStart)
     Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
         Box(
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding(),
@@ -143,81 +154,7 @@ fun OrganisationEntryScreen(
                 CommunityCard(state = state, signIn = signIn, busyStart = busyStart, onCommunityAccess = { prompt ->
                     start = if (prompt == AuthPrompt.CREATE) EntryStart.CREATE else EntryStart.COMMUNITY
                     keyboard?.hide(); focusManager.clearFocus(); onCommunityAccess(prompt)
-                }, onCancelSignIn = onCancelSignIn)
-                Surface(color = palette.surface, shape = RoundedCornerShape(KoderaTokens.Radius.lg),
-                    border = BorderStroke(Dp.Hairline, palette.borderSoft)) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        val toggleState = stringResource(if (otherVisibility.targetState) R.string.welcome_other_workspace_expanded
-                            else R.string.welcome_other_workspace_collapsed)
-                        TextButton(
-                            onClick = { otherOpen = !otherOpen; focusOnExpand = otherOpen },
-                            shape = RoundedCornerShape(KoderaTokens.Radius.lg),
-                            modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)
-                                .semantics { stateDescription = toggleState; role = Role.Button },
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(horizontal = KoderaTokens.Space.s2),
-                                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-                                Text(stringResource(R.string.welcome_other_workspace), style = NativeTypography.emphasis,
-                                    color = palette.ink, modifier = Modifier.semantics { heading() })
-                                Text(stringResource(R.string.welcome_other_workspace_hint), style = NativeTypography.caption,
-                                    color = palette.ink2)
-                            }
-                            Text(if (otherVisibility.targetState) "−" else "+", style = NativeTypography.heading, color = palette.accentInk,
-                                modifier = Modifier.clearAndSetSemantics {})
-                        }
-                        AnimatedVisibility(
-                            visibleState = otherVisibility,
-                            enter = if (animate) expandVertically(KoderaMotion.gentleSpring()) + fadeIn(KoderaMotion.gentleSpring())
-                                else EnterTransition.None,
-                            exit = if (animate) shrinkVertically(KoderaMotion.snappySpring()) + fadeOut(KoderaMotion.snappySpring())
-                                else ExitTransition.None,
-                        ) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth().padding(start = KoderaTokens.Space.s5,
-                                    end = KoderaTokens.Space.s5, bottom = KoderaTokens.Space.s5),
-                                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s5),
-                            ) {
-                                HorizontalDivider(color = palette.borderSoft)
-                                LaunchedEffect(focusOnExpand) {
-                                    if (focusOnExpand) { focus.requestFocus(); focusOnExpand = false }
-                                }
-                                ManualDiscovery(state = state, message = message, focus = focus, submit = submit,
-                                    expansionSettled = otherVisibility.isIdle && otherVisibility.currentState,
-                                    enabled = (signIn.canSignIn || !signIn.configured) && !busy,
-                                    onSlugChanged = onSlugChanged, onClear = onClear, onCancel = onCancel)
-                                when (val discovery = state.discovery) {
-                                    is AnonymousDiscoveryState.Choosing -> discovery.choices.forEach { organisation ->
-                                        key(organisation.organisationId) {
-                                            Button(onClick = { keyboard?.hide(); focusManager.clearFocus(); onSelect(organisation.organisationId) },
-                                                enabled = state.active && !busy && signIn.canSignIn, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
-                                                Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                                                    Text(organisation.displayName, style = NativeTypography.emphasis)
-                                                    Text(organisation.organisationSlug, style = NativeTypography.caption)
-                                                }
-                                            }
-                                        }
-                                    }
-                                    is AnonymousDiscoveryState.Selected -> Surface(color = palette.sunken, shape = RoundedCornerShape(KoderaTokens.Radius.md)) {
-                                        Column(modifier = Modifier.fillMaxWidth().padding(KoderaTokens.Space.s4), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                                            Text(discovery.metadata.displayName, style = NativeTypography.heading)
-                                            Text(discovery.metadata.organisationSlug, style = NativeTypography.caption, color = palette.ink2)
-                                        }
-                                    }
-                                    else -> Unit
-                                }
-                                val found = (DiscoveryPresentation.of(state.discovery) as? DiscoveryPresentation.Found)?.organisation
-                                SignInSection(signIn, found?.issuer, busyStart, busy,
-                                    onCancelSignIn = onCancelSignIn,
-                                    onSignIn = { issuer, orgId, orgSlug ->
-                                        start = if (orgId != null) EntryStart.MANUAL else EntryStart.DEVELOPMENT
-                                        keyboard?.hide(); focusManager.clearFocus(); onSignIn(issuer, orgId, orgSlug)
-                                    },
-                                    selectedOrganisationId = found?.organisationId,
-                                    selectedOrganisationSlug = found?.organisationSlug)
-                            }
-                        }
-                    }
-                }
+                }, onCancelSignIn = onCancelSignIn, onOtherWorkspace = { joinWorkspaceOpen = true })
             }
         }
     }
@@ -278,6 +215,7 @@ private fun CommunityCard(
     busyStart: EntryStart,
     onCommunityAccess: (AuthPrompt?) -> Unit,
     onCancelSignIn: () -> Unit,
+    onOtherWorkspace: () -> Unit,
 ) {
     val palette = LocalKoderaPalette.current
     val canStart = signIn.canSignIn && !state.quickEntryBusy && !signIn.signingIn
@@ -294,6 +232,7 @@ private fun CommunityCard(
             }
             val enterHint = stringResource(R.string.welcome_community_enter_hint)
             Button(
+                colors = entryButtonColors(),
                 onClick = { onCommunityAccess(null) },
                 enabled = canStart,
                 modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)
@@ -305,8 +244,19 @@ private fun CommunityCard(
             if ((state.quickEntryBusy || signIn.signingIn) && busyStart == EntryStart.COMMUNITY) {
                 CancelSignInButton(signIn.cancelling, onCancelSignIn)
             }
+            Text(enterHint, style = NativeTypography.caption, color = palette.ink3)
+            OutlinedButton(
+                onClick = onOtherWorkspace,
+                enabled = !state.quickEntryBusy && !signIn.signingIn,
+                colors = entryOutlinedButtonColors(),
+                border = BorderStroke(Dp.Hairline, palette.borderStrong),
+                modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12),
+            ) {
+                Text(stringResource(R.string.welcome_other_workspace), style = NativeTypography.emphasis)
+            }
             val createHint = stringResource(R.string.welcome_community_create_hint)
             OutlinedButton(
+                colors = entryOutlinedButtonColors(),
                 onClick = { onCommunityAccess(AuthPrompt.CREATE) },
                 enabled = canStart,
                 border = BorderStroke(Dp.Hairline, palette.borderStrong),
@@ -342,7 +292,7 @@ private fun QuickEntryLabel(@StringRes label: Int, busy: Boolean, color: android
 
 /** The manual search: identifier, workspace address or work email, with the resolved slug when it differs. */
 @Composable
-private fun ManualDiscovery(
+internal fun ManualDiscovery(
     state: OrganisationEntryState,
     message: String,
     focus: FocusRequester,
@@ -364,7 +314,6 @@ private fun ManualDiscovery(
             bringIntoView.bringIntoView()
         }
     }
-    val invalid = state.organisationSlug.isNotBlank() && state.normalizedQuery == null
     Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4)) {
         Text(stringResource(R.string.organisation_title), style = NativeTypography.heading, modifier = Modifier.semantics { heading() })
         Column(modifier = Modifier.bringIntoViewRequester(bringIntoView),
@@ -378,7 +327,6 @@ private fun ManualDiscovery(
                 supportingText = {
                     val preview = state.resolvedSlugPreview
                     when {
-                        invalid -> Text(stringResource(R.string.discovery_input_rules), style = NativeTypography.caption)
                         state.discovery != AnonymousDiscoveryState.Editing -> Text(message,
                             style = NativeTypography.caption, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         preview != null -> Text(stringResource(R.string.organisation_resolved, preview), style = NativeTypography.caption,
@@ -386,7 +334,21 @@ private fun ManualDiscovery(
                         else -> Text(stringResource(R.string.organisation_hint), style = NativeTypography.caption)
                     }
                 },
-                isError = invalid || state.discovery is AnonymousDiscoveryState.Unavailable || state.discovery == AnonymousDiscoveryState.NoMatch,
+                isError = state.discovery is AnonymousDiscoveryState.Unavailable || state.discovery == AnonymousDiscoveryState.NoMatch,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = palette.ink, unfocusedTextColor = palette.ink, disabledTextColor = palette.ink3,
+                    focusedLabelColor = palette.accentInk, unfocusedLabelColor = palette.ink2, disabledLabelColor = palette.ink3,
+                    focusedPlaceholderColor = palette.ink3, unfocusedPlaceholderColor = palette.ink3,
+                    focusedSupportingTextColor = palette.ink2, unfocusedSupportingTextColor = palette.ink2,
+                    disabledSupportingTextColor = palette.ink3, errorSupportingTextColor = palette.badInk,
+                    errorLabelColor = palette.badInk, errorTextColor = palette.ink,
+                    cursorColor = palette.accentInk, errorCursorColor = palette.badInk,
+                ),
+                trailingIcon = if (state.organisationSlug.isNotEmpty() && enabled) {
+                    { KIconButton(KIconName.Close, stringResource(R.string.input_clear), {
+                        onClear(); focus.requestFocus()
+                    }) }
+                } else null,
                 textStyle = NativeTypography.body,
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
@@ -399,24 +361,24 @@ private fun ManualDiscovery(
                 modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12).focusRequester(focus).onFocusChanged { focused = it.isFocused },
             )
             if (state.isLoading) {
-                // Silent to TalkBack: the supporting text says it. accentInk: 3:1 on every surface.
-                CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {},
-                    color = palette.accentInk)
-                Button(onClick = onCancel, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
+                Button(onClick = {}, enabled = false, colors = entryButtonColors(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
+                        CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s4).clearAndSetSemantics {},
+                            color = palette.ink2, strokeWidth = KoderaTokens.Space.s1 / 2)
+                        Text(stringResource(R.string.discovery_loading), style = NativeTypography.emphasis)
+                    }
+                }
+                Button(onClick = onCancel, colors = entryButtonColors(), modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
                     Text(stringResource(R.string.discovery_cancel), style = NativeTypography.emphasis)
                 }
             } else {
-                Button(onClick = submit, enabled = enabled && state.canLookup,
+                Button(onClick = submit, colors = entryButtonColors(), enabled = enabled && state.organisationSlug.isNotBlank(),
                     modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
                     Text(stringResource(R.string.discovery_action), style = NativeTypography.emphasis)
                 }
             }
-        }
-        TextButton(onClick = { onClear(); focus.requestFocus() }, enabled = enabled && state.organisationSlug.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
-            // accentInk, not action: action on surface is under 4.5:1 in the dark palettes.
-            Text(stringResource(R.string.input_clear), style = NativeTypography.body,
-                color = if (state.organisationSlug.isNotEmpty()) palette.accentInk else palette.ink3)
         }
     }
 }
@@ -434,7 +396,7 @@ data class SignInPanel(
 
 /** Sign-in for an organisation found by the manual search; progress stays in its starting button. */
 @Composable
-private fun SignInSection(
+internal fun SignInSection(
     panel: SignInPanel,
     selectedIssuer: String?,
     busyStart: EntryStart,
@@ -447,14 +409,14 @@ private fun SignInSection(
     val palette = LocalKoderaPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3)) {
         if (manualSignInButtonVisible(selectedIssuer, panel.signingIn, busyStart)) {
-            Button(onClick = { selectedIssuer?.let { onSignIn(it, selectedOrganisationId, selectedOrganisationSlug) } }, enabled = panel.canSignIn && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
+            Button(colors = entryButtonColors(), onClick = { selectedIssuer?.let { onSignIn(it, selectedOrganisationId, selectedOrganisationSlug) } }, enabled = panel.canSignIn && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
                 QuickEntryLabel(R.string.signin_action, panel.signingIn && busyStart == EntryStart.MANUAL)
             }
             if (panel.signingIn && busyStart == EntryStart.MANUAL) CancelSignInButton(panel.cancelling, onCancelSignIn)
             Text(stringResource(R.string.signin_hint), style = NativeTypography.caption, color = palette.ink3)
         }
         panel.developmentIssuer?.let { issuer ->
-            OutlinedButton(onClick = { onSignIn(issuer, null, null) }, enabled = panel.canSignIn && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
+            OutlinedButton(colors = entryOutlinedButtonColors(), onClick = { onSignIn(issuer, null, null) }, enabled = panel.canSignIn && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
                 QuickEntryLabel(R.string.signin_development, panel.signingIn && busyStart == EntryStart.DEVELOPMENT,
                     if (panel.canSignIn && !busy) palette.accentInk else palette.ink3)
             }
@@ -500,18 +462,18 @@ internal fun discoveryMessageId(state: AnonymousDiscoveryState): Int = when (val
 
 internal enum class EntryStart { COMMUNITY, CREATE, MANUAL, DEVELOPMENT }
 
-/** A disclosure cannot remove the controls owned by a running attempt. */
+/** A running workspace attempt keeps its screen and cancellation controls visible. */
 internal fun otherWorkspaceContentVisible(expanded: Boolean, busy: Boolean, start: EntryStart): Boolean =
     expanded || (busy && (start == EntryStart.MANUAL || start == EntryStart.DEVELOPMENT))
 
-/** Leaving for the browser clears discovery metadata, but cannot remove the attempt's button. */
+/** A running attempt keeps its button even if discovery metadata is unavailable. */
 internal fun manualSignInButtonVisible(issuer: String?, signingIn: Boolean, start: EntryStart): Boolean =
     issuer != null || (signingIn && start == EntryStart.MANUAL)
 
 @Composable
 private fun CancelSignInButton(cancelling: Boolean, onCancel: () -> Unit) {
     val hint = stringResource(R.string.signin_cancel_hint)
-    OutlinedButton(onClick = onCancel, enabled = !cancelling,
+    OutlinedButton(colors = entryOutlinedButtonColors(), onClick = onCancel, enabled = !cancelling,
         modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)
             .semantics { stateDescription = hint }) {
         Text(stringResource(R.string.signin_cancel), style = NativeTypography.emphasis)
@@ -524,9 +486,9 @@ internal fun entryNoticeId(state: OrganisationEntryState, signIn: SignInPanel): 
     if (signIn.notice == R.string.session_not_wiped) signIn.notice
     else state.quickEntryError ?: signIn.notice ?: if (!signIn.configured) R.string.login_unavailable else null
 
-/** A single notice, always composed directly under the Community start buttons. */
+/** One notice area shared by the entry screens; callers scope which failures belong there. */
 @Composable
-private fun EntryNotice(state: OrganisationEntryState, signIn: SignInPanel) {
+internal fun EntryNotice(state: OrganisationEntryState, signIn: SignInPanel) {
     val palette = LocalKoderaPalette.current
     val notice = entryNoticeId(state, signIn)
     notice?.let {
@@ -539,4 +501,15 @@ private fun EntryNotice(state: OrganisationEntryState, signIn: SignInPanel) {
                 modifier = Modifier.padding(KoderaTokens.Space.s3).semantics { liveRegion = LiveRegionMode.Polite })
         }
     }
+}
+
+@Composable
+internal fun entryButtonColors() = with(LocalKoderaPalette.current) {
+    ButtonDefaults.buttonColors(containerColor = ink, contentColor = page,
+        disabledContainerColor = disabled, disabledContentColor = onDisabled)
+}
+
+@Composable
+internal fun entryOutlinedButtonColors() = with(LocalKoderaPalette.current) {
+    ButtonDefaults.outlinedButtonColors(contentColor = accentInk, disabledContentColor = ink3)
 }

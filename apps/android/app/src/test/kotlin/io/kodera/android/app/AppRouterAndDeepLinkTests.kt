@@ -12,6 +12,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.Density
 import io.kodera.android.MainActivity
 import io.kodera.android.R
 import io.kodera.android.auth.AuthorizationPresenter
@@ -25,12 +32,17 @@ import io.kodera.android.domain.ChannelRoomState
 import io.kodera.android.domain.LoopbackPolicy
 import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.entry.OrganisationEntryViewModel
+import io.kodera.android.entry.OrganisationEntryScreen
+import io.kodera.android.entry.RecentWorkspace
+import io.kodera.android.entry.RecentWorkspacesStore
+import io.kodera.android.entry.SignInPanel
 import io.kodera.android.entry.Deployment
 import io.kodera.android.session.*
 import io.kodera.android.snapshots.DebugComposeTest
 import io.kodera.android.ui.theme.KoderaTheme
 import io.kodera.android.ui.theme.LocalUiPreferences
 import io.kodera.android.ui.screens.TestUiPreferencesStore
+import io.kodera.tokens.KoderaTokens
 import java.util.Locale
 import java.util.concurrent.Executor
 import org.junit.Assert.*
@@ -60,6 +72,383 @@ class AppRouterAndDeepLinkTests : DebugComposeTest() {
     private fun link(path: String, scheme: String = "https", authority: String = "app.kodera.io") = "$scheme://$authority$path"
     private fun tab(id: Int) = compose.onNode(hasText(label(id)) and SemanticsMatcher.expectValue(
         androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Tab))
+
+    private fun entryModel(
+        recentStore: RecentWorkspacesStore? = null,
+        configured: Boolean = true,
+        discover: (DiscoveryQuery, (AnonymousDiscoveryOutcome) -> Unit) -> DiscoveryOperation = { _, _ ->
+            object : DiscoveryOperation { override fun cancel() {} }
+        },
+    ) = OrganisationEntryViewModel(configured, discover, { it() }, { true }, recentStore = recentStore).apply { activate(Any()) }
+
+    @Composable
+    private fun EntryHost(
+        model: OrganisationEntryViewModel,
+        panel: SignInPanel = SignInPanel(configured = true, canSignIn = true),
+        onSignIn: (String, String?, String?) -> Unit = { _, _, _ -> },
+        onCancelSignIn: () -> Unit = {},
+        joinPrefillEvent: Int = 0,
+    ) {
+        OrganisationEntryScreen(model.state, model::updateSlug, { model.lookup() }, model::clear,
+            model::cancelLookup, model::select, signIn = panel,
+            onSignIn = onSignIn, onCancelSignIn = onCancelSignIn,
+            onSelectRecent = { model.selectRecentWorkspace(it) }, onClearRecents = model::clearRecentWorkspaces,
+            joinPrefillEvent = joinPrefillEvent)
+    }
+
+    @Test fun welcomePushesWorkspaceSearchEvenWhenSignInIsUnavailableAndBackPopsIt() {
+        val model = entryModel()
+        lateinit var activity: ComponentActivity
+        compose.setContent {
+            activity = requireNotNull(LocalActivity.current) as ComponentActivity
+            KoderaTheme { EntryHost(model, SignInPanel(configured = true, canSignIn = false)) }
+        }
+        compose.onNodeWithText(label(R.string.welcome_other_workspace)).performScrollTo().assertIsEnabled().performClick()
+        compose.onNode(hasSetTextAction()).assertIsDisplayed().assertIsFocused()
+        compose.onNodeWithText(label(R.string.welcome_title)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(label(R.string.conversation_back)).performClick()
+        compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.welcome_other_workspace)).performScrollTo().performClick()
+        compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
+        compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+        compose.runOnIdle { assertFalse(activity.isFinishing); assertFalse(activity.isDestroyed) }
+    }
+
+    @Test fun incomingJoinOpensThePushedScreenPrefilledAfterWelcomeWasAlreadyVisible() {
+        val model = entryModel()
+        val router = AppRouter()
+        compose.setContent { KoderaTheme { EntryHost(model) } }
+        compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+        compose.runOnIdle {
+            assertTrue(router.receive(link("/join/samourai"), setOf("app.kodera.io")))
+            router.consumeEntryJoin(model::updateSlug)
+        }
+        compose.onNodeWithText(label(R.string.welcome_title)).assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assertTextContains("samourai")
+        compose.onNodeWithText(label(R.string.discovery_action)).assertIsEnabled()
+        compose.onNodeWithContentDescription(label(R.string.conversation_back)).assertIsDisplayed()
+    }
+
+    @Test fun workspacePushAndPopSurviveRestorationWithRetainedInput() {
+        val model = entryModel()
+        model.updateSlug("samourai")
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent { KoderaTheme { EntryHost(model) } }
+        compose.onNodeWithContentDescription(label(R.string.conversation_back)).performClick()
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.welcome_other_workspace)).performScrollTo().performClick()
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNode(hasSetTextAction()).assertTextContains("samourai")
+        compose.onNodeWithText(label(R.string.welcome_title)).assertDoesNotExist()
+    }
+
+    @Test fun repeatedJoinForTheRetainedSlugReopensWorkspaceSearchAfterBack() {
+        val model = entryModel()
+        val router = AppRouter()
+        var joinPrefillCount by mutableIntStateOf(0)
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent { KoderaTheme { EntryHost(model, joinPrefillEvent = joinPrefillCount) } }
+        repeat(2) {
+            compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+            compose.runOnIdle {
+                assertTrue(router.receive(link("/join/samourai"), setOf("app.kodera.io")))
+                router.consumeEntryJoin { slug -> model.updateSlug(slug); joinPrefillCount++ }
+                assertNull(router.pendingDeepLink)
+            }
+            compose.onNodeWithText(label(R.string.welcome_title)).assertDoesNotExist()
+            compose.onNode(hasSetTextAction()).assertIsDisplayed().assertTextContains("samourai")
+            compose.onNodeWithText(label(R.string.discovery_action)).assertIsEnabled()
+            compose.onNodeWithContentDescription(label(R.string.conversation_back)).performClick()
+            compose.runOnIdle { assertEquals("samourai", model.state.organisationSlug) }
+            restoration.emulateSavedInstanceStateRestore()
+        }
+        compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+        compose.onNode(hasSetTextAction()).assertDoesNotExist()
+    }
+
+    @Test fun signedInActivityClearsRetainedSelectionBeforeSigningOutToWelcome() {
+        val selected = AnonymousOrganisationMetadata("workspace-id", "samourai", "Workspace", "realm",
+            "https:" + "//identity.example/realm", "https:" + "//identity.example/openid")
+        val model = entryModel(discover = { _, complete ->
+            complete(AnonymousDiscoveryOutcome.Result(AnonymousDiscoveryResult.Single(selected)))
+            object : DiscoveryOperation { override fun cancel() {} }
+        })
+        model.updateSlug("samourai")
+        model.lookup()
+        val session = SessionController(Deployment(null, null, null, null), null, null,
+            Executor { it.run() }, { true }, Executor { it.run() })
+        val instance = SessionController::class.java.getDeclaredField("instance").apply { isAccessible = true }
+        val previousSession = instance.get(null)
+        val setPhase = SessionController::class.java.getDeclaredMethod("setPhase", SessionPhase::class.java)
+            .apply { isAccessible = true }
+        val controller = Robolectric.buildActivity(MainActivity::class.java)
+        instance.set(null, session)
+        try {
+            controller.create()
+            MainActivity::class.java.getDeclaredField("model").apply { isAccessible = true }.set(controller.get(), model)
+            controller.start().resume().visible()
+            compose.onNode(hasSetTextAction()).assertTextContains("samourai")
+            // The browser stop must preserve the selection until the signed-in transition clears it.
+            compose.runOnIdle { controller.pause().stop() }
+            assertEquals(AnonymousDiscoveryState.Selected(selected), model.state.discovery)
+            controller.start().resume().visible()
+            compose.runOnIdle {
+                setPhase.invoke(session, SessionPhase.SignedIn(Session(selected.issuer, selected.realm)))
+            }
+            compose.runOnIdle {
+                assertEquals("", model.state.organisationSlug)
+                assertEquals(AnonymousDiscoveryState.Editing, model.state.discovery)
+                setPhase.invoke(session, SessionPhase.SignedOut)
+            }
+            compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+            compose.onNode(hasSetTextAction()).assertDoesNotExist()
+            compose.onNodeWithContentDescription(label(R.string.conversation_back)).assertDoesNotExist()
+            compose.runOnIdle {
+                assertEquals("", model.state.organisationSlug)
+                assertEquals(AnonymousDiscoveryState.Editing, model.state.discovery)
+                assertFalse(controller.get().isFinishing)
+            }
+        } finally {
+            controller.pause().stop().destroy()
+            instance.set(null, previousSession)
+            session.close()
+        }
+    }
+
+    @Test fun unconfiguredWorkspaceSearchAndRecentRowsAreDisabled() =
+        assertDiscoveryActionsDisabled(configured = false, active = true)
+
+    @Test fun inactiveWorkspaceSearchAndRecentRowsAreDisabled() =
+        assertDiscoveryActionsDisabled(configured = true, active = false)
+
+    private fun assertDiscoveryActionsDisabled(configured: Boolean, active: Boolean) {
+        val store = RecentWorkspacesStore(RuntimeEnvironment.getApplication())
+        store.clear()
+        store.record("atelier", "Atelier")
+        val owner = Any()
+        val model = entryModel(store, configured = configured).apply {
+            activate(owner)
+            updateSlug("samourai")
+            if (!active) deactivate(owner)
+        }
+        compose.setContent { KoderaTheme { EntryHost(model) } }
+        compose.onNodeWithText(label(R.string.discovery_action)).performScrollTo().assertIsNotEnabled()
+        compose.onNode(hasText("Atelier") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test fun invalidInputShowsNeutralExampleUntilSearchOrImeSubmissionAndClearHasItsOwnLabel() {
+        var requests = 0
+        val model = entryModel(discover = { _, _ ->
+            requests++
+            object : DiscoveryOperation { override fun cancel() {} }
+        })
+        model.updateSlug("ab")
+        compose.setContent { KoderaTheme { EntryHost(model) } }
+        compose.onNodeWithText(label(R.string.organisation_hint)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.discovery_input_rules)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.discovery_action)).assertIsEnabled().performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.discovery_input_rules)).assertExists()
+        compose.onNode(hasSetTextAction()).performTextReplacement("a b")
+        compose.onNodeWithText(label(R.string.discovery_input_rules)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.organisation_hint)).assertExists()
+        compose.onNode(hasSetTextAction()).performImeAction()
+        compose.onNodeWithText(label(R.string.discovery_input_rules)).assertExists()
+        val clear = compose.onNodeWithContentDescription(label(R.string.input_clear))
+        clear.assertWidthIsAtLeast(KoderaTokens.Space.s12).assertHeightIsAtLeast(KoderaTokens.Space.s12)
+        assertFalse(clear.fetchSemanticsNode().config.contains(SemanticsProperties.StateDescription))
+        clear.performClick()
+        compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
+        compose.onNodeWithText(label(R.string.organisation_hint)).assertExists()
+        compose.onNodeWithText(label(R.string.discovery_action)).assertIsNotEnabled()
+        compose.runOnIdle { assertEquals(0, requests) }
+    }
+
+    @Test fun workspaceSignInLocksToolbarBackAndSystemBackCancelsWithoutPopping() {
+        val selected = AnonymousOrganisationMetadata("workspace-id", "samourai", "Workspace", "realm",
+            "https:" + "//identity.example/realm", "https:" + "//identity.example/openid")
+        val model = entryModel(discover = { _, complete ->
+            complete(AnonymousDiscoveryOutcome.Result(AnonymousDiscoveryResult.Single(selected)))
+            object : DiscoveryOperation { override fun cancel() {} }
+        })
+        model.updateSlug("samourai")
+        model.lookup()
+        var panel by mutableStateOf(SignInPanel(configured = true, canSignIn = true))
+        var cancels = 0
+        lateinit var activity: ComponentActivity
+        compose.setContent {
+            activity = requireNotNull(LocalActivity.current) as ComponentActivity
+            KoderaTheme { EntryHost(model, panel,
+                onSignIn = { _, _, _ -> panel = panel.copy(signingIn = true, canSignIn = false) },
+                onCancelSignIn = { cancels++ }) }
+        }
+        compose.onNodeWithText(label(R.string.signin_action)).performScrollTo().performClick()
+        compose.onNodeWithContentDescription(label(R.string.conversation_back)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.signin_in_progress)).assertIsDisplayed()
+        compose.onAllNodesWithText(label(R.string.signin_in_progress)).assertCountEquals(1)
+        val start = compose.onNodeWithText(label(R.string.signin_in_progress)).fetchSemanticsNode().boundsInRoot
+        val cancel = compose.onNodeWithText(label(R.string.signin_cancel)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(cancel.top >= start.bottom)
+        compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed(); assertEquals(1, cancels) }
+        compose.onNodeWithText(label(R.string.welcome_title)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.signin_cancel)).performClick()
+        compose.runOnIdle { assertEquals(2, cancels); panel = panel.copy(signingIn = false, canSignIn = true) }
+        compose.onNodeWithContentDescription(label(R.string.conversation_back)).performClick()
+        compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+    }
+
+    @Test fun developmentSignInKeepsCancelVisibleAndSystemBackCancels() {
+        val model = entryModel()
+        model.updateSlug("samourai")
+        var panel by mutableStateOf(SignInPanel(configured = true, canSignIn = true, developmentIssuer = "development-issuer"))
+        var cancels = 0
+        lateinit var activity: ComponentActivity
+        compose.setContent {
+            activity = requireNotNull(LocalActivity.current) as ComponentActivity
+            KoderaTheme { EntryHost(model, panel,
+                onSignIn = { _, id, slug ->
+                    assertNull(id); assertNull(slug)
+                    panel = panel.copy(signingIn = true, canSignIn = false)
+                }, onCancelSignIn = { cancels++ }) }
+        }
+        compose.onNodeWithText(label(R.string.signin_development)).performScrollTo().performClick()
+        compose.onNodeWithContentDescription(label(R.string.conversation_back)).assertDoesNotExist()
+        compose.onAllNodesWithText(label(R.string.signin_in_progress)).assertCountEquals(1)
+        compose.onNodeWithText(label(R.string.signin_cancel)).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed(); assertEquals(1, cancels) }
+        compose.onNodeWithText(label(R.string.welcome_title)).assertDoesNotExist()
+    }
+
+    @Test fun incomingPrefillCannotHideCommunityProgressAndCancel() {
+        val model = entryModel()
+        compose.setContent { KoderaTheme { EntryHost(model, onCancelSignIn = model::cancelCommunityAccess) } }
+        compose.runOnIdle {
+            model.startCommunityAccess { _, _ -> fail("The pending lookup cannot sign in") }
+            model.updateSlug("samourai")
+        }
+        compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+        compose.onAllNodesWithText(label(R.string.signin_in_progress)).assertCountEquals(1)
+        compose.onNodeWithText(label(R.string.signin_cancel)).performScrollTo().performClick()
+        compose.onNode(hasSetTextAction()).assertTextContains("samourai")
+        compose.onNodeWithText(label(R.string.welcome_title)).assertDoesNotExist()
+    }
+
+    @Test fun leavingWorkspaceSearchCancelsLoadingAndLateAnswersCannotRecordRecents() {
+        val store = RecentWorkspacesStore(RuntimeEnvironment.getApplication())
+        store.clear()
+        var completion: ((AnonymousDiscoveryOutcome) -> Unit)? = null
+        var cancels = 0
+        val model = entryModel(store, discover = { _, callback ->
+            completion = callback
+            object : DiscoveryOperation { override fun cancel() { cancels++ } }
+        })
+        model.updateSlug("samourai")
+        compose.setContent { KoderaTheme {
+            EntryHost(model, SignInPanel(configured = true, canSignIn = true, developmentIssuer = "development-issuer"))
+        } }
+        compose.onNodeWithText(label(R.string.discovery_action)).performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.signin_development)).assertIsNotEnabled()
+        compose.onNodeWithContentDescription(label(R.string.conversation_back)).performClick()
+        compose.runOnIdle {
+            assertEquals(1, cancels)
+            checkNotNull(completion)(AnonymousDiscoveryOutcome.Result(AnonymousDiscoveryResult.Single(
+                AnonymousOrganisationMetadata("workspace-id", "samourai", "Workspace", "realm",
+                    "https:" + "//identity.example/realm", "https:" + "//identity.example/openid"))))
+            assertEquals(AnonymousDiscoveryState.Cancelled, model.state.discovery)
+            assertTrue(store.load().isEmpty())
+        }
+        compose.onNodeWithText(label(R.string.welcome_title)).assertIsDisplayed()
+    }
+
+    @Test fun communityFailureStaysOnWelcomeAndWorkspaceShowsOnlyItsOwnNotice() {
+        val model = entryModel(discover = { _, complete ->
+            complete(AnonymousDiscoveryOutcome.Failure(DiscoveryFailure.Transport(TransportFailure.OFFLINE)))
+            object : DiscoveryOperation { override fun cancel() {} }
+        })
+        model.startCommunityAccess { _, _ -> fail("Failed discovery cannot sign in") }
+        compose.setContent { KoderaTheme {
+            EntryHost(model, SignInPanel(configured = true, canSignIn = true, notice = R.string.signin_cancelled))
+        } }
+        compose.onNodeWithText(label(R.string.discovery_offline)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.welcome_other_workspace)).performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.discovery_offline)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.signin_cancelled)).assertExists()
+        compose.onNodeWithContentDescription(label(R.string.conversation_back)).performClick()
+        compose.onNodeWithText(label(R.string.discovery_offline)).assertExists()
+    }
+
+    @Test @Config(fontScale = 2f)
+    fun recentRowsRediscoverAndClearAtDoubleFontScaleWithAccessibleTargets() {
+        val store = RecentWorkspacesStore(RuntimeEnvironment.getApplication())
+        store.clear()
+        store.record("atelier", "Atelier")
+        val queries = mutableListOf<DiscoveryQuery>()
+        val model = entryModel(store, discover = { query, complete ->
+            queries += query
+            complete(AnonymousDiscoveryOutcome.Result(AnonymousDiscoveryResult.NoMatch))
+            object : DiscoveryOperation { override fun cancel() {} }
+        })
+        model.updateSlug("samourai")
+        compose.setContent {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, 2f)) {
+                KoderaTheme { EntryHost(model) }
+            }
+        }
+        val heading = compose.onNodeWithText(label(R.string.welcome_other_workspace))
+        heading.assertIsDisplayed().assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+        compose.onNodeWithContentDescription(label(R.string.conversation_back))
+            .assertWidthIsAtLeast(KoderaTokens.Space.s12).assertHeightIsAtLeast(KoderaTokens.Space.s12)
+        val recent = compose.onNode(hasText("Atelier") and hasClickAction())
+        recent.performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(KoderaTokens.Space.s12).performClick()
+        compose.runOnIdle { assertEquals(listOf(DiscoveryQuery.Slug("atelier")), queries) }
+        val clear = compose.onNodeWithText(label(R.string.welcome_recent_clear))
+        clear.performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(KoderaTokens.Space.s12)
+        val layouts = mutableListOf<TextLayoutResult>()
+        clear.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertFalse(layouts.single().hasVisualOverflow)
+        val titleLayouts = mutableListOf<TextLayoutResult>()
+        heading.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(titleLayouts) }
+        assertFalse(titleLayouts.single().hasVisualOverflow)
+        clear.performClick()
+        compose.onNodeWithText(label(R.string.welcome_recent_workspaces)).assertDoesNotExist()
+        compose.runOnIdle { assertTrue(store.load().isEmpty()); assertTrue(model.state.recentWorkspaces.isEmpty()) }
+    }
+
+    @Test @Config(qualifiers = "fr-w320dp-h852dp-notnight-xxhdpi", fontScale = 2f)
+    fun recentActionsAndTitleRemainReadableInFrenchAtDoubleScale() =
+        recentRowsRediscoverAndClearAtDoubleFontScaleWithAccessibleTargets()
+
+    @Test fun recentPreferencesPersistOnlyDisplayHintsAndBindingIsIdempotent() {
+        val context = RuntimeEnvironment.getApplication()
+        val preferences = context.getSharedPreferences("kodera_recent_workspaces_v1", android.content.Context.MODE_PRIVATE)
+        preferences.edit().clear().commit()
+        RecentWorkspacesStore(context).record("atelier", "Atelier")
+        val model = entryModel()
+        model.bindRecentStore(context)
+        assertEquals(listOf(RecentWorkspace("atelier", "Atelier")), model.state.recentWorkspaces)
+        model.bindRecentStore(context)
+        assertEquals(mapOf("workspaces" to "v1\natelier\tAtelier"), preferences.all)
+        model.clearRecentWorkspaces()
+        assertTrue(preferences.all.isEmpty())
+        preferences.edit().putInt("workspaces", 7).commit()
+        assertTrue(RecentWorkspacesStore(context).load().isEmpty())
+        assertFalse(preferences.contains("workspaces"))
+    }
+
+    @Test fun entryTextColorPairsMeetContrastAcrossEveryPalette() {
+        for (theme in KoderaTokens.Theme.entries) {
+            val p = theme.palette
+            val pairs = listOf(p.ink to p.page, p.ink2 to p.page, p.ink3 to p.page,
+                p.ink3 to p.surface, p.ink3 to p.muted, p.accentInk to p.page,
+                p.accentInk to p.surface, p.badInk to p.page, p.badInk to p.badSoft, p.page to p.ink,
+                p.onDisabled to p.disabled)
+            for ((foreground, background) in pairs) {
+                val a = foreground.luminance(); val b = background.luminance()
+                assertTrue("${theme.name}: entry text contrast", (maxOf(a, b) + 0.05f) / (minOf(a, b) + 0.05f) >= 4.5f)
+            }
+        }
+    }
 
     @Test fun backPriorityIsSheetComposerSystemImeConversationTabThenExit() {
         val router = router()
