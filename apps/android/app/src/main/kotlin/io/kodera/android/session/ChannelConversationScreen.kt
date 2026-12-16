@@ -1,14 +1,17 @@
 package io.kodera.android.session
 
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.BorderStroke
@@ -29,6 +32,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -50,20 +54,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -86,6 +92,8 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
@@ -130,16 +138,18 @@ import io.kodera.android.ui.screens.ConversationDayBucket
 import io.kodera.android.ui.screens.ConversationJumpState
 import io.kodera.android.ui.screens.ConversationTimelineItem
 import io.kodera.android.ui.screens.MessageActionSheet
-import io.kodera.android.ui.screens.appendedTailCount
+import io.kodera.android.ui.screens.acknowledgedKeys
+import io.kodera.android.ui.screens.appendedAcknowledgedCount
 import io.kodera.android.ui.screens.buildConversationTimelineItems
 import io.kodera.android.ui.screens.formatConversationDateHeader
 import io.kodera.android.ui.screens.formatConversationMessageTime
-import io.kodera.android.ui.screens.isLazyListAtBottom
 import io.kodera.android.ui.screens.reduceJumpState
 import io.kodera.android.ui.theme.KoderaMotion
+import io.kodera.android.ui.theme.LocalKoderaElevation
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.LocalKoderaReduceMotion
 import io.kodera.android.ui.theme.NativeTypography
+import io.kodera.android.ui.theme.nativeElevation
 import io.kodera.tokens.KoderaTokens
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -149,6 +159,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.time.Duration
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.util.concurrent.Executor
 import kotlin.math.roundToInt
 
@@ -271,6 +284,8 @@ class ChannelConversationController internal constructor(
     }
 
     var messages by mutableStateOf<List<MatrixTimelineMessage>>(emptyList())
+        private set
+    var localSendSequence by mutableIntStateOf(0)
         private set
     var composerText by mutableStateOf("")
         private set
@@ -405,7 +420,7 @@ class ChannelConversationController internal constructor(
     }
 
     fun selectReplyTarget(message: MatrixTimelineMessage) {
-        if (!isCleared && !message.isRedacted) {
+        if (!isCleared && canReplyToConversationMessage(message)) {
             activeReplyTarget = message
         }
     }
@@ -704,6 +719,7 @@ class ChannelConversationController internal constructor(
             timelineSnapshot()
         }
         messages = optimisticSnapshot
+        localSendSequence++
 
         dispatchOutbound(
             transactionId = txnId,
@@ -728,6 +744,7 @@ class ChannelConversationController internal constructor(
             f
         }
         messages = synchronized(lock) { timelineSnapshot() }
+        localSendSequence++
         dispatchOutbound(
             transactionId = transactionId,
             body = failed.body,
@@ -966,6 +983,43 @@ class ChannelConversationController internal constructor(
     }
 }
 
+internal fun canReplyToConversationMessage(message: MatrixTimelineMessage): Boolean =
+    !message.isRedacted && message.deliveryStatus == MatrixDeliveryStatus.SENT && message.eventId != null
+
+@Composable
+private fun rememberConversationClock(isForeground: Boolean): ZonedDateTime {
+    val context = LocalContext.current
+    var clock by remember { mutableStateOf(ZonedDateTime.now()) }
+    var clockChange by remember { mutableIntStateOf(0) }
+    DisposableEffect(context, isForeground) {
+        if (!isForeground) return@DisposableEffect onDispose {}
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) { clockChange++ }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_DATE_CHANGED)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+    LaunchedEffect(isForeground, clockChange) {
+        if (!isForeground) return@LaunchedEffect
+        while (true) {
+            val now = ZonedDateTime.now()
+            clock = now
+            val midnight = now.toLocalDate().plusDays(1).atStartOfDay(now.zone)
+            delay(Duration.between(now, midnight).toMillis().coerceAtLeast(1L))
+        }
+    }
+    return clock
+}
+
 /**
  * Interactive *Dark Precision* Jetpack Compose channel conversation screen (`LazyColumn` with stable keys,
  * multiline composer, `OpenDocument` attachments, haptic swipe-to-reply, `>= 48dp` emoji reaction pills,
@@ -982,7 +1036,14 @@ fun ChannelConversationScreen(
     val reduceMotion = LocalKoderaReduceMotion.current
     val listState = rememberLazyListState()
     val shareTitle = stringResource(R.string.conversation_share_action)
-    val timelineItems = remember(controller.messages) { buildConversationTimelineItems(controller.messages) }
+    val isForeground by controller.isForeground.collectAsState()
+    val clock = rememberConversationClock(isForeground)
+    val currentEpochDay = clock.toLocalDate().toEpochDay()
+    val currentZoneId = clock.zone
+    val messages = controller.messages
+    val timelineItems = remember(messages, currentEpochDay, currentZoneId) {
+        buildConversationTimelineItems(messages, clock.toInstant().toEpochMilli(), currentZoneId)
+    }
 
     val shareLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -996,8 +1057,11 @@ fun ChannelConversationScreen(
         }
     }
 
-    val isForeground by controller.isForeground.collectAsState()
     val canRetrySend = isForeground && controller.canRetrySend
+    val canWriteInChannel = canRetrySend && controller.isBootstrapped &&
+        controller.messagesNotice == null && !controller.hasRefreshFailure
+    val canStageAttachment = canWriteInChannel && controller.composerEnabled &&
+        controller.stagedAttachments.size < AttachmentMetadataRef.MAX_REFS_PER_MESSAGE
     LaunchedEffect(controller, isForeground) {
         if (!isForeground || controller.isCleared || !controller.hasLiveTransport) return@LaunchedEffect
         if (!controller.isBootstrapped) {
@@ -1016,44 +1080,59 @@ fun ChannelConversationScreen(
         }
     }
 
-    val tailKey = controller.messages.lastOrNull()?.key
-    val isAtBottom by remember(listState) {
-        derivedStateOf {
-            val layout = listState.layoutInfo
-            isLazyListAtBottom(layout.visibleItemsInfo.lastOrNull()?.index, layout.totalItemsCount)
-        }
+    val scopeKey = controller.scope.key
+    val acknowledged = remember(messages) { acknowledgedKeys(messages) }
+    var jumpState by rememberSaveable(scopeKey, stateSaver = ConversationJumpState.Saver) {
+        mutableStateOf(ConversationJumpState())
     }
-    var jumpState by remember(controller) { mutableStateOf(ConversationJumpState()) }
-    var lastObservedTailKey by remember(controller) { mutableStateOf<String?>(null) }
-    var jumpRequest by remember(controller) { mutableIntStateOf(0) }
-    val lastIndex = timelineItems.lastIndex + if (controller.timelineState == ConversationTimelineState.FAILED) 1 else 0
+    var lastObservedTailKey by rememberSaveable(scopeKey) { mutableStateOf<String?>(null) }
+    var hasPositionedInitially by rememberSaveable(scopeKey) { mutableStateOf(false) }
+    var lastHandledLocalSendSequence by rememberSaveable(scopeKey) { mutableIntStateOf(controller.localSendSequence) }
+    var jumpRequest by remember(scopeKey) { mutableIntStateOf(0) }
+    var lastHandledJumpRequest by remember(scopeKey) { mutableIntStateOf(0) }
+    val timelineState = controller.timelineState
+    val sentinelIndex = timelineItems.size + if (timelineState == ConversationTimelineState.FAILED) 1 else 0
 
-    LaunchedEffect(controller, tailKey, jumpRequest) {
-        val previousTail = lastObservedTailKey
-        lastObservedTailKey = tailKey
-        if (tailKey == null) {
-            jumpState = ConversationJumpState()
-        } else {
-            val messages = controller.messages
-            val appended = appendedTailCount(previousTail, messages.map { it.key })
-            val localSend = messages.lastOrNull()?.deliveryStatus == MatrixDeliveryStatus.SENDING
-            // Decide whether to follow using the reader's position before this tail was laid out.
-            jumpState = reduceJumpState(jumpState, previousTail == null || jumpState.isAtBottom, appended, localSend)
-            if (jumpState.isAtBottom) {
-                // A manual drag can cancel the scroll. Keep observing the viewport afterwards.
-                coroutineScope {
-                    launch {
-                        if (reduceMotion) listState.scrollToItem(lastIndex) else listState.animateScrollToItem(lastIndex)
-                    }.join()
-                }
+    LaunchedEffect(controller, messages, timelineState, sentinelIndex, jumpRequest, controller.localSendSequence) {
+        if (messages.isEmpty()) {
+            if (timelineState == ConversationTimelineState.EMPTY) {
+                lastObservedTailKey = null
+                jumpState = ConversationJumpState()
+                hasPositionedInitially = false
+            }
+            return@LaunchedEffect
+        }
+        val appended = appendedAcknowledgedCount(lastObservedTailKey, acknowledged)
+        lastObservedTailKey = acknowledged.lastOrNull()
+        val isLocalSend = controller.localSendSequence > lastHandledLocalSendSequence
+        lastHandledLocalSendSequence = controller.localSendSequence
+        val isJumpRequested = jumpRequest != lastHandledJumpRequest
+        lastHandledJumpRequest = jumpRequest
+        jumpState = when {
+            isLocalSend || !hasPositionedInitially -> ConversationJumpState()
+            isJumpRequested -> reduceJumpState(jumpState, false, appended, false)
+            else -> reduceJumpState(jumpState, jumpState.isAtBottom, appended, false)
+        }
+        if (jumpState.isAtBottom || isJumpRequested) {
+            // A manual drag can cancel the animation; keep unread count until viewport reaches bottom.
+            coroutineScope {
+                launch {
+                    if (reduceMotion) listState.scrollToItem(sentinelIndex) else listState.animateScrollToItem(sentinelIndex)
+                }.join()
             }
         }
-        snapshotFlow { if (controller.messages.lastOrNull()?.key == tailKey) isAtBottom else null }.collect { atBottom ->
+        hasPositionedInitially = true
+        snapshotFlow {
+            // Wait for this timeline's layout before changing the saved reading position.
+            if (controller.messages === messages && listState.layoutInfo.totalItemsCount == sentinelIndex + 1) {
+                !listState.canScrollForward
+            } else null
+        }.collect { atBottom ->
             if (atBottom != null) jumpState = reduceJumpState(jumpState, atBottom, 0, false)
         }
     }
 
-    var actionMessageKey by remember(controller) { mutableStateOf<String?>(null) }
+    var actionMessageKey by rememberSaveable(scopeKey) { mutableStateOf<String?>(null) }
     var showCopied by remember(controller) { mutableStateOf(false) }
     val accessibility = LocalAccessibilityManager.current
     LaunchedEffect(showCopied) {
@@ -1065,8 +1144,8 @@ fun ChannelConversationScreen(
     val actionMessage = actionMessageKey?.let { key ->
         controller.messages.find { it.key == key && !it.isRedacted && it.deliveryStatus != MatrixDeliveryStatus.FAILED }
     }
-    LaunchedEffect(actionMessageKey, actionMessage == null) {
-        if (actionMessageKey != null && actionMessage == null) {
+    LaunchedEffect(actionMessageKey, actionMessage == null, controller.timelineState) {
+        if (actionMessageKey != null && actionMessage == null && controller.timelineState != ConversationTimelineState.LOADING) {
             actionMessageKey = null
         }
     }
@@ -1077,17 +1156,19 @@ fun ChannelConversationScreen(
             showCopied = true
         }
 
+        fun replyToMessage() {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            controller.selectReplyTarget(actionMessage)
+        }
+
         MessageActionSheet(
             message = actionMessage,
-            canReact = ChannelConversationController.canReact(actionMessage),
+            canReact = canWriteInChannel && ChannelConversationController.canReact(actionMessage),
             onSelectEmoji = { emoji ->
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 controller.toggleReaction(actionMessage, emoji)
             },
-            onReply = {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                controller.selectReplyTarget(actionMessage)
-            },
+            onReply = if (canReplyToConversationMessage(actionMessage)) ::replyToMessage else null,
             onCopyText = if (actionMessage.body.isNotEmpty()) ::copyMessageText else null,
             onShare = {
                 val text = ChannelConversationController.shareableText(actionMessage, controller.scope.channelName)
@@ -1152,6 +1233,8 @@ fun ChannelConversationScreen(
                                 message = message,
                                 isGroupedContinuation = item.isGroupedContinuation,
                                 canRetrySend = canRetrySend,
+                                canReact = canWriteInChannel && ChannelConversationController.canReact(message),
+                                zoneId = currentZoneId,
                                 failedSendHintRes = controller.failedSendHintRes,
                                 onDeleteSend = controller::deleteFailedMessage,
                                 onReply = {
@@ -1172,18 +1255,31 @@ fun ChannelConversationScreen(
                             )
                         }
                     }
+                    if (timelineItems.isNotEmpty()) {
+                        item(key = "state:bottom-sentinel") { Spacer(Modifier.height(KoderaTokens.Mobile.Border.hairline)) }
+                    }
                 }
                 if (jumpState.shouldShowJumpButton && timelineItems.isNotEmpty()) {
                     val jumpLabel = stringResource(R.string.conversation_jump_to_bottom)
                     val unreadLabel = kFormatBadgeCount(jumpState.unreadBelowCount)
+                    val elevationLayer = LocalKoderaElevation.current.raised.firstOrNull()
+                    val jumpShadow = if (elevationLayer != null) {
+                        Modifier.shadow(
+                            elevation = elevationLayer.nativeElevation,
+                            shape = CircleShape,
+                            clip = false,
+                            ambientColor = elevationLayer.color,
+                            spotColor = elevationLayer.color,
+                        )
+                    } else {
+                        Modifier
+                    }
                     Row(
                         modifier = Modifier.align(Alignment.BottomEnd).padding(KoderaTokens.Space.s4)
+                            .then(jumpShadow)
                             .clip(CircleShape).background(palette.elevated)
-                            .border(KoderaTokens.Mobile.Border.hairline, palette.borderSoft, CircleShape)
-                            .clickable(role = Role.Button) {
-                                jumpState = ConversationJumpState()
-                                jumpRequest++
-                            }
+                            .border(1.dp, palette.ink3, CircleShape)
+                            .clickable(role = Role.Button) { jumpRequest++ }
                             .semantics {
                                 contentDescription = jumpLabel
                                 unreadLabel?.let { stateDescription = it }
@@ -1204,6 +1300,7 @@ fun ChannelConversationScreen(
 
             ConversationComposerBar(
                 controller = controller,
+                canStageAttachment = canStageAttachment,
                 onPickAttachment = {
                     documentLauncher.launch(arrayOf("image/*", "application/pdf", "text/plain"))
                 },
@@ -1224,12 +1321,17 @@ private fun ConversationTopBar(
     val palette = LocalKoderaPalette.current
     val scope = controller.scope
     val largeText = LocalDensity.current.fontScale >= 1.5f
+    var isTopicExpanded by rememberSaveable(scope.key) { mutableStateOf(false) }
+    var topicTruncated by remember(scope.key, scope.channelTopic, largeText) { mutableStateOf(false) }
+    val topicStateLabel = stringResource(
+        if (isTopicExpanded) R.string.kit_section_expanded else R.string.kit_section_collapsed,
+    )
     Column(
         modifier = Modifier.fillMaxWidth().background(palette.surface)
             .padding(horizontal = KoderaTokens.Space.s4, vertical = KoderaTokens.Space.s2),
         verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
     ) {
-        val showHeaderAction = controller.timelineState != ConversationTimelineState.FAILED &&
+        val showHeaderAction = controller.timelineState != ConversationTimelineState.FAILED && controller.isBootstrapped &&
             controller.messagesNotice != MatrixClientError.ACCESS_ENDED
         val showOpenMessagesButton = showHeaderAction &&
             controller.messagesNotice == MatrixClientError.OPEN_MESSAGES_REQUIRED
@@ -1249,8 +1351,28 @@ private fun ConversationTopBar(
                     maxLines = if (largeText) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis,
                 )
                 if (!largeText && scope.channelTopic.isNotEmpty()) {
-                    Text(scope.channelTopic, style = NativeTypography.mobile.footnote, color = palette.ink2,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val expandable = topicTruncated || isTopicExpanded
+                    Text(
+                        scope.channelTopic,
+                        modifier = Modifier.fillMaxWidth()
+                            .then(
+                                if (expandable) {
+                                    Modifier.kHitTarget()
+                                        .clickable(role = Role.Button) { isTopicExpanded = !isTopicExpanded }
+                                        .semantics {
+                                            contentDescription = scope.channelTopic
+                                            stateDescription = topicStateLabel
+                                        }
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                        style = NativeTypography.mobile.footnote,
+                        color = palette.ink2,
+                        maxLines = if (isTopicExpanded) Int.MAX_VALUE else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { if (!isTopicExpanded) topicTruncated = it.hasVisualOverflow },
+                    )
                 }
             }
             if (showHeaderAction && !(largeText && showOpenMessagesButton)) {
@@ -1272,11 +1394,27 @@ private fun ConversationTopBar(
             }
         }
         if (largeText && scope.channelTopic.isNotEmpty()) {
+            val expandable = topicTruncated || isTopicExpanded
             Text(
                 scope.channelTopic,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth()
+                    .then(
+                        if (expandable) {
+                            Modifier.kHitTarget()
+                                .clickable(role = Role.Button) { isTopicExpanded = !isTopicExpanded }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .semantics {
+                        contentDescription = scope.channelTopic
+                        if (expandable) stateDescription = topicStateLabel
+                    },
+                maxLines = if (isTopicExpanded) Int.MAX_VALUE else 3,
+                overflow = TextOverflow.Ellipsis,
                 style = NativeTypography.mobile.footnote,
                 color = palette.ink2,
+                onTextLayout = { if (!isTopicExpanded) topicTruncated = it.hasVisualOverflow },
             )
         }
         if (largeText && showOpenMessagesButton) {
@@ -1422,7 +1560,9 @@ internal fun Modifier.failedMessageRetry(
 @OptIn(ExperimentalLayoutApi::class)
 private fun ConversationMessageItem(
     message: MatrixTimelineMessage,
-    isGroupedContinuation: Boolean = false,
+    isGroupedContinuation: Boolean,
+    zoneId: ZoneId,
+    canReact: Boolean,
     canRetrySend: Boolean,
     failedSendHintRes: Int?,
     onDeleteSend: (String) -> Boolean,
@@ -1443,11 +1583,19 @@ private fun ConversationMessageItem(
     val density = LocalDensity.current
     val maxSwipePx = with(density) { KoderaTokens.Space.s12.toPx() }
     val thresholdPx = maxSwipePx * 0.85f
+    val canReply = canReplyToConversationMessage(message)
     val replyToCurrentMessage by rememberUpdatedState(onReply)
     val openCurrentActions by rememberUpdatedState(onOpenActions)
     var dragOffsetPx by remember(message.key) { mutableFloatStateOf(0f) }
     var isDragging by remember(message.key) { mutableStateOf(false) }
     var didTriggerSwipe by remember(message.key) { mutableStateOf(false) }
+    LaunchedEffect(canReply) {
+        if (!canReply) {
+            isDragging = false
+            dragOffsetPx = 0f
+            didTriggerSwipe = false
+        }
+    }
     val renderedOffsetPx by animateFloatAsState(
         targetValue = dragOffsetPx,
         animationSpec = if (isDragging || reduceMotion) {
@@ -1465,8 +1613,8 @@ private fun ConversationMessageItem(
         modifier = Modifier
             .fillMaxWidth()
             .offset { IntOffset(renderedOffsetPx.roundToInt(), 0) }
-            .pointerInput(message.key, message.isRedacted) {
-                if (!message.isRedacted) {
+            .pointerInput(message.key, canReply) {
+                if (canReply) {
                     detectHorizontalDragGestures(
                         onDragStart = {
                             isDragging = true
@@ -1503,89 +1651,84 @@ private fun ConversationMessageItem(
         horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
     ) {
         val locale = LocalConfiguration.current.locales[0] ?: java.util.Locale.ROOT
-        val formattedTime = formatConversationMessageTime(message.originServerTs, locale)
+        val formattedTime = formatConversationMessageTime(message.originServerTs, locale, zoneId)
         if (isGroupedContinuation) {
-            val continuationAttribution = if (formattedTime != null) {
-                "${message.senderDisplayName}, $formattedTime"
-            } else {
-                message.senderDisplayName
-            }
-            Spacer(
-                Modifier
-                    .size(KAvatarSize.Sm.dp)
-                    .semantics { contentDescription = continuationAttribution },
-            )
+            Spacer(Modifier.width(KAvatarSize.Sm.dp))
         } else {
             KAvatar(name = message.senderDisplayName, identity = message.sender, size = KAvatarSize.Sm, decorative = true)
         }
+        val attribution = if (isGroupedContinuation) Modifier.semantics(mergeDescendants = true) {
+            // Merge attribution with body text only, leaving interactive reaction pills as separate TalkBack nodes.
+            text = AnnotatedString(listOfNotNull(message.senderDisplayName, formattedTime).joinToString(", "))
+        } else Modifier
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-            if (!isGroupedContinuation || message.isEdited || message.deliveryStatus == MatrixDeliveryStatus.SENDING) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                    if (!isGroupedContinuation) {
-                        Text(message.senderDisplayName, style = NativeTypography.mobile.author, color = palette.ink)
-                        formattedTime?.let {
-                            Text(it, style = NativeTypography.mobile.caption, color = palette.ink3)
+            Column(modifier = attribution, verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
+                if (!isGroupedContinuation || message.isEdited || message.deliveryStatus == MatrixDeliveryStatus.SENDING) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
+                        if (!isGroupedContinuation) {
+                            Text(message.senderDisplayName, style = NativeTypography.mobile.author, color = palette.ink)
+                            formattedTime?.let {
+                                Text(it, style = NativeTypography.mobile.caption, color = palette.ink3)
+                            }
+                        }
+                        if (message.isEdited && !message.isRedacted) {
+                            Text(stringResource(R.string.conversation_edited_badge), style = NativeTypography.mobile.caption, color = palette.ink3)
+                        }
+                        if (message.deliveryStatus == MatrixDeliveryStatus.SENDING) {
+                            Text(stringResource(R.string.conversation_delivery_sending), style = NativeTypography.mobile.caption, color = palette.ink3)
                         }
                     }
-                    if (message.isEdited && !message.isRedacted) {
-                        Text(stringResource(R.string.conversation_edited_badge), style = NativeTypography.mobile.caption, color = palette.ink3)
-                    }
-                    if (message.deliveryStatus == MatrixDeliveryStatus.SENDING) {
-                        Text(stringResource(R.string.conversation_delivery_sending), style = NativeTypography.mobile.caption, color = palette.ink3)
+                }
+                val preview = message.replyPreview
+                if (preview != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(KoderaTokens.Space.s1)
+                                .heightIn(min = KoderaTokens.Space.s4)
+                                .background(palette.action),
+                        )
+                        Text(
+                            text = "${preview.sender}: ${preview.bodyExcerpt}",
+                            style = NativeTypography.caption,
+                            color = palette.ink2,
+                        )
                     }
                 }
-            }
-            val preview = message.replyPreview
-            if (preview != null) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(KoderaTokens.Space.s1)
-                            .heightIn(min = KoderaTokens.Space.s4)
-                            .background(palette.action),
-                    )
-                    Text(
-                        text = "${preview.sender}: ${preview.bodyExcerpt}",
-                        style = NativeTypography.caption,
-                        color = palette.ink2,
-                    )
-                }
-            }
 
-            if (message.isRedacted) {
-                Text(
-                    text = stringResource(R.string.conversation_redacted_placeholder),
-                    style = NativeTypography.body,
-                    color = palette.ink3,
-                )
-            } else {
-                if (message.body.isNotEmpty()) {
-                    Text(text = message.body, style = NativeTypography.body, color = palette.ink)
-                }
-                if (message.attachments.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-                        for (ref in message.attachments) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(KoderaTokens.Radius.sm))
-                                    .background(palette.muted)
-                                    .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
-                            ) {
-                                Text(
-                                    text = "${if (ref.contentType.isAudio) "🎤" else "📎"} ${ref.filename}",
-                                    style = NativeTypography.monoCaption,
-                                    color = palette.accentInk,
-                                )
+                if (message.isRedacted) {
+                    Text(
+                        text = stringResource(R.string.conversation_redacted_placeholder),
+                        style = NativeTypography.body,
+                        color = palette.ink3,
+                    )
+                } else {
+                    if (message.body.isNotEmpty()) {
+                        Text(text = message.body, style = NativeTypography.body, color = palette.ink)
+                    }
+                    if (message.attachments.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
+                            for (ref in message.attachments) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(KoderaTokens.Radius.sm))
+                                        .background(palette.muted)
+                                        .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
+                                ) {
+                                    Text(
+                                        text = "${if (ref.contentType.isAudio) "🎤" else "📎"} ${ref.filename}",
+                                        style = NativeTypography.monoCaption,
+                                        color = palette.accentInk,
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
-
-            val reactionsAllowed = ChannelConversationController.canReact(message)
 
             if (message.reactions.isNotEmpty() && !message.isRedacted) {
                 Row(
@@ -1611,7 +1754,7 @@ private fun ConversationMessageItem(
                                     stateDescription = if (reaction.isSelectedByMe) selectedDesc else notSelectedDesc
                                     selected = reaction.isSelectedByMe
                                 }
-                                .clickable(enabled = reactionsAllowed) { onSelectEmoji(reaction.key) }
+                                .clickable(enabled = canReact) { onSelectEmoji(reaction.key) }
                                 .padding(horizontal = KoderaTokens.Space.s3),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -1633,7 +1776,7 @@ private fun ConversationMessageItem(
 
         }
         if (!message.isRedacted) {
-            KIconButton(KIconName.More, stringResource(R.string.conversation_message_actions), onOpenActions)
+            KIconButton(KIconName.More, "${message.senderDisplayName}, ${stringResource(R.string.conversation_message_actions)}", onOpenActions)
         }
     }
 }
@@ -1641,6 +1784,7 @@ private fun ConversationMessageItem(
 @Composable
 private fun ConversationComposerBar(
     controller: ChannelConversationController,
+    canStageAttachment: Boolean,
     onPickAttachment: () -> Unit,
     onSend: () -> Unit,
 ) {
@@ -1688,23 +1832,23 @@ private fun ConversationComposerBar(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
         ) {
             val attachLabel = stringResource(R.string.conversation_attach_action)
             Box(
                 modifier = Modifier.kHitTarget().clip(CircleShape)
-                    .clickable(enabled = controller.composerEnabled, role = Role.Button, onClick = onPickAttachment)
+                    .clickable(enabled = canStageAttachment, role = Role.Button, onClick = onPickAttachment)
                     .semantics { contentDescription = attachLabel },
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
                     modifier = Modifier.size(KoderaTokens.Mobile.Composer.attachSize)
-                        .background(if (controller.composerEnabled) palette.muted else palette.disabled, CircleShape),
+                        .background(if (canStageAttachment) palette.muted else palette.disabled, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     KIcon(KIconName.Add, contentDescription = null,
-                        tint = if (controller.composerEnabled) palette.ink2 else palette.onDisabled)
+                        tint = if (canStageAttachment) palette.ink2 else palette.onDisabled)
                 }
             }
             val fieldShape = RoundedCornerShape(KoderaTokens.Radius.xl)

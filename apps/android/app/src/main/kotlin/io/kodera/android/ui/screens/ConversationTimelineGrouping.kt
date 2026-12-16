@@ -46,7 +46,7 @@ fun buildConversationTimelineItems(
             message.sender.isNotEmpty() && message.sender == previous.sender &&
             ts >= previous.originServerTs && ts - previous.originServerTs in 0L..groupWindowMillis &&
             previous.deliveryStatus != MatrixDeliveryStatus.FAILED && message.deliveryStatus != MatrixDeliveryStatus.FAILED &&
-            !previous.isRedacted && !message.isRedacted && message.replyPreview == null
+            !previous.isRedacted && !message.isRedacted && message.replyToEventId == null && message.replyPreview == null
         add(ConversationTimelineItem.Message(message, continuation))
         previousDate = date
     }

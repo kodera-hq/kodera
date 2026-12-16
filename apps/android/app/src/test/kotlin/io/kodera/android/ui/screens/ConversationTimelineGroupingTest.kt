@@ -68,6 +68,12 @@ class ConversationTimelineGroupingTest {
         assertEquals(listOf(false, false, true), flags(first, reply, first))
     }
 
+    @Test fun replyToEvictedParentStartsANewGroup() {
+        val first = message()
+        val reply = first.copy(key = "reply", replyToEventId = "\$evicted", replyPreview = null)
+        assertEquals(listOf(false, false), flags(first, reply))
+    }
+
     @Test fun unknownTimesHaveNoSeparatorAndInterruptKnownDays() {
         val first = message()
         val messages = listOf(first, message(-1, "two"), message(0, "three"), first.copy(key = "four"))

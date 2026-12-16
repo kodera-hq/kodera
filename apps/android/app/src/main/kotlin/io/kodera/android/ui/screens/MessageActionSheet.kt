@@ -35,7 +35,7 @@ internal fun MessageActionSheet(
     message: MatrixTimelineMessage,
     canReact: Boolean,
     onSelectEmoji: (String) -> Unit,
-    onReply: () -> Unit,
+    onReply: (() -> Unit)?,
     onCopyText: (() -> Unit)?,
     onShare: () -> Unit,
     onDismiss: () -> Unit,
@@ -72,14 +72,16 @@ internal fun MessageActionSheet(
             }
         }
         KListGroup {
-            KSettingsRow(stringResource(R.string.conversation_reply_action), icon = KIconName.Reply,
-                onClick = { select(onReply) })
-            if (onCopyText != null) {
+            if (onReply != null) {
+                KSettingsRow(stringResource(R.string.conversation_reply_action), icon = KIconName.Reply,
+                    onClick = { select(onReply) })
                 KListDivider()
+            }
+            if (onCopyText != null) {
                 KSettingsRow(stringResource(R.string.conversation_copy_action), icon = KIconName.Copy,
                     onClick = { select(onCopyText) })
+                KListDivider()
             }
-            KListDivider()
             KSettingsRow(stringResource(R.string.conversation_share_action), icon = KIconName.ChevronRight,
                 onClick = { select(onShare) })
         }
