@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, TryLockError, Weak,
     },
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll, Waker},
 };
 
 pub(crate) struct DeviceState {
@@ -62,18 +62,13 @@ fn admitted(scope: &FfiVaultScope) -> Result<Option<RelayId>> {
         .transpose()
         .map_err(Into::into)
 }
-struct LocalWake;
-impl Wake for LocalWake {
-    fn wake(self: Arc<Self>) {}
-}
 /// Only used with the private, immediately-ready memory store below, never a host future.
 fn local_ready<T>(
     future: impl Future<Output = std::result::Result<T, NativeCryptoError>>,
 ) -> Result<T> {
-    let waker = Waker::from(Arc::new(LocalWake));
     match std::pin::pin!(future)
         .as_mut()
-        .poll(&mut Context::from_waker(&waker))
+        .poll(&mut Context::from_waker(Waker::noop()))
     {
         Poll::Ready(value) => value.map_err(Into::into),
         Poll::Pending => Err(ConfidentialFfiError::Quarantined),

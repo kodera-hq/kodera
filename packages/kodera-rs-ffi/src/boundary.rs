@@ -452,8 +452,10 @@ pub fn derive_security_codes(
             .map_err(|_| ConfidentialFfiError::Crypto)?,
     );
     let decimal: Vec<_> = digits
-        .chunks_exact(2)
-        .map(|p| u16::from_be_bytes([p[0], p[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u16::from_be_bytes(*p))
         .filter(|n| *n < 60_000)
         .take(8)
         .map(|n| format!("{:04}", n % 10_000))
