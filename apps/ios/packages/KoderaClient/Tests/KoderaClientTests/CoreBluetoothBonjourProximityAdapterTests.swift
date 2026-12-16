@@ -167,6 +167,8 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
                 _ = try session.ingestBleObservation(tokenData: next.raw, rssiDbm: -48, peerNote: "Local note", nowUnixSeconds: now + 62)
                 session.mergeBrokerPeers([], nowUnixSeconds: now + 63, reconcileRoster: true)
                 XCTAssertEqual(session.peers.count, 1)
+                XCTAssertEqual(session.peers.first?.handle, "prox-\(local.id.prefix(8))")
+                XCTAssertEqual(session.peers.first?.statusNote, "")
             }
         }
     }
@@ -179,7 +181,7 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
         try session.startVoluntarySession(nowUnixSeconds: now)
         let peer = ProximityBrokerPeer(handle: "bob", statusNote: "Here", rollingPseudonym: "0123456789abcdef",
             transport: "ble", distanceBand: "near", expiresInSeconds: 900, expiresAt: now + 900)
-        let invalid = [
+        let invalid: [ProximityBrokerPeer] = [
             ProximityBrokerPeer(handle: "bob", statusNote: "", rollingPseudonym: peer.rollingPseudonym,
                 transport: "ble", distanceBand: "invalid", expiresInSeconds: 900, expiresAt: now + 900),
             ProximityBrokerPeer(handle: "bob", statusNote: "", rollingPseudonym: peer.rollingPseudonym,
@@ -187,7 +189,8 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
             ProximityBrokerPeer(handle: "bob", statusNote: "", rollingPseudonym: peer.rollingPseudonym,
                 transport: "ble", distanceBand: "near", expiresInSeconds: 900, expiresAt: now),
         ]
-        for roster in invalid.map({ [$0] }) + [Array(repeating: invalid[0], count: 512) + [peer]] {
+        let rosters: [[ProximityBrokerPeer]] = invalid.map { [$0] } + [Array(repeating: invalid[0], count: 512) + [peer]]
+        for roster in rosters {
             session.mergeBrokerPeers([peer], nowUnixSeconds: now)
             XCTAssertEqual(session.peers.count, 1)
             session.mergeBrokerPeers(roster, nowUnixSeconds: now + 1, reconcileRoster: true)
