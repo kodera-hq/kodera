@@ -1,6 +1,38 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "deeplink.unsupported": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This link is not supported on mobile yet."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce lien n’est pas encore pris en charge sur mobile."
+          }
+        }
+      }
+    },
+    "deeplink.other_workspace": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This link belongs to another workspace."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce lien appartient à un autre espace."
+          }
+        }
+      }
+    },
     "conversation.status_secure_transport_required": {
       "localizations": {
         "en": {

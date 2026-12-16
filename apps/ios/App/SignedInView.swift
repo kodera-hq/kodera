@@ -7,20 +7,19 @@ import KoderaDomain
 /// The signed-in workspace shell: channels, `#proximity` and the member's profile, each in its own tab.
 @MainActor
 struct SignedInView: View {
-    enum WorkspaceTab: Hashable {
-        case channels
-        case proximity
-        case profile
-    }
-
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.kodera) private var kodera
     @State private var lastAnnouncement: String? = nil
-    @State private var selectedTab: WorkspaceTab = .channels
 #if DEBUG
     @State private var isShowingDiagnostics = false
 #endif
     @ObservedObject var session: AppSessionModel
+    @ObservedObject private var router: AppRouter
+
+    init(session: AppSessionModel) {
+        self.session = session
+        self.router = session.router
+    }
 
     private var palette: KoderaTokens.Palette {
         kodera.resolvedPalette(for: colorScheme)
@@ -33,39 +32,66 @@ struct SignedInView: View {
                                        readAttemptID: session.readAttemptID,
                                        onRetry: session.retryChannels, onRetrySlow: session.retrySlowChannels,
                                        onSignOut: session.signOut)
-            } else if let activeConversation = session.activeConversation {
-                ChannelConversationView(
-                    model: activeConversation,
-                    onBack: session.closeChannel
-                )
             } else {
                 workspaceShell
             }
         }
         .safeAreaInset(edge: .top) {
-            SignOutFinishingBanner(session: session)
+            VStack(spacing: KoderaTokens.Space.s2) {
+                SignOutFinishingBanner(session: session)
+                if let key = router.deepLinkNoticeKey {
+                    KBanner(NSLocalizedString(key, comment: ""), tone: .info,
+                            actionLabel: Text("kit.sheet.close"), announcesOnAppear: true,
+                            onAction: router.dismissDeepLinkNotice)
+                }
+            }
         }
-        // ZStack stays mounted across conversation opens and tab switches, so this runs only when leaving the shell.
+        // The shell stays mounted across channel pushes and tab switches.
         .onDisappear { session.leaveProximitySession() }
     }
 
     private var workspaceShell: some View {
-        TabView(selection: $selectedTab) {
-            channelsTab
+        TabView(selection: $router.tab) {
+            NavigationStack(path: $router.channelsPath) {
+                channelsTab
+                    .toolbar(.hidden, for: .navigationBar)
+                    .navigationDestination(for: AppRoute.self) { route in
+                        channelDestination(route)
+                    }
+            }
                 .tabItem { Label("workspace.tab_channels", systemImage: "bubble.left.and.bubble.right") }
-                .tag(WorkspaceTab.channels)
-            proximityTab
+                .tag(AppTab.channels)
+            NavigationStack {
+                proximityTab
+                    .toolbar(.hidden, for: .navigationBar)
+            }
                 .tabItem { Label("workspace.tab_proximity", systemImage: "dot.radiowaves.left.and.right") }
-                .tag(WorkspaceTab.proximity)
-            profileTab
+                .tag(AppTab.aroundMe)
+            NavigationStack(path: $router.youPath) {
+                profileTab
+                    .toolbar(.hidden, for: .navigationBar)
+            }
                 .tabItem { Label("workspace.tab_profile", systemImage: "person.crop.circle") }
-                .tag(WorkspaceTab.profile)
+                .tag(AppTab.you)
         }
         .tint(palette.action)
         .toolbarBackground(palette.surface, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
         .onAppear { announceStatus() }
         .onChange(of: announcementKey) { _ in announceStatus() }
+    }
+
+    @ViewBuilder
+    private func channelDestination(_ route: AppRoute) -> some View {
+        if case let .channel(ref) = route,
+           let conversation = session.activeConversation,
+           conversation.scope.organisationId == ref.organisationId,
+           conversation.scope.channelId == ref.channelId {
+            ChannelConversationView(model: conversation, onBack: router.popChannel)
+                .background(ChannelBackGesture())
+                .toolbar(.hidden, for: .navigationBar)
+                .toolbar(.hidden, for: .tabBar)
+        }
     }
 
     private func tabPage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
@@ -97,9 +123,9 @@ struct SignedInView: View {
             canRetryChannels: session.canRetryChannels,
             proximityRadioSession: session.proximityRadioSession,
             onRefresh: session.retryChannels,
-            onOpenProximity: { selectedTab = .proximity },
+            onOpenProximity: { router.tab = .aroundMe },
             onSignOutWorkspace: session.signOutWorkspace,
-            onOpenChannel: session.openChannel
+            onOpenChannel: router.openChannel
         )
         .id(snapshot?.organisationId)
     }
@@ -107,7 +133,9 @@ struct SignedInView: View {
     // MARK: Proximity
 
     private var proximityTab: some View {
-        let openProximity: (() -> Void)? = session.proximityTextChannel == nil ? nil : { session.openProximityChannel() }
+        let openProximity: (() -> Void)? = session.proximityTextChannel == nil ? nil : {
+            session.openProximityChannel()
+        }
         return tabPage {
             ProximityVoluntaryCheckInView(
                 session: session.proximityRadioSession,
@@ -244,6 +272,43 @@ struct SignedInView: View {
         switch session.workspace {
         case .unavailable, .targetUnavailable: return true
         default: return false
+        }
+    }
+}
+
+/// Keep the navigation controller's own edge gesture available behind the custom channel header.
+private struct ChannelBackGesture: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) {}
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        private weak var gesture: UIGestureRecognizer?
+        private weak var previousDelegate: (any UIGestureRecognizerDelegate)?
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = nil
+            view.isUserInteractionEnabled = false
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard let gesture = navigationController?.interactivePopGestureRecognizer,
+                  gesture.delegate !== self else { return }
+            self.gesture = gesture
+            previousDelegate = (gesture.delegate as? Controller)?.previousDelegate ?? gesture.delegate
+            gesture.delegate = self
+            gesture.isEnabled = true
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if gesture?.delegate === self { gesture?.delegate = previousDelegate }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let navigationController else { return false }
+            return navigationController.viewControllers.count > 1 && navigationController.transitionCoordinator == nil
         }
     }
 }

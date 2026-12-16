@@ -18,6 +18,8 @@ final class AppSessionModel: ObservableObject {
     @Published private(set) var phase: Phase = .restoring {
         // Leaving a session drops its Core clients, so nothing of it outlives it.
         didSet {
+            if oldValue != phase, case .signedIn = oldValue { router.reset() }
+            defer { router.consumePendingDeepLink() }
             guard case let .signedIn(session) = phase, core?.session == session else {
                 workspaceSignOutNotice = nil
                 core = nil
@@ -32,6 +34,13 @@ final class AppSessionModel: ObservableObject {
     @Published private(set) var presentationWorkspace: WorkspaceSnapshot?
     @Published private(set) var presentationOrganisationName: String?
     var showsWorkspaceShell: Bool { presentationWorkspace != nil }
+    lazy var router = AppRouter(session: self)
+    var loadedOrganisationSlug: String? {
+        guard case let .loaded(snapshot) = workspace,
+              let organisation = channels.loadedOrganisation, organisation.id == snapshot.organisationId else { return nil }
+        return organisation.slug
+    }
+    private var conversationParentRegistration: (fence: SessionFence, token: UUID?)?
     private let channels: OrganisationChannelsLoader
     /// Why the last attempt did not end signed in, as a catalogue key.
     @Published private(set) var noticeKey: String?
@@ -253,6 +262,7 @@ final class AppSessionModel: ObservableObject {
             self?.prepareProximity(renewUntil: deadline)
         }
         channels.onChange = { [weak self] state in
+            defer { self?.router.consumePendingDeepLink() }
             self?.readAttemptID = state.readAttemptID
             self?.presentationWorkspace = state.presentationWorkspace
             if state.presentationWorkspace == nil { self?.closeChannel() }
@@ -261,7 +271,7 @@ final class AppSessionModel: ObservableObject {
             self?.workspace = state.workspace
             if let self, case let .loaded(snapshot) = state.workspace {
                 if let previousOrg = self.activeVaultOrganisationId, previousOrg != snapshot.organisationId {
-                    self.rotateSessionFence()
+                    self.rotateSessionFence(preservingPendingDeepLink: true)
                     self.closeChannel()
                     self.activeMatrixSession = nil
                     self.defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
@@ -728,6 +738,7 @@ final class AppSessionModel: ObservableObject {
     func retryChannels() { channels.retry() }
     func retrySlowChannels() { channels.retry(supersedingInFlight: true) }
     func selectOrganisation(id: String? = nil, slug: String? = nil) {
+        router.reset()
         if let issuer = vaultIssuer, let subject = vaultSubject,
            let selected = id ?? channels.loadedMemberProfile?.organisations.first(where: { $0.slug == slug })?.id {
             try? sessionVault.reopenWorkspace(issuer: issuer, subject: subject, organisationId: selected)
@@ -1446,11 +1457,12 @@ final class AppSessionModel: ObservableObject {
         }
         nativeCalls?.stop(); nativeCalls = nil
         activeConversation?.clear()
+        releaseConversationParent()
         let conversationFence = SessionFence()
         let parentFenceToken = activeSessionFence.registerCancellation {
             conversationFence.invalidate()
         }
-        _ = parentFenceToken
+        conversationParentRegistration = (activeSessionFence, parentFenceToken)
         let transport: (any ChannelConversationTransport)?
         // The exchange's own notices and "Open messages", only while it is on: switched off, today's copy.
         var exchangeNoticeKey: ((MatrixClientFailure) -> String?)?
@@ -1483,6 +1495,7 @@ final class AppSessionModel: ObservableObject {
             },
             exchangeNoticeKey: exchangeNoticeKey
         )
+        router.conversationOpened(ChannelRef(organisationId: organisationId, channelId: currentChannel.id))
     }
 
     static func conversationAuthorityLost(scope: ChannelConversationScope, state: OrganisationChannelsLoader.State) -> Bool {
@@ -1514,11 +1527,23 @@ final class AppSessionModel: ObservableObject {
         activeConversation?.clear()
         activeConversation = nil
         activeMatrixTransport = nil
+        releaseConversationParent()
+        router.conversationClosed()
+    }
+
+    private func releaseConversationParent() {
+        if let registration = conversationParentRegistration {
+            registration.fence.unregisterCancellation(registration.token)
+        }
+        conversationParentRegistration = nil
     }
 
     @discardableResult
-    private func rotateSessionFence() -> SessionFence {
+    private func rotateSessionFence(preservingPendingDeepLink: Bool = false) -> SessionFence {
         let retiring = activeSessionFence
+        let isSignedIn: Bool
+        if case .signedIn = phase { isSignedIn = true } else { isSignedIn = false }
+        router.reset(clearPending: isSignedIn && !preservingPendingDeepLink)
         activeSessionFence = SessionFence()
         // The workspace start is fenced by the retiring session: it stops with it.
         workspaceMatrixStart = nil

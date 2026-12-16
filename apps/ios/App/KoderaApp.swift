@@ -35,6 +35,10 @@ struct KoderaApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(session: session)
+                .onOpenURL { url in session.router.handleIncomingURL(url) }
+                .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                    if let url = activity.webpageURL { session.router.handleIncomingURL(url) }
+                }
                 .task { await retryRetirementWhenOnline() }
         }
     }
