@@ -4486,13 +4486,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ouvrir #proximity"
+            "value": "Ouvrir À proximité"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open #proximity"
+            "value": "Open Around Me"
           }
         }
       }

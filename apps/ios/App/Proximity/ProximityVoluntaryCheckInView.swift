@@ -241,7 +241,7 @@ struct ProximityVoluntaryCheckInView: View {
             session.selectedDuration = preset
         } label: {
             Text(LocalizedStringKey(ProximityVoluntaryPresentation.durationKey(for: preset)))
-                .font(NativeTypography.monoCaption)
+                .font(NativeTypography.caption)
                 .foregroundStyle(isSelected ? palette.onInverse : palette.ink2)
                 .padding(.horizontal, stacksAccessibilityLayout ? KoderaTokens.Space.s2 : 0)
                 .frame(maxWidth: .infinity, minHeight: KoderaTokens.Mobile.HitTarget.minimum)
@@ -322,7 +322,7 @@ struct ProximityVoluntaryCheckInView: View {
                 Spacer(minLength: KoderaTokens.Space.s2)
                 if !session.peers.isEmpty {
                     Text(verbatim: "\(session.peers.count)")
-                        .font(NativeTypography.monoCaption)
+                        .font(NativeTypography.caption)
                         .foregroundStyle(palette.accentInk)
                         .fixedSize()
                         .padding(.horizontal, KoderaTokens.Space.s2)
@@ -349,7 +349,7 @@ struct ProximityVoluntaryCheckInView: View {
             KAvatar(name: peer.handle, size: .sm, isDecorative: true)
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
                 Text(verbatim: peer.handle)
-                    .font(NativeTypography.monoBody)
+                    .font(NativeTypography.body)
                     .fixedSize(horizontal: false, vertical: true)
                 if !peer.statusNote.isEmpty {
                     Text(verbatim: peer.statusNote)
@@ -379,14 +379,14 @@ struct ProximityVoluntaryCheckInView: View {
             pill(ProximityVoluntaryPresentation.distanceBadgeKey(for: peer),
                  foreground: palette.accentInk, background: palette.accentSoft)
             if let key = ProximityVoluntaryPresentation.sameNetworkKey(for: peer) {
-                pill(key, foreground: palette.tag1Fg, background: palette.tag1Bg, monospaced: true)
+                pill(key, foreground: palette.tag1Fg, background: palette.tag1Bg)
             }
         }
     }
 
-    private func pill(_ key: String, foreground: Color, background: Color, monospaced: Bool = false) -> some View {
+    private func pill(_ key: String, foreground: Color, background: Color) -> some View {
         Text(LocalizedStringKey(key))
-            .font(monospaced ? NativeTypography.monoCaption : NativeTypography.caption)
+            .font(NativeTypography.caption)
             .foregroundStyle(foreground)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, KoderaTokens.Space.s2)
@@ -457,7 +457,7 @@ private struct ProximityRadarBeacon: View {
         .overlay(alignment: .topTrailing) {
             if isActive && peerCount > 0 {
                 Text(verbatim: "\(peerCount)")
-                    .font(NativeTypography.monoCaption)
+                    .font(NativeTypography.caption)
                     .foregroundStyle(palette.onInverse)
                     .padding(.horizontal, KoderaTokens.Space.s1 + KoderaTokens.Space.s1 / 2)
                     .background(palette.action, in: Capsule())
