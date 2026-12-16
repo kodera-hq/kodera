@@ -88,6 +88,31 @@ class ChannelConversationTimelineUiTest : DebugComposeTest() {
         assertEquals(2, transport.bootstrapRequests)
     }
 
+    @Test fun emptyTimelineShowsOnlyTheConnectionStatusUntilRefreshRecovers() {
+        val transport = ConversationCallTransport()
+        val controller = ChannelConversationController(scope, transport)
+        controller.bootstrap()
+        show(controller)
+        compose.onNodeWithText(label(R.string.conversation_empty_timeline)).assertIsDisplayed()
+
+        compose.runOnIdle {
+            transport.failure = MatrixClientError.TRANSPORT
+            controller.refreshSync()
+        }
+        compose.onNode(hasText(label(R.string.conversation_status_refresh_failed)) and polite).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.conversation_empty_timeline)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.conversation_status_connecting)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.conversation_load_error)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(label(R.string.conversation_attach_action)).assertIsNotEnabled()
+
+        compose.runOnIdle { transport.failure = null }
+        compose.onNodeWithContentDescription(label(R.string.conversation_sync_refresh)).performClick()
+        compose.onNodeWithText(label(R.string.conversation_status_refresh_failed)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.conversation_empty_timeline)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(label(R.string.conversation_attach_action)).assertIsEnabled()
+        compose.runOnIdle { controller.clear() }
+    }
+
     @Test fun continuationAlignsUnderTheLeaderAndKeepsItsActions() {
         val transport = ConversationCallTransport()
         val room = transport.batch.plaintextAllowedRooms.single()

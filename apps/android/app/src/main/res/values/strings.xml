@@ -351,7 +351,7 @@
     <string name="proximity_voluntary_grant_radio_action">Allow Bluetooth and Nearby devices</string>
     <string name="proximity_voluntary_checked_in_badge">Visible</string>
     <string name="proximity_voluntary_live_active">Live</string>
-    <string name="proximity_voluntary_note_audience">Only people who are visible around you can see it.</string>
+    <string name="proximity_voluntary_note_audience">Only workspace members currently visible in Around me can see it.</string>
     <string name="proximity_voluntary_workspace_pending">Your workspace is still being set up. Try again in a few minutes.</string>
     <string name="proximity_voluntary_activate">Become visible</string>
     <string name="proximity_voluntary_activate_hint">Members of your workspace nearby can see you for the time you chose.</string>

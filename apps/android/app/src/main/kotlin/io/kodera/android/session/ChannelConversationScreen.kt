@@ -197,7 +197,7 @@ data class ChannelConversationScope(
     }
 }
 
-enum class ConversationTimelineState { LOADING, FAILED, EMPTY, MESSAGES }
+enum class ConversationTimelineState { LOADING, FAILED, EMPTY, UNAVAILABLE, MESSAGES }
 
 /**
  * Session-fenced conversation controller managing a channel's live Matrix timeline,
@@ -293,8 +293,6 @@ class ChannelConversationController internal constructor(
         private set
     var stagedAttachments by mutableStateOf<List<AttachmentUploadPayload>>(emptyList())
         private set
-    var expandedReactionMessageKey by mutableStateOf<String?>(null)
-        private set
     @get:StringRes
     var syncStatusRes by mutableStateOf<Int?>(if (transport == null) R.string.conversation_load_error else R.string.conversation_status_connecting)
         private set
@@ -335,6 +333,8 @@ class ChannelConversationController internal constructor(
         get() = when {
             !hasLoadedTimeline && timelineLoadFailed -> ConversationTimelineState.FAILED
             messages.isNotEmpty() -> ConversationTimelineState.MESSAGES
+            // A lost connection cannot confirm emptiness; the channel status speaks for it.
+            hasLoadedTimeline && (hasRefreshFailure || messagesNotice != null) -> ConversationTimelineState.UNAVAILABLE
             hasLoadedTimeline -> ConversationTimelineState.EMPTY
             else -> ConversationTimelineState.LOADING
         }
@@ -427,12 +427,6 @@ class ChannelConversationController internal constructor(
 
     fun clearReplyTarget() {
         activeReplyTarget = null
-    }
-
-    fun toggleReactionBar(messageKey: String) {
-        if (!isCleared) {
-            expandedReactionMessageKey = if (expandedReactionMessageKey == messageKey) null else messageKey
-        }
     }
 
     fun stageAttachment(payload: AttachmentUploadPayload) {
@@ -768,7 +762,6 @@ class ChannelConversationController internal constructor(
         if (isConfidential != false || (transport != null && !plaintextAllowed)) return
         if (isCleared || !canReact(message) || !ReactionKeyValidator.isValid(emojiKey)) return
         val liveTargetEventId = message.eventId ?: return
-        expandedReactionMessageKey = null
         val existing: MatrixReactionSummary? = message.reactions.firstOrNull { it.key == emojiKey }
         val existingOwnReactionId = existing?.myReactionEventId
         val activeTransport = transport
@@ -871,7 +864,6 @@ class ChannelConversationController internal constructor(
         composerText = ""
         activeReplyTarget = null
         stagedAttachments = emptyList()
-        expandedReactionMessageKey = null
     }
 
     private fun dispatchOutbound(
@@ -1095,7 +1087,7 @@ fun ChannelConversationScreen(
 
     LaunchedEffect(controller, messages, timelineState, sentinelIndex, jumpRequest, controller.localSendSequence) {
         if (messages.isEmpty()) {
-            if (timelineState == ConversationTimelineState.EMPTY) {
+            if (timelineState == ConversationTimelineState.EMPTY || timelineState == ConversationTimelineState.UNAVAILABLE) {
                 lastObservedTailKey = null
                 jumpState = ConversationJumpState()
                 hasPositionedInitially = false
@@ -1217,7 +1209,7 @@ fun ChannelConversationScreen(
                         ConversationTimelineState.EMPTY -> item(key = "state:empty") {
                             KEmptyState(icon = KIconName.Chat, title = stringResource(R.string.conversation_empty_timeline))
                         }
-                        ConversationTimelineState.MESSAGES -> Unit
+                        ConversationTimelineState.UNAVAILABLE, ConversationTimelineState.MESSAGES -> Unit
                     }
                     items(timelineItems, key = { item ->
                         when (item) {

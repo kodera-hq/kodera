@@ -2162,6 +2162,8 @@ class SessionControllerTests {
         private val answers = LinkedBlockingQueue(members.toList())
         @Volatile private var lastAnswer: MeOutcome = members.last()
         private val submitted = java.util.concurrent.CopyOnWriteArrayList<java.util.concurrent.FutureTask<Unit>>()
+        private val currentWorker = ThreadLocal<java.util.concurrent.FutureTask<Unit>>()
+        private val revokingPushTasks = java.util.concurrent.ConcurrentHashMap.newKeySet<java.util.concurrent.FutureTask<Unit>>()
         private val core = url(ConnectionPolicy.HTTPS, "core.kodera.test")
         /** Push registrations the controller made, by device ID. */
         val registeredPush = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -2170,7 +2172,11 @@ class SessionControllerTests {
 
         private fun build() = SessionController(Deployment(null, configuration, core, null), browser, service,
             Executor { mainQueue.add(it) }, { Thread.currentThread() === testThread }, Executor { task ->
-                val future = java.util.concurrent.FutureTask(java.util.concurrent.Callable { task.run() })
+                lateinit var future: java.util.concurrent.FutureTask<Unit>
+                future = java.util.concurrent.FutureTask(java.util.concurrent.Callable {
+                    currentWorker.set(future)
+                    try { task.run() } finally { currentWorker.remove() }
+                })
                 submitted += future
                 workers.execute(future)
             },
@@ -2179,7 +2185,11 @@ class SessionControllerTests {
             rustSessionVault = vault, sessionStateDir = sessionDir,
             syncDirectory = { path -> directorySyncs.add(path); syncDirectory(path) },
             registerPush = { _, deviceId, _, _, _ -> registeredPush += deviceId; onRegisterPush(deviceId) },
-            revokePush = revokePush, matrixHttpStub = matrixHttpStub, matrixSsoAuthorizer = ssoAuthorizer,
+            revokePush = { coordinator, deviceId ->
+                val task = checkNotNull(currentWorker.get())
+                revokingPushTasks += task
+                try { revokePush(coordinator, deviceId) } finally { revokingPushTasks -= task }
+            }, matrixHttpStub = matrixHttpStub, matrixSsoAuthorizer = ssoAuthorizer,
             matrixSessionExchange = exchange, signOutIntents = intents, clockUnixSeconds = { clockMs() / 1000L },
             fetchTenant = { _, id -> tenantReads.incrementAndGet(); tenants(id) })
             .also { it.telecomCoordinator.provisionMatrixPusher(pusher) }
@@ -2197,6 +2207,8 @@ class SessionControllerTests {
         fun restart(freshService: Boolean = false, freshVault: Boolean = false, foreground: Boolean = true) {
             drainWorkers()
             controller.close()
+            // Closing queues retirement of detached grants. Finish it before reusing the service.
+            drainWorkers()
             if (freshService) service = KoderaSignInService(configuration, coreStore, browser)
             if (freshVault) vault = buildVault()
             controller = build()
@@ -2209,6 +2221,7 @@ class SessionControllerTests {
         fun replaceColdStartController(): SessionController {
             drainWorkers()
             controller.close()
+            drainWorkers()
             return build().also { controller = it }
         }
 
@@ -2221,13 +2234,14 @@ class SessionControllerTests {
         }
 
         /**
-         * Signs in while earlier worker tasks (a held sign-out) are still running, and waits only for this
-         * sign-in's own work: its member, its workspace and every worker task it queued, the first open of
-         * its workspace included. The held tasks are returned, still running.
+         * Signs in while push revocations are held. Other unfinished tasks are cleanup, not held work:
+         * drain them before signing in, then wait for the replacement's member and workspace as well.
+         * The revocation tasks are returned, still running.
          */
         fun signInWhileHeld(grant: String, signInIssuer: String = issuer): List<java.util.concurrent.FutureTask<Unit>> {
-            val held = submitted.filter { !it.isDone }
+            val held = revokingPushTasks.toList()
             check(held.isNotEmpty()) { "nothing is held" }
+            awaitWorkersExcept(held)
             controller.signIn(signInIssuer)
             browser.awaitOpened()
             assertTrue(browser.answer(grant))
@@ -2243,7 +2257,10 @@ class SessionControllerTests {
             val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
             while (true) {
                 runQueuedMainTasks()
-                if (submitted.all { it.isDone || it in held }) { runQueuedMainTasks(); if (submitted.all { it.isDone || it in held }) return }
+                val snapshot = submitted.toList()
+                // A completed worker can leave a main callback that submits another worker. Require
+                // both queues to settle, including tasks added after this snapshot was taken.
+                if (snapshot.all { it.isDone || it in held } && submitted.size == snapshot.size && mainQueue.isEmpty()) return
                 check(System.nanoTime() < end) { "replacement worker tasks still running" }
                 mainQueue.poll(20, TimeUnit.MILLISECONDS)?.run()
             }
@@ -2259,16 +2276,7 @@ class SessionControllerTests {
         /** Worker tasks still running now. */
         fun runningTasks(): List<java.util.concurrent.FutureTask<Unit>> = submitted.filter { !it.isDone }
 
-        fun drainWorkers() {
-            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (true) {
-                runQueuedMainTasks()
-                val open = submitted.filter { !it.isDone }
-                if (open.isEmpty()) { runQueuedMainTasks(); if (submitted.all { it.isDone }) return else continue }
-                check(System.nanoTime() < end) { "worker tasks still running" }
-                mainQueue.poll(20, TimeUnit.MILLISECONDS)?.run()
-            }
-        }
+        fun drainWorkers() = awaitWorkersExcept(emptyList())
 
         fun binding(
             organisation: MemberOrganisation,
@@ -2616,7 +2624,9 @@ class SessionControllerTests {
                 assertTrue(revokingB.await(5, TimeUnit.SECONDS))
 
                 f.keys.refuseDestroy = true
-                assertEquals(2, f.signInWhileHeld("grant-replacement-a").size)
+                val held = f.signInWhileHeld("grant-replacement-a")
+                assertEquals(2, held.size)
+                assertTrue("both old sign-outs stay held while the replacement opens", held.none { it.isDone })
             } finally {
                 release.countDown()
             }
@@ -4382,6 +4392,9 @@ class SessionControllerTests {
             f.restart()
             assertTrue(f.intents.pending().isEmpty())
             assertEquals(listOf("Bearer syt_exchanged_1"), world.logouts.toList())
+            assertEquals(SessionPhase.SignedOut, f.controller.phase)
+            assertFalse(f.controller.signOutFinishing)
+            assertTrue("a cold start has no retained grant for exchange sign-out", world.revocations.isEmpty())
         }
     }
 

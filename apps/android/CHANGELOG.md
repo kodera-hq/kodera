@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Suppress the empty conversation placeholder while a connection or message access problem is shown. Clarify that Around me notes are visible only to workspace members currently visible there.
+
 - Conversations keep your reading position, unread count, and open message actions through rotation. New posts are counted even when a failed send is pinned below them, and sending takes you to the latest message. Date labels update at midnight and when the time zone changes.
 - Message actions and attachments reflect their availability. Replies to older posts keep their author header, TalkBack identifies continuation messages and their actions, and long channel topics leave room for the timeline at large text sizes.
 

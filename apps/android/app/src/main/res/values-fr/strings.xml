@@ -351,7 +351,7 @@
     <string name="proximity_voluntary_grant_radio_action">Autoriser le Bluetooth et les appareils à proximité</string>
     <string name="proximity_voluntary_checked_in_badge">Visible</string>
     <string name="proximity_voluntary_live_active">Actif</string>
-    <string name="proximity_voluntary_note_audience">Seules les personnes visibles autour de vous la voient.</string>
+    <string name="proximity_voluntary_note_audience">Seuls les membres de l’espace actuellement visibles dans Autour de moi la voient.</string>
     <string name="proximity_voluntary_workspace_pending">Votre espace est encore en préparation. Réessayez dans quelques minutes.</string>
     <string name="proximity_voluntary_activate">Devenir visible</string>
     <string name="proximity_voluntary_activate_hint">Les membres de votre espace autour de vous vous voient pendant la durée choisie.</string>
