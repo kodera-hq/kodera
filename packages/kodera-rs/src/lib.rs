@@ -28,6 +28,12 @@ use getrandom_legacy as _;
 mod native_scope;
 pub use native_scope::{NativeCryptoError, NativeRoomScope, MAX_NATIVE_MESSAGE_BYTES};
 
+/// Fill a buffer from the operating system CSPRNG.
+#[cfg(feature = "native-crypto")]
+pub fn fill_os_random(out: &mut [u8]) -> Result<(), NativeCryptoError> {
+    getrandom::fill(out).map_err(|_| NativeCryptoError::Storage)
+}
+
 pub mod key_backup;
 pub use key_backup::{
     inspect_kvkb1_capsule_header, parse_kvkb1_capsule, validate_relay_kvkb1_capsule,

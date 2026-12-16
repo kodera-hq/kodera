@@ -20,22 +20,11 @@ use crate::{
 use crate::encode_hex;
 
 #[cfg(feature = "openmls-engine")]
-use std::sync::Arc;
-#[cfg(feature = "openmls-engine")]
-use std::task::{Context, Poll, Wake, Waker};
-
-#[cfg(feature = "openmls-engine")]
 use aes_gcm::{aead::AeadInOut, Aes256Gcm, KeyInit, Nonce, Tag};
 #[cfg(feature = "openmls-engine")]
 use openmls_rust_crypto::OpenMlsRustCrypto;
 #[cfg(feature = "openmls-engine")]
 use openmls_traits::{random::OpenMlsRand, OpenMlsProvider};
-
-#[cfg(feature = "openmls-engine")]
-use crate::{
-    Ed25519PublicKey, MlsDeviceScope, MlsDeviceStore, MlsDeviceStoreError, MlsDeviceWrite,
-    NativeCryptoError, OpenMlsDevice, RelayId, SealedMlsDeviceState,
-};
 
 /// Fixed packet payload capacity (`64 KiB`).
 pub const KODERA_FFI_PACKET_CAPACITY: usize = 65_536;
@@ -279,8 +268,6 @@ fn dispatch_json(input: &[u8]) -> Result<String, MobileFfiError> {
         "session_vault_seal" => handle_session_vault_seal(&root),
         "session_vault_open" => handle_session_vault_open(&root),
         "session_envelope_verify_and_observe" => handle_session_envelope_observe(&root),
-        "mls_device_create" => handle_mls_device_create(&root),
-        "mls_device_restore" => handle_mls_device_restore(&root),
         "attachment_mime_validate" => handle_attachment_mime_validate(&root),
         "reaction_validate" => handle_reaction_validate(&root),
         "wakeup_envelope_admit" => handle_wakeup_envelope_admit(&root),
@@ -656,175 +643,6 @@ fn handle_session_envelope_observe(
         tracker.room_count(),
         tracker.replay_count()
     ))
-}
-
-// ---------------------------------------------------------------------------
-// 4. `OpenMlsDevice` Create & Restore
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "openmls-engine")]
-struct ImmediateWake;
-
-#[cfg(feature = "openmls-engine")]
-impl Wake for ImmediateWake {
-    fn wake(self: Arc<Self>) {}
-}
-
-#[cfg(feature = "openmls-engine")]
-fn poll_ready<T>(fut: impl std::future::Future<Output = T>) -> Result<T, MobileFfiError> {
-    let waker = Waker::from(Arc::new(ImmediateWake));
-    let mut cx = Context::from_waker(&waker);
-    let mut pinned = Box::pin(fut);
-    match pinned.as_mut().poll(&mut cx) {
-        Poll::Ready(val) => Ok(val),
-        Poll::Pending => Err(MobileFfiError::InvalidInput),
-    }
-}
-
-#[cfg(feature = "openmls-engine")]
-struct SingleShotMlsDeviceStore {
-    sealed: Option<Vec<u8>>,
-    device_key: Option<Ed25519PublicKey>,
-    generation: u64,
-}
-
-#[cfg(feature = "openmls-engine")]
-impl MlsDeviceStore for SingleShotMlsDeviceStore {
-    fn compare_and_swap<'a>(
-        &'a mut self,
-        write: &'a MlsDeviceWrite<'_>,
-    ) -> impl std::future::Future<Output = Result<(), MlsDeviceStoreError>> + 'a {
-        let result = if write.expected_generation != self.generation {
-            Err(MlsDeviceStoreError::Conflict)
-        } else {
-            self.sealed = Some(write.sealed.as_bytes().to_vec());
-            self.device_key = Some(write.device_key);
-            self.generation = write.generation;
-            Ok(())
-        };
-        std::future::ready(result)
-    }
-}
-
-#[cfg(feature = "openmls-engine")]
-fn map_mls_error(err: NativeCryptoError) -> MobileFfiError {
-    match err {
-        NativeCryptoError::AuthenticationFailed | NativeCryptoError::UnauthorisedDevice => {
-            MobileFfiError::AuthenticationFailed
-        }
-        NativeCryptoError::Replay => MobileFfiError::Replay,
-        NativeCryptoError::EpochMismatch => MobileFfiError::StaleEpoch,
-        NativeCryptoError::ScopeMismatch => MobileFfiError::OrganisationMismatch,
-        NativeCryptoError::Capacity => MobileFfiError::Capacity,
-        NativeCryptoError::InvalidInput | NativeCryptoError::Storage => {
-            MobileFfiError::InvalidInput
-        }
-    }
-}
-
-#[cfg(feature = "openmls-engine")]
-fn handle_mls_device_create(
-    root: &BTreeMap<String, FfiJsonValue>,
-) -> Result<String, MobileFfiError> {
-    ensure_allowed_keys(
-        root,
-        &[
-            "op",
-            "org_id",
-            "membership_id",
-            "public_identity_hex",
-            "wrapping_key_hex",
-        ],
-    )?;
-    let org_id = parse_org_field(root, "org_id")?;
-    let membership = RelayId::parse(required_str(root, "membership_id")?).map_err(map_mls_error)?;
-    let public_identity = decode_lower_hex(required_str(root, "public_identity_hex")?)?;
-    let mut wrapping_key = zeroize::Zeroizing::<[u8; 32]>::default();
-    decode_fixed_hex_into_zeroizing(required_str(root, "wrapping_key_hex")?, &mut wrapping_key)?;
-
-    let scope = MlsDeviceScope::new(org_id, membership);
-    let mut store = SingleShotMlsDeviceStore {
-        sealed: None,
-        device_key: None,
-        generation: 0,
-    };
-    let device = poll_ready(OpenMlsDevice::create_and_persist(
-        scope,
-        &public_identity,
-        &wrapping_key,
-        &mut store,
-    ))?
-    .map_err(map_mls_error)?;
-    let sealed = store.sealed.ok_or(MobileFfiError::InvalidInput)?;
-    if sealed.len() * 2 + 256 > KODERA_FFI_PACKET_CAPACITY {
-        return Err(MobileFfiError::Capacity);
-    }
-    Ok(format!(
-        "{{\"ok\":true,\"device_key_hex\":\"{}\",\"generation\":{},\"sealed_hex\":\"{}\"}}",
-        encode_hex(&device.device_key()),
-        device.generation(),
-        encode_hex(&sealed)
-    ))
-}
-
-#[cfg(not(feature = "openmls-engine"))]
-fn handle_mls_device_create(
-    _root: &BTreeMap<String, FfiJsonValue>,
-) -> Result<String, MobileFfiError> {
-    Err(MobileFfiError::FeatureDisabled)
-}
-
-#[cfg(feature = "openmls-engine")]
-fn handle_mls_device_restore(
-    root: &BTreeMap<String, FfiJsonValue>,
-) -> Result<String, MobileFfiError> {
-    ensure_allowed_keys(
-        root,
-        &[
-            "op",
-            "org_id",
-            "membership_id",
-            "expected_device_key_hex",
-            "expected_generation",
-            "wrapping_key_hex",
-            "sealed_hex",
-        ],
-    )?;
-    let org_id = parse_org_field(root, "org_id")?;
-    let membership = RelayId::parse(required_str(root, "membership_id")?).map_err(map_mls_error)?;
-    let expected_key = decode_fixed_hex::<32>(required_str(root, "expected_device_key_hex")?)?;
-    let expected_generation = root
-        .get("expected_generation")
-        .and_then(FfiJsonValue::as_u64)
-        .ok_or(MobileFfiError::InvalidInput)?;
-    let mut wrapping_key = zeroize::Zeroizing::<[u8; 32]>::default();
-    decode_fixed_hex_into_zeroizing(required_str(root, "wrapping_key_hex")?, &mut wrapping_key)?;
-    let sealed_raw = decode_lower_hex(required_str(root, "sealed_hex")?)?;
-    let sealed = SealedMlsDeviceState::from_bytes(&sealed_raw).map_err(map_mls_error)?;
-
-    let scope = MlsDeviceScope::new(org_id, membership);
-    let restored = OpenMlsDevice::restore_device(
-        scope,
-        expected_key,
-        None,
-        expected_generation,
-        &sealed,
-        &wrapping_key,
-    )
-    .map_err(map_mls_error)?;
-
-    Ok(format!(
-        "{{\"ok\":true,\"device_key_hex\":\"{}\",\"generation\":{}}}",
-        encode_hex(&restored.device_key()),
-        restored.generation()
-    ))
-}
-
-#[cfg(not(feature = "openmls-engine"))]
-fn handle_mls_device_restore(
-    _root: &BTreeMap<String, FfiJsonValue>,
-) -> Result<String, MobileFfiError> {
-    Err(MobileFfiError::FeatureDisabled)
 }
 
 // ---------------------------------------------------------------------------
@@ -2061,43 +1879,14 @@ mod tests {
                 "byte {idx}"
             );
         }
+    }
 
-        // OpenMlsDevice create + restore via PacketDispatcher
-        let membership = "00000000-0000-4000-8000-000000000099";
-        let pub_id_hex = encode_hex(b"@alice:community.kodera.io");
-        let wrap_hex = &vectors["public_fixture_vault_material"];
-        let (create_code, _, create_body) = invoke_packet_json(&format!(
-            "{{\"op\":\"mls_device_create\",\"org_id\":\"{}\",\"membership_id\":\"{membership}\",\
-            \"public_identity_hex\":\"{pub_id_hex}\",\"wrapping_key_hex\":\"{wrap_hex}\"}}",
-            org.as_str()
-        ));
-        assert_eq!(create_code, 0);
-        let parsed = StrictFfiJson::parse_object(create_body.as_bytes(), 65_536).unwrap();
-        let dev_key_hex = parsed["device_key_hex"].as_str().unwrap();
-        let mls_sealed_hex = parsed["sealed_hex"].as_str().unwrap();
-        assert_eq!(parsed["generation"].as_u64(), Some(1));
-        assert!(mls_sealed_hex.starts_with("4b445631")); // KDV1
-
-        let (restore_code, _, restore_body) = invoke_packet_json(&format!(
-            "{{\"op\":\"mls_device_restore\",\"org_id\":\"{}\",\"membership_id\":\"{membership}\",\
-            \"expected_device_key_hex\":\"{dev_key_hex}\",\"expected_generation\":1,\
-            \"wrapping_key_hex\":\"{wrap_hex}\",\"sealed_hex\":\"{mls_sealed_hex}\"}}",
-            org.as_str()
-        ));
-        assert_eq!(restore_code, 0);
-        assert_eq!(
-            restore_body,
-            format!("{{\"ok\":true,\"device_key_hex\":\"{dev_key_hex}\",\"generation\":1}}")
-        );
-
-        // Wrong expected_generation refuses authentication
-        let (_, bad_gen_status, _) = invoke_packet_json(&format!(
-            "{{\"op\":\"mls_device_restore\",\"org_id\":\"{}\",\"membership_id\":\"{membership}\",\
-            \"expected_device_key_hex\":\"{dev_key_hex}\",\"expected_generation\":2,\
-            \"wrapping_key_hex\":\"{wrap_hex}\",\"sealed_hex\":\"{mls_sealed_hex}\"}}",
-            org.as_str()
-        ));
-        assert_eq!(bad_gen_status, KODERA_FFI_STATUS_AUTH_FAILED);
+    #[test]
+    fn legacy_device_key_transport_is_retired() {
+        for operation in ["mls_device_create", "mls_device_restore"] {
+            let (status, _) = invoke_json(format!("{{\"op\":\"{operation}\"}}").as_bytes());
+            assert_eq!(status, MobileFfiError::UnknownOp.status_code());
+        }
     }
 
     #[test]

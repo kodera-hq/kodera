@@ -6,7 +6,7 @@ rust-version = "1.94"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Minimal native crypto bridge qualification for Swift and Kotlin."
+description = "Confidential MLS vault and room boundary for Swift and Kotlin."
 
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]
