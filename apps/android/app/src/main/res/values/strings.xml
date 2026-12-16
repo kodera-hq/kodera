@@ -395,4 +395,26 @@
     <string name="kit_toast_dismiss">Dismiss</string>
     <string name="deeplink_other_workspace">This link belongs to another workspace.</string>
     <string name="deeplink_unsupported">This link is not supported on mobile yet.</string>
+
+    <!-- Account privacy and message reporting -->
+    <string name="safety_delete_account">Delete my account</string>
+    <string name="safety_deletion_warning">Deleting your account is permanent. Your account and personal content will be deleted. Some records must be kept for legal reasons. Once your request is accepted, you will be signed out of this device.</string>
+    <string name="safety_optional_reason">Reason (optional)</string>
+    <string name="safety_reason_limit">Up to 500 characters.</string>
+    <string name="safety_deletion_confirmation">I understand and want to delete my account permanently.</string>
+    <string name="safety_report_message">Report this message</string>
+    <string name="safety_report_reason">Why are you reporting this message?</string>
+    <string name="safety_reason_spam">Unwanted messages</string>
+    <string name="safety_reason_harassment">Harassment</string>
+    <string name="safety_reason_inappropriate">Inappropriate content</string>
+    <string name="safety_reason_other">Something else</string>
+    <string name="safety_optional_note">Add details (optional)</string>
+    <string name="safety_required_note">Describe what happened (required)</string>
+    <string name="safety_send_report">Send report</string>
+    <string name="safety_report_sent">Your report has been sent for review. Thank you.</string>
+    <string name="safety_rejected">This request was not accepted. Close this window and check your details before trying again.</string>
+    <string name="safety_forbidden">You do not have permission to make this request.</string>
+    <string name="safety_not_found">This item is no longer available.</string>
+    <string name="safety_conflict">This request conflicts with an earlier action. Close this window and check your account.</string>
+    <string name="safety_try_again">We could not confirm the result. Try again to check the same request.</string>
 </resources>

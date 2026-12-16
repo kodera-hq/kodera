@@ -10,6 +10,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -19,6 +24,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import io.kodera.android.R
 import io.kodera.android.client.MatrixTimelineMessage
+import io.kodera.android.client.SafetyFailure
+import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.domain.ReactionKeyValidator
 import io.kodera.android.ui.kit.KIconName
 import io.kodera.android.ui.kit.KListDivider
@@ -39,7 +46,18 @@ internal fun MessageActionSheet(
     onCopyText: (() -> Unit)?,
     onShare: () -> Unit,
     onDismiss: () -> Unit,
+    // Supplied only when the host has verified the target Core membership and bound it to this event.
+    onReport: ReportMessageSubmission? = LocalSafetyReportActions.current?.submission?.invoke(message),
 ) {
+    var reportOpen by rememberSaveable(message.key) { mutableStateOf(false) }
+    var activeReportSubmission by remember(message.key) { mutableStateOf(onReport.takeIf { reportOpen }) }
+    if (reportOpen) {
+        // A restored sheet still observes its saved attempt if this message was redacted meanwhile.
+        ReportMessageSheet(onDismissRequest = onDismiss, onSubmit = activeReportSubmission ?: { _, _, completion ->
+            completion(SafetyOutcome.Refused(SafetyFailure.Forbidden))
+        })
+        return
+    }
     val palette = LocalKoderaPalette.current
     fun select(action: () -> Unit) {
         action()
@@ -84,6 +102,13 @@ internal fun MessageActionSheet(
             }
             KSettingsRow(stringResource(R.string.conversation_share_action), icon = KIconName.ChevronRight,
                 onClick = { select(onShare) })
+            if (onReport != null) {
+                KListDivider()
+                KSettingsRow(stringResource(R.string.safety_report_message), onClick = {
+                    activeReportSubmission = onReport
+                    reportOpen = true
+                })
+            }
         }
     }
 }

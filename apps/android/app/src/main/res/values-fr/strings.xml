@@ -395,4 +395,26 @@
     <string name="kit_toast_dismiss">Ignorer</string>
     <string name="deeplink_other_workspace">Ce lien appartient à un autre espace.</string>
     <string name="deeplink_unsupported">Ce lien n’est pas encore pris en charge sur mobile.</string>
+
+    <!-- Account privacy and message reporting -->
+    <string name="safety_delete_account">Supprimer mon compte</string>
+    <string name="safety_deletion_warning">La suppression de votre compte est définitive. Votre compte et vos contenus personnels seront supprimés. Certains documents doivent être conservés pour des raisons légales. Dès que votre demande sera acceptée, vous serez déconnecté de cet appareil.</string>
+    <string name="safety_optional_reason">Motif (facultatif)</string>
+    <string name="safety_reason_limit">500 caractères maximum.</string>
+    <string name="safety_deletion_confirmation">Je comprends et je veux supprimer définitivement mon compte.</string>
+    <string name="safety_report_message">Signaler ce message</string>
+    <string name="safety_report_reason">Pourquoi signalez-vous ce message ?</string>
+    <string name="safety_reason_spam">Messages indésirables</string>
+    <string name="safety_reason_harassment">Harcèlement</string>
+    <string name="safety_reason_inappropriate">Contenu inapproprié</string>
+    <string name="safety_reason_other">Autre motif</string>
+    <string name="safety_optional_note">Ajouter des précisions (facultatif)</string>
+    <string name="safety_required_note">Décrivez ce qui s’est passé (obligatoire)</string>
+    <string name="safety_send_report">Envoyer le signalement</string>
+    <string name="safety_report_sent">Votre signalement a été envoyé pour examen. Merci.</string>
+    <string name="safety_rejected">Cette demande a été refusée. Fermez cette fenêtre et vérifiez les informations avant de réessayer.</string>
+    <string name="safety_forbidden">Vous n’avez pas l’autorisation de faire cette demande.</string>
+    <string name="safety_not_found">Cet élément n’est plus disponible.</string>
+    <string name="safety_conflict">Cette demande est incompatible avec une action précédente. Fermez cette fenêtre et vérifiez votre compte.</string>
+    <string name="safety_try_again">Nous n’avons pas pu confirmer le résultat. Réessayez pour vérifier la même demande.</string>
 </resources>

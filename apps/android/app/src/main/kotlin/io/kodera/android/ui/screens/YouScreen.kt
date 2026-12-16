@@ -26,6 +26,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import io.kodera.android.R
+import io.kodera.android.client.AccountDeletionReceipt
+import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.session.MemberState
 import io.kodera.android.session.ProfileSection
@@ -61,10 +63,12 @@ internal fun YouScreen(
     @StringRes workspaceSignOutNotice: Int? = null,
     onDiagnostics: () -> Unit = {},
     uiPreferences: UiPreferencesStore? = LocalUiPreferences.current,
+    onRequestAccountDeletion: ((String?, String, (SafetyOutcome<AccountDeletionReceipt>) -> Unit) -> Unit)? = null,
 ) {
     val palette = LocalKoderaPalette.current
     val theme = uiPreferences?.themePreference?.collectAsState()?.value ?: ThemePreference.Default
     var appearanceOpen by rememberSaveable { mutableStateOf(false) }
+    var deletionOpen by rememberSaveable { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
@@ -91,13 +95,17 @@ internal fun YouScreen(
                             onClick = { appearanceOpen = true },
                         )
                     }
-                    ProfileSection.SIGN_OUT -> YouAccount(onSignOut, onSignOutWorkspace, workspaceSignOutNotice)
+                    ProfileSection.SIGN_OUT -> YouAccount(onSignOut, onSignOutWorkspace, workspaceSignOutNotice,
+                        onRequestAccountDeletion?.let { { deletionOpen = true } })
                     ProfileSection.DIAGNOSTICS -> DeveloperDiagnostics.Row(onDiagnostics)
                 }
             }
         }
     }
 
+    if (deletionOpen && onRequestAccountDeletion != null) {
+        AccountDeletionSheet(onDismissRequest = { deletionOpen = false }, onSubmit = onRequestAccountDeletion)
+    }
     if (appearanceOpen) {
         AppearanceSheet(onDismissRequest = { appearanceOpen = false }, uiPreferences = uiPreferences)
     }
@@ -151,7 +159,8 @@ private fun YouIdentity(member: MemberState, onRetry: () -> Unit, onCheckAgain: 
 }
 
 @Composable
-private fun YouAccount(onSignOut: () -> Unit, onSignOutWorkspace: (() -> Unit)?, @StringRes notice: Int?) {
+private fun YouAccount(onSignOut: () -> Unit, onSignOutWorkspace: (() -> Unit)?, @StringRes notice: Int?,
+    onDeleteAccount: (() -> Unit)? = null) {
     KListGroup(header = stringResource(R.string.you_account)) {
         if (onSignOutWorkspace != null) {
             KSettingsRow(
@@ -175,5 +184,10 @@ private fun YouAccount(onSignOut: () -> Unit, onSignOutWorkspace: (() -> Unit)?,
             role = KSettingsRowRole.Destructive,
             onClick = onSignOut,
         )
+        if (onDeleteAccount != null) {
+            KListDivider()
+            KSettingsRow(title = stringResource(R.string.safety_delete_account),
+                role = KSettingsRowRole.Destructive, onClick = onDeleteAccount)
+        }
     }
 }
