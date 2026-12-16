@@ -28,6 +28,7 @@ mod proximity_node;
 pub mod self_host_deploy;
 pub mod self_host_health;
 pub mod shell;
+mod system_curl;
 pub mod tray_ptt;
 pub mod updater;
 pub mod window_state;

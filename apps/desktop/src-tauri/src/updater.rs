@@ -293,6 +293,13 @@ impl ReadyUpdate {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn download_command(url: &str) -> std::process::Command {
+    let mut command = crate::system_curl::command();
+    command.args(["--fail", "--max-time", "180", "--", url]);
+    command
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
@@ -329,19 +336,7 @@ mod macos {
     fn download(url: &str, path: &Path, limit: u64) -> Result<(), &'static str> {
         // Bound streamed bytes independently of Content-Length and the platform curl version.
         // Redirects are refused, the user curl configuration is disabled, and TLS is mandatory.
-        let mut child = Command::new("/usr/bin/curl")
-            .args([
-                "--disable",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--proto",
-                "=https",
-                "--tlsv1.2",
-                "--max-time",
-                "180",
-                url,
-            ])
+        let mut child = download_command(url)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -560,6 +555,28 @@ mod macos {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn update_download_uses_hardened_system_curl() {
+        let command = download_command("https://releases.example.org/Kodera.app.tar.gz");
+        crate::system_curl::assert_hardened(&command);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--fail"));
+        assert!(args.windows(2).any(|args| args == ["--max-time", "180"]));
+        assert_eq!(
+            &args[args.len() - 2..],
+            ["--", "https://releases.example.org/Kodera.app.tar.gz"]
+        );
+        let leading_dash = download_command("-untrusted-url");
+        let args: Vec<_> = leading_dash
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(&args[args.len() - 2..], ["--", "-untrusted-url"]);
+    }
     fn fixture() -> (Vec<u8>, String, String) {
         // Deterministic throwaway fixture key, never a release trust anchor.
         let key = SigningKey::from_bytes(&[23; 32]);

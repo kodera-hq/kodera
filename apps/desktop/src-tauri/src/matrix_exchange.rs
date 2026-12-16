@@ -1000,42 +1000,10 @@ pub(crate) mod http {
     };
     const CAP: usize = MAX_RESPONSE + 16 * 1024;
     pub(super) fn command() -> Command {
-        let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-        sanitize_environment(&mut command);
-        command.args([
-            "--disable",
-            "--silent",
-            "--globoff",
-            "--noproxy",
-            "*",
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "25",
-            "--max-redirs",
-            "0",
-            "--include",
-            "--config",
-            "-",
-        ]);
+        let mut command = crate::system_curl::command();
+        command.args(["--max-time", "25", "--include", "--config", "-"]);
         command
     }
-    pub(super) fn sanitize_environment(command: &mut Command) {
-        command.env_clear();
-        if let Some(path) = std::env::var_os("PATH") {
-            command.env("PATH", path);
-        }
-        #[cfg(windows)]
-        for name in ["SYSTEMROOT", "SystemDrive"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-    }
-
     fn quote(out: &mut String, value: &str) {
         out.push('"');
         for c in value.chars() {
@@ -1109,6 +1077,7 @@ pub(crate) mod http {
         let mut child = command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // Discard diagnostics so error bodies or proxy details cannot reach inherited logs.
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "matrix_unreachable")?;
@@ -2085,17 +2054,7 @@ mod tests {
             || v.contains(ACCESS)
             || *v == "-L"
             || *v == "--location"));
-        let keys: Vec<_> = command
-            .get_envs()
-            .filter(|(_, v)| v.is_some())
-            .map(|(k, _)| k.to_string_lossy())
-            .collect();
-        assert!(keys
-            .iter()
-            .all(|k| ["PATH", "SYSTEMROOT", "SystemDrive"].contains(&k.as_ref())));
-        assert!(keys
-            .iter()
-            .all(|k| !k.to_ascii_lowercase().contains("proxy")));
+        crate::system_curl::assert_hardened(&command);
     }
     #[test]
     fn jitter_is_uniform_with_inclusive_zero_to_twenty_percent_bounds() {
@@ -2121,13 +2080,7 @@ mod tests {
         );
     }
     #[test]
-    #[cfg(unix)]
     fn child_environment_has_no_inherited_proxy_or_configuration() {
-        let mut command = std::process::Command::new("env");
-        http::sanitize_environment(&mut command);
-        let output = command.output().unwrap();
-        assert!(output.status.success());
-        let environment = String::from_utf8(output.stdout).unwrap();
-        assert!(environment.lines().all(|line| line.starts_with("PATH=")));
+        crate::system_curl::assert_hardened(&http::command());
     }
 }
