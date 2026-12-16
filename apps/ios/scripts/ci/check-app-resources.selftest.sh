@@ -586,7 +586,7 @@ cases=0
 _out=""
 _status=0
 run() {
-  if _out="$(python3 "$check" "$work" 2>&1)"; then _status=0; else _status=$?; fi
+  if _out="$(python3 "$check" "$work" "$@" 2>&1)"; then _status=0; else _status=$?; fi
 }
 
 fresh() {
@@ -651,7 +651,8 @@ PY
 # expect_refusal LABEL COUNT MESSAGE — after the mutation was applied.
 expect_refusal() {
   local label="$1" count="$2" want="$3"
-  run
+  shift 3
+  run "$@"
   printf '%s\n' "$_out" | grep -qF -- "::error::$want" || fail "$label
   expected text: ::error::$want
   actual output: $_out"
@@ -665,13 +666,15 @@ expect_refusal() {
 }
 
 expect_clean() {
-  run
+  local label="$1"
+  shift
+  run "$@"
   printf '%s\n' "$_out" | grep -qxF "app resources are complete and match their pins" || fail "the real App/ was refused
   actual output: $_out"
   if printf '%s\n' "$_out" | grep -q '::error'; then fail "a finding on the real App/: $_out"; fi
   [ "$_status" -eq 0 ] || fail "the real App/ passed but exited $_status"
   cases=$((cases + 1))
-  printf '  ok  %s\n' "$1"
+  printf '  ok  %s\n' "$label"
 }
 
 # Prove the existing command invokes the policy, with all older guards active.
@@ -1436,13 +1439,15 @@ expect_refusal "a workspace lock pin following a branch" 1 \
 # ── could not look ─────────────────────────────────────────────────────────
 # expect_unreadable LABEL — after the mutation was applied.
 expect_unreadable() {
-  run
-  printf '%s\n' "$_out" | grep -qF "Nothing was checked." || fail "$1 was not reported as unreadable
+  local label="$1"
+  shift
+  run "$@"
+  printf '%s\n' "$_out" | grep -qF "Nothing was checked." || fail "$label was not reported as unreadable
   actual output: $_out"
-  [ "$_status" -eq 2 ] || fail "$1 exited $_status, not 2
+  [ "$_status" -eq 2 ] || fail "$label exited $_status, not 2
   actual output: $_out"
   cases=$((cases + 1))
-  printf '  ok  %s\n' "$1 is 'could not look' (exit 2), not clean"
+  printf '  ok  %s\n' "$label is 'could not look' (exit 2), not clean"
 }
 
 fresh; rm -- "$work/App/Generated/TokenProvenance.json"
@@ -1469,10 +1474,507 @@ expect_unreadable "a missing PrivacyInfo.xcprivacy"
 fresh; rm -- "$work/Config/ExportOptions.plist"
 expect_unreadable "a missing Config/ExportOptions.plist"
 
+# ── REL-10 binary-content release gate (FFI-ADR-0002 §8) ────────────────────
+rel10_start=$cases
+for bridge_name in KoderaCrypto KoderaCryptoFFI KoderaCryptoSpike KoderaCryptoSpikeFFI libkodera_rs_ffi; do
+  fresh
+  edit_project $'      - package: KoderaAuth\n  KoderaAppTests:' \
+    $'      - package: KoderaAuth\n      - package: '"$bridge_name"$'\n  KoderaAppTests:'
+  expect_refusal "REL-10 project dependency $bridge_name" 1 "REL-10 project.yml references"
+done
+
+fresh
+edit_project $'      - package: KoderaAuth\n  KoderaAppTests:' \
+  $'      - package: KoderaAuth\n      - framework: libkodera_rs_ffi.a\n  KoderaAppTests:'
+expect_refusal "REL-10 project static archive link input" 1 "REL-10 project.yml references"
+
+for value in '-lkodera_rs_ffi' '-l kodera_rs_ffi' 'kodera_rs_ffi.framework' \
+             '-lKoderaCryptoFFI' '-l KoderaCryptoFFI' '-lKoderaCryptoVault'; do
+  fresh
+  printf '\nreleaseLinkInput: ["%s"]\n' "$value" >> "$work/project.yml"
+  expect_refusal "REL-10 linker library input $value" 1 "REL-10 project.yml references"
+done
+
+fresh; edit_plist Info.plist 'd["ITSAppUsesNonExemptEncryption"] = True'
+printf '\nreleaseLinkInput: KoderaCryptoFFI\n' >> "$work/project.yml"
+expect_refusal "REL-10 source gate remains active with a changed export declaration" 2 \
+  "REL-10 project.yml references"
+
+# A hash or URL inside a quoted scalar is not a YAML/Swift comment. A real
+# comment before a declaration must not hide that declaration either.
+for value in '"Artifacts/#release/KoderaCryptoFFI.xcframework"' \
+             "'Artifacts/#release/libkodera_rs_ffi.a'" \
+             '"https://example.invalid/KoderaCryptoFFI.dylib"'; do
+  fresh
+  printf '\nreleaseLinkInput: %s # trailing comment\n' "$value" >> "$work/project.yml"
+  expect_refusal "REL-10 quoted link input $value" 1 "REL-10 project.yml references"
+done
+
+fresh
+printf '\n# KoderaCryptoFFI and libkodera_rs_ffi.a are forbidden.\n' >> "$work/project.yml"
+printf '\n# KoderaCryptoSpike must stay absent.\n' >> "$work/project.yml"
+expect_clean "REL-10 YAML documentation comments do not declare a link"
+
+for yaml in \
+  $'note: a "b\nreleaseLinkInput: "Artifacts/ # KoderaCryptoFFI.xcframework"\n' \
+  $'releaseLinkInput: "Kodera\\\n  CryptoFFI"\n' \
+  $'releaseLinkInput: "Kodera\\\r\n\t  CryptoFFI"\n' \
+  $'releaseLinkInput: &a !!str "Kodera\\\n  CryptoFFI"\n' \
+  $'releaseLinkInput: !!str "Artifacts/ # KoderaCryptoFFI.xcframework"\n' \
+  $'releaseLinkInput: !!str &a \'Artifacts/ # KoderaCryptoFFI.xcframework\'\n' \
+  $'releaseLinkInput: !<tag:yaml.org,2002:str> &a "Artifacts/ # KoderaCryptoFFI.xcframework"\n' \
+  $'releaseLinkInput: !!str &a |\n  prefix # KoderaCryptoFFI.xcframework\n' \
+  $'releaseLinkInput: &a !!str >\n  prefix # KoderaCryptoFFI.xcframework\n' \
+  $'releaseLinkInput: !<tag:yaml.org,2002:str> &a |2-\n  prefix # KoderaCryptoFFI.xcframework\n' \
+  $'releaseLinkInput: "KoderaCryp\\x74oFFI"\n' \
+  $'releaseLinkInput: "KoderaCryp\\u0074oFFI"\n' \
+  $'releaseLinkInput: "KoderaCryp\\U00000074oFFI"\n' \
+  $'releaseLinkInput: |-\n  prefix # KoderaCryptoFFI.xcframework\n' \
+  $'releaseLinkInput: >\n  prefix # KoderaCryptoFFI.xcframework\n' \
+  $'releaseLinkInput: |2-\n  prefix # KoderaCryptoFFI.xcframework\n'; do
+  fresh
+  printf '\n%s' "$yaml" >> "$work/project.yml"
+  expect_refusal "REL-10 YAML scalar content $yaml" 1 "REL-10 project.yml references"
+done
+
+for yaml in \
+  $'note: KoderaCryp\\x74oFFI KoderaCryp\\u0074oFFI KoderaCryp\\U00000074oFFI\n' \
+  $'note: \'KoderaCryp\\x74oFFI KoderaCryp\\u0074oFFI KoderaCryp\\U00000074oFFI\'\n' \
+  $'note: !!str &a |\n  KoderaCryp\\x74oFFI KoderaCryp\\u0074oFFI KoderaCryp\\U00000074oFFI\n'; do
+  fresh
+  printf '\n%s' "$yaml" >> "$work/project.yml"
+  expect_clean "REL-10 literal YAML escape content $yaml"
+done
+
+fresh
+printf '\nnotes: |-\n  ordinary documentation\n# KoderaCryptoFFI is forbidden.\n' >> "$work/project.yml"
+expect_clean "REL-10 YAML block scalar ends at a dedented comment"
+
+fresh
+printf '\nprotocol KoderaCryptoVault {}\n' >> "$work/packages/KoderaDomain/Sources/KoderaDomain/REL10Fixture.swift"
+printf '\nlet vaultName = "KoderaCryptoVault"\n' >> "$work/packages/KoderaDomain/Package.swift"
+printf '\nvaultName: KoderaCryptoVault\n' >> "$work/project.yml"
+expect_clean "REL-10 pure Swift vault protocol remains admitted"
+
+for declaration in \
+  '.binaryTarget(name: "KoderaCryptoFFI", path: "Artifacts/Bridge.xcframework")' \
+  '.binaryTarget(name: "Bridge", url: "https://example.invalid/KoderaCryptoFFI.xcframework.zip", checksum: "fixture")' \
+  '/* documentation /* nested comment */ end */ .binaryTarget(name: "KoderaCryptoSpikeFFI", path: "Bridge.xcframework")' \
+  '.binaryTarget(name: "KoderaCrypto\u{46}FI", path: "Bridge.xcframework")' \
+  '.binaryTarget(name: #"KoderaCryptoFFI"#, path: "Bridge.xcframework")' \
+  '.binaryTarget(name: ##"KoderaCryptoFFI"##, path: "Bridge.xcframework")' \
+  '.linkedLibrary("kodera_rs_ffi")' \
+  $'.binaryTarget(name: """\nKoderaCryptoFFI\n""", path: "Bridge.xcframework")'; do
+  fresh
+  mkdir -p "$work/packages/ReleaseFixture/Nested"
+  printf 'import PackageDescription\nlet fixture: Target = %s\n' "$declaration" \
+    > "$work/packages/ReleaseFixture/Nested/Package.swift"
+  expect_refusal "REL-10 recursive Swift binary target $declaration" 1 \
+    "REL-10 packages/ReleaseFixture/Nested/Package.swift references"
+done
+
+fresh
+mkdir -p "$work/packages/ReleaseFixture"
+printf 'let fixture = .binaryTarget(name: "KoderaCryp\\u{74}oFFI", path: "Bridge.xcframework")\n' \
+  > "$work/packages/ReleaseFixture/Package@swift-6.0.swift"
+expect_refusal "REL-10 version-specific Swift package manifest" 1 \
+  "REL-10 packages/ReleaseFixture/Package@swift-6.0.swift references"
+
+fresh
+cat >> "$work/packages/KoderaDomain/Package.swift" <<'SWIFT'
+// KoderaCryptoFFI is forbidden.
+/* KoderaCryptoSpike /* libkodera_rs_ffi.a */ KoderaCrypto */
+let fixtureURL = "https://example.invalid/#reference"
+let fixtureRaw = #"/* harmless text */ // still a literal"#
+SWIFT
+expect_clean "REL-10 Swift nested comments, URL strings and raw strings stay distinct"
+
+fresh
+mkdir -p "$work/Vendor/Bridge"
+printf 'let fixture = .linkedLibrary("kodera_rs_ffi")\n' > "$work/Vendor/Bridge/Package.swift"
+expect_refusal "REL-10 Swift package outside packages" 1 "REL-10 Vendor/Bridge/Package.swift references"
+rm -r -- "$work/Vendor"
+
+for spec in App/Specs/links.yml App/Specs/links.yaml; do
+  fresh
+  mkdir -p "$work/App/Specs"
+  printf '\ninclude:\n  - %s\n' "$spec" >> "$work/project.yml"
+  printf 'releaseLinkInput: "kodera_rs_ffi.framework"\n' > "$work/$spec"
+  expect_refusal "REL-10 included XcodeGen spec $spec" 1 "REL-10 $spec references"
+done
+
+fresh
+printf 'releaseLinkInput: KoderaCryptoFFI\n' > "$work/sibling.yaml"
+expect_refusal "REL-10 sibling XcodeGen spec" 1 "REL-10 sibling.yaml references"
+rm -- "$work/sibling.yaml"
+
+fresh
+mv "$work/packages" "$scratch/OutsidePackages"
+ln -s "$scratch/OutsidePackages" "$work/packages"
+expect_unreadable "REL-10 symlinked package directory"
+rm -- "$work/packages"
+mv "$scratch/OutsidePackages" "$work/packages"
+
+fresh
+mkdir "$scratch/OutsideDirectory"
+ln -s "$scratch/OutsideDirectory" "$work/App/LinkedDirectory"
+expect_unreadable "REL-10 symlinked non-package directory"
+
+for input in Package.swift links.yaml KoderaCrypto.a; do
+  fresh
+  ln -s "$scratch/AbsentLinkInput" "$work/App/$input"
+  expect_unreadable "REL-10 symlinked link input $input"
+done
+
+for artifact in KoderaCryptoFFI.xcframework libkodera_rs_ffi.a KoderaCryptoFFI.framework libkodera_rs_ffi.dylib \
+                KoderaCryptoSpike.xcframework KoderaCryptoSpike.framework KoderaCryptoSpikeFFI.dylib KoderaCrypto.a; do
+  fresh
+  mkdir -p "$work/App/ReleaseFixture"
+  case "$artifact" in
+    *.framework|*.xcframework) mkdir "$work/App/ReleaseFixture/$artifact" ;;
+    *) printf 'synthetic archive' > "$work/App/ReleaseFixture/$artifact" ;;
+  esac
+  expect_refusal "REL-10 on-disk crypto artifact $artifact" 1 \
+    "REL-10 App/ReleaseFixture/$artifact contains a forbidden crypto binary/framework"
+done
+
+fresh
+printf 'unrelated archive' > "$work/packages/KoderaDomain/Unrelated.a"
+expect_clean "REL-10 unrelated archive is admitted"
+
+# Built artifacts live outside the copied source tree: only --release-app can
+# detect their content. Include spaces in the path to exercise CLI arguments.
+release_app="$scratch/Release Fixture.app"
+fresh_release() {
+  python3 - "$release_app" "${1:-}" "${2:-128}" <<'PY'
+import pathlib, plistlib, shutil, sys
+app, marker, offset = pathlib.Path(sys.argv[1]), sys.argv[2].encode(), int(sys.argv[3])
+if app.exists():
+    shutil.rmtree(app)
+app.mkdir()
+(app / "Info.plist").write_bytes(plistlib.dumps({
+    "CFBundleExecutable": "ReleaseFixture", "ITSAppUsesNonExemptEncryption": False,
+}, fmt=plistlib.FMT_BINARY))
+with (app / "ReleaseFixture").open("wb") as binary:
+    binary.write(b"\xcf\xfa\xed\xfe")  # Synthetic Mach-O fixture, never executed.
+    for _ in range(4):
+        binary.write(b"\0" * 65536)
+    binary.seek(offset)
+    binary.write(marker)
+PY
+}
+edit_release_plist() {
+  python3 - "$release_app/Info.plist" "$1" <<'PY'
+import pathlib, plistlib, sys
+path, expression = pathlib.Path(sys.argv[1]), sys.argv[2]
+d = plistlib.loads(path.read_bytes())
+exec(expression)
+path.write_bytes(plistlib.dumps(d, fmt=plistlib.FMT_BINARY))
+PY
+}
+
+fresh; fresh_release
+expect_clean "REL-10 clean synthetic release bundle" --release-app "$release_app"
+expect_clean "REL-10 clean standalone Mach-O" --release-app "$release_app/ReleaseFixture"
+
+mv "$release_app" "$scratch/Release Fixture.APP"
+expect_clean "REL-10 case-insensitive app bundle suffix" --release-app "$scratch/Release Fixture.APP"
+mv "$scratch/Release Fixture.APP" "$release_app"
+
+python3 - "$scratch/ReleaseFixture.ipa" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    archive.writestr("Payload/Fixture.app/Fixture", b"\xcf\xfa\xed\xfeuniffi_kodera_rs_ffi_fn_func_")
+PY
+expect_unreadable "REL-10 compressed IPA is not a standalone binary" --release-app "$scratch/ReleaseFixture.ipa"
+
+for payload in '' 'plain text' '#!/bin/sh'; do
+  printf '%s' "$payload" > "$scratch/NonBinary"
+  expect_unreadable "REL-10 standalone non-Mach-O input '$payload'" --release-app "$scratch/NonBinary"
+done
+
+for value in '' '   '; do
+  expect_unreadable "REL-10 empty release argument '$value'" --release-app "$value"
+done
+
+for executable in Info.plist ReleaseFixture info.plist releasefixture; do
+  fresh_release
+  case "$executable" in
+    Info.plist|info.plist) canonical=Info.plist ;;
+    *) canonical=ReleaseFixture; printf 'plain text' > "$release_app/ReleaseFixture" ;;
+  esac
+  # On a case-sensitive filesystem, give both spellings the same identity.
+  if [ ! -e "$release_app/$executable" ]; then
+    ln "$release_app/$canonical" "$release_app/$executable"
+  fi
+  edit_release_plist 'd["CFBundleExecutable"] = "'"$executable"'"'
+  expect_unreadable "REL-10 non-Mach-O bundle executable $executable" --release-app "$release_app"
+done
+
+for name in .ENV .EnV.fixture; do
+  fresh_release
+  edit_release_plist 'd["CFBundleExecutable"] = "'"$name"'"'
+  expect_refusal "REL-10 case-folded private executable name $name" 1 \
+    "REL-10 release Info.plist must name a bundle-local CFBundleExecutable" --release-app "$release_app"
+done
+
+for name in 'ReleaseFixture\x00' 'ReleaseFixture\n' 'ReleaseFixture\x7f'; do
+  fresh_release
+  edit_release_plist 'd["CFBundleExecutable"] = "'"$name"'"'
+  expect_refusal "REL-10 binary plist executable containing a control character $name" 1 \
+    "REL-10 release Info.plist must name a bundle-local CFBundleExecutable" --release-app "$release_app"
+done
+
+for marker in uniffi_kodera_rs_ffi_fn_func_ ffi_kodera_rs_ffi_contract_version KoderaCryptoFFI \
+              kodera_rs_ffi KoderaCryptoSpikeFFI; do
+  for offset in 128 65529; do
+    fresh_release "$marker" "$offset"
+    expect_refusal "REL-10 static symbol $marker at byte $offset" 1 \
+      "REL-10 release ReleaseFixture contains linked crypto symbol" --release-app "$release_app"
+  done
+done
+
+fresh_release
+mkdir "$release_app/Frameworks"
+printf '\317\372\355\376uniffi_kodera_rs_ffi_fn_func_' > "$release_app/Frameworks/Innocent.dat"
+expect_refusal "REL-10 embedded Mach-O detected by content with an unrelated filename" 1 \
+  "REL-10 release Frameworks/Innocent.dat contains linked crypto symbol" --release-app "$release_app"
+
+fresh_release
+printf '!<arch>\nkodera_rs_ffi' > "$release_app/Archive.dat"
+expect_refusal "REL-10 renamed static archive detected by header" 1 \
+  "REL-10 release Archive.dat contains linked crypto symbol" --release-app "$release_app"
+expect_refusal "REL-10 standalone renamed static archive" 1 \
+  "REL-10 release Archive.dat contains linked crypto symbol" --release-app "$release_app/Archive.dat"
+printf '!<arch>\nordinary archive' > "$release_app/Archive.dat"
+expect_clean "REL-10 unrelated renamed static archive" --release-app "$release_app/Archive.dat"
+
+fresh_release
+mkdir "$release_app/.git"
+printf '\317\372\355\376kodera_rs_ffi' > "$release_app/.git/Hidden.dat"
+expect_refusal "REL-10 hidden Mach-O inside a release .git directory" 1 \
+  "REL-10 release .git/Hidden.dat contains linked crypto symbol" --release-app "$release_app"
+
+for artifact in KoderaCryptoFFI.dylib KoderaCrypto.a KoderaCryptoSpike.xcframework KoderaCryptoSpike.framework; do
+  fresh_release
+  case "$artifact" in
+    *.framework|*.xcframework) mkdir "$release_app/$artifact" ;;
+    *) printf 'opaque library' > "$release_app/$artifact" ;;
+  esac
+  expect_refusal "REL-10 root-level release library $artifact" 1 \
+    "REL-10 release $artifact embeds a forbidden crypto framework/library" --release-app "$release_app"
+done
+
+for component in frameworks SharedFrameworks pLuGiNs; do
+  fresh_release
+  mkdir -p "$release_app/$component/KoderaCryptoFFI"
+  expect_refusal "REL-10 case-folded embedded directory $component" 1 \
+    "REL-10 release $component/KoderaCryptoFFI embeds a forbidden crypto framework/library" --release-app "$release_app"
+done
+
+fresh_release
+cp "$release_app/ReleaseFixture" "$scratch/KoderaCryptoFFI.dylib"
+expect_refusal "REL-10 standalone forbidden library name" 1 \
+  "REL-10 release KoderaCryptoFFI.dylib embeds a forbidden crypto framework/library" \
+  --release-app "$scratch/KoderaCryptoFFI.dylib"
+
+for artifact in KoderaCryptoFFI.framework KoderaCryptoSpike.framework libkodera_rs_ffi.dylib; do
+  fresh_release
+  mkdir -p "$release_app/Frameworks/$artifact"
+  expect_refusal "REL-10 embedded crypto entry $artifact" 1 \
+    "REL-10 release Frameworks/$artifact embeds a forbidden crypto framework/library" --release-app "$release_app"
+done
+
+fresh_release uniffi_kodera_rs_ffi_fn_func_
+expect_refusal "REL-10 standalone statically linked Mach-O" 1 \
+  "REL-10 release ReleaseFixture contains linked crypto symbol" --release-app "$release_app/ReleaseFixture"
+
+for expression in 'd["ITSAppUsesNonExemptEncryption"] = True' \
+                  'del d["ITSAppUsesNonExemptEncryption"]' \
+                  'd["ITSAppUsesNonExemptEncryption"] = "false"'; do
+  fresh_release
+  edit_release_plist "$expression"
+  expect_refusal "REL-10 unqualified built export declaration: $expression" 1 \
+    "REL-10 release Info.plist must declare ITSAppUsesNonExemptEncryption = false" --release-app "$release_app"
+done
+
+fresh_release; rm "$release_app/Info.plist"
+expect_unreadable "REL-10 missing built Info.plist" --release-app "$release_app"
+fresh_release; printf 'invalid plist' > "$release_app/Info.plist"
+expect_unreadable "REL-10 malformed built Info.plist" --release-app "$release_app"
+fresh_release; rm "$release_app/ReleaseFixture"
+expect_refusal "REL-10 missing built executable" 1 \
+  "REL-10 release CFBundleExecutable must exist" --release-app "$release_app"
+fresh_release; edit_release_plist 'd["CFBundleExecutable"] = "../outside"'
+expect_refusal "REL-10 built executable path escapes the bundle" 1 \
+  "REL-10 release Info.plist must name a bundle-local CFBundleExecutable" --release-app "$release_app"
+expect_unreadable "REL-10 nonexistent release artifact" --release-app "$scratch/Absent.app"
+fresh_release
+mv "$release_app/ReleaseFixture" "$scratch/OutsideBinary"
+ln -s "$scratch/OutsideBinary" "$release_app/ReleaseFixture"
+expect_refusal "REL-10 symlinked built executable" 1 \
+  "REL-10 release CFBundleExecutable must exist" --release-app "$release_app"
+
+# An unbounded read would fail this fixture even when the file is small.
+python3 - "$check" <<'PY'
+import io, runpy, sys
+gate = runpy.run_path(sys.argv[1])
+class BoundedBinary(io.BytesIO):
+    def read(self, size=-1):
+        assert 0 < size <= 65536, f"unbounded binary read: {size}"
+        return super().read(size)
+class BinaryPath:
+    def open(self, mode):
+        assert mode == "rb"
+        return BoundedBinary(b"\xcf\xfa\xed\xfe" + b"\0" * 65526 + b"uniffi_kodera_rs_ffi_fn_func_")
+assert gate["rel10_binary_symbols"](BinaryPath(), required=True) == [
+    b"ffi_kodera_rs_ffi_", b"kodera_rs_ffi", b"uniffi_kodera_rs_ffi_",
+]
+PY
+cases=$((cases + 1))
+printf '  ok  REL-10 bounded binary reads preserve split symbols\n'
+
+# Lower the production constants in an isolated module so exact-limit and
+# over-limit cases need only tiny files, never hundreds of MiB or 10,001 entries.
+python3 - "$check" <<'PY'
+import contextlib, io, os, pathlib, plistlib, runpy, sys, tempfile
+from unittest import mock
+
+g = runpy.run_path(sys.argv[1])
+state = g["main"].__globals__
+state["findings"] = lambda root: []
+assert g["REL10_MAX_FILE_BYTES"] == 256 * 1024 * 1024
+assert g["REL10_MAX_TOTAL_BYTES"] == 512 * 1024 * 1024
+assert g["REL10_MAX_BUNDLE_ENTRIES"] == 10_000
+
+def expect(path, status, message=None):
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        actual = g["main"]([sys.argv[1], ".", "--release-app", str(path)])
+    text = output.getvalue()
+    assert actual == status, (path, actual, text)
+    assert "Traceback" not in text, text
+    if status == 2:
+        assert "Nothing was checked." in text and text.count("::error::") == 1, text
+    if message:
+        assert message in text, text
+
+with tempfile.TemporaryDirectory(prefix="rel10-limits-") as temporary:
+    root = pathlib.Path(temporary)
+    binary = root / "Fixture"
+    data = b"\xcf\xfa\xed\xfe" + b"\0" * 12
+    binary.write_bytes(data)
+    state["REL10_MAX_FILE_BYTES"] = len(data)
+    expect(binary, 0)
+    binary.write_bytes(data + b"\0")
+    expect(binary, 2, "per-file byte limit")
+    state["REL10_MAX_FILE_BYTES"] = g["REL10_MAX_FILE_BYTES"]
+    state["REL10_MAX_TOTAL_BYTES"] = len(data)
+    binary.write_bytes(data)
+    expect(binary, 0)
+    binary.write_bytes(data + b"\0")
+    expect(binary, 2, "total byte limit")
+    state["REL10_MAX_TOTAL_BYTES"] = g["REL10_MAX_TOTAL_BYTES"]
+
+    app = root / "Fixture.app"
+    app.mkdir()
+    plist = app / "Info.plist"
+    plist_bytes = plistlib.dumps({"CFBundleExecutable": "Fixture", "ITSAppUsesNonExemptEncryption": False})
+    plist.write_bytes(plist_bytes)
+    (app / "Fixture").write_bytes(data)
+    extra = app / "Extra.dat"
+    extra.write_bytes(data)
+    state["REL10_MAX_TOTAL_BYTES"] = len(plist_bytes) + 2 * len(data)
+    expect(app, 0)
+    state["REL10_MAX_TOTAL_BYTES"] -= 1
+    expect(app, 2, "total byte limit")
+    state["REL10_MAX_TOTAL_BYTES"] = g["REL10_MAX_TOTAL_BYTES"]
+    state["REL10_MAX_FILE_BYTES"] = len(plist_bytes) - 1
+    expect(app, 2, "per-file byte limit")
+    state["REL10_MAX_FILE_BYTES"] = g["REL10_MAX_FILE_BYTES"]
+
+    extra.unlink()
+    state["REL10_MAX_BUNDLE_ENTRIES"] = 2
+    expect(app, 0)
+    (app / "EmptyDirectory").mkdir()
+    expect(app, 2, "bundle entry limit")
+    state["REL10_MAX_BUNDLE_ENTRIES"] = g["REL10_MAX_BUNDLE_ENTRIES"]
+
+    with mock.patch.dict(state, rel10_tree=lambda *args, **kwargs: iter([plist])):
+        expect(app, 2, "was not checked as a required binary")
+    # Model differing path spellings while the walk yields canonical names,
+    # even when this test runs on a case-sensitive filesystem.
+    for name, canonical in (("info.plist", plist), ("fixture", app / "Fixture")):
+        (app / "Fixture").write_bytes(b"plain text")
+        alias = app / name
+        created_alias = not alias.exists()
+        if created_alias:
+            alias.hardlink_to(canonical)
+        plist.write_bytes(plistlib.dumps({"CFBundleExecutable": name, "ITSAppUsesNonExemptEncryption": False}))
+        with mock.patch.dict(state, rel10_tree=lambda *args, **kwargs: iter([plist, app / "Fixture"])):
+            expect(app, 2, "must be a Mach-O binary or static archive")
+        if created_alias:
+            alias.unlink()
+
+    for value in ("", "   ", "Fixture\x00.app"):
+        expect(value, 2, "nonempty and contain no NUL bytes")
+    plist.unlink()
+    os.mkfifo(plist)
+    # A regression must fail immediately rather than opening a FIFO and hanging.
+    with mock.patch.object(pathlib.Path, "open", side_effect=AssertionError("opened a FIFO")):
+        expect(app, 2, "regular, nonsymlink file")
+
+    source = root / "Source"
+    source.mkdir()
+    (source / "project.yml").write_text('releaseLinkInput: KoderaCryptoFFI\n', encoding="utf-8")
+    for info in ({}, {"ITSAppUsesNonExemptEncryption": True}, {"ITSAppUsesNonExemptEncryption": False}):
+        assert len(g["rel10_source_findings"](source, info)) == 1, info
+    # Pruned private directories cannot conceal unchecked source trees.
+    private = source / ".env"
+    private.mkdir()
+    (private / "LinkedDirectory").symlink_to(root, target_is_directory=True)
+    with mock.patch.object(pathlib.Path, "open", side_effect=AssertionError("read private content")):
+        try:
+            g["rel10_source_findings"](source)
+        except g["Unreadable"]:
+            pass
+        else:
+            raise AssertionError("private source directory was silently omitted")
+
+# Quoting begins only at scalar starts; block content is literal, including #.
+active = g["rel10_yaml_active"]
+for prefix in ('', 'key: ', '- ', '? ', '[', '{key: ', '[safe, '):
+    assert '# KoderaCryptoFFI' in active(prefix + '"# KoderaCryptoFFI"'), prefix
+for plain in ('a "b', "a 'b", 'a- "b', 'https://host/ "b'):
+    assert 'KoderaCryptoFFI' not in active('note: ' + plain + ' # KoderaCryptoFFI\n'), plain
+for indicator in ('|', '|-', '|2-', '>', '>+2'):
+    value = active('note: ' + indicator + '\n\n  a # KoderaCryptoFFI\n# removed\n')
+    assert '# KoderaCryptoFFI' in value and '# removed' not in value, value
+for ending in ('\n', '\r\n'):
+    assert 'KoderaCryptoFFI' in active('key: "Kodera\\' + ending + ' \tCryptoFFI"')
+for properties in ('!local', '!!str', '&a', '!<tag:yaml.org,2002:str>', '&a !!str', '!!str &a'):
+    assert '# KoderaCryptoFFI' in active('key: ' + properties + ' "# KoderaCryptoFFI"'), properties
+    assert 'KoderaCryptoFFI' in active('key: ' + properties + ' "Kodera\\\n  CryptoFFI"'), properties
+    assert '# KoderaCryptoFFI' in active('key: ' + properties + ' |\n  # KoderaCryptoFFI\n'), properties
+for escape in (r'\x74', r'\u0074', r'\U00000074'):
+    encoded = 'KoderaCryp' + escape + 'oFFI'
+    assert 'KoderaCryptoFFI' in active('key: "' + encoded + '"'), escape
+    for literal in (encoded, "'" + encoded + "'", '|\n  ' + encoded, '"' + encoded.replace('\\', '\\\\') + '"'):
+        assert 'KoderaCryptoFFI' not in active('key: ' + literal), literal
+PY
+cases=$((cases + 1))
+printf '  ok  REL-10 byte/entry caps, FIFO/path refusals and YAML scalar boundaries\n'
+
+fresh
+printf '\377' >> "$work/packages/KoderaDomain/Package.swift"
+expect_unreadable "REL-10 invalid UTF-8 link input"
+
+[ "$((cases - rel10_start))" -eq 123 ] || fail "REL-10 case coverage changed: ran $((cases - rel10_start)), expected 123"
+
 fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=173
+expected_cases=296
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"
