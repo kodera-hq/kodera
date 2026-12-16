@@ -577,6 +577,23 @@ if text.count(old) != 1:
 open(path, "w", encoding="utf-8").write(text.replace(old, new))
 PY
 }
+# Mutate exactly one App Link filter, selected by its unique path marker.
+replace_filter() {
+  python3 - "$work/$1" "$2" "$3" "$4" <<'PY_FILTER'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+marker, old, new = sys.argv[2:]
+assert text.count(marker) == 1, (marker, text.count(marker))
+position = text.index(marker)
+start = text.rfind("<intent-filter", 0, position)
+end = text.index("</intent-filter>", position) + len("</intent-filter>")
+selected = text[start:end]
+assert selected.count(old) == 1, (old, selected.count(old))
+path.write_text(text[:start] + selected.replace(old, new) + text[end:])
+PY_FILTER
+}
+
 # edit_json FILE EXPR — a Python expression on `d`.
 edit_json() {
   python3 - "$work/$1" "$2" <<'PY'
@@ -844,7 +861,7 @@ fresh; replace $M/AndroidManifest.xml 'android:roundIcon="@mipmap/ic_launcher_ro
 expect_refusal "an unapproved round launcher icon reference" 1 'AndroidManifest.xml does not set android:roundIcon="@mipmap/ic_launcher_round"'
 
 fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET"/></manifest>\n' > "$work/$M/AndroidManifest.xml"
-expect_refusal "a manifest with no application element" 11 'AndroidManifest.xml does not set android:allowBackup="false"'
+expect_refusal "a manifest with no application element" 12 'AndroidManifest.xml does not set android:allowBackup="false"'
 
 fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.CAMERA"/><application'
 expect_refusal "an extra permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
@@ -895,7 +912,7 @@ fresh; replace $M/AndroidManifest.xml '                <category android:name="a
             </intent-filter>' '                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="io.kodera.app"/></intent-filter>'
-expect_refusal "a callback intent filter" 1 "AndroidManifest.xml declares an intent filter other than MAIN/LAUNCHER"
+expect_refusal "a callback intent filter" 2 "AndroidManifest.xml declares an intent filter other than MAIN/LAUNCHER"
 
 fresh; replace $M/AndroidManifest.xml '        <activity
 ' '        <meta-data android:name="io.kodera.android.CORE_ORIGIN" android:resource="@string/brand_name"/>
@@ -1300,12 +1317,55 @@ fresh
 expect_clean "the copy passes again once restored"
 
 # The bearer callback must keep its exact verified host and path.
-fresh; replace $M/AndroidManifest.xml 'android:autoVerify="true"' 'android:autoVerify="false"'
+fresh; replace_filter $M/AndroidManifest.xml '/espace/callback/android' 'android:autoVerify="true"' 'android:autoVerify="false"'
 expect_refusal "SSO App Link without verification" 1 "AndroidManifest.xml must declare the exact verified SSO App Link"
-fresh; replace $M/AndroidManifest.xml 'android:host="app.kodera.io"' 'android:host="evil.test"'
+fresh; replace_filter $M/AndroidManifest.xml '/espace/callback/android' 'android:host="app.kodera.io"' 'android:host="evil.test"'
 expect_refusal "SSO App Link on another host" 1 "AndroidManifest.xml must declare the exact verified SSO App Link"
 fresh; replace $M/AndroidManifest.xml 'android:path="/espace/callback/android"' 'android:pathPrefix="/espace/callback/android"'
 expect_refusal "SSO App Link with a wider path" 1 "AndroidManifest.xml must declare the exact verified SSO App Link"
+
+# Navigation admission is exact, with no custom scheme or callback overlap.
+for replacement in '' 'android:launchMode="singleTop"' 'android:launchMode="standard"'; do
+  fresh
+  replace $M/AndroidManifest.xml 'android:launchMode="singleTask"' "$replacement"
+  expect_refusal "workspace Activity launch mode: $replacement" 1 "AndroidManifest.xml must declare the exact verified workspace App Link on MainActivity"
+done
+for mutation in \
+  'android:autoVerify="true"|android:autoVerify="false"' \
+  'android:pathPattern="/.*/workspace/.*"|android:pathPattern="/.*"' \
+  'android:pathPattern="/.*/workspace/.*"|android:pathPattern="/.*/workspace/channels/.*"' \
+  'android:pathPattern="/.*/workspace/.*"|android:pathPattern="/espace/callback/.*"' \
+  'android:pathPrefix="/join/"|android:pathPrefix="/espace/callback/"' \
+  'android:pathPrefix="/join/"|android:pathPrefix="/"'; do
+  fresh
+  replace_filter $M/AndroidManifest.xml '/.*/workspace/.*' "${mutation%%|*}" "${mutation#*|}"
+  expect_refusal "workspace App Link mutation: $mutation" 2 "AndroidManifest.xml must declare the exact verified workspace App Link on MainActivity"
+done
+for replacement in \
+  '<data android:scheme="kodera" android:host="app.kodera.io" android:pathPattern="/.*/workspace/.*" />' \
+  '<data android:scheme="http" android:host="app.kodera.io" android:pathPattern="/.*/workspace/.*" />' \
+  '<data android:scheme="https" android:host="evil.test" android:pathPattern="/.*/workspace/.*" />' \
+  '<data android:scheme="https" android:host="*.kodera.io" android:pathPattern="/.*/workspace/.*" />'; do
+  fresh
+  replace $M/AndroidManifest.xml '<data android:scheme="https" android:host="app.kodera.io" android:pathPattern="/.*/workspace/.*" />' "$replacement"
+  expect_refusal "workspace App Link data: $replacement" 2 "AndroidManifest.xml must declare the exact verified workspace App Link on MainActivity"
+done
+fresh
+replace_filter $M/AndroidManifest.xml '/.*/workspace/.*' '<intent-filter android:autoVerify="true">' '<intent-filter android:autoVerify="true" android:priority="1">'
+expect_refusal "workspace App Link cannot claim priority" 2 "AndroidManifest.xml must declare the exact verified workspace App Link on MainActivity"
+fresh
+replace_filter $M/AndroidManifest.xml '/.*/workspace/.*' '<action android:name="android.intent.action.VIEW" />' '<action android:name="android.intent.action.VIEW" /><action android:name="android.intent.action.VIEW" />'
+expect_refusal "workspace App Link cannot duplicate an action" 2 "AndroidManifest.xml must declare the exact verified workspace App Link on MainActivity"
+
+# Receiving a link cannot admit an outbound VIEW intent or browser launch.
+fresh
+printf '\nval unrelated = Intent(Intent.ACTION_VIEW, target)\n' >> "$work/$K/MainActivity.kt"
+expect_refusal "MainActivity inbound comparison does not admit outbound intents" 1 \
+  "main/kotlin/io/kodera/android/MainActivity.kt:$(($(lines "$K/MainActivity.kt") + 2)) opens a page outside the app (\"ACTION_VIEW\")$SOLD"
+fresh
+printf '\nfun open(context: Context, intent: Intent) = context.startActivity(intent)\n' >> "$work/$K/MainActivity.kt"
+expect_refusal "MainActivity inbound comparison does not admit activity launches" 1 \
+  "main/kotlin/io/kodera/android/MainActivity.kt:$(($(lines "$K/MainActivity.kt") + 2)) opens a page outside the app (\"startActivity(\")$SOLD"
 
 # ── --merged: the manifest AGP merged from every dependency ────────────────
 # Fed by a fixture shaped like today's merged debug manifest; CI runs the same
@@ -1332,12 +1392,46 @@ expect_merged_refusal() {
   printf '  ok  --merged: %s\n' "$label"
 }
 
-merged_fresh; replace $F 'android:autoVerify="true"' 'android:autoVerify="false"'
+for replacement in '' 'android:launchMode="singleTop"' 'android:launchMode="standard"'; do
+  merged_fresh
+  replace $F 'android:name="io.kodera.android.MainActivity"
+            android:launchMode="singleTask"' "android:name=\"io.kodera.android.MainActivity\"
+            $replacement"
+  expect_merged_refusal "workspace Activity launch mode after merge: $replacement" 1 "merged manifest must retain the exact verified workspace App Link on MainActivity"
+done
+
+merged_fresh; replace_filter $F '/espace/callback/android' 'android:autoVerify="true"' 'android:autoVerify="false"'
 expect_merged_refusal "SSO App Link loses verification during merge" 1 "merged manifest must retain the exact verified SSO App Link"
-merged_fresh; replace $F 'android:host="app.kodera.io"' 'android:host="evil.test"'
+merged_fresh; replace_filter $F '/espace/callback/android' 'android:host="app.kodera.io"' 'android:host="evil.test"'
 expect_merged_refusal "SSO App Link changes host during merge" 2 "merged manifest must retain the exact verified SSO App Link"
 merged_fresh; replace $F 'android:path="/espace/callback/android"' 'android:pathPrefix="/espace/callback/android"'
 expect_merged_refusal "SSO App Link path widened during merge" 2 "merged manifest must retain the exact verified SSO App Link"
+
+for mutation in \
+  'android:autoVerify="true"|android:autoVerify="false"' \
+  '<intent-filter android:autoVerify="true">|<intent-filter android:autoVerify="true" android:priority="1">'; do
+  merged_fresh
+  replace_filter $F '/.*/workspace/.*' "${mutation%%|*}" "${mutation#*|}"
+  expect_merged_refusal "workspace verification after merge: $mutation" 1 "merged manifest must retain the exact verified workspace App Link on MainActivity"
+done
+for mutation in \
+  'android:pathPattern="/.*/workspace/.*"|android:pathPattern="/.*"' \
+  'android:pathPattern="/.*/workspace/.*"|android:pathPattern="/.*/workspace/channels/.*"' \
+  'android:pathPattern="/.*/workspace/.*"|android:pathPattern="/espace/callback/.*"' \
+  'android:pathPrefix="/join/"|android:pathPrefix="/espace/callback/"' \
+  'android:pathPrefix="/join/"|android:pathPrefix="/"'; do
+  merged_fresh
+  replace_filter $F '/.*/workspace/.*' "${mutation%%|*}" "${mutation#*|}"
+  expect_merged_refusal "workspace path after merge: $mutation" 2 "merged manifest must retain the exact verified workspace App Link on MainActivity"
+done
+for replacement in \
+  '<data android:scheme="kodera" android:host="app.kodera.io" android:pathPattern="/.*/workspace/.*" />' \
+  '<data android:scheme="https" android:host="evil.test" android:pathPattern="/.*/workspace/.*" />' \
+  '<data android:scheme="https" android:host="*.kodera.io" android:pathPattern="/.*/workspace/.*" />'; do
+  merged_fresh
+  replace $F '<data android:scheme="https" android:host="app.kodera.io" android:pathPattern="/.*/workspace/.*" />' "$replacement"
+  expect_merged_refusal "workspace data after merge: $replacement" 2 "merged manifest must retain the exact verified workspace App Link on MainActivity"
+done
 
 merged_fresh; run_merged
 printf '%s\n' "$_out" | grep -qxF "the merged manifest stays inside its allowlist" || fail "--merged: the fixture was refused
@@ -1449,7 +1543,7 @@ expect_merged_refusal "an unexpected merged application attribute" 1 'merged man
 
 # Every application guard speaks; there are no components to read.
 merged_fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET" /></manifest>\n' > "$work/merged.xml"
-expect_merged_refusal "a manifest with no application element" 8 'merged manifest does not set android:allowBackup="false"'
+expect_merged_refusal "a manifest with no application element" 9 'merged manifest does not set android:allowBackup="false"'
 
 # AppAuth's redirect receiver: exactly VIEW + DEFAULT + BROWSABLE and the one scheme.
 RA="net.openid.appauth.RedirectUriReceiverActivity"
@@ -1565,22 +1659,18 @@ expect_merged_refusal "the launcher filter with a data element" 1 \
   "merged manifest gives io.kodera.android.MainActivity an intent filter outside the allowlist"
 
 merged_fresh; replace $F '<category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>' '<category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>' '<category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.BROWSABLE" /></intent-filter>
-        </activity>'
-expect_merged_refusal "the launcher activity with a second filter" 1 \
+            <intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.BROWSABLE" /></intent-filter>'
+expect_merged_refusal "the launcher activity with an extra filter" 2 \
   "merged manifest gives io.kodera.android.MainActivity an intent filter outside the allowlist"
 
 # The shape of a browser callback filter, without its data: still not MAIN/LAUNCHER.
 merged_fresh; replace $F '<category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>' '<category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>' '<category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /></intent-filter>
-        </activity>'
-expect_merged_refusal "the launcher activity with a browsable VIEW filter" 1 \
+            <intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /></intent-filter>'
+expect_merged_refusal "the launcher activity with a browsable VIEW filter" 2 \
   "merged manifest gives io.kodera.android.MainActivity an intent filter outside the allowlist"
 
 merged_fresh; printf '<manifest' > "$work/merged.xml"
@@ -1615,6 +1705,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=229
+expected_cases=259
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

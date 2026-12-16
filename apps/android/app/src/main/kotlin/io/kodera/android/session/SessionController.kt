@@ -294,6 +294,10 @@ class SessionController internal constructor(
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
     @Volatile private var activeSessionFence = SessionFence()
+    /** Opaque UI lifetime; stable across Activity recreation, replaced with the authenticated fence. */
+    internal var navigationFenceId by mutableStateOf(java.util.UUID.randomUUID().toString())
+        private set
+    internal val navigationOrganisationSlug: String? get() = activeMemberOrganisation?.slug
     @Volatile internal var failedSendStore = FailedSendStore(activeSessionFence)
         private set
     private enum class MarkerState { ABSENT, PRESENT, UNAVAILABLE }
@@ -543,6 +547,7 @@ class SessionController internal constructor(
         voluntaryProximityController?.updateStatusNote("")
         preferredOrganisationId = organisationId
         preferredOrganisationSlug = slug
+        navigationFenceId = java.util.UUID.randomUUID().toString()
         invalidateRead(retainPresentation = false)
         closeChannel()
         if (phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
@@ -1852,7 +1857,7 @@ class SessionController internal constructor(
         if (snapshot.organisationId != organisationId || snapshot.state != WorkspaceState.INITIALISED ||
             snapshot.setup.state != WorkspaceSetupState.READY) return
         val visible = snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels }
-        if (visible.none { it == channel && it.lifecycle == WorkspaceChannelLifecycle.ACTIVE }) return
+        if (visible.none { it == channel && it.kind == ChannelKind.TEXT && it.lifecycle == WorkspaceChannelLifecycle.ACTIVE }) return
         val scope = ChannelConversationScope.fromChannel(organisationId, channel) ?: return
         closeChannel()
         val conversationFence = SessionFence()
@@ -2660,6 +2665,7 @@ class SessionController internal constructor(
     private fun rotateSessionFence(): SessionFence {
         val previous = activeSessionFence
         activeSessionFence = SessionFence()
+        navigationFenceId = java.util.UUID.randomUUID().toString()
         previous.invalidate()
         failedSendStore = FailedSendStore(activeSessionFence)
         return previous

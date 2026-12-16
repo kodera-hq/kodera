@@ -59,21 +59,52 @@ class DevelopmentBuildReleaseTests {
         val android = url("http", "schemas.android.com") + "/apk/res/android"
         val httpsLinks = (0 until data.length).map { data.item(it) as Element }
             .filter { it.getAttributeNS(android, "scheme") == "https" }
-        assertEquals(1, httpsLinks.size)
-        val link = httpsLinks.single()
-        val filter = link.parentNode as Element
-        assertEquals("true", filter.getAttributeNS(android, "autoVerify"))
-        assertFalse(link.hasAttributeNS(android, "pathPrefix"))
-        assertFalse(link.hasAttributeNS(android, "pathPattern"))
-        fun matches(value: String): Boolean {
-            val uri = URI(value)
-            return uri.scheme == link.getAttributeNS(android, "scheme") &&
-                uri.host == link.getAttributeNS(android, "host") &&
-                uri.rawPath == link.getAttributeNS(android, "path")
+        fun ownerName(link: Element): String {
+            val filter = link.parentNode as Element
+            assertEquals("true", filter.getAttributeNS(android, "autoVerify"))
+            val activity = filter.parentNode as Element
+            return activity.getAttributeNS(android, "name")
         }
-        assertEquals("/espace/callback/android", link.getAttributeNS(android, "path"))
-        assertEquals(true, matches(DevelopmentBuild.matrixSsoCallbackUri))
-        assertFalse(matches(url("https", "app.kodera.io") + "/espace/callback?state=web&loginToken=web-grant"))
+        val byActivity = httpsLinks.groupBy(::ownerName)
+        assertEquals(
+            setOf("net.openid.appauth.RedirectUriReceiverActivity", ".MainActivity"),
+            byActivity.keys,
+        )
+
+        val callbackLink = byActivity.getValue("net.openid.appauth.RedirectUriReceiverActivity").single()
+        assertFalse(callbackLink.hasAttributeNS(android, "pathPrefix"))
+        assertFalse(callbackLink.hasAttributeNS(android, "pathPattern"))
+        fun matchesCallback(value: String): Boolean {
+            val uri = URI(value)
+            return uri.scheme == callbackLink.getAttributeNS(android, "scheme") &&
+                uri.host == callbackLink.getAttributeNS(android, "host") &&
+                uri.rawPath == callbackLink.getAttributeNS(android, "path")
+        }
+        assertEquals("/espace/callback/android", callbackLink.getAttributeNS(android, "path"))
+        assertEquals(true, matchesCallback(DevelopmentBuild.matrixSsoCallbackUri))
+        assertFalse(matchesCallback(url("https", "app.kodera.io") + "/espace/callback?state=web&loginToken=web-grant"))
+
+        val mainLinks = byActivity.getValue(".MainActivity")
+        assertEquals(2, mainLinks.size)
+        assertEquals(setOf("app.kodera.io"), mainLinks.map { it.getAttributeNS(android, "host") }.toSet())
+        val patterns = mainLinks.map {
+            Triple(
+                it.getAttributeNS(android, "path"),
+                it.getAttributeNS(android, "pathPrefix"),
+                it.getAttributeNS(android, "pathPattern"),
+            )
+        }.toSet()
+        assertEquals(
+            setOf(
+                Triple("", "", "/.*/workspace/.*"),
+                Triple("", "/join/", ""),
+            ),
+            patterns,
+        )
+        for (callbackPath in listOf("/espace/callback", "/espace/callback/android")) {
+            assertFalse(callbackPath.startsWith("/join/"))
+            assertFalse(Regex("/.*/workspace/.*").matches(callbackPath))
+        }
     }
 
     @Test fun testAReleaseBuildGivenLoopbackValuesIsUnconfigured() {

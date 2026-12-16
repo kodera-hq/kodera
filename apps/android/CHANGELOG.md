@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Keep incoming workspace links in the current app instance during sign-in, and avoid reopening old links from Recents. Show unsupported workspace sections clearly, keep notices below the status bar, and clear entry notices when starting sign-in.
+
+- Keep signed-in navigation through rotation and clear it when signing out or changing workspace. Back dismisses message replies before leaving a conversation, and returns to Channels from Around me or You.
+- Open verified channel and workspace invitation links after the workspace is ready. Links for another workspace show a notice and keep your current workspace.
+- Accept shipped Web channel URLs and consume signed-out workspace invitation prefills once. Unsupported links and links to another workspace show dismissible notices that clear when navigating.
+
 - Suppress the empty conversation placeholder while a connection or message access problem is shown. Clarify that Around me notes are visible only to workspace members currently visible there.
 
 - Conversations keep your reading position, unread count, and open message actions through rotation. New posts are counted even when a failed send is pinned below them, and sending takes you to the latest message. Date labels update at midnight and when the time zone changes.
