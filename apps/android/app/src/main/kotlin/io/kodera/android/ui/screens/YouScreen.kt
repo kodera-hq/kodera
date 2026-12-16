@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -30,7 +31,9 @@ import io.kodera.android.client.AccountDeletionReceipt
 import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.session.MemberState
+import io.kodera.android.session.NotificationsActions
 import io.kodera.android.session.ProfileSection
+import io.kodera.android.session.SessionController
 import io.kodera.android.session.profileSections
 import io.kodera.android.settings.ThemePreference
 import io.kodera.android.settings.UiPreferencesStore
@@ -64,7 +67,9 @@ internal fun YouScreen(
     onDiagnostics: () -> Unit = {},
     uiPreferences: UiPreferencesStore? = LocalUiPreferences.current,
     onRequestAccountDeletion: ((String?, String, (SafetyOutcome<AccountDeletionReceipt>) -> Unit) -> Unit)? = null,
+    notificationsActions: NotificationsActions? = remember(member) { SessionController.notificationsActions(member) },
 ) {
+    var inboxActions by remember(member) { mutableStateOf<NotificationsActions?>(null) }
     val palette = LocalKoderaPalette.current
     val theme = uiPreferences?.themePreference?.collectAsState()?.value ?: ThemePreference.Default
     var appearanceOpen by rememberSaveable { mutableStateOf(false) }
@@ -94,6 +99,14 @@ internal fun YouScreen(
                             enabled = uiPreferences != null,
                             onClick = { appearanceOpen = true },
                         )
+                        if (notificationsActions != null) {
+                            KListDivider()
+                            KSettingsRow(
+                                title = stringResource(R.string.notifications_title),
+                                accessory = KSettingsRowAccessory.Chevron,
+                                onClick = { inboxActions = notificationsActions },
+                            )
+                        }
                     }
                     ProfileSection.SIGN_OUT -> YouAccount(onSignOut, onSignOutWorkspace, workspaceSignOutNotice,
                         onRequestAccountDeletion?.let { { deletionOpen = true } })
@@ -105,6 +118,9 @@ internal fun YouScreen(
 
     if (deletionOpen && onRequestAccountDeletion != null) {
         AccountDeletionSheet(onDismissRequest = { deletionOpen = false }, onSubmit = onRequestAccountDeletion)
+    }
+    inboxActions?.let { captured ->
+        NotificationsInboxSheet(captured, onDismissRequest = { inboxActions = null })
     }
     if (appearanceOpen) {
         AppearanceSheet(onDismissRequest = { appearanceOpen = false }, uiPreferences = uiPreferences)

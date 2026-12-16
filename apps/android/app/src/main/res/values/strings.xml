@@ -417,4 +417,27 @@
     <string name="safety_not_found">This item is no longer available.</string>
     <string name="safety_conflict">This request conflicts with an earlier action. Close this window and check your account.</string>
     <string name="safety_try_again">We could not confirm the result. Try again to check the same request.</string>
+
+    <!-- Notifications inbox -->
+    <string name="notifications_title">Notifications</string>
+    <string name="notifications_unread_count">Unread in this list: %1$d</string>
+    <string name="notifications_loaded_scope">Marks only the notifications shown here as read.</string>
+    <string name="notifications_mark_all">Mark all read</string>
+    <string name="notifications_loading">Loading notifications…</string>
+    <string name="notifications_retry">Try again</string>
+    <string name="notifications_load_error">Notifications could not be loaded.</string>
+    <string name="notifications_mark_error">Some notifications could not be marked as read.</string>
+    <string name="notifications_signed_out">Sign in again to see your notifications.</string>
+    <string name="notifications_marked_read">Notifications marked as read.</string>
+    <string name="notifications_empty">You have no notifications yet.</string>
+    <string name="notifications_load_more">Load more</string>
+    <string name="notifications_unread">Unread</string>
+    <string name="notifications_mention_title">Someone mentioned you</string>
+    <string name="notifications_mention_subtitle">Your attention was requested in a conversation.</string>
+    <string name="notifications_invitation_title">You have an invitation</string>
+    <string name="notifications_invitation_subtitle">An invitation is waiting for you.</string>
+    <string name="notifications_moderation_title">An update about your workspace</string>
+    <string name="notifications_moderation_subtitle">There is an update about workspace rules or access.</string>
+    <string name="notifications_document_title">A document needs your attention</string>
+    <string name="notifications_document_subtitle">There is an update about a document.</string>
 </resources>

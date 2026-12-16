@@ -212,7 +212,7 @@ internal class WireFixture(val tls: Boolean = true, private val reply: (Recorded
             val pair = text.split(':', limit = 2); check(pair.size == 2)
             headers[pair[0].lowercase()] = pair[1].trim()
         }
-        val length = headers["content-length"]?.toInt() ?: 0; check(length in 0..4096)
+        val length = headers["content-length"]?.toInt() ?: 0; check(length in 0..16384)
         val body = ByteArray(length); var read = 0
         while (read < length) { val n = input.read(body, read, length - read); check(n > 0); read += n }
         return RecordedRequest(parts[0], parts[1], headers, body, connectionId)
