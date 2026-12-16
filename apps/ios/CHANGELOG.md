@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- View mentions, invitations, safety updates, and document notifications from You, and mark them as read individually or together.
 - Around me uses a plain-language open-channel label in English and French and proportional text for nearby handles, badges, counts, and duration choices.
 
 - Welcome now opens a dedicated workspace search screen with an inline clear action, post-submit format guidance kept visible above the keyboard, locked back navigation while a workspace sign-in is in flight, pending join-link handling, and local recent workspaces verified again before sign-in.

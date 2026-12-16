@@ -174,12 +174,13 @@ struct SignedInView: View {
             onSignOut: session.signOut,
             onRequestAccountDeletion: { reason, key in
                 await session.requestAccountDeletion(reason: reason, idempotencyKey: key)
-            }
+            },
+            notificationsActions: session.notificationsActions
         )
 #if DEBUG
-        return diagnosticsEntry(screen)
+        return diagnosticsEntry(screen).id(session.notificationSessionGeneration)
 #else
-        return screen
+        return screen.id(session.notificationSessionGeneration)
 #endif
     }
 

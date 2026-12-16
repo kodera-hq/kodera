@@ -8,6 +8,7 @@ struct YouScreen: View {
     @AppStorage(ThemePreference.storageKey) private var themePreference: ThemePreference = .defaultPreference
     @State private var showsAppearance = false
     @State private var showsAccountDeletion = false
+    @State private var presentedNotifications: NotificationsInboxActions? = nil
 
     let member: OrganisationChannelsLoader.Member
     let hasLoadedWorkspace: Bool
@@ -17,6 +18,7 @@ struct YouScreen: View {
     let onSignOutWorkspace: () -> Void
     let onSignOut: () -> Void
     var onRequestAccountDeletion: ((String?, UUID) async -> Result<AccountDeletionReceipt, CoreSafetyError>)? = nil
+    var notificationsActions: NotificationsInboxActions? = nil
 #if DEBUG
     var onOpenDiagnostics: (() -> Void)? = nil
 #endif
@@ -71,6 +73,10 @@ struct YouScreen: View {
                 AccountDeletionSheet(onSubmit: onRequestAccountDeletion, onDismiss: { showsAccountDeletion = false })
             }
         }
+        .sheet(item: $presentedNotifications) { actions in
+            NotificationsInboxSheet(actions: actions, onDismiss: { presentedNotifications = nil })
+                .id(actions.generation)
+        }
     }
 
     private var memberCard: some View {
@@ -121,6 +127,12 @@ struct YouScreen: View {
 
     private var preferencesGroup: some View {
         KListGroup(header: NSLocalizedString("you.preferences", comment: "Preferences section")) {
+            if let notificationsActions {
+                KSettingsRow(title: String(localized: "notifications.title"), accessory: .chevron) {
+                    presentedNotifications = notificationsActions
+                }
+                KListDivider()
+            }
             KSettingsRow(
                 title: NSLocalizedString("appearance.title", comment: "Appearance settings"),
                 value: NSLocalizedString(themePreference.displayLabelKey, comment: "Selected theme"),

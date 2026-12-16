@@ -1098,6 +1098,71 @@ final class AppSessionModel: ObservableObject {
         openChannel(channel, organisationId: snapshot.organisationId)
     }
 
+    /// Capture authority when the sheet is offered, so an old sheet can never call a new account.
+    var notificationSessionGeneration: UInt64 { sessionEpoch.current }
+
+    var notificationsActions: NotificationsInboxActions? {
+        guard let owner = core?.requester,
+              notificationsSessionIsCurrent(owner, generation: sessionEpoch.current) else { return nil }
+        let generation = sessionEpoch.current
+        return NotificationsInboxActions(generation: generation, list: { [weak self] cursor, limit in
+            guard let self else { return .failure(.signedOut) }
+            return await self.listNotifications(cursor: cursor, limit: limit, owner: owner, generation: generation)
+        }, markRead: { [weak self] ids, key in
+            guard let self else { return .failure(.signedOut) }
+            return await self.markNotificationsRead(ids: ids, idempotencyKey: key, owner: owner, generation: generation)
+        })
+    }
+
+    func listNotifications(cursor: String? = nil, limit: Int = 50) async
+        -> Result<CoreNotificationPage, CoreSafetyError> {
+        guard let actions = notificationsActions else { return .failure(.signedOut) }
+        return await actions.list(cursor, limit)
+    }
+
+    func markNotificationsRead(ids: [String], idempotencyKey: String) async -> Result<Void, CoreSafetyError> {
+        guard let actions = notificationsActions else { return .failure(.signedOut) }
+        return await actions.markRead(ids, idempotencyKey)
+    }
+
+    private func notificationsSessionIsCurrent(_ owner: CoreRequester, generation: UInt64) -> Bool {
+        guard case .signedIn = phase else { return false }
+        return core?.requester === owner && sessionEpoch.current == generation && !owner.isInvalidated
+            && !signingOut && !requestingAccountDeletion && !channels.isAuthenticating
+    }
+
+    private func listNotifications(cursor: String?, limit: Int, owner: CoreRequester, generation: UInt64) async
+        -> Result<CoreNotificationPage, CoreSafetyError> {
+        guard notificationsSessionIsCurrent(owner, generation: generation) else { return .failure(.signedOut) }
+        let result = await CoreNotificationsClient(requester: owner).listNotifications(cursor: cursor, limit: limit)
+        guard !Task.isCancelled, !signingOut, core?.requester === owner,
+              sessionEpoch.current == generation else { return .failure(.signedOut) }
+        if case let .failure(error) = result {
+            applySafetySessionEnd(error)
+            if error == .signedOut || error == .signedOutNotWiped { return result }
+        }
+        guard !Task.isCancelled, notificationsSessionIsCurrent(owner, generation: generation) else {
+            return .failure(.signedOut)
+        }
+        return result
+    }
+
+    private func markNotificationsRead(ids: [String], idempotencyKey: String,
+                                       owner: CoreRequester, generation: UInt64) async -> Result<Void, CoreSafetyError> {
+        guard notificationsSessionIsCurrent(owner, generation: generation) else { return .failure(.signedOut) }
+        let result = await CoreNotificationsClient(requester: owner).markNotificationsRead(ids: ids, idempotencyKey: idempotencyKey)
+        guard !Task.isCancelled, !signingOut, core?.requester === owner,
+              sessionEpoch.current == generation else { return .failure(.signedOut) }
+        if case let .failure(error) = result {
+            applySafetySessionEnd(error)
+            if error == .signedOut || error == .signedOutNotWiped { return result }
+        }
+        guard !Task.isCancelled, notificationsSessionIsCurrent(owner, generation: generation) else {
+            return .failure(.signedOut)
+        }
+        return result
+    }
+
     func requestAccountDeletion(reason: String?, idempotencyKey: UUID) async
         -> Result<AccountDeletionReceipt, CoreSafetyError> {
         guard !requestingAccountDeletion, !signingOut, !channels.isAuthenticating,
