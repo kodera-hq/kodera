@@ -88,10 +88,11 @@ export function useMembershipsQuery(organisationId: string, filter: MemberFilter
   })
 }
 
-/** §4.1: the subtitle counts three groups, one call each, never summed here. */
+/** Count roles separately: the API accepts one role per request. */
 export const COUNT_GROUPS = {
   members: { state: 'active' },
   admins: { role: 'org_admin' },
+  owners: { role: 'org_owner' },
   invitations: { state: 'invited' },
 } as const satisfies Record<string, { role?: OrganisationRole; state?: MembershipState }>
 

@@ -50,6 +50,7 @@ export function PeopleScreen({
   const { t } = useTranslation()
   const members = useMembershipCountQuery(organisationId, 'members')
   const admins = useMembershipCountQuery(organisationId, 'admins')
+  const owners = useMembershipCountQuery(organisationId, 'owners')
   const invitations = useMembershipCountQuery(organisationId, 'invitations')
 
   // §11: one view event per tab shown, with the member count bucketed.
@@ -66,11 +67,12 @@ export function PeopleScreen({
         <h1 className={PAGE_TITLE}>{t('console.people.list.title')}</h1>
         {members.data === undefined ||
         admins.data === undefined ||
+        owners.data === undefined ||
         invitations.data === undefined ? null : (
           <p className="text-sm text-c-ink-2">
             {t('console.people.list.subtitle', {
               members: members.data,
-              admins: admins.data,
+              admins: admins.data + owners.data,
               invitations: invitations.data,
             })}
           </p>

@@ -236,8 +236,8 @@ describe('too many discovery attempts', () => {
   it.each(views)('clears the %s interval as the wait completes', async (_, slug, label, value) => {
     discover.mutateAsync.mockRejectedValue(rateLimited(2))
     render(<LoginScreen {...(slug === undefined ? {} : { initialSlug: slug })} />)
-    // Settle the form's initial zero-delay work before measuring timers.
-    await act(async () => vi.advanceTimersByTimeAsync(0))
+    // Settle all initial form work before measuring countdown timers.
+    await act(async () => vi.runAllTimersAsync())
     expect(vi.getTimerCount()).toBe(0)
     await submit(label, value)
     expect(vi.getTimerCount()).toBe(1)
@@ -251,7 +251,7 @@ describe('too many discovery attempts', () => {
   it.each(views)('clears the active %s interval on unmount', async (_, slug, label, value) => {
     discover.mutateAsync.mockRejectedValue(rateLimited(30))
     const mounted = render(<LoginScreen {...(slug === undefined ? {} : { initialSlug: slug })} />)
-    await act(async () => vi.advanceTimersByTimeAsync(0))
+    await act(async () => vi.runAllTimersAsync())
     expect(vi.getTimerCount()).toBe(0)
     await submit(label, value)
     expect(vi.getTimerCount()).toBe(1)

@@ -14,14 +14,18 @@ import {
   notFound,
 } from '@tanstack/react-router'
 import { render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import '@/i18n'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import i18n from '@/i18n'
 import {
   clearKnownSharedRealmSlugs,
   isKnownSharedRealmSlug,
   rememberSharedRealmSlug,
 } from './communityAccess'
 import { NotFoundOrganisation } from './NotFoundOrganisation'
+
+afterEach(async () => {
+  await i18n.changeLanguage('fr')
+})
 
 beforeEach(() => {
   clearKnownSharedRealmSlugs()
@@ -87,9 +91,39 @@ describe('NotFoundOrganisation', () => {
   it('adds no second main inside the shell and preserves a valid shared-realm hint', async () => {
     rememberSharedRealmSlug('testing')
     openAt('/testing/no-such-page', true)
-    const heading = await screen.findByRole('heading', { name: 'Organisation introuvable' })
+    const heading = await screen.findByRole('heading', { name: 'Page introuvable' })
     expect(screen.getAllByRole('main')).toHaveLength(1)
     expect(screen.getByRole('main')).toContainElement(heading)
+    expect(
+      screen.getByText(
+        'Cette page n’existe pas. Retournez à votre espace de travail pour continuer.'
+      )
+    ).toBeVisible()
+    expect(screen.queryByText(/Aucune organisation ne correspond/)).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Retour à l’espace de travail' })).toHaveAttribute(
+      'href',
+      '/testing/workspace'
+    )
     expect(isKnownSharedRealmSlug('testing')).toBe(true)
   })
 })
+
+// A successful organisation match, rather than an address prefix, distinguishes these screens.
+it.each([
+  [false, '/nowhere/settings', 'Organisation not found', 'Back to home', '/'],
+  [true, '/testing/settings', 'Page not found', 'Back to workspace', '/testing/workspace'],
+] as const)(
+  'shows the English recovery for resolved=%s',
+  async (resolved, path, title, action, href) => {
+    await i18n.changeLanguage('en')
+    openAt(path, resolved)
+    expect(await screen.findByRole('heading', { level: 1, name: title })).toBeVisible()
+    expect(screen.getByRole('link', { name: new RegExp(action) })).toHaveAttribute('href', href)
+    if (resolved) {
+      expect(
+        screen.getByText('This page does not exist. Return to your workspace to continue.')
+      ).toBeVisible()
+      expect(screen.queryByText(/No organisation matches/)).not.toBeInTheDocument()
+    }
+  }
+)

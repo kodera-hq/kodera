@@ -1,7 +1,7 @@
 import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { expect, it, vi } from 'vitest'
-import '../../i18n'
+import { afterEach, expect, it, vi } from 'vitest'
+import i18n from '../../i18n'
 import { ChannelCreateDialog } from './ChannelCreateDialog'
 
 it('validates duplicate names, creates voice rooms and dismisses with Escape', async () => {
@@ -127,4 +127,34 @@ it('keeps the form open after an asynchronous live creation failure', async () =
   await user.click(screen.getByRole('button', { name: 'Créer le salon' }))
   expect(await screen.findByRole('alert')).toHaveTextContent('Impossible de créer le salon')
   expect(screen.getByRole('textbox', { name: 'Nom du salon' })).toHaveValue('project')
+})
+
+afterEach(async () => {
+  await i18n.changeLanguage('fr')
+})
+
+it.each([
+  [
+    'fr',
+    'Seules les personnes du salon peuvent lire les messages, même Kodera ne peut pas les lire. Les messages programmés et la recherche dans les messages ne sont pas disponibles.',
+  ],
+  [
+    'en',
+    'Only people in the channel can read the messages; even Kodera cannot read them. Scheduled messages and message search are not available.',
+  ],
+])('explains confidentiality and its limitations plainly in %s', async (language, hint) => {
+  await i18n.changeLanguage(language)
+  render(
+    <ChannelCreateDialog
+      open
+      category={null}
+      existingNames={[]}
+      onCreate={vi.fn()}
+      onClose={vi.fn()}
+    />
+  )
+  expect(screen.getByText(hint)).toBeVisible()
+  expect(
+    screen.queryByText(/indexation serveur|server indexing|zero-knowledge|zéro-connaissance/)
+  ).toBeNull()
 })
