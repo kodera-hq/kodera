@@ -48,7 +48,8 @@ enum ConversationTimelineGrouping {
                     timestamp >= prior.originServerTs && timestamp - prior.originServerTs <= groupWindowMs &&
                     !message.sender.isEmpty && message.sender == prior.sender &&
                     message.deliveryStatus != .failed && prior.deliveryStatus != .failed &&
-                    !message.isRedacted && !prior.isRedacted && message.replyPreview == nil
+                    !message.isRedacted && !prior.isRedacted &&
+                    message.replyToEventId == nil && message.replyPreview == nil
             } ?? false
             items.append(.message(message, isGroupedContinuation: grouped))
             previous = message

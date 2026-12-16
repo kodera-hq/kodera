@@ -1,17 +1,23 @@
+import KoderaClient
+
 struct ConversationJumpState: Equatable, Sendable {
     var isAtBottom = true
     var unreadBelowCount = 0
 
     var shouldShowJumpButton: Bool { !isAtBottom }
 
-    /// Counts only newly appended messages after `previousLastKey`, immune to 250-item eviction and backfill prepends.
-    static func appendedTailCount(previousLastKey: String?, messageKeys: [String]) -> Int {
-        guard let previousLastKey, !messageKeys.isEmpty else { return 0 }
-        if messageKeys.last == previousLastKey { return 0 }
-        if let index = messageKeys.lastIndex(of: previousLastKey) {
-            return messageKeys.count - 1 - index
+    static func acknowledgedKeys(in messages: [MatrixTimelineMessage]) -> [String] {
+        messages.filter { $0.deliveryStatus != .failed }.map(\.key)
+    }
+
+    /// Counts non-failed rows after the previous tail, including when a full window evicts older rows.
+    static func appendedAcknowledgedCount(previousLastKey: String?, acknowledgedKeys: [String]) -> Int {
+        guard let previousLastKey, !acknowledgedKeys.isEmpty else { return 0 }
+        if acknowledgedKeys.last == previousLastKey { return 0 }
+        if let index = acknowledgedKeys.lastIndex(of: previousLastKey) {
+            return acknowledgedKeys.count - 1 - index
         }
-        return messageKeys.count
+        return acknowledgedKeys.count
     }
 
     static func reduce(

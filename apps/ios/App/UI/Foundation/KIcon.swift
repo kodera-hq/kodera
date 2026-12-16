@@ -31,6 +31,7 @@ enum KIconName: String, CaseIterable, Identifiable, Sendable {
     case reply
     case react
     case copy
+    case share
     case edit
     case trash
 
@@ -69,6 +70,7 @@ enum KIconName: String, CaseIterable, Identifiable, Sendable {
         case .reply: "arrowshape.turn.up.left"
         case .react: "face.smiling"
         case .copy: "doc.on.doc"
+        case .share: "square.and.arrow.up"
         case .edit: "pencil"
         case .trash: "trash"
         case .mic: "mic"

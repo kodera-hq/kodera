@@ -11,7 +11,7 @@ struct MessageActionSheet: View {
     let channelName: String
     let canReact: Bool
     let onSelectEmoji: (String) -> Void
-    let onReply: () -> Void
+    let onReply: (() -> Void)?
     let onCopyText: (() -> Void)?
     let onDismiss: () -> Void
 
@@ -29,20 +29,22 @@ struct MessageActionSheet: View {
                 quickReactions
             }
             KListGroup {
-                KSettingsRow(title: String(localized: "conversation.reply_action"), icon: .reply) {
-                    onReply()
-                    onDismiss()
+                if let onReply {
+                    KSettingsRow(title: String(localized: "conversation.reply_action"), icon: .reply) {
+                        onReply()
+                        onDismiss()
+                    }
+                    KListDivider()
                 }
                 if let onCopyText {
-                    KListDivider()
                     KSettingsRow(title: String(localized: "conversation.copy_action"), icon: .copy) {
                         onCopyText()
                         onDismiss()
                     }
+                    KListDivider()
                 }
-                KListDivider()
                 ShareLink(item: ChannelConversationModel.shareableText(for: message, channelName: channelName)) {
-                    KSettingsRow(title: String(localized: "conversation.share_action"))
+                    KSettingsRow(title: String(localized: "conversation.share_action"), icon: .share)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -64,7 +66,7 @@ struct MessageActionSheet: View {
                             .koderaTextStyle(.headline)
                             .padding(.horizontal, KoderaTokens.Space.s2)
                             .kHitTarget()
-                            .background(palette.elevated, in: Capsule())
+                            .background(palette.muted, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text(verbatim: emoji))

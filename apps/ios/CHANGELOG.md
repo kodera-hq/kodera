@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- New messages count toward the jump badge even when a failed send is the last row. Sending returns you to the latest message, and an interrupted jump keeps the badge available.
+- Replies with missing parents start their own groups. Reply and reaction controls follow message availability, and reactions also follow channel write access.
+- The conversation composer has a larger tap target and clearer disabled styling. Long topics leave more room for messages at accessibility text sizes, and VoiceOver reads grouped messages and their actions with the sender’s name.
+
 - The conversation composer has new attachment and send controls. Long-press a message or tap its actions button to reply, react, copy text, or share. While reading older messages, you can see how many have arrived and jump to the latest message.
 
 - Conversations now group nearby messages by author and day, show timestamps beside author names, and use a header that adapts to larger text. Loading, empty, and retry states have distinct layouts.
