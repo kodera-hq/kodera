@@ -6,7 +6,9 @@ import io.kodera.android.domain.Kvkb1
 import io.kodera.android.domain.Kvkb1Failure
 import io.kodera.android.domain.PlatformOrBundledEd25519
 import io.kodera.android.domain.TrustPolicy
+import java.security.MessageDigest
 import java.util.Base64
+import java.util.Locale
 
 /** Maximum IEEE-754 safe integer admitted on the confidential relay wire (`2^53 - 1`). */
 const val CONFIDENTIAL_MAX_SAFE_INTEGER: Long = 9_007_199_254_740_991L
@@ -370,6 +372,7 @@ data class PreparedVerificationBundle(
 /** Builds domain-separated `kodera-e2ee-relay-v1\0` transcripts and signs all 10 closed relay operations. */
 object ConfidentialRelayRequestSigner {
     private val RELAY_DOMAIN_PREFIX = "kodera-e2ee-relay-v1\u0000".toByteArray(Charsets.US_ASCII)
+    private val CROSS_SIGNING_CODE_PREFIX = "kodera-cross-signing-code-v1\u0000"
     const val MAX_KEY_PACKAGE_BYTES = 16_384
     const val MAX_APPLICATION_CIPHERTEXT_BYTES = 81_920
     const val MAX_HANDSHAKE_CIPHERTEXT_BYTES = 262_144
@@ -378,6 +381,70 @@ object ConfidentialRelayRequestSigner {
     const val MAX_SIGNED_HTTP_BODY_BYTES = 786_432
 
     private val base64Encoder = Base64.getEncoder()
+    private val base64Decoder = Base64.getDecoder()
+
+    /**
+     * Derives the 8x4 space-separated decimal security code byte-exact with Web and iOS:
+     * `SHA-256("kodera-cross-signing-code-v1\0" || orgId || "\0" || deviceId || "\0" || rawMasterKey32)`
+     * split into 8 big-endian unsigned 32-bit words modulo `10_000`, zero-padded to 4 ASCII digits.
+     *
+     * Rejects non-canonical UUIDs, non-canonical base64, and non-32-byte keys fail-closed.
+     */
+    fun crossSigningSecurityCode(
+        organisationId: String,
+        deviceId: String,
+        masterKeyBase64: String,
+    ): String {
+        val rawMasterKey = decodeCanonicalKey32(masterKeyBase64)
+        return crossSigningSecurityCode(organisationId, deviceId, rawMasterKey)
+    }
+
+    /** Overload accepting raw 32-byte Ed25519 master public key bytes. */
+    fun crossSigningSecurityCode(
+        organisationId: String,
+        deviceId: String,
+        masterKey: ByteArray,
+    ): String = crossSigningSecurityCodeGroups(organisationId, deviceId, masterKey).joinToString(" ")
+
+    /** Returns the 8 individual 4-digit decimal groups for structured UI rendering. */
+    fun crossSigningSecurityCodeGroups(
+        organisationId: String,
+        deviceId: String,
+        masterKey: ByteArray,
+    ): List<String> {
+        requireUuid(organisationId)
+        requireUuid(deviceId)
+        if (masterKey.size != 32) failSigning(ConfidentialSigningError.INVALID_INPUT)
+        val prefix = "$CROSS_SIGNING_CODE_PREFIX$organisationId\u0000$deviceId\u0000".toByteArray(Charsets.UTF_8)
+        val digest = MessageDigest.getInstance("SHA-256").apply {
+            update(prefix)
+            update(masterKey)
+        }.digest()
+        return List(8) { index ->
+            val offset = index * 4
+            val word =
+                ((digest[offset].toLong() and 0xFFL) shl 24) or
+                    ((digest[offset + 1].toLong() and 0xFFL) shl 16) or
+                    ((digest[offset + 2].toLong() and 0xFFL) shl 8) or
+                    (digest[offset + 3].toLong() and 0xFFL)
+            String.format(Locale.US, "%04d", word % 10_000L)
+        }
+    }
+
+    internal fun decodeCanonicalKey32(base64Text: String): ByteArray {
+        if (base64Text.length != 44 || base64Text.any { it.isWhitespace() }) {
+            failSigning(ConfidentialSigningError.INVALID_INPUT)
+        }
+        val decoded = try {
+            base64Decoder.decode(base64Text)
+        } catch (_: IllegalArgumentException) {
+            failSigning(ConfidentialSigningError.INVALID_INPUT)
+        }
+        if (decoded.size != 32 || base64Encoder.encodeToString(decoded) != base64Text) {
+            failSigning(ConfidentialSigningError.INVALID_INPUT)
+        }
+        return decoded
+    }
 
     /**
      * Builds the exact domain-separated cross-signing JSON statement verified by
@@ -688,3 +755,14 @@ object ConfidentialRelayRequestSigner {
         if (value !in 0L..CONFIDENTIAL_MAX_SAFE_INTEGER) failSigning(ConfidentialSigningError.INVALID_INPUT)
     }
 }
+
+/** Top-level entry point for deriving the byte-exact 8x4 cross-signing security code. */
+fun crossSigningSecurityCode(
+    organisationId: String,
+    deviceId: String,
+    masterKeyBase64: String,
+): String = ConfidentialRelayRequestSigner.crossSigningSecurityCode(
+    organisationId = organisationId,
+    deviceId = deviceId,
+    masterKeyBase64 = masterKeyBase64,
+)

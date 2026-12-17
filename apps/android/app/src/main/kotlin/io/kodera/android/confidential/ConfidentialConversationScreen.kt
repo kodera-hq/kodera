@@ -11,6 +11,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -109,10 +110,19 @@ fun ConfidentialConversationScreen(
     }
 
     var showDeviceIdCopied by remember(controller) { mutableStateOf(false) }
+    var showDevicesSheet by remember(controller) { mutableStateOf(false) }
+    var inspectedDeviceId by remember(controller) { mutableStateOf<String?>(null) }
     LaunchedEffect(showDeviceIdCopied) {
         if (showDeviceIdCopied) {
             delay(2_500L)
             showDeviceIdCopied = false
+        }
+    }
+    val openDevicesSheet = {
+        if (BuildConfig.DEBUG && controller.canInspectDevices) {
+            controller.clearDeviceActionFeedback()
+            controller.refreshDevices()
+            showDevicesSheet = true
         }
     }
 
@@ -148,8 +158,10 @@ fun ConfidentialConversationScreen(
                 showRefresh = BuildConfig.DEBUG && !effectiveAccessEnded &&
                     (effectiveState.showsRetryAction || effectiveState is ConfidentialSurfaceState.Ready),
                 refreshEnabled = !controller.isBusy,
+                showDevices = BuildConfig.DEBUG && !effectiveAccessEnded && controller.canInspectDevices,
                 onBack = onBack,
                 onRefresh = controller::retry,
+                onOpenDevices = openDevicesSheet,
             )
             HorizontalDivider(thickness = KoderaTokens.Mobile.Border.hairline, color = palette.borderSoft)
 
@@ -200,6 +212,50 @@ fun ConfidentialConversationScreen(
             }
         }
     }
+
+    if (BuildConfig.DEBUG && !effectiveAccessEnded && controller.effectiveFeatureGate.isEnabled) {
+        if (showDevicesSheet) {
+            ConfidentialDevicesSheet(
+                state = controller.roomDevices,
+                rekeyRequired = (effectiveState as? ConfidentialSurfaceState.Ready)?.rekeyRequired == true,
+                canManageDevices = controller.canManageDevices,
+                isBusy = controller.isDeviceActionBusy,
+                actionNotice = controller.deviceActionNotice,
+                actionError = controller.deviceActionError,
+                isFeatureEnabled = controller.effectiveFeatureGate.isEnabled,
+                onRefresh = controller::refreshDevices,
+                onAddDevice = controller::addDevice,
+                onRemoveDevice = controller::removeDevice,
+                onRetireDevice = controller::retireParticipant,
+                onRevokeDevice = controller::revokeDevice,
+                onRekeyRoom = { controller.rekeyRoom() },
+                onInspectSecurityCode = { device ->
+                    inspectedDeviceId = device.deviceId
+                },
+                onDismissRequest = {
+                    showDevicesSheet = false
+                    controller.clearDeviceActionFeedback()
+                },
+            )
+        }
+
+        val targetInspectId = inspectedDeviceId
+        val devicesSnapshot = controller.roomDevices
+        if (targetInspectId != null && devicesSnapshot != null) {
+            val selectedDevice = devicesSnapshot.devices.firstOrNull { it.deviceId == targetInspectId }
+            SecurityCodeVerificationSheet(
+                ownDeviceId = devicesSnapshot.ownDeviceId,
+                ownSecurityCode = devicesSnapshot.ownSecurityCode,
+                peerDevice = selectedDevice?.takeUnless { it.isOwn },
+                isBusy = controller.isDeviceActionBusy,
+                isFeatureEnabled = controller.effectiveFeatureGate.isEnabled,
+                onPublishOwnBundle = controller::publishOwnVerificationBundle,
+                onMarkVerified = controller::trustDevice,
+                onRemoveVerification = controller::untrustDevice,
+                onDismissRequest = { inspectedDeviceId = null },
+            )
+        }
+    }
 }
 
 @Composable
@@ -208,8 +264,10 @@ private fun ConfidentialTopBar(
     boundaryState: ConfidentialBoundaryState,
     showRefresh: Boolean,
     refreshEnabled: Boolean,
+    showDevices: Boolean,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
+    onOpenDevices: () -> Unit,
 ) {
     val palette = LocalKoderaPalette.current
     Column(
@@ -240,6 +298,14 @@ private fun ConfidentialTopBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (showDevices) {
+                KIconButton(
+                    icon = KIconName.Person,
+                    contentDescription = stringResource(R.string.confidential_devices_open_action),
+                    onClick = onOpenDevices,
+                    modifier = Modifier.testTag("confidential-devices-button"),
+                )
+            }
             if (showRefresh) {
                 KIconButton(
                     icon = KIconName.Refresh,
@@ -249,12 +315,18 @@ private fun ConfidentialTopBar(
                 )
             }
         }
-        ConfidentialBoundaryPill(boundaryState = boundaryState)
+        ConfidentialBoundaryPill(
+            boundaryState = boundaryState,
+            onClick = if (showDevices) onOpenDevices else null,
+        )
     }
 }
 
 @Composable
-private fun ConfidentialBoundaryPill(boundaryState: ConfidentialBoundaryState) {
+private fun ConfidentialBoundaryPill(
+    boundaryState: ConfidentialBoundaryState,
+    onClick: (() -> Unit)? = null,
+) {
     val palette = LocalKoderaPalette.current
     val (labelRes, container, content) = when (boundaryState) {
         ConfidentialBoundaryState.ConfidentialVerified ->
@@ -269,7 +341,9 @@ private fun ConfidentialBoundaryPill(boundaryState: ConfidentialBoundaryState) {
     Row(
         modifier = Modifier
             .testTag("confidential-boundary-pill")
+            .clip(CircleShape)
             .background(container, CircleShape)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s1),
         horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
         verticalAlignment = Alignment.CenterVertically,
@@ -517,6 +591,16 @@ private fun ConfidentialSurfaceBody(
                     KBanner(
                         message = stringResource(R.string.confidential_rekey_banner),
                         tone = KBannerTone.Warn,
+                        actionLabel = if (controller.canManageDevices) {
+                            stringResource(R.string.confidential_rekey_action)
+                        } else {
+                            null
+                        },
+                        onAction = if (controller.canManageDevices && !controller.isDeviceActionBusy) {
+                            { controller.rekeyRoom() }
+                        } else {
+                            null
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("confidential-rekey-banner"),

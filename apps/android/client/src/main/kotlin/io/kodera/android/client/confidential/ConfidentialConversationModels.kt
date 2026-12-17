@@ -136,7 +136,66 @@ data class ConfidentialDiscoveredDevice(
     val state: ConfidentialDeviceVerificationState,
     val signingKey: String?,
     val masterKey: String?,
-)
+    val revision: Long? = null,
+    val securityCode: String? = null,
+) {
+    override fun toString(): String =
+        "ConfidentialDiscoveredDevice(deviceId=$deviceId, state=$state, revision=$revision)"
+}
+
+/** Combined local verification + user pin trust classification rendered in UI. */
+enum class ConfidentialDeviceTrustState {
+    /** Pinned in [ConfidentialTrustStore] and matches current locally verified `SIGNED` master key. */
+    VERIFIED,
+    /** Pinned master key differs from current locally verified `SIGNED` bundle — explicit warning. */
+    KEY_CHANGED,
+    /** Locally verified `SIGNED` bundle, not yet pinned by the user. */
+    UNVERIFIED_SIGNED,
+    /** Verification bundle failed local Ed25519 signature or roster signing-key binding checks. */
+    INVALID,
+    /** No verification bundle published for this device. */
+    MISSING,
+}
+
+/** UI-facing device summary for a confidential room (never logs key material or security codes). */
+data class ConfidentialRoomDeviceInfo(
+    val deviceId: String,
+    val isOwn: Boolean,
+    val signingKey: String?,
+    val masterKey: String?,
+    val revision: Long?,
+    val securityCode: String?,
+    val verificationState: ConfidentialDeviceVerificationState,
+    val trustState: ConfidentialDeviceTrustState,
+) {
+    val canPin: Boolean
+        get() = !isOwn &&
+            verificationState == ConfidentialDeviceVerificationState.SIGNED &&
+            masterKey != null &&
+            signingKey != null &&
+            (trustState == ConfidentialDeviceTrustState.UNVERIFIED_SIGNED ||
+                trustState == ConfidentialDeviceTrustState.KEY_CHANGED)
+
+    val isPinned: Boolean
+        get() = !isOwn &&
+            (trustState == ConfidentialDeviceTrustState.VERIFIED ||
+                trustState == ConfidentialDeviceTrustState.KEY_CHANGED)
+
+    override fun toString(): String =
+        "ConfidentialRoomDeviceInfo(deviceId=$deviceId, own=$isOwn, verification=$verificationState, trust=$trustState)"
+}
+
+/** Snapshot of all room devices and own security code presented in `ConfidentialDevicesSheet`. */
+data class ConfidentialRoomDevicesState(
+    val ownDeviceId: String,
+    val ownSecurityCode: String?,
+    val ownBundleRevision: Long?,
+    val rekeyRequired: Boolean,
+    val devices: List<ConfidentialRoomDeviceInfo>,
+) {
+    override fun toString(): String =
+        "ConfidentialRoomDevicesState(ownDeviceId=$ownDeviceId, rev=$ownBundleRevision, rekeyRequired=$rekeyRequired, count=${devices.size})"
+}
 
 data class ConfidentialOwnDeviceIdentity(
     val deviceId: String,

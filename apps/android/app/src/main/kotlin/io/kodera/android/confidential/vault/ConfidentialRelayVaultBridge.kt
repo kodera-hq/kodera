@@ -83,6 +83,7 @@ class ConfidentialRelayVaultBridge internal constructor(
     private val authority: ConfidentialAuthorityToken,
     private val transactions: ConfidentialEngineTransactionProvider,
     featureGate: ConfidentialRelayFeatureGate,
+    val trustStore: FileConfidentialTrustStore? = null,
 ) : ConfidentialRoomPersistence {
 
     /**
@@ -99,7 +100,13 @@ class ConfidentialRelayVaultBridge internal constructor(
         authority: ConfidentialAuthorityToken,
         transactions: ConfidentialEngineTransactionProvider,
         flagValue: String? = null,
-    ) : this(store, claimStore, authority, transactions, ConfidentialRelayAppFeatureGate.create(flagValue))
+        trustStore: FileConfidentialTrustStore? = null,
+    ) : this(store, claimStore, authority, transactions, ConfidentialRelayAppFeatureGate.create(flagValue), trustStore)
+
+    /** Wipes all persisted peer trust pins for this vault (called on sign-out, erasure, or self-revocation). */
+    fun wipeTrustStore() {
+        trustStore?.wipeAll()
+    }
 
     /**
      * Reads the persisted cursor for [roomId] to seed coordinator `initialCursor` after restart.

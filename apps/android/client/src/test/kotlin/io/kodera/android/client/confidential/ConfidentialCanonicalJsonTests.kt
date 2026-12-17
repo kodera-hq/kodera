@@ -309,6 +309,40 @@ class ConfidentialCanonicalJsonTests {
         assertEquals("io.kodera.mls.v1", ConfidentialRelayAlgorithm.OPEN_MLS.wireName)
     }
 
+    @Test fun crossSigningSecurityCodeMatchesGoldenVectorsAndRejectsInvalidInputs() {
+        val k1B64 = Base64.getEncoder().encodeToString(ByteArray(32) { 0x11 })
+        val k2B64 = Base64.getEncoder().encodeToString(ByteArray(32) { it.toByte() })
+
+        // Byte-exact parity with Web (`confidential-discovery-http.ts`) and iOS (`ConfidentialRelayCanonicalJSON.swift`).
+        assertEquals(
+            "9046 0382 8680 4832 6632 1690 0548 4855",
+            crossSigningSecurityCode(orgId, deviceId, k1B64),
+        )
+        assertEquals(
+            "0938 2302 8466 0978 6955 0331 1004 4751",
+            crossSigningSecurityCode(orgId, deviceId, k2B64),
+        )
+        assertFalse(crossSigningSecurityCode(orgId, targetId, k1B64) == crossSigningSecurityCode(orgId, deviceId, k1B64))
+        assertFalse(crossSigningSecurityCode(roomId, deviceId, k1B64) == crossSigningSecurityCode(orgId, deviceId, k1B64))
+        assertFalse(crossSigningSecurityCode(orgId, deviceId, k2B64) == crossSigningSecurityCode(orgId, deviceId, k1B64))
+
+        val key31 = Base64.getEncoder().encodeToString(ByteArray(31) { 0x11 })
+        val key33 = Base64.getEncoder().encodeToString(ByteArray(33) { 0x11 })
+        val nilUuid = "00000000-0000-0000-0000-000000000000"
+        val uppercaseUuid = orgId.uppercase()
+        expectSigningError(ConfidentialSigningError.INVALID_INPUT) { crossSigningSecurityCode(orgId, deviceId, key31) }
+        expectSigningError(ConfidentialSigningError.INVALID_INPUT) { crossSigningSecurityCode(orgId, deviceId, key33) }
+        expectSigningError(ConfidentialSigningError.INVALID_INPUT) { crossSigningSecurityCode(orgId, deviceId, "not-base64!!!") }
+        expectSigningError(ConfidentialSigningError.INVALID_INPUT) { crossSigningSecurityCode(orgId, deviceId, " $k1B64") }
+        expectSigningError(ConfidentialSigningError.INVALID_INPUT) { crossSigningSecurityCode(orgId, deviceId, k1B64.dropLast(1)) }
+        expectSigningError(ConfidentialSigningError.INVALID_INPUT) { crossSigningSecurityCode(nilUuid, deviceId, k1B64) }
+        expectSigningError(ConfidentialSigningError.INVALID_INPUT) { crossSigningSecurityCode(orgId, nilUuid, k1B64) }
+        expectSigningError(ConfidentialSigningError.INVALID_INPUT) { crossSigningSecurityCode(uppercaseUuid, deviceId, k1B64) }
+        expectSigningError(ConfidentialSigningError.INVALID_INPUT) {
+            ConfidentialRelayRequestSigner.crossSigningSecurityCode(orgId, deviceId, ByteArray(31))
+        }
+    }
+
     private fun toConfidentialJson(v: io.kodera.android.client.JsonValue): ConfidentialJsonValue = when (v) {
         is io.kodera.android.client.JsonValue.NullValue -> ConfidentialJsonValue.Null
         is io.kodera.android.client.JsonValue.BooleanValue -> ConfidentialJsonValue.Bool(v.value)

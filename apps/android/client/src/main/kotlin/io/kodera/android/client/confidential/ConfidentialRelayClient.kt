@@ -827,6 +827,8 @@ class ConfidentialRelayClient(
             val acceptedAt = requireString(obj["acceptedAt"]).also { if (it.isEmpty()) violate() }
             val rawBundles = (obj["verificationBundles"] as? JsonValue.ArrayValue)?.values ?: violate()
             if (rawBundles.size > 128) violate()
+            val allowedDevices = deviceIds.toHashSet()
+            val seenBundles = HashSet<String>(rawBundles.size)
             val bundles = rawBundles.map { item ->
                 val b = (item as? JsonValue.ObjectValue)?.fields ?: violate()
                 requireExactKeys(
@@ -843,8 +845,10 @@ class ConfidentialRelayClient(
                         "signature",
                     ),
                 )
+                val bundleDeviceId = requireUuid(b["deviceId"])
+                if (bundleDeviceId !in allowedDevices || !seenBundles.add(bundleDeviceId)) violate()
                 ConfidentialVerificationBundleEntry(
-                    deviceId = requireUuid(b["deviceId"]),
+                    deviceId = bundleDeviceId,
                     membershipId = requireUuid(b["membershipId"]),
                     revision = safeInteger(b["revision"], 1L),
                     masterKey = decodeCanonicalBase64(b["masterKey"], 32, 32).first,

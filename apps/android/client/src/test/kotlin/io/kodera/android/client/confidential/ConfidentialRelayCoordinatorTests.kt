@@ -97,12 +97,25 @@ class ConfidentialRelayCoordinatorTests {
         var sendHandler: (ByteArray, String) -> ConfidentialRelayResult<ConfidentialEnvelopeAccepted> = { _, _ ->
             ConfidentialRelayResult.Failure(ConfidentialRelayError.Transport(TransportFailure.OFFLINE))
         }
+        var revokeHandler: (ByteArray, String) -> ConfidentialRelayResult<ConfidentialRevokedDevice> = { _, _ ->
+            ConfidentialRelayResult.Failure(ConfidentialRelayError.Transport(TransportFailure.OFFLINE))
+        }
+        var retireHandler: (ByteArray, String) -> ConfidentialRelayResult<ConfidentialParticipantRetired> = { _, _ ->
+            ConfidentialRelayResult.Failure(ConfidentialRelayError.Transport(TransportFailure.OFFLINE))
+        }
+        var publishVerificationHandler: (ByteArray, String) -> ConfidentialRelayResult<ConfidentialVerificationBundlePublished> = { _, _ ->
+            ConfidentialRelayResult.Failure(ConfidentialRelayError.Transport(TransportFailure.OFFLINE))
+        }
         val commitCalls = AtomicInteger()
         val claimCalls = AtomicInteger()
         val readOpCalls = AtomicInteger()
         val sendCalls = AtomicInteger()
+        val revokeCalls = AtomicInteger()
+        val retireCalls = AtomicInteger()
+        val publishVerificationCalls = AtomicInteger()
         val sendKeys = Collections.synchronizedList(mutableListOf<String>())
         val claimBodies = Collections.synchronizedList(mutableListOf<Pair<String, ByteArray>>())
+        val publishVerificationKeys = Collections.synchronizedList(mutableListOf<String>())
 
         override fun discoverRoom(organisationId: String, roomId: String, deviceId: String) = discoverHandler()
         override fun listEnvelopes(organisationId: String, roomId: String, deviceId: String, after: Long) = listHandler(after)
@@ -126,11 +139,21 @@ class ConfidentialRelayCoordinatorTests {
         }
 
         override fun registerDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
-        override fun revokeDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+        override fun revokeDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String): ConfidentialRelayResult<ConfidentialRevokedDevice> {
+            revokeCalls.incrementAndGet()
+            return revokeHandler(signedBody, idempotencyKey)
+        }
         override fun publishKeyPackage(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
         override fun createRoom(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
-        override fun retireRoomDevice(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
-        override fun publishVerificationBundle(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+        override fun retireRoomDevice(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String): ConfidentialRelayResult<ConfidentialParticipantRetired> {
+            retireCalls.incrementAndGet()
+            return retireHandler(signedBody, idempotencyKey)
+        }
+        override fun publishVerificationBundle(organisationId: String, signedBody: ByteArray, idempotencyKey: String): ConfidentialRelayResult<ConfidentialVerificationBundlePublished> {
+            publishVerificationCalls.incrementAndGet()
+            publishVerificationKeys.add(idempotencyKey)
+            return publishVerificationHandler(signedBody, idempotencyKey)
+        }
         override fun getKeyBackup(organisationId: String) = throw UnsupportedOperationException()
         override fun publishKeyBackup(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
         override fun discardKeyBackup(organisationId: String) = throw UnsupportedOperationException()
@@ -142,12 +165,33 @@ class ConfidentialRelayCoordinatorTests {
         var joinHandler: (ConfidentialRelayEnvelope, List<ConfidentialRosterEntry>) -> Long = { env, _ -> env.epoch }
         var ingestHandler: (ConfidentialRelayEnvelope, List<ConfidentialRosterEntry>) -> ConfidentialIngestResult = { _, _ -> ConfidentialIngestResult.Skipped }
         var stageAddHandler: (ConfidentialKeyPackageClaim, List<ConfidentialRosterEntry>) -> ConfidentialPendingCommit = { _, _ -> throw UnsupportedOperationException() }
+        var stageRemoveHandler: (List<String>, List<ConfidentialRosterEntry>) -> ConfidentialPendingCommit = { _, _ -> throw UnsupportedOperationException() }
         var stageRotateHandler: (List<ConfidentialRosterEntry>) -> ConfidentialPendingCommit = { throw UnsupportedOperationException() }
         var confirmHandler: (String, Long) -> Long = { _, _ -> 1L }
         var abortHandler: (String, List<ConfidentialRosterEntry>) -> Long = { _, _ -> 0L }
         var prepareAppHandler: (ByteArray) -> ByteArray = { """{"app":1}""".toByteArray() }
         var signClaimHandler: (String, Long) -> ByteArray = { target, ep ->
             """{"deviceId":"01950000-0000-7000-8000-0000000000a4","epoch":$ep,"signature":"${Base64.getEncoder().encodeToString(ByteArray(64) { 2 })}","targetDeviceId":"$target"}""".toByteArray()
+        }
+        var signRevokeHandler: (String) -> ByteArray = { target ->
+            """{"deviceId":"01950000-0000-7000-8000-0000000000a4","signature":"${Base64.getEncoder().encodeToString(ByteArray(64) { 3 })}","targetDeviceId":"$target"}""".toByteArray()
+        }
+        var signRetireHandler: (String, Long) -> ByteArray = { target, ep ->
+            """{"deviceId":"01950000-0000-7000-8000-0000000000a4","epoch":$ep,"signature":"${Base64.getEncoder().encodeToString(ByteArray(64) { 4 })}","targetDeviceId":"$target"}""".toByteArray()
+        }
+        var prepareVerificationHandler: (Long) -> PreparedVerificationBundle = { rev ->
+            val signer = Ed25519ConfidentialRelaySigner(ByteArray(32) { 0x01 })
+            ConfidentialRelayRequestSigner.prepareVerificationBundle(
+                scope = ConfidentialRelayScope(
+                    "01950000-0000-7000-8000-0000000000a1",
+                    "01950000-0000-7000-8000-0000000000a2",
+                ),
+                deviceId = "01950000-0000-7000-8000-0000000000a4",
+                revision = rev,
+                masterSeed = ByteArray(32) { 0x11 },
+                selfSigningSeed = ByteArray(32) { 0x22 },
+                signer = signer,
+            )
         }
         var haltHandler: (ConfidentialRoomStop) -> Boolean = { true }
         var sealedStop: ConfidentialRoomStop? = null
@@ -156,6 +200,8 @@ class ConfidentialRelayCoordinatorTests {
         val abortCalls = AtomicInteger()
         val signClaimCalls = AtomicInteger()
         val rotateCalls = AtomicInteger()
+        val removeCalls = AtomicInteger()
+        val preparedRevisions = Collections.synchronizedList(mutableListOf<Long>())
         val haltedStops = Collections.synchronizedList(mutableListOf<ConfidentialRoomStop>())
         val restoredRosters = Collections.synchronizedList(mutableListOf<List<ConfidentialRosterEntry>>())
 
@@ -167,6 +213,10 @@ class ConfidentialRelayCoordinatorTests {
         override fun join(roomId: String, welcome: ConfidentialRelayEnvelope, roster: List<ConfidentialRosterEntry>) = joinHandler(welcome, roster)
         override fun ingest(roomId: String, envelope: ConfidentialRelayEnvelope, roster: List<ConfidentialRosterEntry>) = ingestHandler(envelope, roster)
         override fun stageAdd(roomId: String, target: ConfidentialKeyPackageClaim, roster: List<ConfidentialRosterEntry>) = stageAddHandler(target, roster)
+        override fun stageRemove(roomId: String, targetDeviceIds: List<String>, roster: List<ConfidentialRosterEntry>): ConfidentialPendingCommit {
+            removeCalls.incrementAndGet()
+            return stageRemoveHandler(targetDeviceIds, roster)
+        }
         override fun stageRotate(roomId: String, roster: List<ConfidentialRosterEntry>): ConfidentialPendingCommit {
             rotateCalls.incrementAndGet()
             return stageRotateHandler(roster)
@@ -183,6 +233,13 @@ class ConfidentialRelayCoordinatorTests {
         override fun signClaimKeyPackage(roomId: String, targetDeviceId: String, epoch: Long): ByteArray {
             signClaimCalls.incrementAndGet()
             return signClaimHandler(targetDeviceId, epoch)
+        }
+        override fun signRevokeDevice(targetDeviceId: String): ByteArray = signRevokeHandler(targetDeviceId)
+        override fun signRetireRoomDevice(roomId: String, targetDeviceId: String, epoch: Long): ByteArray =
+            signRetireHandler(targetDeviceId, epoch)
+        override fun prepareVerificationBundle(revision: Long): PreparedVerificationBundle {
+            preparedRevisions.add(revision)
+            return prepareVerificationHandler(revision)
         }
         override fun halt(roomId: String, stop: ConfidentialRoomStop): Boolean {
             haltedStops.add(stop)
@@ -1570,5 +1627,269 @@ class ConfidentialRelayCoordinatorTests {
         val second = c2.sync()
         assertEquals(ConfidentialRoomStop.RE_ADMISSION_REQUIRED, second.terminalStop)
         assertEquals(ConfidentialRoomFailure.RE_ADMISSION_REQUIRED, second.failure)
+    }
+
+    @Test fun publishOwnVerificationBundlePerformsBoundedSingleRetryOn409AndFailsClosedOtherwise() {
+        // 1) 409 with strictly increasing X-Kodera-Next-Verification-Revision -> single retry succeeds!
+        run {
+            var attempt = 0
+            val relay = FakeRelay().apply {
+                publishVerificationHandler = { _, _ ->
+                    if (attempt++ == 0) {
+                        ConfidentialRelayResult.Failure(
+                            ConfidentialRelayError.Problem(
+                                ConfidentialProblem(
+                                    type = ConfidentialProblemTypes.CONFLICT,
+                                    status = 409,
+                                    nextVerificationRevision = 4L,
+                                )
+                            )
+                        )
+                    } else {
+                        ConfidentialRelayResult.Success(ConfidentialVerificationBundlePublished(deviceId, 4L))
+                    }
+                }
+            }
+            val engine = FakeEngine()
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            val result = coordinator.publishOwnVerificationBundle(initialRevision = 1L)
+            assertTrue(result is ConfidentialVerificationPublishResult.Success)
+            val ok = result as ConfidentialVerificationPublishResult.Success
+            assertEquals(deviceId, ok.deviceId)
+            assertEquals(4L, ok.revision)
+            assertEquals(listOf(1L, 4L), engine.preparedRevisions)
+            assertEquals(2, relay.publishVerificationCalls.get())
+            assertFalse("Retry must use a fresh Idempotency-Key", relay.publishVerificationKeys[0] == relay.publishVerificationKeys[1])
+            assertEquals(crossSigningSecurityCode(orgId, deviceId, ok.masterKey), ok.securityCode)
+        }
+
+        // 2) Missing or non-increasing X-Kodera-Next-Verification-Revision -> fail-closed with 0 retries.
+        for (badNext in listOf(null, 1L, 2L)) {
+            val relay = FakeRelay().apply {
+                publishVerificationHandler = { _, _ ->
+                    ConfidentialRelayResult.Failure(
+                        ConfidentialRelayError.Problem(
+                            ConfidentialProblem(
+                                type = ConfidentialProblemTypes.CONFLICT,
+                                status = 409,
+                                nextVerificationRevision = badNext,
+                            )
+                        )
+                    )
+                }
+            }
+            val engine = FakeEngine()
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            val result = coordinator.publishOwnVerificationBundle(initialRevision = 2L)
+            assertEquals(ConfidentialVerificationPublishResult.Failure(ConfidentialRoomFailure.CONFLICT), result)
+            assertEquals("Must NOT retry on missing/non-increasing revision $badNext", 1, relay.publishVerificationCalls.get())
+        }
+
+        // 3) Second consecutive 409 -> fail-closed after at most 2 total attempts.
+        run {
+            val relay = FakeRelay().apply {
+                publishVerificationHandler = { _, _ ->
+                    ConfidentialRelayResult.Failure(
+                        ConfidentialRelayError.Problem(
+                            ConfidentialProblem(
+                                type = ConfidentialProblemTypes.CONFLICT,
+                                status = 409,
+                                nextVerificationRevision = 9L,
+                            )
+                        )
+                    )
+                }
+            }
+            val engine = FakeEngine()
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            val result = coordinator.publishOwnVerificationBundle(initialRevision = 1L)
+            assertEquals(ConfidentialVerificationPublishResult.Failure(ConfidentialRoomFailure.CONFLICT), result)
+            assertEquals(2, relay.publishVerificationCalls.get())
+        }
+    }
+
+    @Test fun removeDeviceCommitsClearsRekeyAndNeverAbortsOnUnknown() {
+        // 1) Happy path: drain -> stageRemove -> commitEpoch 201 -> confirm -> clears rekeyRequired -> discovery refreshed.
+        run {
+            val (commitBody, commitSha) = signedCommitBody(epoch = 2L)
+            var currentEpoch = 2L
+            var currentRekey = true
+            var currentRoster = listOf(ownRosterEntry, targetRosterEntry)
+            val relay = FakeRelay().apply {
+                discoverHandler = {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialRoomDiscovery(
+                            roomId, channelId, currentEpoch, "io.kodera.mls.v1", currentRekey,
+                            currentRoster.map { it.deviceId }, 5L, hex64, "2026-12-17T00:00:00Z", emptyList(),
+                        )
+                    )
+                }
+                listHandler = { after ->
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEnvelopePage(roomId, "io.kodera.mls.v1", currentEpoch, currentRekey, false, after, currentRoster, emptyList())
+                    )
+                }
+                commitHandler = { _, _ ->
+                    currentEpoch = 3L
+                    currentRekey = false
+                    currentRoster = listOf(ownRosterEntry)
+                    ConfidentialRelayResult.Success(ConfidentialEpochCommitted(3L, envId1, 6L, 6L, listOf(deviceId), commitSha))
+                }
+            }
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(currentEpoch) }
+                stageRemoveHandler = { targets, nextRoster ->
+                    assertEquals(listOf(targetId), targets)
+                    assertEquals(listOf(ownRosterEntry), nextRoster)
+                    ConfidentialPendingCommit(commitOpId, commitBody)
+                }
+                confirmHandler = { _, _ -> 3L }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertTrue(coordinator.removeDevice(targetId))
+            assertEquals(1, engine.removeCalls.get())
+            assertEquals(1, engine.confirmCalls.get())
+            assertEquals(0, engine.abortCalls.get())
+            assertFalse(coordinator.snapshot().rekeyRequired)
+            assertEquals(listOf(ownRosterEntry), coordinator.snapshot().roster)
+        }
+
+        // 2) NEVER-ABORT-ON-UNKNOWN: 409 / timeout / 5xx with readOperation=Unknown must NEVER call abortPendingCommit!
+        for (transientError in listOf(
+            ConfidentialRelayError.Problem(ConfidentialProblem(ConfidentialProblemTypes.CONFLICT, 409)),
+            ConfidentialRelayError.Transport(TransportFailure.TIMEOUT),
+            ConfidentialRelayError.HttpStatus(503),
+        )) {
+            val (commitBody, _) = signedCommitBody(epoch = 2L)
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 2L) }
+                listHandler = { after -> emptyPage(2L, after, listOf(ownRosterEntry, targetRosterEntry)) }
+                commitHandler = { _, _ -> ConfidentialRelayResult.Failure(transientError) }
+                readOpHandler = { _, op, _ -> ConfidentialRelayResult.Success(ConfidentialOperationOutcome.Unknown(op, 2L)) }
+            }
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(2L) }
+                stageRemoveHandler = { _, _ -> ConfidentialPendingCommit(commitOpId, commitBody) }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertFalse(coordinator.removeDevice(targetId))
+            assertEquals("Must NEVER abort on unknown for $transientError", 0, engine.abortCalls.get())
+        }
+
+        // 3) Cannot remove own device via removeDevice.
+        run {
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, FakeRelay(), FakeEngine(),
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertFalse(coordinator.removeDevice(deviceId))
+            assertEquals(ConfidentialRoomFailure.PROTOCOL_VIOLATION, coordinator.snapshot().failure)
+        }
+    }
+
+    @Test fun retireRevokeAndRekeyRoomEnforceRekeyGateAndWipeTrustStoreOnSelfRevoke() {
+        val memberId = "01950000-0000-7000-8000-0000000000a2"
+        val trustStore = InMemoryConfidentialTrustStore()
+        val trustScope = ConfidentialTrustScope(orgId, memberId, deviceId)
+        val pinnedKey = Base64.getEncoder().encodeToString(ByteArray(32) { 0x77 })
+        trustStore.pin(trustScope, targetId, pinnedKey)
+
+        // 1) Admin retires peer -> rekeyRequired becomes true -> sendApplication refuses fail-closed -> rekeyRoom clears it!
+        run {
+            val (commitBody, commitSha) = signedCommitBody(epoch = 1L)
+            var currentEpoch = 1L
+            var currentRekey = false
+            var currentRoster = listOf(ownRosterEntry, targetRosterEntry)
+            var currentSeq = 0L
+            val relay = FakeRelay().apply {
+                discoverHandler = {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialRoomDiscovery(
+                            roomId, channelId, currentEpoch, "io.kodera.mls.v1", currentRekey,
+                            currentRoster.map { it.deviceId }, currentSeq, hex64, "2026-12-17T00:00:00Z", emptyList(),
+                        )
+                    )
+                }
+                listHandler = { after ->
+                    val nextAfter = maxOf(after, currentSeq)
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEnvelopePage(roomId, "io.kodera.mls.v1", currentEpoch, currentRekey, false, nextAfter, currentRoster, emptyList())
+                    )
+                }
+                retireHandler = { _, _ ->
+                    currentRekey = true
+                    ConfidentialRelayResult.Success(ConfidentialParticipantRetired(epoch = 1L, rekeyRequired = true))
+                }
+                commitHandler = { _, _ ->
+                    currentEpoch = 2L
+                    currentRekey = false
+                    currentRoster = listOf(ownRosterEntry)
+                    currentSeq = 3L
+                    ConfidentialRelayResult.Success(ConfidentialEpochCommitted(2L, envId1, 3L, 3L, listOf(deviceId), commitSha))
+                }
+                sendHandler = { _, _ ->
+                    ConfidentialRelayResult.Success(ConfidentialEnvelopeAccepted(envId2, 4L, currentEpoch))
+                }
+            }
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(currentEpoch) }
+                stageRemoveHandler = { _, _ -> ConfidentialPendingCommit(commitOpId, commitBody) }
+                confirmHandler = { _, _ -> 2L }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+                membershipId = memberId,
+                trustStore = trustStore,
+            )
+            assertTrue(coordinator.retireParticipant(targetId))
+            assertTrue(coordinator.snapshot().rekeyRequired)
+
+            // Composer send MUST refuse fail-closed while rekeyRequired == true!
+            assertNull(coordinator.sendApplication("blocked".toByteArray()))
+            assertEquals(ConfidentialRoomFailure.REKEY_REQUIRED, coordinator.snapshot().failure)
+            assertEquals(0, relay.sendCalls.get())
+
+            // Admin remediates via rekeyRoom([targetId]) -> stageRemove -> commit -> rekeyRequired cleared -> send succeeds!
+            assertTrue(coordinator.rekeyRoom(listOf(targetId)))
+            assertFalse(coordinator.snapshot().rekeyRequired)
+            assertNotNull(coordinator.sendApplication("allowed".toByteArray()))
+            assertEquals(1, relay.sendCalls.get())
+        }
+
+        // 2) Self-revoke fences coordinator, wipes trust store, and invokes callback!
+        run {
+            var selfRevokeCallbackCalled = 0
+            val relay = FakeRelay().apply {
+                revokeHandler = { _, _ -> ConfidentialRelayResult.Success(ConfidentialRevokedDevice(deviceId, revoked = true)) }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, FakeEngine(),
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+                membershipId = memberId,
+                trustStore = trustStore,
+                onSelfDeviceRevoked = { selfRevokeCallbackCalled++ },
+            )
+            assertTrue(coordinator.revokeDevice(deviceId))
+            assertEquals(1, selfRevokeCallbackCalled)
+            assertTrue(coordinator.snapshot().selfDeviceRevoked)
+            assertTrue("Trust store must be wiped on self-device revocation", trustStore.read(trustScope).isEmpty())
+            assertEquals(ConfidentialRoomFailure.UNAUTHORISED, coordinator.sync().failure)
+        }
     }
 }
