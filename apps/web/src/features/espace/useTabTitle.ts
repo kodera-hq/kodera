@@ -22,9 +22,12 @@ export function useTabTitle(rooms: readonly RoomSummary[]) {
 
   useEffect(() => {
     document.title = title
-    // Unmounted, or about to show another title: the tab's own title until then.
+    // Unmounted, or about to show another title: restore the app title only if nothing else has
+    // already claimed the tab title (for example, navigating to a console route).
     return () => {
-      document.title = app
+      if (document.title === title) {
+        document.title = app
+      }
     }
   }, [title, app])
 }

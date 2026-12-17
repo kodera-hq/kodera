@@ -1,11 +1,25 @@
-import { render, screen } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import type * as RouterModule from '@tanstack/react-router'
-import { describe, expect, it, vi } from 'vitest'
+import type * as TenantApplicationsModule from './tenantApplications'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import '@/i18n'
+import type { TenantApp } from '../features/status/AppsCard'
 import type { AccountItem } from './accountItems'
-import { NarrowTopBar } from './NarrowShell'
+import { NarrowTabBar, NarrowTopBar } from './NarrowShell'
+import type { OrganisationRole } from './Sidebar'
+
+const OWNER_ROLE: OrganisationRole = 'org_owner'
+const MEMBER_ROLE: OrganisationRole = 'org_member'
+
+const tenant = vi.hoisted(() => ({ apps: [] as readonly TenantApp[], noTenantYet: false }))
+
+vi.mock('./tenantApplications', async (importOriginal) => ({
+  ...(await importOriginal<typeof TenantApplicationsModule>()),
+  useTenantApplications: () => ({ apps: tenant.apps, noTenantYet: tenant.noTenantYet }),
+}))
 
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
   ...(await importOriginal<typeof RouterModule>()),
@@ -20,7 +34,14 @@ vi.mock('@tanstack/react-router', async (importOriginal) => ({
       {children}
     </a>
   ),
+  useRouterState: ({ select }: { select: (state: { location: { pathname: string } }) => string }) =>
+    select({ location: { pathname: '/acme-sa/home' } }),
 }))
+
+beforeEach(() => {
+  tenant.apps = []
+  tenant.noTenantYet = false
+})
 
 // The trap a new top-menu entry would fall into: the menu once wired every entry to sign-out.
 // Stub entries of every other kind, each labelled with a real catalogue key.
@@ -121,4 +142,56 @@ it('uses removable static clearance without style attributes when sheets cannot 
     if (original) Object.defineProperty(document, 'adoptedStyleSheets', original)
     else Reflect.deleteProperty(document, 'adoptedStyleSheets')
   }
+})
+
+describe('NarrowTabBar workspace navigation coherence', () => {
+  it('offers Messages at the top of the Plus sheet when messaging is enabled', async () => {
+    tenant.apps = [
+      { code: 'messaging', name: 'Espace', url: 'https://espace.acme.example/', state: 'live' },
+    ]
+    const user = userEvent.setup()
+    render(<NarrowTabBar org="acme-sa" organisationId="org-1" role={OWNER_ROLE} />)
+
+    await user.click(screen.getByRole('button', { name: 'Plus' }))
+    const sheet = screen.getByRole('dialog', { name: 'Plus' })
+    const links = within(sheet).getAllByRole('link')
+    expect(links.map((link) => link.textContent)).toEqual([
+      'Messages',
+      'Personnes',
+      'Domaine & identité',
+      'Sécurité et connexion',
+      'Apparence',
+    ])
+    expect(links[0]).toHaveAttribute('href', '/$org/workspace')
+  })
+
+  it('offers Messages in the Plus sheet when a workspace was already visited in cache', async () => {
+    const client = new QueryClient()
+    client.setQueryData(['workspace', 'org-1'], { workspace: { id: 'ws-1' } })
+    const user = userEvent.setup()
+    render(
+      <QueryClientProvider client={client}>
+        <NarrowTabBar org="acme-sa" organisationId="org-1" role={MEMBER_ROLE} />
+      </QueryClientProvider>
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Plus' }))
+    const sheet = screen.getByRole('dialog', { name: 'Plus' })
+    const links = within(sheet).getAllByRole('link')
+    expect(links.map((link) => link.textContent)).toEqual([
+      'Messages',
+      'Sécurité et connexion',
+      'Apparence',
+    ])
+    expect(links[0]).toHaveAttribute('href', '/$org/workspace')
+  })
+
+  it('omits Messages from the Plus sheet when the tenant has no messaging and no cached workspace', async () => {
+    const user = userEvent.setup()
+    render(<NarrowTabBar org="acme-sa" organisationId="org-1" role={OWNER_ROLE} />)
+
+    await user.click(screen.getByRole('button', { name: 'Plus' }))
+    const sheet = screen.getByRole('dialog', { name: 'Plus' })
+    expect(within(sheet).queryByRole('link', { name: 'Messages' })).toBeNull()
+  })
 })

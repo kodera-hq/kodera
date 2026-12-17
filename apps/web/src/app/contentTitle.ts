@@ -29,3 +29,8 @@ export function announcedTitleKey(pathname: string, role: OrganisationRole): Mes
   if (pathname.split('/')[2] === 'order') return 'console.order._.title'
   return contentTitleKey(pathname, role)
 }
+
+/** Formats `<Page> — <App>` to match Espace's tab title convention (`useTabTitle.ts`). */
+export function formatDocumentTitle(page: string, app: string): string {
+  return page === '' || page === app ? app : `${page} — ${app}`
+}

@@ -9,13 +9,15 @@ import { Drawer } from '../ui/Drawer/Drawer'
 import { KoderaMark } from '../ui/icons/KoderaMark'
 import { ModuleGlyph } from '../ui/icons/ModuleGlyph'
 import { openWorkspaceCommand } from '../features/workspace/WorkspaceMenu'
+import { useCachedWorkspace } from '../features/workspace/workspaceCache'
 import { TabGlyph } from '../ui/icons/TabGlyph'
 import type { TabGlyphName } from '../ui/icons/TabGlyph'
 import { ACCOUNT_ITEMS, accountRoleLabelKey } from './accountItems'
 import type { AccountItem } from './accountItems'
+import { isDemoActive } from './interactiveDemo'
 import { OrgSwitcher } from './OrgSwitcher'
 import type { OrgSwitcherMembership, OrgSwitcherOrganisation } from './OrgSwitcher'
-import { consoleSurface, moduleGlyphName, railSurfaces } from './railModules'
+import { consoleSurface, moduleGlyphName, railSurfaces, type ModuleGlyphName } from './railModules'
 import { otherApplications, useTenantApplications } from './tenantApplications'
 import { navItemsFor } from './Sidebar'
 import type { NavArea, OrganisationRole } from './Sidebar'
@@ -89,7 +91,7 @@ const TAB_CURRENT = 'border-c-accent-ink font-semibold text-c-accent-ink'
 // A row of the « Plus » sheet: the mock's settings list, one bordered row per
 // place, 48 px tall. Current row: accent ink, 600, and an accent edge.
 const ROW =
-  'flex min-h-[48px] items-center rounded-lg border px-3 text-md transition-colors duration-fast focus-visible:outline-hidden focus-visible:ring'
+  'flex min-h-[48px] items-center gap-2 rounded-lg border px-3 text-md transition-colors duration-fast focus-visible:outline-hidden focus-visible:ring'
 const ROW_IDLE = 'border-c-border-soft font-medium text-c-ink hover:bg-c-muted'
 const ROW_CURRENT = 'border-c-accent-ink font-semibold text-c-accent-ink'
 
@@ -358,6 +360,7 @@ export function NarrowModuleBar({ org, organisationId }: NarrowModuleBarProps) {
 
 export interface NarrowTabBarProps {
   org: string
+  organisationId: string
   role: OrganisationRole
 }
 
@@ -365,6 +368,7 @@ interface MoreEntry {
   key: string
   titleKey: MessageKey
   to: string
+  glyph?: ModuleGlyphName
 }
 
 /**
@@ -378,18 +382,36 @@ interface MoreEntry {
  * while the page scrolls, and at the end of the page it takes its own room
  * instead of covering the last row, which a `position: fixed` bar would.
  */
-export function NarrowTabBar({ org, role }: NarrowTabBarProps) {
+export function NarrowTabBar({ org, organisationId, role }: NarrowTabBarProps) {
   const { t } = useTranslation()
   const [moreOpen, setMoreOpen] = useState(false)
   const bar = useRef<HTMLElement>(null)
   usePublishedHeight(bar, '--shell-tab-bar-block')
   const pathname = useRouterState({ select: (state) => state.location.pathname })
+  const { apps: tenantApps, noTenantYet } = useTenantApplications(organisationId)
+  const cachedWorkspace = useCachedWorkspace(organisationId)
+  const workspaceSurface = railSurfaces().find((item) => item.surface === 'workspace')
+  const hasMessaging = isDemoActive(org) || tenantApps.some((app) => app.code === 'messaging')
+  const memberBeforeTenant = noTenantYet && role === 'org_member'
+  const showWorkspace =
+    workspaceSurface !== undefined &&
+    (hasMessaging || memberBeforeTenant || cachedWorkspace !== undefined)
   const allowed = navItemsFor(role)
   const tabs = allowed.flatMap((item) => {
     const placement = NAV_PLACEMENT[item.area]
     return placement.in === 'tab' ? [{ ...item, glyph: placement.glyph }] : []
   })
   const more: MoreEntry[] = [
+    ...(showWorkspace
+      ? [
+          {
+            key: workspaceSurface.surface,
+            titleKey: workspaceSurface.titleKey,
+            to: workspaceSurface.to,
+            glyph: workspaceSurface.glyph,
+          },
+        ]
+      : []),
     ...allowed
       .filter((item) => NAV_PLACEMENT[item.area].in === 'more')
       .map((item) => ({ key: item.area, titleKey: item.titleKey, to: item.to })),
@@ -454,6 +476,9 @@ export function NarrowTabBar({ org, role }: NarrowTabBarProps) {
                     inactiveProps={{ className: ROW_IDLE }}
                     onClick={() => setMoreOpen(false)}
                   >
+                    {entry.glyph === undefined ? null : (
+                      <ModuleGlyph name={entry.glyph} size="tab" />
+                    )}
                     {t(entry.titleKey)}
                   </Link>
                 </li>

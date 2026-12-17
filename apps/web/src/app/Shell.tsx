@@ -261,7 +261,7 @@ export function Shell({
             narrowModules ? (
               <NarrowModuleBar org={org} organisationId={organisationId} />
             ) : (
-              <NarrowTabBar org={org} role={role} />
+              <NarrowTabBar org={org} organisationId={organisationId} role={role} />
             )
           ) : null}
           {consoleFrame ? (

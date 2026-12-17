@@ -1,5 +1,6 @@
 import { act, render, screen } from '@testing-library/react'
-import { expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import i18n from '@/i18n'
 import { WorkspaceSettingsHost } from './WorkspaceSettingsHost'
 import { clearWorkspaceSettingsRuntime } from './settingsRuntime'
 import { openWorkspaceCommand, WORKSPACE_COMMAND_EVENT } from './WorkspaceMenu'
@@ -12,10 +13,12 @@ vi.mock('./WorkspaceSettings', () => ({
     mode,
     initialSection,
     initialChannelId,
+    onClose,
   }: {
     mode: string
     initialSection: string
     initialChannelId?: string
+    onClose: () => void
   }) => (
     <div
       role="dialog"
@@ -23,9 +26,23 @@ vi.mock('./WorkspaceSettings', () => ({
       data-mode={mode}
       data-section={initialSection}
       data-channel={initialChannelId}
-    />
+    >
+      <button type="button" onClick={onClose}>
+        Close
+      </button>
+    </div>
   ),
 }))
+
+beforeEach(() => {
+  document.title = 'Kodera'
+})
+
+afterEach(async () => {
+  await act(async () => {
+    await i18n.changeLanguage('fr')
+  })
+})
 it('retires an open portal when authentication ends while the shell stays mounted', async () => {
   render(
     <WorkspaceSettingsHost
@@ -124,4 +141,54 @@ it('carries channel identity into administration and resets it for other opening
   expect(await screen.findByRole('dialog', { name: 'Settings' })).not.toHaveAttribute(
     'data-channel'
   )
+})
+
+it('sets a distinct settings document title while open and restores the previous title on close', async () => {
+  document.title = '(2) Espace — Kodera'
+  render(
+    <WorkspaceSettingsHost
+      org="community"
+      organisationId="org-community"
+      organisationName="Community"
+      displayName="Member"
+      role={role}
+    />
+  )
+  act(() => openWorkspaceCommand('settings'))
+  await screen.findByRole('dialog', { name: 'Settings' })
+  expect(document.title).toBe('Réglages — Kodera')
+
+  await act(async () => {
+    await i18n.changeLanguage('en')
+  })
+  expect(document.title).toBe('Settings — Kodera')
+
+  act(() => {
+    screen.getByRole('button', { name: 'Close' }).click()
+  })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(document.title).toBe('(2) Espace — Kodera')
+})
+
+it('does not clobber a newer workspace title updated while settings were open', async () => {
+  document.title = '(1) Espace — Kodera'
+  render(
+    <WorkspaceSettingsHost
+      org="community"
+      organisationId="org-community"
+      organisationName="Community"
+      displayName="Member"
+      role={role}
+    />
+  )
+  act(() => openWorkspaceCommand('settings'))
+  await screen.findByRole('dialog', { name: 'Settings' })
+  expect(document.title).toBe('Réglages — Kodera')
+
+  // Simulate Espace's useTabTitle updating the unread count while settings stay open.
+  document.title = '(3) Espace — Kodera'
+  act(() => {
+    screen.getByRole('button', { name: 'Close' }).click()
+  })
+  expect(document.title).toBe('(3) Espace — Kodera')
 })

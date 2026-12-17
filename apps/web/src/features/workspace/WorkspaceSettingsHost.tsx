@@ -1,4 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { formatDocumentTitle } from '../../app/contentTitle'
 import type { OrganisationRole } from '../../app/Sidebar'
 import { WORKSPACE_COMMAND_EVENT } from './WorkspaceMenu'
 import { isSection, modeOf, type Section, type SettingsMode } from './admin/sections'
@@ -35,6 +37,22 @@ export function WorkspaceSettingsHost(props: WorkspaceSettingsProps) {
   const epoch = useWorkspaceSettingsEpoch()
   const [openedEpoch, setOpenedEpoch] = useState<number | null>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
+  const { t } = useTranslation()
+  const open = openedEpoch === epoch
+  const settingsTitle = formatDocumentTitle(
+    t('console.shell.rail.title-settings'),
+    t('console.common.app-title')
+  )
+  useEffect(() => {
+    if (!open) return
+    const previous = document.title
+    document.title = settingsTitle
+    return () => {
+      if (document.title === settingsTitle) {
+        document.title = previous
+      }
+    }
+  }, [open, settingsTitle])
   useEffect(() => {
     const show = (section: Section, mode: SettingsMode = modeOf(section), channelId?: string) => {
       returnFocus.current =
@@ -77,7 +95,7 @@ export function WorkspaceSettingsHost(props: WorkspaceSettingsProps) {
       window.removeEventListener('keydown', shortcut)
     }
   }, [epoch])
-  return openedEpoch === epoch ? (
+  return open ? (
     <Suspense fallback={null}>
       <WorkspaceSettings
         {...props}

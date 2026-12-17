@@ -5,19 +5,19 @@ import { PersonIcon } from '../icons/Person'
 
 export type AvatarVariant = 'admin' | 'member' | 'pending'
 
-/** `md` is the 32 px circle every table, list and message draws. `xs` is the
- * 20 px one Espace's sidebar draws beside a person's name: an occupant under
- * an audio room (`RoomRow`), the person a direct message's row leads with
- * (`ChannelRow`'s `leading`), the faces on a thread link
- * (`TimelineMessage`), and the faces beside a channel's member count in its
- * header, which sit on that line of text. It is not a size to pick for
- * anything else. */
-export type AvatarSize = 'md' | 'xs' | 'lg' | 'xl'
+/** `md` is the 32 px circle every table, list and message draws. `sm` is the
+ * 24 px circle for compact inline facepiles such as a channel header beside
+ * its member count. `xs` is the 20 px one Espace's sidebar draws beside a
+ * person's name: an occupant under an audio room (`RoomRow`), the person a
+ * direct message's row leads with (`ChannelRow`'s `leading`), and the faces on
+ * a thread link (`TimelineMessage`). */
+export type AvatarSize = 'md' | 'sm' | 'xs' | 'lg' | 'xl'
 
 const SIZE: Record<AvatarSize, string> = {
-  md: 'h-8 w-8',
-  lg: 'h-10 w-10',
-  xs: 'h-5 w-5',
+  md: 'h-8 w-8 text-xs',
+  lg: 'h-10 w-10 text-xs',
+  sm: 'h-6 w-6 text-xs leading-tight tracking-tight',
+  xs: 'h-5 w-5 text-xs leading-tight tracking-tight',
   /** The Kodera Passport card's portrait (`features/profile/PassportCard.tsx`), and nothing else. */
   xl: 'h-[64px] w-[64px] text-xl',
 }
@@ -54,6 +54,9 @@ export interface AvatarProps extends Omit<HTMLAttributes<HTMLElement>, 'children
   identity?: string | undefined
   /** Localised online suffix; absent means no presence indicator. */
   onlineLabel?: string | undefined
+  /** Draw the visual presence dot when `onlineLabel` is set. Compact facepiles can suppress the
+   * dot to avoid overlapping initials while keeping `onlineLabel` in the accessible name. */
+  showPresenceDot?: boolean
   presenceGround?: 'surface' | 'sunken'
   variant?: AvatarVariant
   /** 32 px unless a room's occupant list asks for the 20 px circle. */
@@ -105,6 +108,7 @@ export const Avatar = forwardRef<HTMLImageElement | HTMLSpanElement, AvatarProps
     name,
     identity,
     onlineLabel,
+    showPresenceDot = true,
     presenceGround = 'surface',
     variant = 'member',
     size = 'md',
@@ -120,13 +124,15 @@ export const Avatar = forwardRef<HTMLImageElement | HTMLSpanElement, AvatarProps
   const [broken, setBroken] = useState<string | null>(null)
   const photo = src !== undefined && src !== broken ? src : undefined
   const accessibleName = onlineLabel === undefined ? name : `${name}, ${onlineLabel}`
+  const compactDot = size === 'xs' || size === 'sm'
   const dot =
-    onlineLabel === undefined ? null : (
+    onlineLabel === undefined || !showPresenceDot ? null : (
       <span
         aria-hidden="true"
         data-online=""
         className={cx(
-          'absolute right-0 bottom-0 h-2 w-2 rounded-full bg-c-ok ring-2',
+          'absolute rounded-full bg-c-ok ring-2',
+          compactDot ? '-right-[1px] -bottom-[1px] h-[6px] w-[6px]' : 'right-0 bottom-0 h-2 w-2',
           presenceGround === 'sunken' ? 'ring-c-sunken' : 'ring-c-surface'
         )}
       />
@@ -162,7 +168,7 @@ export const Avatar = forwardRef<HTMLImageElement | HTMLSpanElement, AvatarProps
       role="img"
       aria-label={accessibleName}
       className={cx(
-        'relative inline-flex shrink-0 items-center justify-center rounded-full text-xs font-semibold',
+        'relative inline-flex shrink-0 items-center justify-center rounded-full font-semibold',
         SIZE[size],
         variant === 'member' && identity !== undefined ? memberTone(identity) : VARIANT[variant],
         className

@@ -7,7 +7,7 @@ import { isConfiguredEuTelemetry, isWorkspaceTelemetryAllowed } from '../analyti
 import { fetchFirstTenant } from '../features/status/queries'
 import { organisationTenantQueryKey } from './queryKeys'
 import { deferTelemetryScopeBinding } from '../analytics/telemetry/scopeBinding'
-import { announcedTitleKey, contentTitleKey } from './contentTitle'
+import { announcedTitleKey, contentTitleKey, formatDocumentTitle } from './contentTitle'
 // The `/$org` layout route: the auth guard, the slug → organisation
 // resolution `GET /me` does once (ADR-0005 consequence — the browser URL
 // keeps the slug, never the id), and the sidebar shell every area route
@@ -480,7 +480,23 @@ function OrgLayoutContent() {
   // (§10, `RouteFocus`): the same, except in the order flow. The announcement is made once the
   // router has settled, when the address and the page on screen are one again.
   const titleKey = contentTitleKey(shownPathname, membership.role)
+  const shownTitle = t(announcedTitleKey(shownPathname, membership.role))
   const announcedTitle = t(announcedTitleKey(pathname, membership.role))
+  const appTitle = t('console.common.app-title')
+  const surface = surfaceOf(shownPathname)
+
+  // Keep the browser tab title synchronized with the active console route while leaving Espace's
+  // `useTabTitle` in exclusive charge of unread counts on the workspace surface.
+  useEffect(() => {
+    if (surface === 'workspace') return
+    const next = formatDocumentTitle(shownTitle, appTitle)
+    document.title = next
+    return () => {
+      if (document.title === next) {
+        document.title = appTitle
+      }
+    }
+  }, [surface, shownTitle, appTitle])
   const authorityMismatch =
     auth.generation !== meGeneration || auth.credentialGeneration !== meCredentialGeneration
   const hasUsableToken = auth.status === 'ready' && lifetime.hasUsableCredential()
@@ -743,7 +759,7 @@ function OrgLayoutContent() {
             staff={me.staff}
             role={membership.role}
             contentTitleKey={titleKey}
-            surface={surfaceOf(shownPathname)}
+            surface={surface}
             user={{
               displayName: me.display_name ?? me.email,
               // The catalogue only names two roles in the customer's own words
