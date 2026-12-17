@@ -4,8 +4,49 @@ use super::{
     APPROVED_AUTH_ORIGIN_PREFIX, APPROVED_DEV_ORIGINS, APPROVED_WEB_APP_ORIGINS,
     CUSTOM_ASSET_SCHEME, DANGEROUS_SCHEMES, MAX_NAVIGATION_URL_BYTES,
 };
+use crate::csp_policy::{
+    validate_self_host_domain, validate_self_host_oidc_origin, CspPolicyError,
+};
 use crate::{route_deep_link, AdmittedDeepLink, DeepLinkAdmissionPolicy, DeepLinkError};
 use core::fmt;
+
+/// Validated Self-Host Wizard origin scope permitted alongside baseline `kodera.io` origins
+/// during WebView navigation and OIDC redirects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfHostNavigationScope {
+    host: String,
+    oidc_host: Option<String>,
+}
+
+impl SelfHostNavigationScope {
+    pub fn new(self_host_domain: &str, oidc_origin: Option<&str>) -> Result<Self, CspPolicyError> {
+        let host = validate_self_host_domain(self_host_domain)?;
+        let oidc_host = match oidc_origin {
+            Some(origin) => Some(validate_self_host_oidc_origin(origin)?),
+            None => None,
+        };
+        Ok(Self { host, oidc_host })
+    }
+
+    pub fn from_optional(
+        self_host_domain: Option<&str>,
+        oidc_origin: Option<&str>,
+    ) -> Result<Option<Self>, CspPolicyError> {
+        match (self_host_domain, oidc_origin) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(CspPolicyError::InvalidSelfHostDomain),
+            (Some(domain), oidc) => Self::new(domain, oidc).map(Some),
+        }
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn oidc_host(&self) -> Option<&str> {
+        self.oidc_host.as_deref()
+    }
+}
 
 /// Closed refusal codes for the WebView navigation security guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,11 +99,29 @@ pub fn validate_navigation_url(
     policy: &DeepLinkAdmissionPolicy,
     allow_dev_origin: bool,
 ) -> Result<NavigationDecision, NavigationGuardError> {
-    validate_navigation_url_for_os(
+    validate_navigation_url_for_os_with_self_host(
         raw_url,
         policy,
         allow_dev_origin,
         cfg!(target_os = "windows"),
+        None,
+    )
+}
+
+/// Validates a WebView navigation URL while also admitting a validated Self-Host Wizard origin
+/// (and optional path-scoped `/realms/` external OIDC host).
+pub fn validate_navigation_url_with_self_host(
+    raw_url: &str,
+    policy: &DeepLinkAdmissionPolicy,
+    allow_dev_origin: bool,
+    self_host: Option<&SelfHostNavigationScope>,
+) -> Result<NavigationDecision, NavigationGuardError> {
+    validate_navigation_url_for_os_with_self_host(
+        raw_url,
+        policy,
+        allow_dev_origin,
+        cfg!(target_os = "windows"),
+        self_host,
     )
 }
 
@@ -75,6 +134,24 @@ pub fn validate_navigation_url_for_os(
     policy: &DeepLinkAdmissionPolicy,
     allow_dev_origin: bool,
     is_windows: bool,
+) -> Result<NavigationDecision, NavigationGuardError> {
+    validate_navigation_url_for_os_with_self_host(
+        raw_url,
+        policy,
+        allow_dev_origin,
+        is_windows,
+        None,
+    )
+}
+
+/// Platform-parameterized navigation and IPC origin validator with optional validated
+/// [`SelfHostNavigationScope`].
+pub fn validate_navigation_url_for_os_with_self_host(
+    raw_url: &str,
+    policy: &DeepLinkAdmissionPolicy,
+    allow_dev_origin: bool,
+    is_windows: bool,
+    self_host: Option<&SelfHostNavigationScope>,
 ) -> Result<NavigationDecision, NavigationGuardError> {
     if raw_url.is_empty() {
         return Err(NavigationGuardError::EmptyUrl);
@@ -170,6 +247,21 @@ pub fn validate_navigation_url_for_os(
                 return Ok(NavigationDecision::AllowTrustedWebOrigin {
                     origin: "https://auth.kodera.io".to_owned(),
                 });
+            }
+            if let Some(scope) = self_host {
+                if authority_lower == scope.host() {
+                    return Ok(NavigationDecision::AllowTrustedWebOrigin {
+                        origin: candidate_origin,
+                    });
+                }
+                if let Some(oidc_host) = scope.oidc_host() {
+                    let oidc_prefix = format!("https://{oidc_host}/realms/");
+                    if normalized_full.starts_with(&oidc_prefix) {
+                        return Ok(NavigationDecision::AllowTrustedWebOrigin {
+                            origin: format!("https://{oidc_host}"),
+                        });
+                    }
+                }
             }
             return Err(NavigationGuardError::UntrustedOrigin);
         }

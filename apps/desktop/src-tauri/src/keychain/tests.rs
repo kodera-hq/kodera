@@ -1,6 +1,6 @@
 use super::os_backend::{
-    format_macos_security_interactive_store_line, resolve_windows_powershell_program_from_root,
-    DebugVaultKeychainBackend, WINDOWS_PASSWORD_VAULT_COMMAND,
+    resolve_windows_powershell_program_from_root, DebugVaultKeychainBackend,
+    WINDOWS_PASSWORD_VAULT_COMMAND,
 };
 use super::*;
 use std::collections::BTreeMap;
@@ -14,23 +14,6 @@ const ORG: &str = "019a5e62-6ca0-7303-8303-030303030303";
 const OTHER_ORG: &str = "019a5e62-6ca0-7303-8303-030303030304";
 const SAMPLE_OPAQUE_PAYLOAD: &str = "syt_sample_opaque_fixture_0123456789";
 
-fn unescape_macos_interactive_arg(escaped: &str) -> String {
-    let mut out = String::with_capacity(escaped.len());
-    let mut chars = escaped.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            } else {
-                out.push('\\');
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 fn fresh_keychain_test_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let id = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -41,6 +24,8 @@ fn fresh_keychain_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
+type RecordedMacOsCall = (&'static str, String, String, MacOsKeychainItemPolicy);
+
 #[derive(Default)]
 struct RecordedOsKeychainRunner {
     platform: Option<OsKeychainPlatform>,
@@ -50,6 +35,7 @@ struct RecordedOsKeychainRunner {
     timeout_all: AtomicBool,
     vault: Mutex<BTreeMap<(String, String), String>>,
     invocations: Mutex<Vec<(String, Vec<String>, String)>>,
+    macos_calls: Mutex<Vec<RecordedMacOsCall>>,
 }
 
 impl RecordedOsKeychainRunner {
@@ -62,7 +48,123 @@ impl RecordedOsKeychainRunner {
             timeout_all: AtomicBool::new(false),
             vault: Mutex::new(BTreeMap::new()),
             invocations: Mutex::new(Vec::new()),
+            macos_calls: Mutex::new(Vec::new()),
         })
+    }
+}
+
+impl MacOsKeychainClient for RecordedOsKeychainRunner {
+    fn set_generic_password(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &[u8],
+        policy: MacOsKeychainItemPolicy,
+    ) -> Result<(), KeychainError> {
+        self.macos_calls.lock().unwrap().push((
+            "store",
+            service.to_owned(),
+            account.to_owned(),
+            policy,
+        ));
+        if self.timeout_all.load(Ordering::SeqCst) {
+            return Err(KeychainError::BackendTimeout);
+        }
+        if self.missing.load(Ordering::SeqCst) {
+            return Err(KeychainError::BackendUnavailable);
+        }
+        if self.fail_all.load(Ordering::SeqCst) {
+            return Err(KeychainError::BackendFailure);
+        }
+        let secret_str = core::str::from_utf8(secret)
+            .map_err(|_| KeychainError::BackendFailure)?
+            .to_owned();
+        self.vault
+            .lock()
+            .unwrap()
+            .insert((service.to_owned(), account.to_owned()), secret_str);
+        Ok(())
+    }
+
+    fn get_generic_password(
+        &self,
+        service: &str,
+        account: &str,
+        policy: MacOsKeychainItemPolicy,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        self.macos_calls.lock().unwrap().push((
+            "lookup",
+            service.to_owned(),
+            account.to_owned(),
+            policy,
+        ));
+        if self.timeout_all.load(Ordering::SeqCst) {
+            return Err(KeychainError::BackendTimeout);
+        }
+        if self.missing.load(Ordering::SeqCst) {
+            return Err(KeychainError::BackendUnavailable);
+        }
+        if self.fail_all.load(Ordering::SeqCst) {
+            return Err(KeychainError::BackendFailure);
+        }
+        let vault = self.vault.lock().unwrap();
+        Ok(vault
+            .get(&(service.to_owned(), account.to_owned()))
+            .map(|sec| Zeroizing::new(sec.as_bytes().to_vec())))
+    }
+
+    fn delete_generic_password(
+        &self,
+        service: &str,
+        account: &str,
+        policy: MacOsKeychainItemPolicy,
+    ) -> Result<bool, KeychainError> {
+        self.macos_calls.lock().unwrap().push((
+            "delete",
+            service.to_owned(),
+            account.to_owned(),
+            policy,
+        ));
+        if self.timeout_all.load(Ordering::SeqCst) {
+            return Err(KeychainError::BackendTimeout);
+        }
+        if self.missing.load(Ordering::SeqCst) {
+            return Err(KeychainError::BackendUnavailable);
+        }
+        if self.fail_all.load(Ordering::SeqCst) || self.fail_delete.load(Ordering::SeqCst) {
+            return Err(KeychainError::BackendFailure);
+        }
+        Ok(self
+            .vault
+            .lock()
+            .unwrap()
+            .remove(&(service.to_owned(), account.to_owned()))
+            .is_some())
+    }
+}
+
+fn build_test_os_backend(
+    platform: OsKeychainPlatform,
+    index_path: Option<PathBuf>,
+    runner: Arc<RecordedOsKeychainRunner>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    linux_dbus_available: bool,
+) -> Arc<OsNativeKeychainBackend> {
+    if platform == OsKeychainPlatform::MacOsSecurity {
+        Arc::new(OsNativeKeychainBackend::with_macos_client_and_runner(
+            index_path,
+            runner.clone(),
+            runner,
+            clock,
+        ))
+    } else {
+        Arc::new(OsNativeKeychainBackend::with_custom_runner(
+            platform,
+            index_path,
+            runner,
+            clock,
+            linux_dbus_available,
+        ))
     }
 }
 
@@ -111,64 +213,7 @@ impl OsKeychainProcessRunner for RecordedOsKeychainRunner {
         let mut vault = self.vault.lock().unwrap();
         match self.platform.expect("platform configured") {
             OsKeychainPlatform::MacOsSecurity => {
-                if args == ["-i"] {
-                    let trimmed = stdin_str.trim_end_matches('\n');
-                    let rest = trimmed
-                        .strip_prefix("add-generic-password -U -s \"")
-                        .expect("expected macos store prefix");
-                    let (svc, rest) = rest.split_once("\" -a \"").unwrap();
-                    let (acct, rest) = rest.split_once("\" -w \"").unwrap();
-                    let escaped_sec = rest.strip_suffix('"').unwrap();
-                    let unescaped = unescape_macos_interactive_arg(escaped_sec);
-                    vault.insert((svc.to_owned(), acct.to_owned()), unescaped);
-                    Ok(OsKeychainExecOutput {
-                        status_code: Some(0),
-                        stdout: Zeroizing::new(Vec::new()),
-                        stderr_has_bytes: false,
-                        missing_program: false,
-                        timed_out: false,
-                    })
-                } else if args.first().map(String::as_str) == Some("find-generic-password") {
-                    let key = (args[2].clone(), args[4].clone());
-                    if let Some(sec) = vault.get(&key) {
-                        Ok(OsKeychainExecOutput {
-                            status_code: Some(0),
-                            stdout: Zeroizing::new(format!("{sec}\n").into_bytes()),
-                            stderr_has_bytes: false,
-                            missing_program: false,
-                            timed_out: false,
-                        })
-                    } else {
-                        Ok(OsKeychainExecOutput {
-                            status_code: Some(44),
-                            stdout: Zeroizing::new(Vec::new()),
-                            stderr_has_bytes: false,
-                            missing_program: false,
-                            timed_out: false,
-                        })
-                    }
-                } else if args.first().map(String::as_str) == Some("delete-generic-password") {
-                    if self.fail_delete.load(Ordering::SeqCst) {
-                        return Ok(OsKeychainExecOutput {
-                            status_code: Some(36),
-                            stdout: Zeroizing::new(Vec::new()),
-                            stderr_has_bytes: true,
-                            missing_program: false,
-                            timed_out: false,
-                        });
-                    }
-                    let key = (args[2].clone(), args[4].clone());
-                    let code = if vault.remove(&key).is_some() { 0 } else { 44 };
-                    Ok(OsKeychainExecOutput {
-                        status_code: Some(code),
-                        stdout: Zeroizing::new(Vec::new()),
-                        stderr_has_bytes: false,
-                        missing_program: false,
-                        timed_out: false,
-                    })
-                } else {
-                    panic!("unexpected macos security args: {args:?}");
-                }
+                panic!("macOS keychain operations must use Security.framework, never subprocesses: {program} {args:?}");
             }
             OsKeychainPlatform::LinuxSecretTool => match args.first().map(String::as_str) {
                 Some("store") => {
@@ -429,8 +474,21 @@ fn credential_store_isolates_organisations_redacts_debug_and_builds_os_specs() {
         SAMPLE_OPAQUE_PAYLOAD
     );
 
+    // macOS uses native Security.framework directly and refuses CLI command specs.
+    assert_eq!(
+        OsKeychainCommandSpec::build_store(OsKeychainPlatform::MacOsSecurity, &stored.slot),
+        Err(KeychainError::BackendUnavailable)
+    );
+    assert_eq!(
+        OsKeychainCommandSpec::build_lookup(OsKeychainPlatform::MacOsSecurity, &stored.slot),
+        Err(KeychainError::BackendUnavailable)
+    );
+    assert_eq!(
+        OsKeychainCommandSpec::build_delete(OsKeychainPlatform::MacOsSecurity, &stored.slot),
+        Err(KeychainError::BackendUnavailable)
+    );
+
     for platform in [
-        OsKeychainPlatform::MacOsSecurity,
         OsKeychainPlatform::LinuxSecretTool,
         OsKeychainPlatform::WindowsPasswordVault,
     ] {
@@ -463,13 +521,13 @@ fn os_native_backend_persists_across_restarts_never_leaks_argv_and_purges_expire
         let clock_ref = now_clock.clone();
         let runner = RecordedOsKeychainRunner::for_platform(platform);
 
-        let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+        let backend = build_test_os_backend(
             platform,
             Some(index_path.clone()),
             runner.clone(),
             Arc::new(move || clock_ref.load(Ordering::SeqCst)),
             true,
-        ));
+        );
 
         // Process 1: store credential, verify index permissions + zero secret in index & argv, then clear RAM cache.
         let mut store_one = KeychainCredentialStore::with_backend(backend.clone());
@@ -497,7 +555,16 @@ fn os_native_backend_persists_across_restarts_never_leaks_argv_and_purges_expire
             assert_eq!(mode, 0o600);
         }
 
-        // Verify zero CLI argv element ever carried the secret.
+        // Verify zero CLI argv element ever carried the secret, and macOS made zero CLI calls.
+        if platform == OsKeychainPlatform::MacOsSecurity {
+            assert!(
+                runner.invocations.lock().unwrap().is_empty(),
+                "macOS native keychain must never invoke /usr/bin/security or any subprocess"
+            );
+            let mac_calls = runner.macos_calls.lock().unwrap();
+            assert!(!mac_calls.is_empty());
+            assert!(mac_calls.iter().all(|(_, _, _, policy)| policy.local_only));
+        }
         for (_, argv, _) in runner.invocations.lock().unwrap().iter() {
             for arg in argv {
                 assert!(
@@ -568,15 +635,7 @@ fn os_native_backend_persists_across_restarts_never_leaks_argv_and_purges_expire
 }
 
 #[test]
-fn macos_interactive_stdin_rejects_injection_and_linux_headless_falls_back_cleanly() {
-    let secret = RedactedSessionSecret::new(SAMPLE_OPAQUE_PAYLOAD).unwrap();
-    let bad_slot = KeychainSlotDescriptor {
-        secret_kind: KeychainSecretKind::MatrixSession,
-        service_name: "io.kodera.desktop.matrix-session".to_owned(),
-        account_name: format!("org:{ORG}:user:@alice\":kodera.io"),
-    };
-    assert!(format_macos_security_interactive_store_line(&bad_slot, &secret).is_err());
-
+fn linux_headless_falls_back_cleanly_and_debug_vault_persists_across_restarts() {
     // Headless Linux fallback when DBUS_SESSION_BUS_ADDRESS is absent or secret-tool is missing/locked.
     let dir = fresh_keychain_test_dir("linux-headless");
     let index_path = dir.join("keychain-index.json");
@@ -593,6 +652,7 @@ fn macos_interactive_stdin_rejects_injection_and_linux_headless_falls_back_clean
             timeout_all: AtomicBool::new(false),
             vault: Mutex::new(BTreeMap::new()),
             invocations: Mutex::new(Vec::new()),
+            macos_calls: Mutex::new(Vec::new()),
         });
         let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
             OsKeychainPlatform::LinuxSecretTool,
@@ -688,13 +748,13 @@ fn failed_os_deletion_preserves_index_entries_and_succeeds_on_retry() {
         let dir = fresh_keychain_test_dir("delete-retry");
         let index_path = dir.join("keychain-index.json");
         let runner = RecordedOsKeychainRunner::for_platform(platform);
-        let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+        let backend = build_test_os_backend(
             platform,
             Some(index_path.clone()),
             runner.clone(),
             Arc::new(|| 1_762_520_100),
             true,
-        ));
+        );
         let mut store = KeychainCredentialStore::with_backend(backend);
 
         store
@@ -768,21 +828,39 @@ fn block_atomic_index_temp_file(index_dir: &std::path::Path) -> PathBuf {
     blocker
 }
 
+fn recorded_os_ops(
+    platform: OsKeychainPlatform,
+    runner: &RecordedOsKeychainRunner,
+) -> Vec<&'static str> {
+    if platform == OsKeychainPlatform::MacOsSecurity {
+        assert!(
+            runner.invocations.lock().unwrap().is_empty(),
+            "macOS must never invoke CLI subprocesses"
+        );
+        return runner
+            .macos_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(op, _, _, _)| *op)
+            .collect();
+    }
+    runner
+        .invocations
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, args, stdin)| classify_recorded_os_op(platform, args, stdin))
+        .collect()
+}
+
 fn classify_recorded_os_op(
     platform: OsKeychainPlatform,
     args: &[String],
     stdin: &str,
 ) -> &'static str {
     match platform {
-        OsKeychainPlatform::MacOsSecurity => {
-            if args == ["-i"] {
-                "store"
-            } else if args.first().is_some_and(|a| a == "delete-generic-password") {
-                "delete"
-            } else {
-                "other"
-            }
-        }
+        OsKeychainPlatform::MacOsSecurity => "other",
         OsKeychainPlatform::LinuxSecretTool => {
             if args.first().is_some_and(|a| a == "store") {
                 "store"
@@ -816,13 +894,13 @@ fn failed_index_save_compensates_new_native_slot_without_leaving_unindexed_secre
         let blocker = block_atomic_index_temp_file(&dir);
 
         let runner = RecordedOsKeychainRunner::for_platform(platform);
-        let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+        let backend = build_test_os_backend(
             platform,
             Some(index_path.clone()),
             runner.clone(),
             Arc::new(|| 1_762_520_100),
             true,
-        ));
+        );
         let mut store = KeychainCredentialStore::with_backend(backend);
 
         let res = store.store_credential(
@@ -841,13 +919,7 @@ fn failed_index_save_compensates_new_native_slot_without_leaving_unindexed_secre
             runner.vault.lock().unwrap().is_empty(),
             "compensating delete must remove a newly stored native secret when index save fails"
         );
-        let ops: Vec<&'static str> = runner
-            .invocations
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, args, stdin)| classify_recorded_os_op(platform, args, stdin))
-            .collect();
+        let ops = recorded_os_ops(platform, &runner);
         assert_eq!(
             ops,
             vec!["store", "delete"],
@@ -869,13 +941,13 @@ fn failed_index_save_on_existing_slot_preserves_existing_native_secret() {
         let index_path = dir.join("keychain-index.json");
 
         let runner = RecordedOsKeychainRunner::for_platform(platform);
-        let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+        let backend = build_test_os_backend(
             platform,
             Some(index_path.clone()),
             runner.clone(),
             Arc::new(|| 1_762_520_100),
             true,
-        ));
+        );
         let mut store = KeychainCredentialStore::with_backend(backend);
 
         store
@@ -890,6 +962,7 @@ fn failed_index_save_on_existing_slot_preserves_existing_native_secret() {
             )
             .unwrap();
         runner.invocations.lock().unwrap().clear();
+        runner.macos_calls.lock().unwrap().clear();
 
         // Force atomic index write failure on an existing indexed slot update (root-safe).
         let blocker = block_atomic_index_temp_file(&dir);
@@ -910,13 +983,7 @@ fn failed_index_save_on_existing_slot_preserves_existing_native_secret() {
             1,
             "failed index save on an existing slot must NOT delete the native credential"
         );
-        let ops: Vec<&'static str> = runner
-            .invocations
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, args, stdin)| classify_recorded_os_op(platform, args, stdin))
-            .collect();
+        let ops = recorded_os_ops(platform, &runner);
         assert_eq!(
             ops,
             vec!["store"],
@@ -998,13 +1065,13 @@ fn store_rejects_index_exceeding_max_bytes_before_touching_os_keychain() {
     fs::write(&index_path, &seeded_bytes).unwrap();
 
     let runner = RecordedOsKeychainRunner::for_platform(OsKeychainPlatform::MacOsSecurity);
-    let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+    let backend = build_test_os_backend(
         OsKeychainPlatform::MacOsSecurity,
         Some(index_path),
         runner.clone(),
         Arc::new(|| 1_762_520_100),
         true,
-    ));
+    );
     let mut store = KeychainCredentialStore::with_backend(backend);
 
     // Valid Matrix user ID (localpart <= 64, total <= 192) + valid device ID whose serialized
@@ -1027,7 +1094,8 @@ fn store_rejects_index_exceeding_max_bytes_before_touching_os_keychain() {
         "expected CapacityExceeded, got {res:?}"
     );
     assert!(
-        runner.invocations.lock().unwrap().is_empty(),
+        runner.invocations.lock().unwrap().is_empty()
+            && runner.macos_calls.lock().unwrap().is_empty(),
         "oversized index update must fail closed before calling OS store or purging expired slots"
     );
     assert!(runner.vault.lock().unwrap().is_empty());
@@ -1051,13 +1119,13 @@ fn index_permission_error_fails_closed_without_deleting_existing_native_slot() {
         let index_path = index_dir.join("keychain-index.json");
 
         let runner = RecordedOsKeychainRunner::for_platform(platform);
-        let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
+        let backend = build_test_os_backend(
             platform,
             Some(index_path.clone()),
             runner.clone(),
             Arc::new(|| 1_762_520_100),
             true,
-        ));
+        );
         let mut store = KeychainCredentialStore::with_backend(backend);
 
         store
@@ -1135,6 +1203,7 @@ fn failed_index_save_during_fallback_to_native_promotion_preserves_fallback_secr
         timeout_all: AtomicBool::new(false),
         vault: Mutex::new(BTreeMap::new()),
         invocations: Mutex::new(Vec::new()),
+        macos_calls: Mutex::new(Vec::new()),
     });
     let backend = Arc::new(OsNativeKeychainBackend::with_custom_runner(
         OsKeychainPlatform::LinuxSecretTool,
@@ -1353,43 +1422,126 @@ fn linux_temporary_outage_retains_index_entries_unlike_confirmed_absence() {
 }
 
 #[test]
-fn enforces_macos_security_interactive_4000_byte_ceiling_and_quote_expansion() {
-    let slot =
-        build_keychain_slot(KeychainSecretKind::MatrixSession, ORG, "@alice:kodera.io").unwrap();
-    let fixed_overhead = b"add-generic-password -U -s \"".len()
-        + slot.service_name.len()
-        + b"\" -a \"".len()
-        + slot.account_name.len()
-        + b"\" -w \"".len()
-        + b"\"\n".len();
+fn macos_native_security_framework_maps_errors_zeroizes_and_never_spawns_security_cli() {
+    // 1. OSStatus error mapping covers item-not-found, unavailable keychain states, and failures.
+    assert_eq!(MACOS_ERR_SEC_ITEM_NOT_FOUND, -25300);
+    for unavailable in [-4, -25291, -25294, -25308] {
+        assert_eq!(
+            map_macos_os_status(unavailable),
+            KeychainError::BackendUnavailable,
+            "OSStatus {unavailable} must map to BackendUnavailable"
+        );
+    }
+    for failure in [-128, -36, -50, -25293, -25299, -2070] {
+        assert_eq!(
+            map_macos_os_status(failure),
+            KeychainError::BackendFailure,
+            "OSStatus {failure} must map to BackendFailure"
+        );
+    }
 
-    // Unescaped ASCII secret fits MAX_KEYCHAIN_SECRET_BYTES, producing line <= 4_000 bytes.
-    let exact_max_secret_len = MAX_MACOS_SECURITY_INTERACTIVE_LINE_BYTES - fixed_overhead;
-    assert!(exact_max_secret_len <= MAX_KEYCHAIN_SECRET_BYTES || MAX_KEYCHAIN_SECRET_BYTES < 4000);
+    // 2. UnsupportedMacOsKeychainClient always fails closed as BackendUnavailable.
+    let unsupported = UnsupportedMacOsKeychainClient;
+    let policy = MacOsKeychainItemPolicy::local_only();
+    assert_eq!(
+        unsupported.set_generic_password("svc", "acct", b"secret_0123456789", policy),
+        Err(KeychainError::BackendUnavailable)
+    );
+    assert_eq!(
+        unsupported.get_generic_password("svc", "acct", policy),
+        Err(KeychainError::BackendUnavailable)
+    );
+    assert_eq!(
+        unsupported.delete_generic_password("svc", "acct", policy),
+        Err(KeychainError::BackendUnavailable)
+    );
 
-    // Exact boundary test with quote expansion (`"` -> `\"`, 2 bytes each):
-    // Construct a secret whose escaped representation hits exact 4_000 bytes vs 4_001 bytes.
-    let available_escaped_bytes = MAX_MACOS_SECURITY_INTERACTIVE_LINE_BYTES - fixed_overhead;
-    let quote_pairs = 600usize; // 600 `"` chars -> 1_200 escaped bytes
-    let plain_tail = available_escaped_bytes - (quote_pairs * 2);
-    let exact_boundary_raw = format!("{}{}", "\"".repeat(quote_pairs), "A".repeat(plain_tail));
-    let exact_secret = RedactedSessionSecret::new(&exact_boundary_raw).unwrap();
-    let encoded_ok = format_macos_security_interactive_store_line(&slot, &exact_secret).unwrap();
-    assert_eq!(encoded_ok.len(), MAX_MACOS_SECURITY_INTERACTIVE_LINE_BYTES);
-
-    let one_byte_over_raw = format!("{}{}", "\"".repeat(quote_pairs), "A".repeat(plain_tail + 1));
-    let over_secret = RedactedSessionSecret::new(&one_byte_over_raw).unwrap();
-    assert!(matches!(
-        format_macos_security_interactive_store_line(&slot, &over_secret),
-        Err(KeychainError::SecretTooLarge)
+    // 3. Full MAX_KEYCHAIN_SECRET_BYTES secret with quotes and backslashes round-trips natively
+    //    via Security.framework seam with ZERO subprocess invocations and local_only = true.
+    let dir = fresh_keychain_test_dir("macos-native-secfw");
+    let index_path = dir.join("keychain-index.json");
+    let runner = RecordedOsKeychainRunner::for_platform(OsKeychainPlatform::MacOsSecurity);
+    let backend = Arc::new(OsNativeKeychainBackend::with_macos_client_and_runner(
+        Some(index_path),
+        runner.clone(),
+        runner.clone(),
+        Arc::new(|| 1_762_520_100),
     ));
+    let mut store = KeychainCredentialStore::with_backend(backend);
 
-    // Heavy backslash expansion (`\` -> `\\`, 2_200 raw bytes -> 4_400 escaped bytes) is rejected!
-    let backslash_heavy = RedactedSessionSecret::new(&"\\".repeat(2_200)).unwrap();
-    assert!(matches!(
-        format_macos_security_interactive_store_line(&slot, &backslash_heavy),
-        Err(KeychainError::SecretTooLarge)
-    ));
+    let max_quoted_secret = format!(
+        "{}{}",
+        "\\\"".repeat(1_000),
+        "A".repeat(MAX_KEYCHAIN_SECRET_BYTES - 2_000)
+    );
+    assert_eq!(max_quoted_secret.len(), MAX_KEYCHAIN_SECRET_BYTES);
+    let stored = store
+        .store_credential(
+            KeychainSecretKind::MatrixSession,
+            ORG,
+            "@alice:kodera.io",
+            "MAC_SECFW_01",
+            1_762_520_000,
+            None,
+            &max_quoted_secret,
+        )
+        .unwrap();
+    assert!(stored.native_keychain);
+    store.clear_ram_cache();
+
+    let (_, mut loaded) = store
+        .load_credential_secret(KeychainSecretKind::MatrixSession, ORG, "@alice:kodera.io")
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.expose_for_keychain_write(), max_quoted_secret);
+    loaded.clear();
+    assert!(loaded.expose_for_keychain_write().is_empty());
+
+    // Error propagation from macOS Security.framework client preserves index and fails closed.
+    runner.missing.store(true, Ordering::SeqCst);
+    assert_eq!(
+        store.load_credential_status(KeychainSecretKind::MatrixSession, ORG, "@alice:kodera.io"),
+        Err(KeychainError::BackendUnavailable)
+    );
+    runner.missing.store(false, Ordering::SeqCst);
+
+    // Delete removes native item and confirms absence on second delete.
+    let first_del = store
+        .delete_credential(KeychainSecretKind::MatrixSession, ORG, "@alice:kodera.io")
+        .unwrap();
+    assert!(first_del.present && first_del.native_keychain);
+    let second_del = store
+        .delete_credential(KeychainSecretKind::MatrixSession, ORG, "@alice:kodera.io")
+        .unwrap();
+    assert!(!second_del.present && !second_del.native_keychain);
+
+    // Zero CLI subprocesses ever spawned on macOS.
+    assert!(runner.invocations.lock().unwrap().is_empty());
+    let mac_calls = runner.macos_calls.lock().unwrap();
+    assert!(mac_calls.len() >= 5);
+    assert!(mac_calls.iter().all(|(_, _, _, p)| p.local_only));
+
+    #[cfg(target_os = "macos")]
+    {
+        let native = SecurityFrameworkKeychainClient::new();
+        let unique_svc = format!("io.kodera.desktop.test.absent.{}", std::process::id());
+        let unique_acct = "nonexistent-slot-unit-test";
+        assert_eq!(
+            native.get_generic_password(&unique_svc, unique_acct, policy),
+            Ok(None)
+        );
+        assert_eq!(
+            native.delete_generic_password(&unique_svc, unique_acct, policy),
+            Ok(false)
+        );
+        let oversized = vec![b'x'; MAX_KEYCHAIN_SECRET_BYTES + 1];
+        assert_eq!(
+            native.set_generic_password(&unique_svc, unique_acct, &oversized, policy),
+            Err(KeychainError::SecretTooLarge)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1512,9 +1664,72 @@ type LocalExchangeCall = (String, Vec<String>, Zeroizing<Vec<u8>>);
 struct LocalExchangeRunner {
     values: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
     calls: Mutex<Vec<LocalExchangeCall>>,
+    macos_calls: Mutex<Vec<RecordedMacOsCall>>,
     fail_write: AtomicBool,
+    corrupt_readback: AtomicBool,
     fail_account: Mutex<Option<String>>,
     unseal_error: Mutex<Option<KeychainError>>,
+}
+impl MacOsKeychainClient for LocalExchangeRunner {
+    fn set_generic_password(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &[u8],
+        policy: MacOsKeychainItemPolicy,
+    ) -> Result<(), KeychainError> {
+        self.macos_calls.lock().unwrap().push((
+            "store",
+            service.to_owned(),
+            account.to_owned(),
+            policy,
+        ));
+        if self.fail_write.load(Ordering::SeqCst)
+            || self.fail_account.lock().unwrap().as_deref() == Some(account)
+        {
+            return Err(KeychainError::BackendFailure);
+        }
+        let stored = if self.corrupt_readback.load(Ordering::SeqCst) {
+            Zeroizing::new(b"corrupted".to_vec())
+        } else {
+            Zeroizing::new(secret.to_vec())
+        };
+        self.values
+            .lock()
+            .unwrap()
+            .insert(account.to_owned(), stored);
+        Ok(())
+    }
+
+    fn get_generic_password(
+        &self,
+        service: &str,
+        account: &str,
+        policy: MacOsKeychainItemPolicy,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        self.macos_calls.lock().unwrap().push((
+            "lookup",
+            service.to_owned(),
+            account.to_owned(),
+            policy,
+        ));
+        Ok(self.values.lock().unwrap().get(account).cloned())
+    }
+
+    fn delete_generic_password(
+        &self,
+        service: &str,
+        account: &str,
+        policy: MacOsKeychainItemPolicy,
+    ) -> Result<bool, KeychainError> {
+        self.macos_calls.lock().unwrap().push((
+            "delete",
+            service.to_owned(),
+            account.to_owned(),
+            policy,
+        ));
+        Ok(self.values.lock().unwrap().remove(account).is_some())
+    }
 }
 impl OsKeychainProcessRunner for LocalExchangeRunner {
     fn run_piped(
@@ -1523,6 +1738,10 @@ impl OsKeychainProcessRunner for LocalExchangeRunner {
         args: &[String],
         input: Option<&[u8]>,
     ) -> Result<OsKeychainExecOutput, KeychainError> {
+        assert_ne!(
+            program, "/usr/bin/security",
+            "LocalExchangeBackend must use native Security.framework on macOS, never /usr/bin/security"
+        );
         let input = input.unwrap_or_default();
         self.calls.lock().unwrap().push((
             program.into(),
@@ -1569,37 +1788,9 @@ impl OsKeychainProcessRunner for LocalExchangeRunner {
                 output.extend_from_slice(b"\r\n");
             }
             stderr_has_bytes = true; // Harmless progress output must not turn success into failure.
-        } else if args == ["-i"] {
-            let line = core::str::from_utf8(input).unwrap();
-            let account = line
-                .split(" -a ")
-                .nth(1)
-                .unwrap()
-                .split(' ')
-                .next()
-                .unwrap();
-            let raw = line
-                .split(" -w \"")
-                .nth(1)
-                .unwrap()
-                .rsplit_once("\" \"")
-                .unwrap()
-                .0;
-            if self.fail_write.load(Ordering::SeqCst) {
-                return Err(KeychainError::BackendFailure);
-            }
-            values.insert(
-                account.into(),
-                Zeroizing::new(unescape_macos_interactive_arg(raw).into_bytes()),
-            );
         } else {
-            let mac = program == "/usr/bin/security";
-            let account = if mac {
-                args[4].clone()
-            } else {
-                let attribute = |name| &args[args.iter().position(|v| v == name).unwrap() + 1];
-                format!("{}:{}", attribute("account"), attribute("machine"))
-            };
+            let attribute = |name| &args[args.iter().position(|v| v == name).unwrap() + 1];
+            let account = format!("{}:{}", attribute("account"), attribute("machine"));
             match args[0].as_str() {
                 "store" => {
                     if self.fail_write.load(Ordering::SeqCst)
@@ -1609,18 +1800,14 @@ impl OsKeychainProcessRunner for LocalExchangeRunner {
                     }
                     values.insert(account, Zeroizing::new(input.into()));
                 }
-                "clear" | "delete-generic-password" => {
+                "clear" => {
                     values.remove(&account);
-                    stderr_has_bytes = mac;
                 }
                 _ => match values.get(&account) {
                     Some(v) => {
                         output.extend_from_slice(v);
-                        if mac {
-                            output.push(b'\n');
-                        }
                     }
-                    None => status = if mac { 44 } else { 1 },
+                    None => status = 1,
                 },
             }
         }
@@ -1669,7 +1856,17 @@ fn local_exchange_store(
     root: Option<PathBuf>,
     runner: Arc<LocalExchangeRunner>,
 ) -> IssuerExchangeStore {
-    IssuerExchangeStore::with_backend(local_exchange_backend(platform, root, runner))
+    let backend = if platform == OsKeychainPlatform::MacOsSecurity {
+        LocalExchangeBackend::with_macos_client(
+            local_exchange_test_root(platform, root),
+            runner.clone(),
+            Arc::new(TestMachine("M1")),
+            runner,
+        )
+    } else {
+        local_exchange_backend(platform, root, runner)
+    };
+    IssuerExchangeStore::with_backend(backend)
 }
 fn local_exchange_backend(
     platform: OsKeychainPlatform,
@@ -2150,31 +2347,39 @@ fn exchange_commands_are_local_and_never_put_credentials_on_argv() {
             .unwrap();
         store.load(EXCHANGE_ISSUER).unwrap();
         store.delete_issuer(EXCHANGE_ISSUER).unwrap();
-        for (program, args, stdin) in runner.calls.lock().unwrap().iter() {
-            let argv = args.join(" ");
-            for forbidden in [
-                entry.installation_id(),
-                "access_fixture_0123456789",
-                "refresh_fixture_0123456789",
-            ] {
-                assert!(!argv.contains(forbidden));
-            }
-            if platform == OsKeychainPlatform::MacOsSecurity {
-                assert_eq!(program, "/usr/bin/security");
-                if args == &["-i"] {
-                    let line = core::str::from_utf8(stdin).unwrap();
-                    assert!(line.contains("-G local-nonsynchronizing"));
-                    assert!(line.ends_with("Library/Keychains/login.keychain-db\"\n"));
-                    assert!(!line.contains("iCloud"));
-                } else {
-                    assert!(argv.ends_with("Library/Keychains/login.keychain-db"));
+        if platform == OsKeychainPlatform::MacOsSecurity {
+            assert!(
+                runner.calls.lock().unwrap().is_empty(),
+                "macOS LocalExchangeBackend must never spawn /usr/bin/security or any subprocess"
+            );
+            let mac_calls = runner.macos_calls.lock().unwrap();
+            assert!(!mac_calls.is_empty());
+            for (_, service, account, policy) in mac_calls.iter() {
+                assert_eq!(service, MACOS_LOCAL_EXCHANGE_SERVICE);
+                assert!(policy.local_only);
+                for forbidden in [
+                    entry.installation_id(),
+                    "access_fixture_0123456789",
+                    "refresh_fixture_0123456789",
+                ] {
+                    assert!(!account.contains(forbidden));
                 }
-            } else {
+            }
+        } else {
+            for (_, args, _) in runner.calls.lock().unwrap().iter() {
+                let argv = args.join(" ");
+                for forbidden in [
+                    entry.installation_id(),
+                    "access_fixture_0123456789",
+                    "refresh_fixture_0123456789",
+                ] {
+                    assert!(!argv.contains(forbidden));
+                }
                 assert!(args.windows(2).any(|p| p == ["local", "true"]));
                 assert!(args.windows(2).any(|p| p == ["synchronizable", "false"]));
                 assert!(args
                     .windows(2)
-                    .any(|p| p == ["xdg:schema", "io.kodera.desktop.exchange.local"]));
+                    .any(|p| p == ["xdg:schema", MACOS_LOCAL_EXCHANGE_SERVICE]));
             }
         }
     }
@@ -2467,12 +2672,22 @@ fn assert_copied_entry_is_absent_on_another_machine(platform: OsKeychainPlatform
             fs::copy(file.path(), destination.join(file.file_name())).unwrap();
         }
     }
-    let restored = IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
-        platform,
-        local_exchange_test_root(platform, restored_root),
-        copied,
-        Arc::new(TestMachine("M2")),
-    ));
+    let restored_backend = if platform == OsKeychainPlatform::MacOsSecurity {
+        LocalExchangeBackend::with_macos_client(
+            local_exchange_test_root(platform, restored_root),
+            copied.clone(),
+            Arc::new(TestMachine("M2")),
+            copied,
+        )
+    } else {
+        LocalExchangeBackend::with_machine_identity(
+            platform,
+            local_exchange_test_root(platform, restored_root),
+            copied,
+            Arc::new(TestMachine("M2")),
+        )
+    };
+    let restored = IssuerExchangeStore::with_backend(restored_backend);
     assert!(restored.load(EXCHANGE_ISSUER).unwrap().is_none());
     assert_eq!(
         restored.store_session(
@@ -2604,12 +2819,23 @@ fn macos_maximum_payload_roundtrips_with_framing_and_delete_confirmation() {
             .expose_for_keychain_write(),
         access
     );
-    for (_, args, input) in runner.calls.lock().unwrap().iter() {
-        if args == &["-i"] {
-            assert!(input.len() < MAX_MACOS_SECURITY_INTERACTIVE_LINE_BYTES);
-        }
-    }
-    // The runner returns exit 0 with stderr bytes for this confirmation.
+    assert!(
+        runner.calls.lock().unwrap().is_empty(),
+        "macOS LocalExchangeBackend must never spawn subprocesses"
+    );
+    assert!(runner
+        .macos_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, svc, _, policy)| svc == MACOS_LOCAL_EXCHANGE_SERVICE && policy.local_only));
+    // Read-back mismatch fails closed rather than claiming durable storage.
+    runner.corrupt_readback.store(true, Ordering::SeqCst);
+    assert_eq!(
+        store.rotate_issuer(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendFailure
+    );
+    runner.corrupt_readback.store(false, Ordering::SeqCst);
     store.delete_issuer(EXCHANGE_ISSUER).unwrap();
     assert!(store.load(EXCHANGE_ISSUER).unwrap().is_none());
 }
@@ -2807,12 +3033,23 @@ fn each_exchange_operation_reads_machine_identity_once() {
             OsKeychainPlatform::WindowsPasswordVault => Some(scratch.join("AppData/Local")),
         };
         let identity = Arc::new(CountingMachine(AtomicU64::new(0)));
-        let store = IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
-            platform,
-            local_exchange_test_root(platform, root),
-            Arc::new(LocalExchangeRunner::default()),
-            identity.clone(),
-        ));
+        let runner = Arc::new(LocalExchangeRunner::default());
+        let backend = if platform == OsKeychainPlatform::MacOsSecurity {
+            LocalExchangeBackend::with_macos_client(
+                local_exchange_test_root(platform, root),
+                runner.clone(),
+                identity.clone(),
+                runner,
+            )
+        } else {
+            LocalExchangeBackend::with_machine_identity(
+                platform,
+                local_exchange_test_root(platform, root),
+                runner,
+                identity.clone(),
+            )
+        };
+        let store = IssuerExchangeStore::with_backend(backend);
         let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
         assert_eq!(identity.0.swap(0, Ordering::SeqCst), 1);
         store.load(EXCHANGE_ISSUER).unwrap();

@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::{
-    load_window_state, sanitize_and_clamp_window_state, save_window_state_atomic,
-    verify_embedded_tauri_conf_csp, DesktopShellError, MonitorWorkArea, PttModifier, PttTriggerKey,
-    SavedWindowState, WindowBounds,
+    load_window_state, resolve_desktop_csp, sanitize_and_clamp_window_state,
+    save_window_state_atomic, verify_embedded_tauri_conf_csp, DesktopShellError, MonitorWorkArea,
+    PttModifier, PttTriggerKey, SavedWindowState, WindowBounds,
 };
 use crate::{DeepLinkAdmissionPolicy, DesktopShellHost};
 use std::borrow::Cow;
@@ -268,12 +268,38 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
     let _ = DesktopShellHost::self_check()?;
     let embedded_csp = verify_embedded_tauri_conf_csp()
         .map_err(|_| DesktopShellError::SelfCheckFailed("csp_policy"))?;
+    let runtime_csp = resolve_desktop_csp(
+        &embedded_csp,
+        options.self_host_domain.as_deref(),
+        options.self_host_oidc_origin.as_deref(),
+    )
+    .map_err(|_| DesktopShellError::SelfCheckFailed("csp_policy"))?;
+    let self_host_nav = SelfHostNavigationScope::from_optional(
+        options.self_host_domain.as_deref(),
+        options.self_host_oidc_origin.as_deref(),
+    )
+    .map_err(|_| DesktopShellError::SelfCheckFailed("csp_policy"))?;
     verify_embedded_default_capability()
         .map_err(|_| DesktopShellError::SelfCheckFailed("capability_policy"))?;
 
-    let policy = DeepLinkAdmissionPolicy::kodera_default();
+    let mut policy = DeepLinkAdmissionPolicy::kodera_default();
+    if let Some(ref scope) = self_host_nav {
+        policy
+            .add_domain(scope.host())
+            .map_err(|_| DesktopShellError::SelfCheckFailed("csp_policy"))?;
+        if let Some(oidc_host) = scope.oidc_host() {
+            policy
+                .add_domain(oidc_host)
+                .map_err(|_| DesktopShellError::SelfCheckFailed("csp_policy"))?;
+        }
+    }
     let startup_url = if let Some(ref custom_url) = options.override_url {
-        match validate_navigation_url(custom_url, &policy, options.allow_dev_origin) {
+        match validate_navigation_url_with_self_host(
+            custom_url,
+            &policy,
+            options.allow_dev_origin,
+            self_host_nav.as_ref(),
+        ) {
             Ok(
                 NavigationDecision::AllowInternalAsset { .. }
                 | NavigationDecision::AllowTrustedWebOrigin { .. },
@@ -311,9 +337,11 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
     let popup_proxy = event_loop.create_proxy();
     let nav_policy = policy.clone();
     let popup_policy = policy;
+    let nav_self_host = self_host_nav.clone();
+    let popup_self_host = self_host_nav;
     let allow_dev = options.allow_dev_origin;
     let asset_root = options.asset_root.clone();
-    let csp_for_protocol = embedded_csp;
+    let csp_for_protocol = runtime_csp;
 
     let builder = WebViewBuilder::new()
         .with_custom_protocol(
@@ -377,7 +405,12 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
             }
         })
         .with_navigation_handler(move |target_url| {
-            match validate_navigation_url(&target_url, &nav_policy, allow_dev) {
+            match validate_navigation_url_with_self_host(
+                &target_url,
+                &nav_policy,
+                allow_dev,
+                nav_self_host.as_ref(),
+            ) {
                 Ok(
                     NavigationDecision::AllowInternalAsset { .. }
                     | NavigationDecision::AllowTrustedWebOrigin { .. },
@@ -394,7 +427,12 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
         })
         .with_new_window_req_handler(move |target_url, _features| {
             if let Ok(NavigationDecision::InterceptDeepLink(admitted)) =
-                validate_navigation_url(&target_url, &popup_policy, allow_dev)
+                validate_navigation_url_with_self_host(
+                    &target_url,
+                    &popup_policy,
+                    allow_dev,
+                    popup_self_host.as_ref(),
+                )
             {
                 let _ = popup_proxy.send_event(DesktopUserEvent::InterceptedDeepLink {
                     generation: popup_generation.load(std::sync::atomic::Ordering::SeqCst),

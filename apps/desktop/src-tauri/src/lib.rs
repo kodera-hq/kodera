@@ -1,6 +1,6 @@
 //! Kodera Desktop (`apps/desktop/src-tauri`)
 //!
-//! Native Rust runtime backing the Tauri v2 desktop application:
+//! Native Rust runtime backing the `tao`/`wry` Tauri-compatible desktop application:
 //! 1. Links [`kodera_rs`] for unified device identity, MLS session envelopes, and `#proximity`
 //!    offline BLE/Wi-Fi frame validation. The channel was first named `#urgence`; its frozen v1
 //!    wire bytes and its legacy JSON route names are unchanged.
@@ -48,7 +48,10 @@ pub use commands::{
     REGISTERED_DESKTOP_COMMANDS,
 };
 pub use csp_policy::{
-    verify_desktop_csp, verify_embedded_tauri_conf_csp, CspPolicyError, APPROVED_CONNECT_SOURCES,
+    build_desktop_csp_for_self_host, resolve_desktop_csp, self_host_connect_sources,
+    validate_self_host_domain, validate_self_host_oidc_origin, verify_desktop_csp,
+    verify_desktop_csp_for_host, verify_embedded_tauri_conf_csp, CspPolicyError,
+    APPROVED_CONNECT_SOURCES,
 };
 pub use deeplink::{
     route_deep_link, AdmittedDeepLink, DeepLinkAdmissionPolicy, DeepLinkError, KoderaDeepLink,
@@ -56,24 +59,29 @@ pub use deeplink::{
     MAX_ADMITTED_DEEP_LINK_DOMAINS, MAX_DEEP_LINK_BYTES, MAX_MATRIX_VIA_SERVERS,
 };
 pub use gui::{
-    build_ipc_init_script, launch_desktop_gui, resolve_asset_response, validate_navigation_url,
+    build_ipc_init_script, launch_desktop_gui, resolve_asset_response,
+    resolve_asset_response_for_self_host, validate_navigation_url,
+    validate_navigation_url_for_os_with_self_host, validate_navigation_url_with_self_host,
     AssetHttpPayload, DesktopGuiOptions, DesktopWebViewBridge, GuiWindowAction,
     NativeStackFolderPicker, NavigationDecision, NavigationGuardError, OsNativeStackFolderPicker,
-    WebViewIpcError, WebViewIpcOutcome, APPROVED_AUTH_ORIGIN_PREFIX, APPROVED_DEV_ORIGINS,
-    APPROVED_WEB_APP_ORIGINS, CUSTOM_ASSET_SCHEME, DESKTOP_WINDOW_TITLE, GUI_DEFAULT_HEIGHT,
-    GUI_DEFAULT_WIDTH, GUI_MIN_HEIGHT, GUI_MIN_WIDTH,
+    SelfHostNavigationScope, WebViewIpcError, WebViewIpcOutcome, APPROVED_AUTH_ORIGIN_PREFIX,
+    APPROVED_DEV_ORIGINS, APPROVED_WEB_APP_ORIGINS, CUSTOM_ASSET_SCHEME, DESKTOP_WINDOW_TITLE,
+    GUI_DEFAULT_HEIGHT, GUI_DEFAULT_WIDTH, GUI_MIN_HEIGHT, GUI_MIN_WIDTH,
 };
+#[cfg(target_os = "macos")]
+pub use keychain::SecurityFrameworkKeychainClient;
 pub use keychain::{
-    build_keychain_slot, default_keychain_index_path, metadata_exposes_secret,
+    build_keychain_slot, default_keychain_index_path, map_macos_os_status, metadata_exposes_secret,
     validate_keychain_account_id, validate_keychain_service_id, EphemeralKeychainBackend,
     KeychainBackend, KeychainCredentialStatus, KeychainCredentialStore, KeychainError,
     KeychainPersistence, KeychainSecretKind, KeychainSessionMetadata, KeychainSlotDescriptor,
-    KeychainStoreOutcome, OsKeychainCommandSpec, OsKeychainExecOutput, OsKeychainPlatform,
-    OsKeychainProcessRunner, OsNativeKeychainBackend, RedactedSessionSecret,
-    StdOsKeychainProcessRunner, DEFAULT_OS_KEYCHAIN_TIMEOUT_MS, KEYCHAIN_SERVICE_NAMESPACE,
-    MAX_KEYCHAIN_ACCOUNT_BYTES, MAX_KEYCHAIN_INDEX_BYTES, MAX_KEYCHAIN_SECRET_BYTES,
-    MAX_KEYCHAIN_SERVICE_BYTES, MAX_KEYCHAIN_SLOTS_PER_ORG,
-    MAX_MACOS_SECURITY_INTERACTIVE_LINE_BYTES, MIN_KEYCHAIN_SECRET_BYTES,
+    KeychainStoreOutcome, MacOsKeychainClient, MacOsKeychainItemPolicy, OsKeychainCommandSpec,
+    OsKeychainExecOutput, OsKeychainPlatform, OsKeychainProcessRunner, OsNativeKeychainBackend,
+    RedactedSessionSecret, StdOsKeychainProcessRunner, UnsupportedMacOsKeychainClient,
+    DEFAULT_OS_KEYCHAIN_TIMEOUT_MS, KEYCHAIN_SERVICE_NAMESPACE, MACOS_ERR_SEC_ITEM_NOT_FOUND,
+    MACOS_LOCAL_EXCHANGE_SERVICE, MAX_KEYCHAIN_ACCOUNT_BYTES, MAX_KEYCHAIN_INDEX_BYTES,
+    MAX_KEYCHAIN_SECRET_BYTES, MAX_KEYCHAIN_SERVICE_BYTES, MAX_KEYCHAIN_SLOTS_PER_ORG,
+    MIN_KEYCHAIN_SECRET_BYTES,
 };
 pub use media_controls::{
     MediaCaptureController, MediaCaptureError, MediaCaptureStateSnapshot, ScreenShareSurface,
@@ -128,7 +136,7 @@ pub use window_state::{
     TITLEBAR_REACHABLE_HEIGHT_PX,
 };
 
-/// Canonical reverse-DNS bundle identifier for the Kodera Tauri v2 shell.
+/// Canonical reverse-DNS bundle identifier for the Kodera desktop shell manifest.
 pub const DESKTOP_APP_IDENTIFIER: &str = "io.kodera.desktop";
 
 pub use cloud_planner::{

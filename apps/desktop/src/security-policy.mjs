@@ -219,38 +219,126 @@ export function validateClientDeepLinkUri(
 }
 
 /**
- * Validates Tauri v2 `tauri.conf.json` and `capabilities/default.json` security invariants.
- * Throws a descriptive `Error` when any least-privilege or CSP invariant is violated.
+ * Validates a canonical lowercase public DNS hostname for a Self-Host Wizard deployment,
+ * matching Rust `kodera_rs::validate_docs_host`.
  *
- * @param {Record<string, any>} config
- * @param {Record<string, any> | null | undefined} defaultCapability
+ * Rejects wildcards, IP literals, loopback, `.localhost`/`.local`/`.internal`, schemes,
+ * ports, paths, userinfo, uppercase letters, whitespace, and control characters.
+ *
+ * @param {string} raw
+ * @returns {string}
  */
-export function validateTauriSecurityInvariants(config, defaultCapability) {
-  if (config?.identifier !== DESKTOP_APP_IDENTIFIER) {
-    throw new Error('identifier must match the desktop app');
+export function validateSelfHostDomain(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 253) {
+    throw new Error('invalid_self_host_domain');
   }
-  if (config?.productName !== DESKTOP_PRODUCT_NAME) {
-    throw new Error('productName must be Kodera');
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f) {
+      throw new Error('invalid_self_host_domain');
+    }
   }
-  if (config?.version !== DESKTOP_APP_VERSION) {
-    throw new Error('version must match the desktop app');
+  if (
+    raw === 'localhost'
+    || raw.endsWith('.localhost')
+    || raw.endsWith('.local')
+    || raw.endsWith('.internal')
+  ) {
+    throw new Error('invalid_self_host_domain');
   }
-  if (config?.build?.frontendDist !== '../../web/dist') {
-    throw new Error('frontendDist must use the web bundle');
+  const labels = raw.split('.');
+  if (labels.length < 2) {
+    throw new Error('invalid_self_host_domain');
   }
-  const tray = config?.app?.trayIcon;
-  if (!tray || typeof tray !== 'object' || tray.id !== 'kodera-tray' || tray.iconPath !== 'icons/32x32.png') {
-    throw new Error('trayIcon must configure kodera-tray with icons/32x32.png');
+  for (const label of labels) {
+    if (
+      label.length === 0
+      || label.length > 63
+      || label.startsWith('-')
+      || label.endsWith('-')
+      || !/^[a-z0-9-]+$/u.test(label)
+    ) {
+      throw new Error('invalid_self_host_domain');
+    }
   }
+  const tld = labels[labels.length - 1];
+  if (tld.length < 2 || !/^[a-z]+$/u.test(tld)) {
+    throw new Error('invalid_self_host_domain');
+  }
+  return raw;
+}
 
-  const csp = config?.app?.security?.csp;
-  if (typeof csp !== 'string' || csp.trim().length === 0) {
+/**
+ * Validates an optional external OIDC provider origin (`https://<valid-host>`) and returns
+ * its canonical hostname.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+export function validateSelfHostOidcOrigin(raw) {
+  if (typeof raw !== 'string' || !raw.startsWith('https://')) {
+    throw new Error('invalid_oidc_origin');
+  }
+  const host = raw.slice('https://'.length);
+  try {
+    return validateSelfHostDomain(host);
+  } catch {
+    throw new Error('invalid_oidc_origin');
+  }
+}
+
+/**
+ * Computes the exact explicit path-scoped `connect-src` tokens for a validated self-host domain
+ * and optional external OIDC origin.
+ *
+ * @param {string} selfHostDomain
+ * @param {string | null | undefined} [oidcOrigin]
+ * @returns {string[]}
+ */
+export function buildSelfHostConnectSources(selfHostDomain, oidcOrigin = null) {
+  const host = validateSelfHostDomain(selfHostDomain);
+  const oidcHost = oidcOrigin != null ? validateSelfHostOidcOrigin(oidcOrigin) : null;
+  const sources = [
+    `https://${host}/api/v1/`,
+    `https://${host}/.well-known/matrix/client`,
+    `https://${host}/_matrix/`,
+    `https://${host}/_kodera/rooms/token`,
+    `wss://${host}/rtc`,
+    `wss://${host}/rtc/v1`,
+    `wss://${host}/rtc/validate`,
+    `wss://${host}/rtc/v1/validate`,
+    `wss://${host}/documents/collab`,
+  ];
+  if (oidcHost !== null) {
+    sources.push(`https://${oidcHost}/realms/`);
+  }
+  return sources;
+}
+
+/**
+ * Validates a desktop CSP string against Kodera Desktop's strict WebView policy, optionally
+ * admitting the exact path-scoped `connect-src` origins for a validated self-host deployment.
+ *
+ * @param {string} rawCsp
+ * @param {string | null | undefined} [selfHostDomain]
+ * @param {string | null | undefined} [oidcOrigin]
+ */
+export function verifyDesktopCspForHost(rawCsp, selfHostDomain = null, oidcOrigin = null) {
+  if (typeof rawCsp !== 'string' || rawCsp.trim().length === 0) {
     throw new Error('CSP must be present');
   }
-  if (/unsafe-eval/iu.test(csp)) {
+  if (/unsafe-eval/iu.test(rawCsp)) {
     throw new Error("CSP must forbid 'unsafe-eval'");
   }
-  const directives = csp
+  if (selfHostDomain == null && oidcOrigin != null) {
+    throw new Error('invalid_self_host_domain');
+  }
+
+  const extraConnectSources =
+    selfHostDomain != null ? buildSelfHostConnectSources(selfHostDomain, oidcOrigin) : [];
+  const approvedConnect = [...new Set([...APPROVED_CONNECT_SOURCES, ...extraConnectSources])];
+
+  const directives = rawCsp
     .split(';')
     .map((part) => part.trim())
     .filter(Boolean)
@@ -259,7 +347,7 @@ export function validateTauriSecurityInvariants(config, defaultCapability) {
   const expectedSources = new Map([
     ['default-src', ["'self'"]],
     ['script-src-attr', ["'none'"]],
-    ['connect-src', [...APPROVED_CONNECT_SOURCES]],
+    ['connect-src', approvedConnect],
     ['img-src', ["'self'", 'data:', 'blob:']],
     ['media-src', ["'self'", 'blob:']],
     ['worker-src', ["'self'", 'blob:']],
@@ -289,6 +377,74 @@ export function validateTauriSecurityInvariants(config, defaultCapability) {
   if (directives.length !== expectedSources.size) {
     throw new Error('CSP must contain only approved directives');
   }
+}
+
+/**
+ * Builds a strictly validated runtime CSP by extending the baseline `tauri.conf.json` policy's
+ * `connect-src` directive with ONLY explicit path-scoped origins for `selfHostDomain` (and
+ * optional external `oidcOrigin`), then re-validating fail-closed.
+ *
+ * @param {string} baseCsp
+ * @param {string} selfHostDomain
+ * @param {string | null | undefined} [oidcOrigin]
+ * @returns {string}
+ */
+export function buildDesktopCspForSelfHost(baseCsp, selfHostDomain, oidcOrigin = null) {
+  verifyDesktopCspForHost(baseCsp, null, null);
+  const extraSources = buildSelfHostConnectSources(selfHostDomain, oidcOrigin);
+
+  const segments = baseCsp
+    .split(';')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const tokens = part.split(/\s+/u);
+      if (tokens[0] !== 'connect-src') {
+        return part;
+      }
+      const merged = [...tokens.slice(1)];
+      const seen = new Set(merged);
+      for (const extra of extraSources) {
+        if (!seen.has(extra)) {
+          seen.add(extra);
+          merged.push(extra);
+        }
+      }
+      return `connect-src ${merged.join(' ')}`;
+    });
+
+  const built = segments.join('; ');
+  verifyDesktopCspForHost(built, selfHostDomain, oidcOrigin);
+  return built;
+}
+
+/**
+ * Validates the `tao`/`wry` Tauri-compatible desktop manifest (`tauri.conf.json`) and
+ * `capabilities/default.json` security invariants.
+ * Throws a descriptive `Error` when any least-privilege or CSP invariant is violated.
+ *
+ * @param {Record<string, any>} config
+ * @param {Record<string, any> | null | undefined} defaultCapability
+ */
+export function validateTauriSecurityInvariants(config, defaultCapability) {
+  if (config?.identifier !== DESKTOP_APP_IDENTIFIER) {
+    throw new Error('identifier must match the desktop app');
+  }
+  if (config?.productName !== DESKTOP_PRODUCT_NAME) {
+    throw new Error('productName must be Kodera');
+  }
+  if (config?.version !== DESKTOP_APP_VERSION) {
+    throw new Error('version must match the desktop app');
+  }
+  if (config?.build?.frontendDist !== '../../web/dist') {
+    throw new Error('frontendDist must use the web bundle');
+  }
+  const tray = config?.app?.trayIcon;
+  if (!tray || typeof tray !== 'object' || tray.id !== 'kodera-tray' || tray.iconPath !== 'icons/32x32.png') {
+    throw new Error('trayIcon must configure kodera-tray with icons/32x32.png');
+  }
+
+  verifyDesktopCspForHost(config?.app?.security?.csp, null, null);
 
   if (
     config?.app?.security?.dangerousDisableAssetCspModification !== undefined

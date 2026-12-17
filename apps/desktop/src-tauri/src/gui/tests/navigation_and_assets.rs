@@ -205,6 +205,97 @@ fn custom_asset_protocol_attaches_verified_csp_and_blocks_traversal() {
 
     let traversal = resolve_asset_response(None, "/../../Cargo.toml", &csp);
     assert_eq!(traversal.status, 400);
+
+    // Self-host runtime asset resolution attaches validated path-scoped connect-src origins.
+    let self_host_index = resolve_asset_response_for_self_host(
+        None,
+        "/",
+        &csp,
+        Some("chat.acme.example"),
+        Some("https://sso.acme.example"),
+    )
+    .unwrap();
+    assert_eq!(self_host_index.status, 200);
+    assert!(self_host_index
+        .csp_header
+        .contains("https://chat.acme.example/api/v1/"));
+    assert!(self_host_index
+        .csp_header
+        .contains("wss://chat.acme.example/documents/collab"));
+    assert!(self_host_index
+        .csp_header
+        .contains("https://sso.acme.example/realms/"));
+
+    // Invalid self-host domain fails closed before serving assets.
+    assert_eq!(
+        resolve_asset_response_for_self_host(None, "/", &csp, Some("*.acme.example"), None),
+        Err(crate::CspPolicyError::InvalidSelfHostDomain)
+    );
+}
+
+#[test]
+fn self_host_navigation_scope_admits_validated_host_and_scoped_oidc_prefix_only() {
+    let policy = DeepLinkAdmissionPolicy::kodera_default();
+    let scope = SelfHostNavigationScope::new("chat.acme.example", Some("https://sso.acme.example"))
+        .unwrap();
+    assert_eq!(scope.host(), "chat.acme.example");
+    assert_eq!(scope.oidc_host(), Some("sso.acme.example"));
+
+    assert_eq!(
+        validate_navigation_url_with_self_host(
+            "https://chat.acme.example/channels/general",
+            &policy,
+            false,
+            Some(&scope),
+        )
+        .unwrap(),
+        NavigationDecision::AllowTrustedWebOrigin {
+            origin: "https://chat.acme.example".to_owned(),
+        }
+    );
+    assert_eq!(
+        validate_navigation_url_with_self_host(
+            "https://sso.acme.example/realms/community/protocol/openid-connect/auth",
+            &policy,
+            false,
+            Some(&scope),
+        )
+        .unwrap(),
+        NavigationDecision::AllowTrustedWebOrigin {
+            origin: "https://sso.acme.example".to_owned(),
+        }
+    );
+    // OIDC host outside `/realms/` and cleartext `http:` still fail closed.
+    assert_eq!(
+        validate_navigation_url_with_self_host(
+            "https://sso.acme.example/admin",
+            &policy,
+            false,
+            Some(&scope),
+        ),
+        Err(NavigationGuardError::UntrustedOrigin)
+    );
+    assert_eq!(
+        validate_navigation_url_with_self_host(
+            "http://chat.acme.example/",
+            &policy,
+            true,
+            Some(&scope),
+        ),
+        Err(NavigationGuardError::UntrustedOrigin)
+    );
+    // Without SelfHostNavigationScope, self-host origin remains blocked.
+    assert_eq!(
+        validate_navigation_url("https://chat.acme.example/", &policy, false),
+        Err(NavigationGuardError::UntrustedOrigin)
+    );
+    // Options builder trims and drops empty self-host values cleanly.
+    let opts = DesktopGuiOptions::from_values(None, Some("0"), None, None, false).with_self_host(
+        Some(" chat.acme.example ".to_owned()),
+        Some("   ".to_owned()),
+    );
+    assert_eq!(opts.self_host_domain.as_deref(), Some("chat.acme.example"));
+    assert_eq!(opts.self_host_oidc_origin, None);
 }
 
 #[test]

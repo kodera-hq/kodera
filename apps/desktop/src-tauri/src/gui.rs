@@ -263,7 +263,7 @@ mod picker;
 #[cfg(test)]
 mod tests;
 
-pub use assets::{resolve_asset_response, AssetHttpPayload};
+pub use assets::{resolve_asset_response, resolve_asset_response_for_self_host, AssetHttpPayload};
 pub use desktop_oidc::{
     NativeBrowserLauncher, NativeOidcHttpClient, NativeOidcHttpResponse, StdBrowserLauncher,
     StdOidcHttpClient,
@@ -272,8 +272,9 @@ pub use ipc_bridge::{DesktopWebViewBridge, GuiWindowAction, WebViewIpcError, Web
 #[cfg(feature = "desktop-app")]
 pub use native_runtime::launch_desktop_gui;
 pub use navigation::{
-    validate_navigation_url, validate_navigation_url_for_os, NavigationDecision,
-    NavigationGuardError,
+    validate_navigation_url, validate_navigation_url_for_os,
+    validate_navigation_url_for_os_with_self_host, validate_navigation_url_with_self_host,
+    NavigationDecision, NavigationGuardError, SelfHostNavigationScope,
 };
 pub use picker::{NativeStackFolderPicker, OsNativeStackFolderPicker};
 
@@ -569,6 +570,8 @@ pub struct DesktopGuiOptions {
     pub override_url: Option<String>,
     pub asset_root: Option<PathBuf>,
     pub allow_dev_origin: bool,
+    pub self_host_domain: Option<String>,
+    pub self_host_oidc_origin: Option<String>,
 }
 
 impl DesktopGuiOptions {
@@ -598,12 +601,30 @@ impl DesktopGuiOptions {
             override_url,
             asset_root,
             allow_dev_origin,
+            self_host_domain: None,
+            self_host_oidc_origin: None,
         }
+    }
+
+    pub fn with_self_host(
+        mut self,
+        self_host_domain: Option<String>,
+        self_host_oidc_origin: Option<String>,
+    ) -> Self {
+        self.self_host_domain = self_host_domain
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.self_host_oidc_origin = self_host_oidc_origin
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     pub fn from_environment(initial_deep_link: Option<AdmittedDeepLink>) -> Self {
         let dev_env = std::env::var("KODERA_DESKTOP_DEV").ok();
         let url_env = std::env::var("KODERA_DESKTOP_URL").ok();
+        let self_host_domain = std::env::var("KODERA_DESKTOP_SELF_HOST_DOMAIN").ok();
+        let self_host_oidc_origin = std::env::var("KODERA_DESKTOP_SELF_HOST_OIDC_ORIGIN").ok();
         let asset_root = discover_frontend_dist_dir();
         Self::from_values(
             initial_deep_link,
@@ -612,6 +633,7 @@ impl DesktopGuiOptions {
             asset_root,
             cfg!(debug_assertions),
         )
+        .with_self_host(self_host_domain, self_host_oidc_origin)
     }
 }
 

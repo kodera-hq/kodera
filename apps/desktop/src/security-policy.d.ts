@@ -25,6 +25,27 @@ export declare function validateClientDeepLinkUri(
   admittedDomains?: readonly string[],
 ): ClientDeepLinkValidationResult;
 
+export declare function validateSelfHostDomain(raw: string): string;
+
+export declare function validateSelfHostOidcOrigin(raw: string): string;
+
+export declare function buildSelfHostConnectSources(
+  selfHostDomain: string,
+  oidcOrigin?: string | null,
+): string[];
+
+export declare function verifyDesktopCspForHost(
+  rawCsp: string,
+  selfHostDomain?: string | null,
+  oidcOrigin?: string | null,
+): void;
+
+export declare function buildDesktopCspForSelfHost(
+  baseCsp: string,
+  selfHostDomain: string,
+  oidcOrigin?: string | null,
+): string;
+
 export declare function validateTauriSecurityInvariants(
   config: Record<string, unknown>,
   defaultCapability: Record<string, unknown> | null | undefined,

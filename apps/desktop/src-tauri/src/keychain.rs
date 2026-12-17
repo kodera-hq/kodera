@@ -37,10 +37,13 @@ pub(crate) use tests::{
     test_exchange_store_with_fingerprint_switch, test_linux_oidc_keychain,
 };
 
+#[cfg(target_os = "macos")]
+pub use os_backend::SecurityFrameworkKeychainClient;
 pub use os_backend::{
-    default_keychain_index_path, OsKeychainExecOutput, OsKeychainProcessRunner,
-    OsNativeKeychainBackend, StdOsKeychainProcessRunner, DEFAULT_OS_KEYCHAIN_TIMEOUT_MS,
-    MAX_KEYCHAIN_INDEX_BYTES, MAX_MACOS_SECURITY_INTERACTIVE_LINE_BYTES,
+    default_keychain_index_path, map_macos_os_status, MacOsKeychainClient, MacOsKeychainItemPolicy,
+    OsKeychainExecOutput, OsKeychainProcessRunner, OsNativeKeychainBackend,
+    StdOsKeychainProcessRunner, UnsupportedMacOsKeychainClient, DEFAULT_OS_KEYCHAIN_TIMEOUT_MS,
+    MACOS_ERR_SEC_ITEM_NOT_FOUND, MACOS_LOCAL_EXCHANGE_SERVICE, MAX_KEYCHAIN_INDEX_BYTES,
 };
 
 /// Canonical reverse-DNS prefix for all Kodera Desktop keychain services.
@@ -49,8 +52,7 @@ pub const KEYCHAIN_SERVICE_NAMESPACE: &str = "io.kodera.desktop";
 /// Minimum byte length for session tokens admitted to OS keychain storage.
 pub const MIN_KEYCHAIN_SECRET_BYTES: usize = 16;
 
-/// Maximum byte length for session tokens admitted to OS keychain storage (bounded safely below
-/// Apple `security -i` interactive line limits).
+/// Maximum byte length for session tokens admitted to OS keychain storage.
 pub const MAX_KEYCHAIN_SECRET_BYTES: usize = 3584;
 
 /// Maximum UTF-8 byte length of a keychain `service` identifier.
@@ -448,7 +450,12 @@ impl OsKeychainPlatform {
     }
 }
 
-/// Safe, `unsafe`-free OS keychain CLI specification for validated `(service, account)` slots.
+/// Safe, `unsafe`-free OS keychain CLI specification for validated `(service, account)` slots
+/// on platforms backed by external helpers (`secret-tool` on Linux, `PasswordVault` on Windows).
+///
+/// macOS uses native Apple `Security.framework` bindings directly and never spawns
+/// `/usr/bin/security`; CLI spec builders therefore return [`KeychainError::BackendUnavailable`]
+/// for [`OsKeychainPlatform::MacOsSecurity`].
 ///
 /// Secrets are never placed in public `args` (`secret_via_stdin` streams secret payloads over
 /// `Stdio::piped()`) and are never formatted in `Debug` or `Display`.
@@ -468,12 +475,7 @@ impl OsKeychainCommandSpec {
         validate_keychain_service_id(&slot.service_name)?;
         validate_keychain_account_id(&slot.account_name)?;
         Ok(match platform {
-            OsKeychainPlatform::MacOsSecurity => Self {
-                platform,
-                program: "/usr/bin/security".to_owned(),
-                args: vec!["-i".to_owned()],
-                secret_via_stdin: true,
-            },
+            OsKeychainPlatform::MacOsSecurity => return Err(KeychainError::BackendUnavailable),
             OsKeychainPlatform::LinuxSecretTool => Self {
                 platform,
                 program: os_backend::resolve_linux_secret_tool_program(),
@@ -508,19 +510,7 @@ impl OsKeychainCommandSpec {
         validate_keychain_service_id(&slot.service_name)?;
         validate_keychain_account_id(&slot.account_name)?;
         Ok(match platform {
-            OsKeychainPlatform::MacOsSecurity => Self {
-                platform,
-                program: "/usr/bin/security".to_owned(),
-                args: vec![
-                    "find-generic-password".to_owned(),
-                    "-s".to_owned(),
-                    slot.service_name.clone(),
-                    "-a".to_owned(),
-                    slot.account_name.clone(),
-                    "-w".to_owned(),
-                ],
-                secret_via_stdin: false,
-            },
+            OsKeychainPlatform::MacOsSecurity => return Err(KeychainError::BackendUnavailable),
             OsKeychainPlatform::LinuxSecretTool => Self {
                 platform,
                 program: os_backend::resolve_linux_secret_tool_program(),
@@ -554,18 +544,7 @@ impl OsKeychainCommandSpec {
         validate_keychain_service_id(&slot.service_name)?;
         validate_keychain_account_id(&slot.account_name)?;
         Ok(match platform {
-            OsKeychainPlatform::MacOsSecurity => Self {
-                platform,
-                program: "/usr/bin/security".to_owned(),
-                args: vec![
-                    "delete-generic-password".to_owned(),
-                    "-s".to_owned(),
-                    slot.service_name.clone(),
-                    "-a".to_owned(),
-                    slot.account_name.clone(),
-                ],
-                secret_via_stdin: false,
-            },
+            OsKeychainPlatform::MacOsSecurity => return Err(KeychainError::BackendUnavailable),
             OsKeychainPlatform::LinuxSecretTool => Self {
                 platform,
                 program: os_backend::resolve_linux_secret_tool_program(),

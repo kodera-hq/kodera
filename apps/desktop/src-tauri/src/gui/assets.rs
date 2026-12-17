@@ -120,6 +120,24 @@ pub struct AssetHttpPayload {
     pub body: Vec<u8>,
 }
 
+/// Resolves a `kodera-asset://localhost/<path>` request while dynamically aligning the attached
+/// Content Security Policy `connect-src` with an optional validated Self-Host Wizard deployment.
+pub fn resolve_asset_response_for_self_host(
+    asset_root: Option<&Path>,
+    raw_request_path: &str,
+    base_csp: &str,
+    self_host_domain: Option<&str>,
+    oidc_origin: Option<&str>,
+) -> Result<AssetHttpPayload, crate::csp_policy::CspPolicyError> {
+    let runtime_csp =
+        crate::csp_policy::resolve_desktop_csp(base_csp, self_host_domain, oidc_origin)?;
+    Ok(resolve_asset_response(
+        asset_root,
+        raw_request_path,
+        &runtime_csp,
+    ))
+}
+
 /// Resolves a `kodera-asset://localhost/<path>` request against an optional `apps/web/dist`
 /// bundle directory (enforcing canonical path containment) or falls back to the CSP-clean
 /// embedded Kodera Desktop bootstrap shell.

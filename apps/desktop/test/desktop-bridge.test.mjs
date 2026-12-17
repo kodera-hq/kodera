@@ -16,11 +16,13 @@ import {
   SCREEN_SHARE_SURFACES,
   TRAY_MENU_ITEM_IDS,
   createDesktopClient,
+  buildDesktopCspForSelfHost,
   formatUnreadBadgeLabel,
   isTauriDesktopRuntime,
   resolveTauriInternals,
   validateClientDeepLinkUri,
   validateTauriSecurityInvariants,
+  verifyDesktopCspForHost,
 } from '../src/index.mjs';
 import { buildPackagingPlan, runCli as runDesktopCli } from '../scripts/desktop-cli.mjs';
 
@@ -505,6 +507,68 @@ test('tauri.conf.json and capabilities/default.json satisfy security invariants 
   // Client deep-link validator rejects traversal and credentials.
   assert.equal(validateClientDeepLinkUri('kodera://workspace/../etc').ok, false);
   assert.equal(validateClientDeepLinkUri('kodera://user@workspace/acme').ok, false);
+
+  // Dynamic self-host CSP builder appends only explicit path-scoped origins and fails closed.
+  const selfHostCsp = buildDesktopCspForSelfHost(conf.app.security.csp, 'chat.acme.example');
+  assert.ok(selfHostCsp.includes('https://chat.acme.example/api/v1/'));
+  assert.ok(selfHostCsp.includes('https://chat.acme.example/.well-known/matrix/client'));
+  assert.ok(selfHostCsp.includes('https://chat.acme.example/_matrix/'));
+  assert.ok(selfHostCsp.includes('https://chat.acme.example/_kodera/rooms/token'));
+  assert.ok(selfHostCsp.includes('wss://chat.acme.example/rtc'));
+  assert.ok(selfHostCsp.includes('wss://chat.acme.example/documents/collab'));
+  verifyDesktopCspForHost(selfHostCsp, 'chat.acme.example');
+  // Baseline verifier must still reject the self-host-expanded CSP.
+  assert.throws(() => verifyDesktopCspForHost(selfHostCsp), /connect-src must use only approved sources/u);
+
+  const selfHostWithOidc = buildDesktopCspForSelfHost(
+    conf.app.security.csp,
+    'chat.acme.example',
+    'https://sso.acme.example',
+  );
+  assert.ok(selfHostWithOidc.includes('https://sso.acme.example/realms/'));
+  verifyDesktopCspForHost(selfHostWithOidc, 'chat.acme.example', 'https://sso.acme.example');
+  assert.throws(
+    () => verifyDesktopCspForHost(
+      selfHostWithOidc.replace('https://sso.acme.example/realms/', 'https://sso.acme.example'),
+      'chat.acme.example',
+      'https://sso.acme.example',
+    ),
+    /connect-src must use only approved sources/u,
+  );
+
+  for (const badHost of [
+    '',
+    '*.acme.example',
+    '127.0.0.1',
+    'localhost',
+    'chat.localhost',
+    'http://chat.acme.example',
+    'chat.acme.example:8443',
+    'chat.acme.example/path',
+    'user@chat.acme.example',
+    'CHAT.ACME.EXAMPLE',
+    'chat.acme.example; default-src *',
+  ]) {
+    assert.throws(
+      () => buildDesktopCspForSelfHost(conf.app.security.csp, badHost),
+      /invalid_self_host_domain/u,
+      `must reject invalid self-host domain ${badHost}`,
+    );
+  }
+  for (const badOidc of [
+    'http://sso.acme.example',
+    'ws://sso.acme.example',
+    'https://*.acme.example',
+    'https://127.0.0.1',
+    'https://sso.acme.example:8443',
+    'https://sso.acme.example/realms/main',
+  ]) {
+    assert.throws(
+      () => buildDesktopCspForSelfHost(conf.app.security.csp, 'chat.acme.example', badOidc),
+      /invalid_oidc_origin/u,
+      `must reject invalid OIDC origin ${badOidc}`,
+    );
+  }
 });
 
 test('multi-OS packaging planner covers macOS, Linux, and Windows without leaking signing secrets', () => {
@@ -534,38 +598,111 @@ test('multi-OS packaging planner covers macOS, Linux, and Windows without leakin
   assert.equal(runDesktopCli(['package', '--target', 'macos', '--dry-run']), 0);
 });
 
-function isCiEnabled(value) {
-  return Boolean(value) && !['0', 'false', 'no'].includes(value.toLowerCase());
+/**
+ * Resolves ordered candidate paths for the compiled `kodera-desktop` binary.
+ *
+ * When `KODERA_DESKTOP_BIN` is set, only that explicit binary path is accepted.
+ * Otherwise searches `CARGO_TARGET_DIR/{debug,release}`, workspace `../../target/{debug,release}`,
+ * and fallback `.cargo-target/{debug,release}` (with `.exe` on Windows).
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {NodeJS.Platform} [platform]
+ * @param {string} [desktopDirectory]
+ * @returns {string[]}
+ */
+function resolveDesktopBinaryCandidates(
+  env = process.env,
+  platform = process.platform,
+  desktopDirectory = desktopDir,
+) {
+  const explicit = typeof env.KODERA_DESKTOP_BIN === 'string' ? env.KODERA_DESKTOP_BIN.trim() : '';
+  if (explicit.length > 0) {
+    return [resolve(explicit)];
+  }
+  const binName = platform === 'win32' ? 'kodera-desktop.exe' : 'kodera-desktop';
+  /** @type {string[]} */
+  const candidates = [];
+  const cargoTargetDir = typeof env.CARGO_TARGET_DIR === 'string' ? env.CARGO_TARGET_DIR.trim() : '';
+  if (cargoTargetDir.length > 0) {
+    candidates.push(
+      join(cargoTargetDir, 'debug', binName),
+      join(cargoTargetDir, 'release', binName),
+    );
+  }
+  candidates.push(
+    join(desktopDirectory, '..', '..', 'target', 'debug', binName),
+    join(desktopDirectory, '..', '..', 'target', 'release', binName),
+    resolve(desktopDirectory, '..', '..', '..', '.cargo-target', 'debug', binName),
+    resolve(desktopDirectory, '..', '..', '..', '.cargo-target', 'release', binName),
+  );
+  return [...new Set(candidates)];
 }
 
-test('CI detection requires a binary for every non-empty value except explicit false values', () => {
-  for (const value of ['true', 'TRUE', '1', 'yes', 'YES', 'on', 'build']) {
-    assert.equal(isCiEnabled(value), true, `CI=${value}`);
+/**
+ * Resolves the compiled `kodera-desktop` binary path or fails closed when absent.
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {NodeJS.Platform} [platform]
+ * @param {string} [desktopDirectory]
+ * @param {(path: string) => boolean} [pathExists]
+ * @returns {string}
+ */
+function requireDesktopBinaryPath(
+  env = process.env,
+  platform = process.platform,
+  desktopDirectory = desktopDir,
+  pathExists = existsSync,
+) {
+  const candidates = resolveDesktopBinaryCandidates(env, platform, desktopDirectory);
+  const binPath = candidates.find((candidate) => pathExists(candidate));
+  if (!binPath) {
+    assert.fail(
+      `compiled kodera-desktop binary is required for smoke tests (searched: ${candidates.join(', ')}); `
+      + 'build it with: cargo build --locked -p kodera-desktop --features desktop-app --bin kodera-desktop',
+    );
   }
-  for (const value of [undefined, '', '0', 'false', 'FALSE', 'False', 'no', 'NO', 'No']) {
-    assert.equal(isCiEnabled(value), false, `CI=${value}`);
-  }
+  return binPath;
+}
+
+test('compiled desktop binary resolver supports env/target paths, Windows .exe, and fails closed when absent', () => {
+  const explicitPath = resolve('/opt/kodera/kodera-desktop');
+  assert.deepEqual(
+    resolveDesktopBinaryCandidates({ KODERA_DESKTOP_BIN: '/opt/kodera/kodera-desktop' }, 'linux', '/repo/apps/desktop'),
+    [explicitPath],
+  );
+  assert.equal(
+    requireDesktopBinaryPath(
+      { KODERA_DESKTOP_BIN: '/opt/kodera/kodera-desktop' },
+      'linux',
+      '/repo/apps/desktop',
+      (p) => p === explicitPath,
+    ),
+    explicitPath,
+  );
+
+  const winCandidates = resolveDesktopBinaryCandidates(
+    { CARGO_TARGET_DIR: '/custom-target' },
+    'win32',
+    '/repo/apps/desktop',
+  );
+  assert.equal(winCandidates[0], join('/custom-target', 'debug', 'kodera-desktop.exe'));
+  assert.equal(winCandidates[1], join('/custom-target', 'release', 'kodera-desktop.exe'));
+  assert.equal(winCandidates[2], join('/repo/apps/desktop', '..', '..', 'target', 'debug', 'kodera-desktop.exe'));
+  assert.equal(winCandidates[3], join('/repo/apps/desktop', '..', '..', 'target', 'release', 'kodera-desktop.exe'));
+
+  // Missing binary MUST fail closed both locally and in CI (never silently skip).
+  assert.throws(
+    () => requireDesktopBinaryPath({}, 'darwin', '/repo/apps/desktop', () => false),
+    /compiled kodera-desktop binary is required for smoke tests/u,
+  );
+  assert.throws(
+    () => requireDesktopBinaryPath({ KODERA_DESKTOP_BIN: '/missing/kodera-desktop' }, 'linux', '/repo/apps/desktop', () => false),
+    /compiled kodera-desktop binary is required for smoke tests/u,
+  );
 });
 
-test('compiled kodera-desktop binary passes --self-check and --ipc-stdio round-trip when present', (t) => {
-  const targetDir =
-    process.env.CARGO_TARGET_DIR
-    ?? resolve(desktopDir, '..', '..', '..', '.cargo-target');
-  const binName = process.platform === 'win32' ? 'kodera-desktop.exe' : 'kodera-desktop';
-  const candidates = [
-    join(targetDir, 'debug', binName),
-    join(desktopDir, '..', '..', 'target', 'debug', binName),
-  ];
-  const binPath = candidates.find((candidate) => existsSync(candidate));
-  if (!binPath) {
-    assert.equal(
-      isCiEnabled(process.env.CI),
-      false,
-      `kodera-desktop debug binary must be built before CI smoke tests (searched: ${candidates.join(', ')})`,
-    );
-    t.skip('kodera-desktop debug binary not built in current environment');
-    return;
-  }
+test('compiled kodera-desktop binary passes --self-check, --health, and --ipc-stdio round-trip', () => {
+  const binPath = requireDesktopBinaryPath();
 
   const selfCheck = spawnSync(binPath, ['--self-check'], { encoding: 'utf8' });
   assert.equal(selfCheck.status, 0);
