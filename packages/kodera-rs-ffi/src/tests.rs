@@ -2077,7 +2077,7 @@ mod ed25519_test_verify {
             0x1f83d9abfb41bd6b,
             0x5be0cd19137e2179,
         ];
-        for block in msg.chunks_exact(128) {
+        for block in msg.as_chunks::<128>().0 {
             let mut w = [0u64; 80];
             for i in 0..16 {
                 w[i] = u64::from_be_bytes(block[8 * i..8 * (i + 1)].try_into().unwrap());
@@ -2379,7 +2379,7 @@ mod ed25519_test_verify {
             }
         };
         let mut out = Vec::with_capacity(64);
-        for chunk in encoded.as_bytes().chunks_exact(4) {
+        for chunk in encoded.as_bytes().as_chunks::<4>().0 {
             let a = u32::from(val(chunk[0]));
             let b = u32::from(val(chunk[1]));
             let c = if chunk[2] == b'=' {
