@@ -167,6 +167,14 @@ class FileConfidentialClaimKeyStore internal constructor(
         }
     }
 
+    override fun listOperationClaimIds(roomId: String): List<String> {
+        if (!TrustPolicy.canonicalNonNilUUID(roomId)) throw IllegalArgumentException("Invalid roomId")
+        return exclusive {
+            val state = readStateLocked()
+            state.operationClaims.keys.filter { it.roomId == roomId }.map { it.operationId }
+        }
+    }
+
     private data class SlotKey(val roomId: String, val targetDeviceId: String, val epoch: Long)
     private data class OpKey(val roomId: String, val operationId: String)
     private class PersistedState(

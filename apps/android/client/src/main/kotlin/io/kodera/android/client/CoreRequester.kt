@@ -521,16 +521,16 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
 
         private val ANY_CASE_UUID = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
-        /** Broad confidential-route fence blocking generic `send()` for 5+ segments and any-case org UUIDs. */
+        /** Broad confidential-route fence blocking generic `send()` for 5+ segments and any-case route/UUIDs. */
         internal fun isConfidentialPath(path: String): Boolean {
             if (!staysOnOrigin(path)) return false
             val segments = path.substring(1).split('/')
             return segments.size >= 5 &&
-                segments[0] == "api" &&
-                segments[1] == "v1" &&
-                segments[2] == "organisations" &&
+                segments[0].lowercase(java.util.Locale.ROOT) == "api" &&
+                segments[1].lowercase(java.util.Locale.ROOT) == "v1" &&
+                segments[2].lowercase(java.util.Locale.ROOT) == "organisations" &&
                 ANY_CASE_UUID.matches(segments[3]) &&
-                segments[4] == "confidential"
+                segments[4].lowercase(java.util.Locale.ROOT) == "confidential"
         }
 
         /** Strict canonical confidential route accepted by `sendConfidential()`. */

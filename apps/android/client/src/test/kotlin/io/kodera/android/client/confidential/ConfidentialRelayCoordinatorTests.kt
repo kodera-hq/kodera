@@ -9,6 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.net.SocketTimeoutException
 import java.util.Base64
 import java.util.Collections
 import java.util.concurrent.CancellationException
@@ -705,6 +706,15 @@ class ConfidentialRelayCoordinatorTests {
         assertNull(transientSnap.terminalStop)
         assertTrue(engine.haltedStops.isEmpty())
 
+        // SocketTimeoutException (a subclass of InterruptedIOException) MUST NOT map to CancellationException
+        // and MUST NOT set the thread interrupt flag!
+        engine.joinHandler = { _, _ -> throw SocketTimeoutException("read timed out") }
+        val timeoutSnap = coordinator.sync()
+        assertEquals(ConfidentialRoomFailure.STORAGE, timeoutSnap.failure)
+        assertFalse("SocketTimeoutException must NOT set thread interrupt flag", Thread.currentThread().isInterrupted)
+        assertNull(timeoutSnap.terminalStop)
+        assertTrue(engine.haltedStops.isEmpty())
+
         // Definite membership/crypto refusal from join on older welcome without roster DOES halt into catchUpRequired!
         engine.joinHandler = { _, _ -> throw ConfidentialEngineException(ConfidentialEngineRefusal.UNAUTHORISED) }
         val haltedSnap = coordinator.sync()
@@ -983,8 +993,10 @@ class ConfidentialRelayCoordinatorTests {
         val deliveredMessages = mutableListOf<ConfidentialDeliveredMessage>()
         val ackedSequences = mutableListOf<Long>()
         val retiredCalls = mutableListOf<Pair<Long, List<ConfidentialDeliveryReceipt>>>()
+        val eventOrder = mutableListOf<String>()
         val expectedReceipt = ConfidentialDeliveryReceipt(3L, "mls:3:$hex64", hex64)
         var returnedReceipts: List<ConfidentialDeliveryReceipt>? = null
+        var acceptAck = true
         var emitPin = true
 
         val persistence = object : ConfidentialRoomPersistence {
@@ -995,6 +1007,7 @@ class ConfidentialRelayCoordinatorTests {
                 sequence: Long,
                 visibleReceipts: List<ConfidentialDeliveryReceipt>,
             ): Boolean {
+                eventOrder.add("retire:$sequence")
                 retiredCalls.add(sequence to visibleReceipts)
                 return visibleReceipts == listOf(expectedReceipt)
             }
@@ -1018,6 +1031,8 @@ class ConfidentialRelayCoordinatorTests {
                 ingestHandler = { _, _ -> ConfidentialIngestResult.MessageDelivered(3L, targetId, "secret-msg".toByteArray()) }
             }
             override fun acknowledgeDelivery(roomId: String, sequence: Long): Boolean {
+                eventOrder.add("ack:$sequence")
+                if (!acceptAck) return false
                 ackedSequences.add(sequence)
                 return true
             }
@@ -1051,13 +1066,75 @@ class ConfidentialRelayCoordinatorTests {
         assertTrue(retiredCalls.isEmpty())
         assertTrue(ackedSequences.isEmpty())
 
-        // 3) Returning real visible-history receipts retires the exact pin and acknowledges sequence 3!
+        // 3) If engine.acknowledgeDelivery fails, pin MUST stay unretired on disk (didDeliverVisibleHistory NOT called)!
         returnedReceipts = listOf(expectedReceipt)
+        acceptAck = false
+        assertEquals(ConfidentialRoomFailure.STORAGE, coordinator.sync().failure)
+        assertTrue("Pin MUST NOT be retired when acknowledgeDelivery fails", retiredCalls.isEmpty())
+        assertEquals(0L, coordinator.snapshot().durableCursor)
+
+        // 4) Once ack succeeds, engine.acknowledgeDelivery runs BEFORE didDeliverVisibleHistory retires the pin!
+        eventOrder.clear()
+        acceptAck = true
         val ok = coordinator.sync()
         assertEquals(ConfidentialRoomPhase.READY, ok.phase)
+        assertEquals(listOf("ack:3", "retire:3"), eventOrder)
         assertEquals(listOf(3L to listOf(expectedReceipt)), retiredCalls)
         assertEquals(listOf(3L), ackedSequences)
         assertArrayEquals("secret-msg".toByteArray(), deliveredMessages.last().plaintextPayload)
+    }
+
+    @Test fun multiReceiptPendingDeliveryAcknowledgesAllSequencesBeforePinRetirement() {
+        val r2 = ConfidentialDeliveryReceipt(2L, "mls:2:$hex64", hex64)
+        val r4 = ConfidentialDeliveryReceipt(4L, "mls:4:$hex64", hex64)
+        val r5 = ConfidentialDeliveryReceipt(5L, "mls:5:$hex64", hex64)
+        val pending = ConfidentialPendingDelivery(roomId, cursor = 5L, receipts = listOf(r5, r2, r4), sealedHistory = "KRY1-batch".toByteArray())
+        val events = mutableListOf<String>()
+        var pinStillPresent = true
+        var failAckAtSeq: Long? = 4L
+
+        val persistence = object : ConfidentialRoomPersistence {
+            override fun didAdvanceState(roomId: String, epoch: Long, cursor: Long) = ConfidentialPersistenceAck.Committed(epoch, cursor)
+            override fun pendingVisibleDeliveries(roomId: String) = if (pinStillPresent) listOf(pending) else emptyList()
+            override fun didDeliverVisibleHistory(roomId: String, sequence: Long, visibleReceipts: List<ConfidentialDeliveryReceipt>): Boolean {
+                events.add("retire:$sequence")
+                pinStillPresent = false
+                return true
+            }
+            override fun readHaltObligation(roomId: String) = ConfidentialHaltReadResult.None
+            override fun writeHaltObligation(roomId: String, stop: ConfidentialRoomStop) = true
+            override fun clearHaltObligation(roomId: String) = Unit
+        }
+        val relay = FakeRelay().apply {
+            discoverHandler = { discoveryOk(epoch = 1L) }
+            listHandler = { after -> emptyPage(1L, after) }
+        }
+        val engine = object : FakeEngine() {
+            init { restoreHandler = { ConfidentialRestoreResult.State(1L) } }
+            override fun acknowledgeDelivery(roomId: String, sequence: Long): Boolean {
+                events.add("ack:$sequence")
+                return sequence != failAckAtSeq
+            }
+        }
+        val coordinator = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            InMemoryConfidentialClaimKeyStore(), persistence, enabledGate,
+            onReplayPendingDelivery = { it.receipts },
+        )
+
+        // 1) Failure acknowledging sequence 4 leaves pin unretired on disk for the next retry!
+        assertEquals(ConfidentialRoomFailure.STORAGE, coordinator.sync().failure)
+        assertTrue("Pin MUST remain pending when any receipt ack fails", pinStillPresent)
+        assertEquals(listOf("ack:2", "ack:4"), events)
+
+        // 2) Next sync acknowledges all 3 receipt sequences in ascending order BEFORE retiring the pin!
+        events.clear()
+        failAckAtSeq = null
+        val snap = coordinator.sync()
+        assertEquals(ConfidentialRoomPhase.READY, snap.phase)
+        assertFalse(pinStillPresent)
+        assertEquals(listOf("ack:2", "ack:4", "ack:5", "retire:5"), events)
+        assertEquals(5L, snap.durableCursor)
     }
 
     @Test fun secondaryParkedRestoreRejectsMismatchedCommitRequestBodyInAcceptedAndUndecidedPaths() {
@@ -1214,6 +1291,32 @@ class ConfidentialRelayCoordinatorTests {
             assertEquals("Binding must NOT be cleared when settle fails", 0, clearCalls)
             assertEquals(1, backing.loadOperationClaims(roomId, commitOpId).size)
             assertNotNull(backing.load(roomId, targetId, 2L))
+
+            // Restart / next drain recovers the orphaned binding cleanly WITHOUT touching an active pendingCommit's binding!
+            val activeOpId = "01950000-0000-7000-8000-0000000000c9"
+            val activeClaimKey = "01950000-0000-7000-8000-0000000000f9"
+            backing.retainOrLoad(roomId, targetId, 3L) { ConfidentialRetainedClaim(activeClaimKey, signedClaimBody(targetId, 3L)) }
+            backing.bindOperationClaims(roomId, activeOpId, listOf(ConfidentialClaimTarget(targetId, 3L, activeClaimKey)))
+            val (activeCommitBody, _) = signedCommitBody(epoch = 3L)
+            val activePending = ConfidentialPendingCommit(activeOpId, activeCommitBody)
+            val relayRestart = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 3L) }
+                listHandler = { after -> emptyPage(epoch = 3L, after = after) }
+                commitHandler = { _, _ -> ConfidentialRelayResult.Failure(ConfidentialRelayError.Transport(TransportFailure.TIMEOUT)) }
+                readOpHandler = { _, op, _ -> ConfidentialRelayResult.Success(ConfidentialOperationOutcome.Unknown(op, 3L)) }
+            }
+            val engineRestart = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(3L, pendingCommit = activePending) }
+            }
+            val recoveredCoordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relayRestart, engineRestart,
+                backing, InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            recoveredCoordinator.sync()
+            assertTrue("Orphaned binding MUST be settled and cleared on next sync", backing.loadOperationClaims(roomId, commitOpId).isEmpty())
+            assertNull("Orphaned slot MUST be reclaimed on next sync", backing.load(roomId, targetId, 2L))
+            assertEquals("Active pendingCommit binding MUST remain untouched", 1, backing.loadOperationClaims(roomId, activeOpId).size)
+            assertNotNull("Active pendingCommit slot MUST remain untouched", backing.load(roomId, targetId, 3L))
         }
 
         // 3) Inline caller-supplied claimTargets WITHOUT a persisted disk binding are NOT settled!

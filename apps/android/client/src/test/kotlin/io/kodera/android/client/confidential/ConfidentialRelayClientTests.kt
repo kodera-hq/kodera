@@ -200,11 +200,15 @@ class ConfidentialRelayClientTests {
                     ),
                 )
                 // Generic CoreRequester.get/post refuses confidential paths even without query params,
-                // including 5-segment `/confidential` and uppercase org UUID variants!
+                // including 5-segment `/confidential`, uppercase org UUIDs, and mixed-case route literals!
                 val upperBase = "/api/v1/organisations/${orgId.uppercase()}/confidential"
+                val mixedCaseBase = "/API/V1/Organisations/${orgId.uppercase()}/CONFIDENTIAL"
                 assertEquals(CoreReply.PathRefused, requester.get(base) { it.code })
                 assertEquals(CoreReply.PathRefused, requester.get(upperBase) { it.code })
                 assertEquals(CoreReply.PathRefused, requester.get("$upperBase/key-backup") { it.code })
+                assertEquals(CoreReply.PathRefused, requester.get(mixedCaseBase) { it.code })
+                assertEquals(CoreReply.PathRefused, requester.get("$mixedCaseBase/key-backup") { it.code })
+                assertEquals(CoreReply.PathRefused, requester.post("/Api/v1/ORGANISATIONS/$orgId/Confidential/rooms/$roomId/commits", "{}".toByteArray()) { it.code })
                 assertEquals(CoreReply.PathRefused, requester.get(backup) { it.code })
                 assertEquals(CoreReply.PathRefused, requester.post(commits, "{}".toByteArray()) { it.code })
                 assertEquals(0, tokens.requested.get())

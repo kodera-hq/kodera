@@ -321,6 +321,9 @@ class ConfidentialRelayVaultBridge internal constructor(
         val current = snapshot.rooms.firstOrNull { it.scope.roomId == roomId } ?: return false
         val tx = transactions.terminalStopTransaction(roomId, current, stop) ?: return false
         if (tx.stop != stop || tx.epoch < current.epoch || tx.cursor < current.cursor) return false
+        // A terminal KRS1 stop seals the room permanently; refuse transactions carrying a history pin
+        // that could never be replayed or retired after the room is sealed.
+        if (tx.historyPin != null) return false
 
         val nextRoomGen = nextGenOrNull(tx.expectedRoomGeneration) ?: return false
         val nextMarksGen = nextGenOrNull(tx.expectedMarksGeneration) ?: return false
@@ -336,27 +339,10 @@ class ConfidentialRelayVaultBridge internal constructor(
             checkpoint = ConfidentialBytes(ConfidentialKrs1.encode(stop)),
             marks = tx.marks,
             pendingSends = tx.pendingSends,
-            historyPin = tx.historyPin,
+            historyPin = null,
         )
         return try {
-            val pin = tx.historyPin
-            if (pin != null) {
-                store.pinHistory(pin, authority)
-            }
-            try {
-                store.compareAndSwapRoom(request, authority)
-            } catch (error: ConfidentialVaultException) {
-                if (pin != null &&
-                    error.error != ConfidentialVaultError.CommittedDuringAbort &&
-                    authority.isCurrent()) {
-                    try {
-                        store.discardUncommittedHistoryPin(pin, authority)
-                    } catch (discardError: ConfidentialVaultException) {
-                        rethrowIfAuthorityInvalidated(discardError)
-                    }
-                }
-                throw error
-            }
+            store.compareAndSwapRoom(request, authority)
             true
         } catch (error: ConfidentialVaultException) {
             rethrowIfAuthorityInvalidated(error)

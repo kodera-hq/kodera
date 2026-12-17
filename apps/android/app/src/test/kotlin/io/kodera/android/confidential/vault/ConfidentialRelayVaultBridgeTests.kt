@@ -321,21 +321,37 @@ class ConfidentialRelayVaultBridgeTests {
         val claimStore = FileConfidentialClaimKeyStore(store.vaultDir, authority, checkNotMainThread = {})
 
         var staleStopGen = true
+        var includeDisallowedPin = false
         val provider = object : ConfidentialEngineTransactionProvider {
             override fun nextRoomTransaction(roomId: String, current: ConfidentialRoomRecord, epoch: ULong, effectiveCursor: ULong) = null
             override fun terminalStopTransaction(
                 roomId: String,
                 current: ConfidentialRoomRecord,
                 stop: ConfidentialRoomStop,
-            ): ConfidentialEngineTerminalStopTransaction = ConfidentialEngineTerminalStopTransaction(
-                expectedRoomGeneration = if (staleStopGen) current.generation + 99uL else current.generation,
-                expectedMarksGeneration = current.marksGeneration,
-                epoch = current.epoch,
-                cursor = current.cursor,
-                stop = stop,
-                marks = ConfidentialBytes("fresh-terminal-marks".toByteArray()),
-                pendingSends = ConfidentialList(listOf(ConfidentialPendingSend("pending-1", ConfidentialBytes("ct".toByteArray())))),
-            )
+            ): ConfidentialEngineTerminalStopTransaction {
+                val digest = "cd".repeat(32)
+                val pin = if (includeDisallowedPin) {
+                    ConfidentialHistoryPin(
+                        scope = current.scope,
+                        expectedGeneration = current.generation,
+                        generation = current.generation + 1uL,
+                        checkpointSha256 = ConfidentialBytes(ConfidentialKrs1.encode(stop)).digest(),
+                        cursor = current.cursor,
+                        receipts = ConfidentialList(listOf(ConfidentialHistoryReceipt(current.cursor, "mls:${current.cursor}:$digest", digest))),
+                        sealedHistory = ConfidentialBytes("KRY1-terminal".toByteArray()),
+                    )
+                } else null
+                return ConfidentialEngineTerminalStopTransaction(
+                    expectedRoomGeneration = if (staleStopGen) current.generation + 99uL else current.generation,
+                    expectedMarksGeneration = current.marksGeneration,
+                    epoch = current.epoch,
+                    cursor = current.cursor,
+                    stop = stop,
+                    marks = ConfidentialBytes("fresh-terminal-marks".toByteArray()),
+                    pendingSends = ConfidentialList(listOf(ConfidentialPendingSend("pending-1", ConfidentialBytes("ct".toByteArray())))),
+                    historyPin = pin,
+                )
+            }
         }
         val bridge = ConfidentialRelayVaultBridge(store, claimStore, authority, provider, enabledGate)
 
@@ -343,8 +359,15 @@ class ConfidentialRelayVaultBridgeTests {
         assertFalse(bridge.write(roomId, ConfidentialRoomStop.RE_ADMISSION_REQUIRED))
         assertEquals(ConfidentialHaltReadResult.None, bridge.readHaltObligation(roomId))
 
-        // Returns true ONLY when durable KRS1 CAS succeeds and survives restart!
+        // Terminal stop transaction carrying a historyPin MUST be refused without stranding any pin in the vault!
         staleStopGen = false
+        includeDisallowedPin = true
+        assertFalse(bridge.write(roomId, ConfidentialRoomStop.RE_ADMISSION_REQUIRED))
+        assertTrue("Terminal stop must NEVER strand an unretirable pin", store.pendingHistoryPins().isEmpty())
+        assertEquals(ConfidentialHaltReadResult.None, bridge.readHaltObligation(roomId))
+
+        // Returns true ONLY when durable KRS1 CAS succeeds and survives restart!
+        includeDisallowedPin = false
         assertTrue(bridge.write(roomId, ConfidentialRoomStop.RE_ADMISSION_REQUIRED))
         val reopened = openStore()
         val savedRoom = reopened.loadSnapshot().rooms.single()
@@ -452,6 +475,13 @@ class ConfidentialRelayVaultBridgeTests {
         // Prune old epochs below 3 reclaims slot at epoch 2.
         assertEquals(1, claimStore.pruneEpochsBelow(roomId, 3L))
         assertNull(claimStore.load(roomId, targetId, 2L))
+
+        // listOperationClaimIds persists across reopen and clears cleanly.
+        claimStore.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, claimKey1)))
+        val reopenedStore = FileConfidentialClaimKeyStore(store.vaultDir, authority, maxSlots = 4, checkNotMainThread = {})
+        assertEquals(listOf(commitOpId), reopenedStore.listOperationClaimIds(roomId))
+        reopenedStore.clearOperationClaims(roomId, commitOpId)
+        assertTrue(reopenedStore.listOperationClaimIds(roomId).isEmpty())
     }
 
     @Test fun rustFormatParkedCommitRestartSettlesExactBoundKeyWithoutTouchingReplacementClaim() {

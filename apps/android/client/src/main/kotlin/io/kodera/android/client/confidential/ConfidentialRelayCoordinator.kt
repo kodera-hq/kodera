@@ -98,6 +98,7 @@ interface ConfidentialClaimKeyStore {
     fun bindOperationClaims(roomId: String, operationId: String, targets: List<ConfidentialClaimTarget>)
     fun loadOperationClaims(roomId: String, operationId: String): List<ConfidentialClaimTarget>
     fun clearOperationClaims(roomId: String, operationId: String)
+    fun listOperationClaimIds(roomId: String): List<String> = emptyList()
 }
 
 /** Raised when the host authority token has been invalidated (distinct from transient storage errors). */
@@ -184,6 +185,11 @@ class InMemoryConfidentialClaimKeyStore(
         require(TrustPolicy.canonicalNonNilUUID(operationId)) { "Invalid operationId" }
         opClaims.remove(OpKey(roomId, operationId))
         Unit
+    }
+
+    override fun listOperationClaimIds(roomId: String): List<String> = lock.withLock {
+        require(TrustPolicy.canonicalNonNilUUID(roomId)) { "Invalid roomId" }
+        opClaims.keys.filter { it.roomId == roomId }.map { it.operationId }
     }
 
     fun size(): Int = lock.withLock { slots.size }
@@ -1068,6 +1074,8 @@ class ConfidentialRelayCoordinator(
                 mustReach = maxOf(mustReach, restored.confirmedSequence)
                 opened = true
                 updateState(epoch = restored.epoch)
+                // Retry settling any orphaned operationClaims bindings whose commit outcome is already durable.
+                recoverOrphanedOperationClaims(activeOperationId = restored.pendingCommit?.id)
                 if (restored.pendingCommit != null) {
                     when (val settlement = publishCommitInternal(restored.pendingCommit)) {
                         is CommitSettlement.Confirmed -> {
@@ -1203,6 +1211,9 @@ class ConfidentialRelayCoordinator(
                     if (deliveryHandler == null) {
                         // Fail closed whenever a durable history pin was committed without a visible-delivery handler.
                         if (committedHasPin) throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                        if (!engine.acknowledgeDelivery(roomId, envelope.sequence)) {
+                            throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                        }
                     } else {
                         val receipts = deliveryHandler.invoke(
                             ConfidentialDeliveredMessage(
@@ -1215,12 +1226,17 @@ class ConfidentialRelayCoordinator(
                         if (committedHasPin && receipts.isEmpty()) {
                             throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
                         }
+                        // Acknowledge engine delivery BEFORE retiring the durable history pin so a crash or
+                        // acknowledgement failure keeps the pin on disk for replay recovery.
+                        val sequencesToAck = (receipts.map { it.sequence } + envelope.sequence).distinct().sorted()
+                        for (seq in sequencesToAck) {
+                            if (!engine.acknowledgeDelivery(roomId, seq)) {
+                                throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                            }
+                        }
                         if (!persistence.didDeliverVisibleHistory(roomId, envelope.sequence, receipts)) {
                             throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
                         }
-                    }
-                    if (!engine.acknowledgeDelivery(roomId, envelope.sequence)) {
-                        throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
                     }
                 } catch (error: Throwable) {
                     // Roll back coordinator durableCursor until visible handoff + pin retirement + ack complete.
@@ -1570,6 +1586,19 @@ class ConfidentialRelayCoordinator(
         }
     }
 
+    /**
+     * Retries settling orphaned `operationClaims` bindings whose commit outcome is already durable
+     * (never touching [activeOperationId]), preventing exhaustion of bounded 512-slot claim stores.
+     */
+    private fun recoverOrphanedOperationClaims(activeOperationId: String?) {
+        val boundOperationIds = claimStore.listOperationClaimIds(roomId)
+        for (operationId in boundOperationIds) {
+            checkNotCancelled()
+            if (operationId == activeOperationId) continue
+            settleOperationClaimTargets(operationId)
+        }
+    }
+
     private sealed interface CommitDecision {
         data class Accepted(val commitSequence: Long, val epoch: Long) : CommitDecision
         data class Refused(val status: Int) : CommitDecision
@@ -1656,11 +1685,21 @@ class ConfidentialRelayCoordinator(
             checkNotCancelled()
             val receipts = replayHandler.invoke(delivery)
                 ?: throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-            if (receipts.isEmpty()) throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-            if (!persistence.didDeliverVisibleHistory(roomId, delivery.cursor, receipts)) {
+            if (receipts.isEmpty() || delivery.receipts.any { it !in receipts }) {
                 throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
             }
-            if (!engine.acknowledgeDelivery(roomId, delivery.cursor)) {
+            // Acknowledge EVERY receipt sequence covered by the pin BEFORE retiring it on disk.
+            val sequencesToAck = if (delivery.receipts.isNotEmpty()) {
+                delivery.receipts.map { it.sequence }.distinct().sorted()
+            } else {
+                receipts.map { it.sequence }.distinct().sorted()
+            }
+            for (seq in sequencesToAck) {
+                if (!engine.acknowledgeDelivery(roomId, seq)) {
+                    throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                }
+            }
+            if (!persistence.didDeliverVisibleHistory(roomId, delivery.cursor, receipts)) {
                 throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
             }
             synchronized(stateLock) {
@@ -1799,7 +1838,7 @@ class ConfidentialRelayCoordinator(
     private fun rethrowIfCancelled(error: Throwable) {
         if (error is CancellationException) throw error
         if (error is InterruptedException ||
-            error is java.io.InterruptedIOException ||
+            (error is java.io.InterruptedIOException && error !is java.net.SocketTimeoutException) ||
             error is java.nio.channels.ClosedByInterruptException ||
             error is java.nio.channels.FileLockInterruptionException) {
             Thread.currentThread().interrupt()
