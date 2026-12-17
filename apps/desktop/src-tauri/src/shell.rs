@@ -174,12 +174,13 @@ pub struct DesktopSelfCheckReport {
     pub tray_menu_count: usize,
     pub deep_link_guard_verified: bool,
     pub pkce_s256_verified: bool,
+    pub debug_keychain_vault_supported: bool,
 }
 
 impl DesktopSelfCheckReport {
     pub fn to_json(&self) -> String {
         format!(
-            r#"{{"ok":true,"csp_verified":{},"window":{{"x":{},"y":{},"width":{},"height":{},"monitor":"{}"}},"tray_menu_count":{},"deep_link_guard_verified":{},"pkce_s256_verified":{}}}"#,
+            r#"{{"ok":true,"csp_verified":{},"window":{{"x":{},"y":{},"width":{},"height":{},"monitor":"{}"}},"tray_menu_count":{},"deep_link_guard_verified":{},"pkce_s256_verified":{},"debug_keychain_vault_supported":{}}}"#,
             self.csp_verified,
             self.window_placement.bounds.x,
             self.window_placement.bounds.y,
@@ -189,6 +190,7 @@ impl DesktopSelfCheckReport {
             self.tray_menu_count,
             self.deep_link_guard_verified,
             self.pkce_s256_verified,
+            self.debug_keychain_vault_supported,
         )
     }
 }
@@ -287,6 +289,7 @@ impl DesktopShellHost {
             tray_menu_count: menu.entries.len(),
             deep_link_guard_verified: true,
             pkce_s256_verified: true,
+            debug_keychain_vault_supported: cfg!(debug_assertions),
         })
     }
 

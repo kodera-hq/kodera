@@ -585,10 +585,11 @@ fn parse_strict_env_os(raw: Option<&OsStr>) -> Result<Option<String>, ()> {
     let Some(s) = os_val.to_str() else {
         return Err(());
     };
+    // Distinguish an unset env var (`None` -> `Ok(None)`) from an explicitly present empty env
+    // var (`Some("")` -> `Err(())`), and preserve non-empty bytes verbatim without `.trim()`.
     if s.is_empty() {
-        return Ok(None);
+        return Err(());
     }
-    // Preserve raw bytes verbatim (zero `.trim()`) so whitespace/CRLF values fail closed downstream.
     Ok(Some(s.to_owned()))
 }
 
@@ -664,10 +665,10 @@ impl DesktopGuiOptions {
         self_host_domain: Option<String>,
         self_host_oidc_origin: Option<String>,
     ) -> Self {
-        // Do NOT `.trim()`: whitespace-padded or CRLF inputs must fail closed during validation
-        // rather than being silently normalized or treated as absent.
-        self.self_host_domain = self_host_domain.filter(|s| !s.is_empty());
-        self.self_host_oidc_origin = self_host_oidc_origin.filter(|s| !s.is_empty());
+        // Do NOT `.trim()` or drop `Some("")`: empty, whitespace-padded, or CRLF values must
+        // fail closed during validation rather than being silently normalized or treated as unset.
+        self.self_host_domain = self_host_domain;
+        self.self_host_oidc_origin = self_host_oidc_origin;
         self.self_host_env_invalid = false;
         self
     }

@@ -630,7 +630,13 @@ function resolveDesktopBinaryCandidates(
 ) {
   const explicit = typeof env.KODERA_DESKTOP_BIN === 'string' ? env.KODERA_DESKTOP_BIN.trim() : '';
   if (explicit.length > 0) {
-    return [resolve(explicit)];
+    const resolvedExplicit = resolve(explicit);
+    if (/(?:^|[\\/])release(?:[\\/]|$)/iu.test(resolvedExplicit)) {
+      assert.fail(
+        `KODERA_DESKTOP_BIN must point to a debug build, not a release binary (${resolvedExplicit})`,
+      );
+    }
+    return [resolvedExplicit];
   }
   const binName = platform === 'win32' ? 'kodera-desktop.exe' : 'kodera-desktop';
   /** @type {string[]} */
@@ -709,6 +715,10 @@ test('compiled desktop binary resolver selects debug-only paths, supports Window
     () => requireDesktopBinaryPath({ KODERA_DESKTOP_BIN: '/missing/kodera-desktop' }, 'linux', '/repo/apps/desktop', () => false),
     /compiled debug kodera-desktop binary is required for smoke tests/u,
   );
+  assert.throws(
+    () => requireDesktopBinaryPath({ KODERA_DESKTOP_BIN: '/repo/target/release/kodera-desktop' }, 'linux', '/repo/apps/desktop', () => true),
+    /KODERA_DESKTOP_BIN must point to a debug build/u,
+  );
 });
 
 test('compiled kodera-desktop binary passes --self-check, --health, and --ipc-stdio round-trip', () => {
@@ -720,6 +730,11 @@ test('compiled kodera-desktop binary passes --self-check, --health, and --ipc-st
   assert.equal(report.ok, true);
   assert.equal(report.csp_verified, true);
   assert.equal(report.tray_menu_count, 4);
+  assert.equal(
+    report.debug_keychain_vault_supported,
+    true,
+    'compiled binary must be a debug build with KODERA_DESKTOP_DEBUG_KEYCHAIN_VAULT enabled before running credential persistence smoke tests',
+  );
 
   const healthCheck = spawnSync(binPath, ['--health'], { encoding: 'utf8' });
   assert.equal(healthCheck.status, 0);

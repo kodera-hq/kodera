@@ -78,10 +78,12 @@ pub(super) fn macos_delete_then_add_generic_password(
 
 /// Safe, `unsafe`-free seam for native macOS Apple `Security.framework` generic-password storage.
 ///
-/// Production macOS builds wire [`SecurityFrameworkKeychainClient`] directly to `SecItemAdd`,
-/// `SecItemUpdate`, `SecItemCopyMatching`, and `SecItemDelete` with zero `/usr/bin/security`
-/// subprocesses; cross-platform tests inject deterministic mocks without touching the login
-/// keychain.
+/// Production macOS builds wire [`SecurityFrameworkKeychainClient`] directly to `SecItemDelete`,
+/// add-only `SecKeychainAddGenericPassword`, and `SecItemCopyMatching` with zero
+/// `/usr/bin/security` subprocesses; cross-platform tests inject deterministic mocks without
+/// touching the login keychain. Delete-then-add non-atomicity is intentional for ACL hygiene so
+/// legacy `/usr/bin/security` items are replaced with a fresh app-only ACL instead of updated in
+/// place.
 pub trait MacOsKeychainClient: Send + Sync {
     fn set_generic_password(
         &self,
@@ -137,11 +139,14 @@ impl SecurityFrameworkKeychainClient {
 #[cfg(target_os = "macos")]
 impl MacOsKeychainClient for SecurityFrameworkKeychainClient {
     /// Stores a secret in the non-synchronizable local Keychain by deleting any pre-existing
-    /// `(service, account)` entry first and creating a fresh item with an app-only ACL.
+    /// `(service, account)` entry first and adding a fresh item via add-only
+    /// `SecKeychainAddGenericPassword` (no `SecItemUpdate` fallback; fails closed on
+    /// `errSecDuplicateItem` under concurrent writes).
     ///
-    /// Note on memory lifetime: transient `CFData` buffers inside Apple's CoreFoundation heap are
-    /// managed by the OS framework, whereas all Rust-owned buffers use `Zeroizing` /
-    /// [`RedactedSessionSecret`].
+    /// Delete-then-add non-atomicity is intentional for ACL hygiene so legacy items written by
+    /// `/usr/bin/security` are replaced with a fresh app-only ACL on the local file-based login
+    /// keychain. Transient `CFData` buffers inside Apple's CoreFoundation heap are managed by the
+    /// OS framework, whereas all Rust-owned buffers use `Zeroizing` / [`RedactedSessionSecret`].
     fn set_generic_password(
         &self,
         service: &str,
@@ -158,8 +163,11 @@ impl MacOsKeychainClient for SecurityFrameworkKeychainClient {
         macos_delete_then_add_generic_password(
             || self.delete_generic_password(service, account, policy),
             || {
-                let options = Self::build_options(service, account, policy);
-                security_framework::passwords::set_generic_password_options(secret, options)
+                match policy {
+                    MacOsKeychainItemPolicy::LocalOnly => {}
+                }
+                security_framework::os::macos::keychain::SecKeychain::default()
+                    .and_then(|keychain| keychain.add_generic_password(service, account, secret))
                     .map_err(|err| map_macos_os_status(err.code()))
             },
         )

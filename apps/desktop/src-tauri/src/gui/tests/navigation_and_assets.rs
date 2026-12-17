@@ -338,7 +338,55 @@ fn self_host_navigation_scope_admits_validated_host_and_scoped_oidc_prefix_only(
         Err(crate::CspPolicyError::InvalidSelfHostDomain)
     );
 
-    // Programmatic with_self_host preserves whitespace-only values so they fail closed too.
+    // Unset env vars stay cleanly absent (`self_host_env_invalid == false`), whereas explicitly
+    // empty env vars (`""`) are rejected as malformed rather than treated as unset.
+    let unset_debug = DesktopGuiOptions::from_values_with_self_host(
+        None,
+        Some("0"),
+        None,
+        None,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(unset_debug.self_host_domain, None);
+    assert_eq!(unset_debug.self_host_oidc_origin, None);
+    assert!(!unset_debug.self_host_env_invalid);
+
+    let empty_domain_env = DesktopGuiOptions::from_values_with_self_host(
+        None,
+        Some("0"),
+        None,
+        Some(std::ffi::OsStr::new("")),
+        None,
+        None,
+        true,
+    );
+    assert!(empty_domain_env.self_host_env_invalid);
+
+    let empty_oidc_env = DesktopGuiOptions::from_values_with_self_host(
+        None,
+        Some("0"),
+        None,
+        Some(std::ffi::OsStr::new("chat.acme.example")),
+        Some(std::ffi::OsStr::new("")),
+        None,
+        true,
+    );
+    assert!(empty_oidc_env.self_host_env_invalid);
+
+    // Programmatic with_self_host preserves empty and whitespace-only values so they fail closed.
+    let empty_prog = DesktopGuiOptions::from_values(None, Some("0"), None, None, false)
+        .with_self_host(Some(String::new()), None);
+    assert_eq!(empty_prog.self_host_domain.as_deref(), Some(""));
+    assert_eq!(
+        SelfHostNavigationScope::from_optional(
+            empty_prog.self_host_domain.as_deref(),
+            empty_prog.self_host_oidc_origin.as_deref(),
+        ),
+        Err(crate::CspPolicyError::InvalidSelfHostDomain)
+    );
+
     let padded_prog = DesktopGuiOptions::from_values(None, Some("0"), None, None, false)
         .with_self_host(Some("chat.acme.example".to_owned()), Some("   ".to_owned()));
     assert_eq!(padded_prog.self_host_oidc_origin.as_deref(), Some("   "));

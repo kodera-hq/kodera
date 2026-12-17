@@ -1574,6 +1574,15 @@ fn macos_native_security_framework_maps_errors_zeroizes_and_never_spawns_securit
     );
     assert_eq!(*failed_delete_seq.borrow(), vec!["delete_err"]);
 
+    // Concurrent-write duplicate on add-only path fails closed as BackendFailure.
+    assert_eq!(
+        os_backend::macos_delete_then_add_generic_password(
+            || Ok(false),
+            || Err(map_macos_os_status(-25299)),
+        ),
+        Err(KeychainError::BackendFailure)
+    );
+
     // 5. Malformed, empty, invalid-UTF-8, or newline-framed native macOS lookup payloads fail
     //    closed with BackendFailure and preserve the metadata index (never treated as ConfirmedAbsent).
     struct RawBytesMacOsClient {

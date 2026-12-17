@@ -1616,7 +1616,8 @@ mod native_auth {
             ))
         }));
         let store = Arc::new(Mutex::new(crate::KeychainCredentialStore::new()));
-        let mut bridge = DesktopWebViewBridge::new_with_self_host(false, None, Some(&scope));
+        let mut bridge =
+            DesktopWebViewBridge::new_with_self_host(false, None, Some(&scope)).unwrap();
         bridge.document_capability = Some("c".repeat(64));
         bridge.native_oidc.timeout_ms = 500;
         bridge.configure_native_oidc_transports(Arc::new(http), Arc::new(browser), store);
@@ -1691,10 +1692,47 @@ mod native_auth {
             "oidc_untrusted_issuer"
         );
 
-        // 3. Self-host scope without external OIDC keeps OIDC allowlist locked to default kodera.io.
+        // 3. Replacing self-host scope A with scope B rebuilds policies cleanly and revokes A's
+        //    Matrix host, deep-link domain, and OIDC issuer; clearing (`None`) revokes B as well.
+        let scope_b =
+            SelfHostNavigationScope::new("team.beta.example", Some("https://id.beta.example"))
+                .unwrap();
+        bridge.apply_self_host_scope(Some(&scope_b)).unwrap();
+        assert!(!bridge
+            .deep_link_policy()
+            .is_domain_admitted("chat.acme.example"));
+        assert!(bridge
+            .deep_link_policy()
+            .is_domain_admitted("team.beta.example"));
+        assert!(!bridge
+            .deep_link_policy()
+            .is_domain_admitted("id.beta.example"));
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://sso.acme.example")
+            .is_err());
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://id.beta.example")
+            .is_ok());
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://team.beta.example")
+            .is_err());
+
+        bridge.apply_self_host_scope(None).unwrap();
+        assert!(!bridge
+            .deep_link_policy()
+            .is_domain_admitted("team.beta.example"));
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://id.beta.example")
+            .is_err());
+
+        // 4. Self-host scope without external OIDC keeps OIDC allowlist locked to default kodera.io.
         let no_oidc_scope = SelfHostNavigationScope::new("chat.acme.example", None).unwrap();
         let no_oidc_bridge =
-            DesktopWebViewBridge::new_with_self_host(false, None, Some(&no_oidc_scope));
+            DesktopWebViewBridge::new_with_self_host(false, None, Some(&no_oidc_scope)).unwrap();
         assert!(no_oidc_bridge
             .deep_link_policy()
             .is_domain_admitted("chat.acme.example"));

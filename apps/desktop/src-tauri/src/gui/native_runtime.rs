@@ -489,7 +489,8 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
         options.allow_dev_origin,
         options.initial_deep_link,
         bridge_self_host.as_ref(),
-    );
+    )
+    .map_err(|_| DesktopShellError::SelfCheckFailed("csp_policy"))?;
     let mut live_state = SavedWindowState {
         bounds: WindowBounds {
             x: placement.bounds.x,
