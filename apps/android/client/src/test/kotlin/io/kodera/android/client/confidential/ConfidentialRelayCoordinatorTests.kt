@@ -2217,4 +2217,107 @@ class ConfidentialRelayCoordinatorTests {
             assertEquals(ConfidentialRoomFailure.UNAUTHORISED, coordinator.sync().failure)
         }
     }
+
+    @Test fun r3MicroFixesEnforceMlsMembershipForExplicitTargetsAndStrictLocalEpochAdvanceForRekeyPin() {
+        // 1) rekeyRoom(explicitTargets) MUST STILL fail closed with UNAUTHORISED when currentGroupDeviceIds
+        //    returns null or omits ownDeviceId — never invoking stageRemove or clearing rekeyRequired!
+        for (badGroup in listOf<Set<String>?>(null, setOf(targetId))) {
+            val relay = FakeRelay().apply {
+                discoverHandler = {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialRoomDiscovery(
+                            roomId, channelId, 2L, "io.kodera.mls.v1", true,
+                            listOf(deviceId, targetId), 2L, hex64, "2026-12-17T00:00:00Z", emptyList(),
+                        )
+                    )
+                }
+                listHandler = { after ->
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEnvelopePage(
+                            roomId, "io.kodera.mls.v1", 2L, true, false, after,
+                            listOf(ownRosterEntry, targetRosterEntry), emptyList(),
+                        )
+                    )
+                }
+            }
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(2L) }
+                currentGroupDeviceIdsHandler = { badGroup }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertFalse(coordinator.rekeyRoom(listOf(targetId)))
+            assertEquals(ConfidentialRoomFailure.UNAUTHORISED, coordinator.snapshot().failure)
+            assertTrue(coordinator.snapshot().rekeyRequired)
+            assertEquals(0, engine.removeCalls.get())
+            assertEquals(0, engine.rotateCalls.get())
+        }
+
+        // 2) Confirming a commit whose local epoch does NOT strictly advance past rekeyPinnedAtEpoch
+        //    MUST NOT clear rekeyPinnedAtEpoch or rekeyRequired (strict localEpoch > pinnedEpoch).
+        run {
+            var localEpoch = 2L
+            var currentSeq = 0L
+            val (body2to3, sha2to3) = signedCommitBody(epoch = 2L)
+            val (body3to4, sha3to4) = signedCommitBody(epoch = 3L)
+            val relay = FakeRelay().apply {
+                discoverHandler = {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialRoomDiscovery(
+                            roomId, channelId, localEpoch, "io.kodera.mls.v1", false,
+                            listOf(deviceId, targetId), currentSeq, hex64, "2026-12-17T00:00:00Z", emptyList(),
+                        )
+                    )
+                }
+                listHandler = { after ->
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEnvelopePage(
+                            roomId, "io.kodera.mls.v1", localEpoch, false, false, maxOf(after, currentSeq),
+                            listOf(ownRosterEntry, targetRosterEntry), emptyList(),
+                        )
+                    )
+                }
+                // Server reports retired at epoch 3 (ahead of local epoch 2), pinning rekeyPinnedAtEpoch = 3.
+                retireHandler = { _, _ -> ConfidentialRelayResult.Success(ConfidentialParticipantRetired(3L, rekeyRequired = true)) }
+                commitHandler = { _, _ ->
+                    currentSeq += 1L
+                    val nextEpoch = localEpoch + 1L
+                    val sha = if (localEpoch == 2L) sha2to3 else sha3to4
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEpochCommitted(nextEpoch, envId1, currentSeq, currentSeq, listOf(deviceId, targetId), sha)
+                    )
+                }
+            }
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(localEpoch) }
+                currentGroupDeviceIdsHandler = { setOf(deviceId, targetId) }
+                stageRotateHandler = {
+                    if (localEpoch == 2L) ConfidentialPendingCommit(commitOpId, body2to3)
+                    else ConfidentialPendingCommit("01950000-0000-7000-8000-0000000000c2", body3to4)
+                }
+                confirmHandler = { _, _ ->
+                    localEpoch += 1L
+                    localEpoch
+                }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertTrue(coordinator.retireParticipant(targetId))
+            assertTrue(coordinator.snapshot().rekeyRequired)
+
+            // Rotate advances local epoch 2 -> 3, which is NOT strictly > pinned epoch 3: rekeyRequired stays true!
+            assertTrue(coordinator.rotate())
+            assertEquals(3L, coordinator.snapshot().epoch)
+            assertTrue("rekeyRequired must stay true until local epoch > pinnedEpoch (3)", coordinator.snapshot().rekeyRequired)
+
+            // Next rotate advances local epoch 3 -> 4 (> 3): pin clears cleanly!
+            assertTrue(coordinator.rotate())
+            assertEquals(4L, coordinator.snapshot().epoch)
+            assertFalse(coordinator.snapshot().rekeyRequired)
+        }
+    }
 }

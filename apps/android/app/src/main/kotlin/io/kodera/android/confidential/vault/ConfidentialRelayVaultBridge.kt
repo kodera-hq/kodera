@@ -124,22 +124,38 @@ class ConfidentialRelayVaultBridge internal constructor(
         beforeVaultWipe: () -> Unit = {},
     ) {
         authority.invalidate()
-        runCatching { beforeVaultWipe() }
-        val activeCustody = custodyOverride ?: custody
-        if (activeCustody == null) {
-            runCatching { trustStore?.wipeAll() }
-            throw IllegalStateException("ConfidentialHostSecretCustody is required for self-device revocation vault teardown")
+        var primaryError: Throwable? = null
+        fun recordError(error: Throwable) {
+            val existing = primaryError
+            if (existing == null) {
+                primaryError = error
+            } else {
+                existing.addSuppressed(error)
+            }
         }
-        var trustWipeError: Throwable? = null
+        try {
+            beforeVaultWipe()
+        } catch (error: Throwable) {
+            recordError(error)
+        }
         try {
             trustStore?.wipeAll()
         } catch (error: Throwable) {
-            trustWipeError = error
+            recordError(error)
         }
-        store.teardownAndWipe(authority, activeCustody)
-        if (trustWipeError != null) {
-            throw trustWipeError
+        val activeCustody = custodyOverride ?: custody
+        if (activeCustody == null) {
+            recordError(
+                IllegalStateException("ConfidentialHostSecretCustody is required for self-device revocation vault teardown")
+            )
+        } else {
+            try {
+                store.teardownAndWipe(authority, activeCustody)
+            } catch (error: Throwable) {
+                recordError(error)
+            }
         }
+        primaryError?.let { throw it }
     }
 
     /** Returns an `onSelfDeviceRevoked` callback ready to pass into [ConfidentialRelayCoordinator]. */

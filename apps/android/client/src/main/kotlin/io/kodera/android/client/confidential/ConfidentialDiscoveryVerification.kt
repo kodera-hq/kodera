@@ -14,7 +14,7 @@ import kotlin.concurrent.withLock
  * For every device in [discovery.deviceIds]:
  * 1. Absent bundle -> [ConfidentialDeviceVerificationState.MISSING].
  * 2. Duplicate bundle, malformed/non-canonical base64, non-32-byte keys, non-64-byte signatures,
- *    `masterKey == selfSigningKey`, key reuse against `signingKey`, or `bundle.signingKey != roster.signingKey`
+ *    `masterKey == selfSigningKey`, or `bundle.signingKey != roster.signingKey`
  *    (when [roster] is non-empty) -> [ConfidentialDeviceVerificationState.INVALID].
  * 3. Verifies both Ed25519 signatures locally over compact sorted canonical JSON statements:
  *    - `purpose: "self-signing-key"` signed by `masterKey`

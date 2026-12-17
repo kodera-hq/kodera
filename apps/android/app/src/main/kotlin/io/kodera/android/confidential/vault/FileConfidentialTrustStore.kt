@@ -132,8 +132,31 @@ class FileConfidentialTrustStore internal constructor(
             try {
                 if (!trustDir.exists()) return
                 VaultDisk.rejectLink(trustDir)
-                deletePinsFileLocked()
+                if (!trustDir.isDirectory) throw ConfidentialTrustStorageException()
+                // Acquire the cross-process OS lock without requiring authority (which may already
+                // be invalidated during teardown) so a concurrent writer mid-ATOMIC_MOVE cannot
+                // resurrect pins.json after deletion.
+                openLockChannel().use { channel ->
+                    channel.lock().use {
+                        deletePinsFileLocked()
+                    }
+                }
             } catch (error: CancellationException) {
+                throw error
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Trust store interrupted").apply { initCause(error) }
+            } catch (error: ClosedByInterruptException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Trust store interrupted").apply { initCause(error) }
+            } catch (error: FileLockInterruptionException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Trust store interrupted").apply { initCause(error) }
+            } catch (error: InterruptedIOException) {
+                if (error is SocketTimeoutException) throw ConfidentialTrustStorageException()
+                Thread.currentThread().interrupt()
+                throw CancellationException("Trust store interrupted").apply { initCause(error) }
+            } catch (error: ConfidentialTrustStorageException) {
                 throw error
             } catch (_: Exception) {
                 throw ConfidentialTrustStorageException()
@@ -409,13 +432,48 @@ class FileConfidentialTrustStore internal constructor(
                 }
                 val dirLock = locks.computeIfAbsent(trustDir.absoluteFile.normalize().path) { ReentrantLock() }
                 dirLock.withLock {
-                    val children = trustDir.listFiles()
-                    if (children == null) {
+                    if (!trustDir.isDirectory) {
                         allCleared = false
                     } else {
-                        for (child in children) {
-                            val deleted = runCatching { Files.deleteIfExists(child.toPath()) }.getOrDefault(false)
-                            if (!deleted && child.exists()) allCleared = false
+                        val lockPath = File(trustDir, LOCK_FILE_NAME).toPath()
+                        val wipeChildren: () -> Unit = {
+                            val children = trustDir.listFiles()
+                            if (children == null) {
+                                allCleared = false
+                            } else {
+                                for (child in children) {
+                                    if (child.name == LOCK_FILE_NAME) continue
+                                    val deleted = runCatching { Files.deleteIfExists(child.toPath()) }.getOrDefault(false)
+                                    if (!deleted && child.exists()) allCleared = false
+                                }
+                            }
+                        }
+                        if (Files.exists(lockPath, NOFOLLOW_LINKS) && !Files.isSymbolicLink(lockPath)) {
+                            val lockedWipeSucceeded = runCatching {
+                                FileChannel.open(lockPath, WRITE, NOFOLLOW_LINKS).use { channel ->
+                                    channel.lock().use {
+                                        wipeChildren()
+                                    }
+                                }
+                                true
+                            }.getOrDefault(false)
+                            if (!lockedWipeSucceeded) {
+                                allCleared = false
+                            }
+                            if (!runCatching { Files.deleteIfExists(lockPath) }.getOrDefault(false) &&
+                                Files.exists(lockPath, NOFOLLOW_LINKS)
+                            ) {
+                                allCleared = false
+                            }
+                        } else {
+                            if (Files.isSymbolicLink(lockPath)) {
+                                if (!runCatching { Files.deleteIfExists(lockPath) }.getOrDefault(false) &&
+                                    Files.exists(lockPath, NOFOLLOW_LINKS)
+                                ) {
+                                    allCleared = false
+                                }
+                            }
+                            wipeChildren()
                         }
                         runCatching { Files.deleteIfExists(trustDir.toPath()) }
                     }

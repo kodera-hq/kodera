@@ -1259,10 +1259,12 @@ class ConfidentialConversationController internal constructor(
             loaded.devices.all { it.trustState == ConfidentialDeviceTrustState.VERIFIED }
         val current = surfaceState
         if (current is ConfidentialSurfaceState.Ready) {
-            val nextVerification = when {
-                loaded.rekeyRequired || hasInvalid || hasKeyChanged || !allVerified ->
-                    ConfidentialVerificationLevel.UNVERIFIED
-                else -> ConfidentialVerificationLevel.VERIFIED
+            // Never promote UNVERIFIED -> VERIFIED here (bypassing the session classifier);
+            // only downgrade VERIFIED -> UNVERIFIED when rekey is required or any device is not VERIFIED.
+            val nextVerification = if (loaded.rekeyRequired || hasInvalid || hasKeyChanged || !allVerified) {
+                ConfidentialVerificationLevel.UNVERIFIED
+            } else {
+                current.verification
             }
             if (current.rekeyRequired != loaded.rekeyRequired || current.verification != nextVerification) {
                 surfaceState = ConfidentialSurfaceState.Ready(
@@ -1275,7 +1277,7 @@ class ConfidentialConversationController internal constructor(
 
     private fun handleDeviceActionFailure(failure: ConfidentialRoomFailure, selfDeviceRevoked: Boolean) {
         if (selfDeviceRevoked) {
-            wipeAndClose()
+            wipeAndClose(preservedDeviceActionError = failure)
             surfaceState = ConfidentialSurfaceState.DeviceSetupRequired
             return
         }
@@ -1344,8 +1346,12 @@ class ConfidentialConversationController internal constructor(
 
     /** Immediately wipes all decrypted messages, composer draft, and staged bytes, and closes the driver. */
     fun wipeAndClose() {
+        wipeAndClose(preservedDeviceActionError = null)
+    }
+
+    private fun wipeAndClose(preservedDeviceActionError: ConfidentialRoomFailure?) {
         controllerFence.invalidate()
-        wipeDecryptedState(markClosed = true)
+        wipeDecryptedState(markClosed = true, preservedDeviceActionError = preservedDeviceActionError)
         runCatching { driver?.close() }
     }
 
@@ -1555,21 +1561,24 @@ class ConfidentialConversationController internal constructor(
         }
     }
 
-    private fun clearVisibleDecryptedState() {
+    private fun clearVisibleDecryptedState(preservedDeviceActionError: ConfidentialRoomFailure? = null) {
         timelineItems = emptyList()
         composerText = ""
         composerValidationError = null
         attachmentUploadUnavailable = false
         unsupportedNotice = null
         roomDevices = null
-        deviceActionError = null
+        deviceActionError = preservedDeviceActionError
         deviceActionNotice = null
         peerVerificationAlert = null
         isDeviceActionBusy = false
         isBusy = false
     }
 
-    private fun wipeDecryptedState(markClosed: Boolean) {
+    private fun wipeDecryptedState(
+        markClosed: Boolean,
+        preservedDeviceActionError: ConfidentialRoomFailure? = null,
+    ) {
         generation.incrementAndGet()
         deviceActionEpoch.incrementAndGet()
         releaseDeviceActionLock()
@@ -1584,10 +1593,10 @@ class ConfidentialConversationController internal constructor(
         wipeStagedAttachments()
         if (onMainThread()) {
             // Synchronous main-thread wipe: zero decrypted content survives after return.
-            clearVisibleDecryptedState()
+            clearVisibleDecryptedState(preservedDeviceActionError)
         } else {
             runCatching {
-                mainExecutor.execute { clearVisibleDecryptedState() }
+                mainExecutor.execute { clearVisibleDecryptedState(preservedDeviceActionError) }
             }
         }
     }

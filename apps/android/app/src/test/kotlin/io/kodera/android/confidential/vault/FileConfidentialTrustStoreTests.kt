@@ -123,4 +123,29 @@ class FileConfidentialTrustStoreTests {
             // Expected.
         }
     }
+
+    @Test fun wipeAllSucceedsAfterAuthorityInvalidationUnderOsLockAndWipeAllUnderBaseDirCleansLockFile() {
+        val baseDir = temporary.root.canonicalFile
+        val store = AtomicConfidentialVaultStore(baseDir, "trust-lock-wipe", checkNotMainThread = {})
+        val authority = ConfidentialAuthorityToken()
+        val scope = ConfidentialTrustScope(orgA, memberA, ownDevice)
+        val trustStore = FileConfidentialTrustStore(store.vaultDir, authority, checkNotMainThread = {})
+
+        trustStore.pin(scope, peerDevice, keyA)
+        val trustDir = File(store.vaultDir, FileConfidentialTrustStore.DIRECTORY_NAME)
+        val pinsFile = File(trustDir, FileConfidentialTrustStore.FILE_NAME)
+        val lockFile = File(trustDir, ".pins.lock")
+        assertTrue(pinsFile.exists())
+        assertTrue(lockFile.exists())
+
+        // Even after authority is invalidated (teardown path), wipeAll() acquires OS lock and deletes pins.json!
+        authority.invalidate()
+        trustStore.wipeAll()
+        assertFalse("pins.json must be deleted by wipeAll() after authority invalidation", pinsFile.exists())
+
+        // wipeAllUnderBaseDir acquires lockFile when present and cleans up lockFile + directory cleanly.
+        assertTrue(FileConfidentialTrustStore.wipeAllUnderBaseDir(baseDir))
+        assertFalse(lockFile.exists())
+        assertFalse(trustDir.exists())
+    }
 }

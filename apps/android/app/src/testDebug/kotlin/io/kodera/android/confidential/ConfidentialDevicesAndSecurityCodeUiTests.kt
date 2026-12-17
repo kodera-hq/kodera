@@ -532,4 +532,119 @@ class ConfidentialDevicesAndSecurityCodeUiTests : DebugComposeTest() {
         compose.setContent { KoderaTheme { ConfidentialConversationScreen(controller, onBack = {}) } }
         compose.onNodeWithTag("confidential-peer-verification-alert").assertIsDisplayed()
     }
+
+    @Test
+    fun selfRevokeWipeFailurePreservesStorageErrorOnDeviceSetupRequired() {
+        val devicesState = sampleDevicesState(rekeyRequired = false)
+        val failingRevokeDriver = object : ConfidentialConversationDriver by RecordingDriver(
+            isAdmin = false,
+            devicesState = devicesState,
+            rekeyRequired = false,
+        ) {
+            override fun revokeDevice(targetDeviceId: String): ConfidentialDeviceActionResult =
+                ConfidentialDeviceActionResult.Failed(
+                    failure = ConfidentialRoomFailure.STORAGE,
+                    selfDeviceRevoked = true,
+                )
+        }
+        val controller = ConfidentialConversationController(
+            scope = scope,
+            featureGate = enabledGate,
+            driver = failingRevokeDriver,
+            initialStateOverride = ConfidentialSurfaceState.Ready(ConfidentialVerificationLevel.UNVERIFIED, rekeyRequired = false),
+        ).also {
+            it.seedRoomDevicesForTesting(devicesState, roomId)
+            it.seedHistoryForTesting(
+                listOf(
+                    io.kodera.android.client.confidential.ConfidentialTimelineItem(
+                        key = "seq:1",
+                        sequence = 1L,
+                        senderDeviceId = peerVerifiedId,
+                        isOwn = false,
+                        deliveryState = io.kodera.android.client.confidential.ConfidentialMessageDeliveryState.DELIVERED,
+                        text = "Secret",
+                    )
+                )
+            )
+        }
+
+        controller.revokeDevice(ownDeviceId)
+        assertEquals(ConfidentialSurfaceState.DeviceSetupRequired, controller.surfaceState)
+        assertEquals(ConfidentialRoomFailure.STORAGE, controller.deviceActionError)
+        assertTrue("Decrypted timeline must be wiped on self-revocation", controller.timelineItems.isEmpty())
+
+        compose.setContent { KoderaTheme { ConfidentialConversationScreen(controller, onBack = {}) } }
+        compose.onNodeWithTag("confidential-device-setup").assertIsDisplayed()
+        compose.onNodeWithTag("confidential-device-setup-error").assertIsDisplayed()
+    }
+
+    @Test
+    fun refreshDevicesNeverPromotesUnverifiedToVerifiedAndShowsAlertAlongsideRekeyBanner() {
+        val allVerifiedState = ConfidentialRoomDevicesState(
+            ownDeviceId = ownDeviceId,
+            ownSecurityCode = ownCode,
+            ownBundleRevision = 1L,
+            rekeyRequired = false,
+            devices = listOf(
+                ConfidentialRoomDeviceInfo(
+                    deviceId = ownDeviceId, isOwn = true, signingKey = sampleKey, masterKey = sampleKey,
+                    revision = 1L, securityCode = ownCode,
+                    verificationState = ConfidentialDeviceVerificationState.SIGNED,
+                    trustState = ConfidentialDeviceTrustState.VERIFIED,
+                ),
+                ConfidentialRoomDeviceInfo(
+                    deviceId = peerVerifiedId, isOwn = false, signingKey = sampleKey, masterKey = sampleKey,
+                    revision = 1L, securityCode = peerCode,
+                    verificationState = ConfidentialDeviceVerificationState.SIGNED,
+                    trustState = ConfidentialDeviceTrustState.VERIFIED,
+                ),
+            ),
+        )
+        val driver = RecordingDriver(isAdmin = true, devicesState = allVerifiedState, rekeyRequired = false)
+        val controller = ConfidentialConversationController(
+            scope = scope,
+            featureGate = enabledGate,
+            driver = driver,
+            initialStateOverride = ConfidentialSurfaceState.Ready(ConfidentialVerificationLevel.UNVERIFIED, rekeyRequired = false),
+        ).also { it.seedRoomDevicesForTesting(allVerifiedState, roomId) }
+
+        // 1) Refreshing all-VERIFIED devices MUST NEVER promote UNVERIFIED -> VERIFIED!
+        controller.refreshDevices()
+        assertEquals(
+            ConfidentialSurfaceState.Ready(ConfidentialVerificationLevel.UNVERIFIED, rekeyRequired = false),
+            controller.surfaceState,
+        )
+
+        // 2) When BOTH rekeyRequired == true AND a peer has KEY_CHANGED, BOTH banners MUST render independently!
+        driver.devicesState = ConfidentialRoomDevicesState(
+            ownDeviceId = ownDeviceId,
+            ownSecurityCode = ownCode,
+            ownBundleRevision = 1L,
+            rekeyRequired = true,
+            devices = listOf(
+                ConfidentialRoomDeviceInfo(
+                    deviceId = ownDeviceId, isOwn = true, signingKey = sampleKey, masterKey = sampleKey,
+                    revision = 1L, securityCode = ownCode,
+                    verificationState = ConfidentialDeviceVerificationState.SIGNED,
+                    trustState = ConfidentialDeviceTrustState.VERIFIED,
+                ),
+                ConfidentialRoomDeviceInfo(
+                    deviceId = peerChangedId, isOwn = false, signingKey = sampleKey, masterKey = sampleKey,
+                    revision = 2L, securityCode = peerCode,
+                    verificationState = ConfidentialDeviceVerificationState.SIGNED,
+                    trustState = ConfidentialDeviceTrustState.KEY_CHANGED,
+                ),
+            ),
+        )
+        controller.refreshDevices()
+        assertEquals(ConfidentialDeviceTrustState.KEY_CHANGED, controller.peerVerificationAlert)
+        assertEquals(
+            ConfidentialSurfaceState.Ready(ConfidentialVerificationLevel.UNVERIFIED, rekeyRequired = true),
+            controller.surfaceState,
+        )
+
+        compose.setContent { KoderaTheme { ConfidentialConversationScreen(controller, onBack = {}) } }
+        compose.onNodeWithTag("confidential-rekey-banner").assertIsDisplayed()
+        compose.onNodeWithTag("confidential-peer-verification-alert").assertIsDisplayed()
+    }
 }

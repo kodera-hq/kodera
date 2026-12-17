@@ -957,8 +957,8 @@ class ConfidentialRelayCoordinator(
             if (!reachedHead) throw CoordinatorStop(ConfidentialRoomFailure.NOT_READY)
             requireReadyForEpochMutation()
             rotateInternal()
-            synchronized(stateLock) { rekeyPinnedAtEpoch = null }
-            updateState(rekeyRequired = false)
+            val heldByRetire = clearRekeyPinIfLocalEpochAdvancedLocked()
+            updateState(rekeyRequired = heldByRetire)
             val postDrainReached = drain()
             if (!postDrainReached && phase == ConfidentialRoomPhase.READY) {
                 updateState(phase = ConfidentialRoomPhase.OPENING)
@@ -1018,8 +1018,8 @@ class ConfidentialRelayCoordinator(
             val staged = engine.stageRemove(roomId, listOf(targetDeviceId), nextRoster)
             when (val settlement = publishCommitInternal(staged)) {
                 is CommitSettlement.Confirmed -> {
-                    synchronized(stateLock) { rekeyPinnedAtEpoch = null }
-                    updateState(roster = nextRoster, rekeyRequired = false)
+                    val heldByRetire = clearRekeyPinIfLocalEpochAdvancedLocked(settlement.epoch)
+                    updateState(roster = nextRoster, rekeyRequired = heldByRetire)
                     val postDrainReached = drain()
                     if (!postDrainReached && phase == ConfidentialRoomPhase.READY) {
                         updateState(phase = ConfidentialRoomPhase.OPENING)
@@ -1273,16 +1273,12 @@ class ConfidentialRelayCoordinator(
                 throw CoordinatorStop(ConfidentialRoomFailure.CHANNEL_MISMATCH)
             }
             val activeDiscoverySet = discovery.deviceIds.toSet()
-            val groupMembers = engine.currentGroupDeviceIds(roomId)
-            val validGroupMembers = groupMembers?.takeIf { deviceId in it }
-            if (validGroupMembers == null && retiredOrRevokedDeviceIds.isEmpty()) {
-                throw CoordinatorStop(ConfidentialRoomFailure.UNAUTHORISED)
-            }
+            val validGroupMembers = engine.currentGroupDeviceIds(roomId)?.takeIf { deviceId in it }
+                ?: throw CoordinatorStop(ConfidentialRoomFailure.UNAUTHORISED)
             val staleGroupMembers = validGroupMembers
-                ?.filter { it != deviceId && it !in activeDiscoverySet }
-                .orEmpty()
+                .filter { it != deviceId && it !in activeDiscoverySet }
             val explicitTargets = retiredOrRevokedDeviceIds.filter { target ->
-                (validGroupMembers != null && target in validGroupMembers) ||
+                target in validGroupMembers ||
                     target in activeDiscoverySet ||
                     roster.any { it.deviceId == target }
             }
@@ -1300,8 +1296,8 @@ class ConfidentialRelayCoordinator(
                 val staged = engine.stageRemove(roomId, targetsToRemove, nextRoster)
                 when (val settlement = publishCommitInternal(staged)) {
                     is CommitSettlement.Confirmed -> {
-                        synchronized(stateLock) { rekeyPinnedAtEpoch = null }
-                        updateState(roster = nextRoster, rekeyRequired = false)
+                        val heldByRetire = clearRekeyPinIfLocalEpochAdvancedLocked(settlement.epoch)
+                        updateState(roster = nextRoster, rekeyRequired = heldByRetire)
                     }
                     is CommitSettlement.Aborted -> {
                         val mapped = when (settlement.reason) {
@@ -1318,12 +1314,9 @@ class ConfidentialRelayCoordinator(
                     }
                 }
             } else {
-                if (validGroupMembers == null) {
-                    throw CoordinatorStop(ConfidentialRoomFailure.UNAUTHORISED)
-                }
                 rotateInternal()
-                synchronized(stateLock) { rekeyPinnedAtEpoch = null }
-                updateState(rekeyRequired = false)
+                val heldByRetire = clearRekeyPinIfLocalEpochAdvancedLocked()
+                updateState(rekeyRequired = heldByRetire)
             }
 
             val postDrainReached = drain()
@@ -1719,16 +1712,8 @@ class ConfidentialRelayCoordinator(
                     verifier = ed25519Verifier,
                 )
                 refreshLocalOwnMasterKeyLocked()
-                val effectiveRekey = synchronized(stateLock) {
-                    val pinned = rekeyPinnedAtEpoch
-                    val currentLocal = epoch
-                    // Clear rekeyPinnedAtEpoch ONLY when the local MLS engine epoch strictly advances past pinned.
-                    if (pinned != null && currentLocal != null && currentLocal > pinned) {
-                        rekeyPinnedAtEpoch = null
-                    }
-                    val heldByRetire = rekeyPinnedAtEpoch != null
-                    preserveRekeyRequired || heldByRetire || discovery.rekeyRequired
-                }
+                val effectiveRekey =
+                    preserveRekeyRequired || clearRekeyPinIfLocalEpochAdvancedLocked() || discovery.rekeyRequired
                 synchronized(stateLock) {
                     channelBound = true
                     discoveredDevices = verified
@@ -1859,15 +1844,7 @@ class ConfidentialRelayCoordinator(
             }
             headEpoch = page.epoch
             maxHead = maxOf(maxHead, page.epoch)
-            val effectiveRekey = synchronized(stateLock) {
-                val pinned = rekeyPinnedAtEpoch
-                val currentLocal = epoch
-                if (pinned != null && currentLocal != null && currentLocal > pinned) {
-                    rekeyPinnedAtEpoch = null
-                }
-                val heldByRetire = rekeyPinnedAtEpoch != null
-                heldByRetire || page.rekeyRequired
-            }
+            val effectiveRekey = clearRekeyPinIfLocalEpochAdvancedLocked() || page.rekeyRequired
             updateState(rekeyRequired = effectiveRekey, roster = page.devices)
 
             if (!opened) {
@@ -1924,14 +1901,7 @@ class ConfidentialRelayCoordinator(
                     updateState(phase = ConfidentialRoomPhase.OPENING)
                     return false
                 }
-                val finalRekey = synchronized(stateLock) {
-                    val pinned = rekeyPinnedAtEpoch
-                    val currentLocal = epoch
-                    if (pinned != null && currentLocal != null && currentLocal > pinned) {
-                        rekeyPinnedAtEpoch = null
-                    }
-                    rekeyPinnedAtEpoch != null || page.rekeyRequired
-                }
+                val finalRekey = clearRekeyPinIfLocalEpochAdvancedLocked() || page.rekeyRequired
                 updateState(phase = ConfidentialRoomPhase.READY, failure = null, rekeyRequired = finalRekey)
                 return true
             }
@@ -2086,12 +2056,7 @@ class ConfidentialRelayCoordinator(
         when (reply) {
             is ConfidentialIngestResult.EpochAdvanced -> {
                 persistProgress(reply.epoch, envelope.sequence)
-                synchronized(stateLock) {
-                    val pinned = rekeyPinnedAtEpoch
-                    if (pinned != null && reply.epoch > pinned) {
-                        rekeyPinnedAtEpoch = null
-                    }
-                }
+                clearRekeyPinIfLocalEpochAdvancedLocked(reply.epoch)
                 updateState(epoch = reply.epoch)
                 claimStore.pruneEpochsBelow(roomId, reply.epoch)
                 return false
@@ -2241,17 +2206,26 @@ class ConfidentialRelayCoordinator(
         persistProgress(confirmedEpoch, cursor)
         mustReach = maxOf(mustReach, commitSequence)
         confirmedInDrain = true
-        synchronized(stateLock) {
-            val pinned = rekeyPinnedAtEpoch
-            if (pinned != null && confirmedEpoch > pinned) {
-                rekeyPinnedAtEpoch = null
-            }
-        }
+        clearRekeyPinIfLocalEpochAdvancedLocked(confirmedEpoch)
         updateState(epoch = confirmedEpoch)
         settleOperationClaimTargets(pending.id)
         claimStore.pruneEpochsBelow(roomId, confirmedEpoch)
         return CommitSettlement.Confirmed(commitSequence, confirmedEpoch)
     }
+
+    /**
+     * Clears `rekeyPinnedAtEpoch` ONLY when the local MLS engine epoch strictly advances past the pinned epoch.
+     * Returns `true` while the retire pin remains active.
+     */
+    private fun clearRekeyPinIfLocalEpochAdvancedLocked(localEpochOverride: Long? = null): Boolean =
+        synchronized(stateLock) {
+            val pinned = rekeyPinnedAtEpoch
+            val currentLocal = localEpochOverride ?: epoch
+            if (pinned != null && currentLocal != null && currentLocal > pinned) {
+                rekeyPinnedAtEpoch = null
+            }
+            rekeyPinnedAtEpoch != null
+        }
 
     private fun settleWithheld(parked: ConfidentialParkedCommit?) {
         when (val settlement = settleWithheldForSettlement(parked)) {

@@ -950,4 +950,64 @@ class ConfidentialRelayVaultBridgeTests {
             assertFalse("Authority must still be invalidated before failing", authority2.isCurrent())
         }
     }
+
+    @Test fun teardownOnSelfDeviceRevokedRethrowsBeforeVaultWipeErrorAfterCompletingWipe() {
+        val base = temporary.root.canonicalFile
+        val authority = ConfidentialAuthorityToken()
+        val store = AtomicConfidentialVaultStore(base, "vault-before-error", {})
+        val claimStore = FileConfidentialClaimKeyStore(store.vaultDir, authority, checkNotMainThread = {})
+        val trustStore = FileConfidentialTrustStore(store.vaultDir, authority, checkNotMainThread = {})
+        val keys = LinkedHashMap<String, javax.crypto.SecretKey>()
+        val backend = object : ConfidentialKeystoreBackend {
+            override fun create(alias: String, strongBox: Boolean): javax.crypto.SecretKey =
+                javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also { keys[alias] = it }
+            override fun existing(alias: String): javax.crypto.SecretKey? = keys[alias]
+            override fun aliases(): List<String> = keys.keys.toList()
+            override fun delete(alias: String) { keys.remove(alias) }
+        }
+        val custody = ConfidentialHostSecretCustody(
+            store.vaultDir,
+            "vault-before-error",
+            backend,
+            FileConfidentialWrapStore(File(store.vaultDir, ".custody")),
+            { true },
+            {},
+        )
+        custody.loadOrCreateHostSecret().close()
+        val scope = ConfidentialTrustScope(orgId, memberId, deviceId)
+        trustStore.pin(scope, "01950000-0000-7000-8000-0000000000c2", Base64.getEncoder().encodeToString(ByteArray(32) { 0x22 }))
+        val pinsFile = File(File(store.vaultDir, FileConfidentialTrustStore.DIRECTORY_NAME), FileConfidentialTrustStore.FILE_NAME)
+        assertTrue(pinsFile.exists())
+
+        val provider = object : ConfidentialEngineTransactionProvider {
+            override fun nextRoomTransaction(roomId: String, current: ConfidentialRoomRecord, epoch: ULong, effectiveCursor: ULong) = null
+            override fun terminalStopTransaction(roomId: String, current: ConfidentialRoomRecord, stop: ConfidentialRoomStop) = null
+        }
+        val bridge = ConfidentialRelayVaultBridge(store, claimStore, authority, provider, enabledGate, trustStore, custody)
+        val beforeFailure = IllegalStateException("engine close failed")
+        try {
+            bridge.teardownOnSelfDeviceRevoked(beforeVaultWipe = { throw beforeFailure })
+            fail("Expected beforeVaultWipe failure to propagate loudly")
+        } catch (thrown: IllegalStateException) {
+            assertEquals("engine close failed", thrown.message)
+        }
+        assertFalse("Authority must be invalidated", authority.isCurrent())
+        assertFalse("Trust store pins file must still be wiped even when beforeVaultWipe throws", pinsFile.exists())
+        assertTrue("Host keystore custody must still be wiped", keys.isEmpty())
+        assertTrue("Vault directory must contain no surviving files", store.vaultDir.listFiles().orEmpty().isEmpty())
+
+        // When both beforeVaultWipe and missing custody fail, secondary error is attached via addSuppressed!
+        val authority2 = ConfidentialAuthorityToken()
+        val store2 = AtomicConfidentialVaultStore(base, "vault-both-errors", {})
+        val claimStore2 = FileConfidentialClaimKeyStore(store2.vaultDir, authority2, checkNotMainThread = {})
+        val bridgeNoCustody = ConfidentialRelayVaultBridge(store2, claimStore2, authority2, provider, enabledGate, null, null)
+        try {
+            bridgeNoCustody.teardownOnSelfDeviceRevoked(beforeVaultWipe = { throw IllegalArgumentException("hook failed") })
+            fail("Expected primary error")
+        } catch (thrown: IllegalArgumentException) {
+            assertEquals("hook failed", thrown.message)
+            assertEquals(1, thrown.suppressed.size)
+            assertTrue(thrown.suppressed[0] is IllegalStateException)
+        }
+    }
 }

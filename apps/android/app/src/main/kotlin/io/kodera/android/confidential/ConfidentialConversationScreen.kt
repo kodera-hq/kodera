@@ -435,12 +435,26 @@ private fun ConfidentialSurfaceBody(
             }
 
             ConfidentialSurfaceState.DeviceSetupRequired -> {
-                ConfidentialNoticeCard(
-                    icon = KIconName.Settings,
-                    title = stringResource(R.string.confidential_device_setup_title),
-                    body = stringResource(R.string.confidential_device_setup_body),
-                    tag = "confidential-device-setup",
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
+                ) {
+                    controller.deviceActionError?.let { actionError ->
+                        KBanner(
+                            message = stringResource(transientFailureMessageRes(actionError)),
+                            tone = KBannerTone.Error,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("confidential-device-setup-error"),
+                        )
+                    }
+                    ConfidentialNoticeCard(
+                        icon = KIconName.Settings,
+                        title = stringResource(R.string.confidential_device_setup_title),
+                        body = stringResource(R.string.confidential_device_setup_body),
+                        tag = "confidential-device-setup",
+                    )
+                }
             }
 
             ConfidentialSurfaceState.Resolving -> {
@@ -606,30 +620,37 @@ private fun ConfidentialSurfaceBody(
                             .fillMaxWidth()
                             .testTag("confidential-rekey-banner"),
                     )
-                } else if (controller.peerVerificationAlert == ConfidentialDeviceTrustState.INVALID) {
-                    KBanner(
-                        message = stringResource(R.string.confidential_trust_invalid_warning),
-                        tone = KBannerTone.Error,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("confidential-peer-verification-alert"),
-                    )
-                } else if (controller.peerVerificationAlert == ConfidentialDeviceTrustState.KEY_CHANGED) {
-                    KBanner(
-                        message = stringResource(R.string.confidential_trust_key_changed_warning),
-                        tone = KBannerTone.Warn,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("confidential-peer-verification-alert"),
-                    )
-                } else if (state.verification == ConfidentialVerificationLevel.UNVERIFIED) {
-                    KBanner(
-                        message = stringResource(R.string.confidential_unverified_banner),
-                        tone = KBannerTone.Warn,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("confidential-unverified-banner"),
-                    )
+                }
+                when (controller.peerVerificationAlert) {
+                    ConfidentialDeviceTrustState.INVALID -> {
+                        KBanner(
+                            message = stringResource(R.string.confidential_trust_invalid_warning),
+                            tone = KBannerTone.Error,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("confidential-peer-verification-alert"),
+                        )
+                    }
+                    ConfidentialDeviceTrustState.KEY_CHANGED -> {
+                        KBanner(
+                            message = stringResource(R.string.confidential_trust_key_changed_warning),
+                            tone = KBannerTone.Warn,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("confidential-peer-verification-alert"),
+                        )
+                    }
+                    else -> {
+                        if (!state.rekeyRequired && state.verification == ConfidentialVerificationLevel.UNVERIFIED) {
+                            KBanner(
+                                message = stringResource(R.string.confidential_unverified_banner),
+                                tone = KBannerTone.Warn,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("confidential-unverified-banner"),
+                            )
+                        }
+                    }
                 }
                 ConfidentialTimelineList(
                     items = controller.timelineItems,
