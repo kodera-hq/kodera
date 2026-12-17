@@ -57,6 +57,7 @@ import io.kodera.android.BuildConfig
 import io.kodera.android.R
 import io.kodera.android.client.confidential.ConfidentialBoundaryState
 import io.kodera.android.client.confidential.ConfidentialComposerValidationError
+import io.kodera.android.client.confidential.ConfidentialDeviceTrustState
 import io.kodera.android.client.confidential.ConfidentialMessageDeliveryState
 import io.kodera.android.client.confidential.ConfidentialProtocolConstants
 import io.kodera.android.client.confidential.ConfidentialQuarantineReason
@@ -604,6 +605,22 @@ private fun ConfidentialSurfaceBody(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("confidential-rekey-banner"),
+                    )
+                } else if (controller.peerVerificationAlert == ConfidentialDeviceTrustState.INVALID) {
+                    KBanner(
+                        message = stringResource(R.string.confidential_trust_invalid_warning),
+                        tone = KBannerTone.Error,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("confidential-peer-verification-alert"),
+                    )
+                } else if (controller.peerVerificationAlert == ConfidentialDeviceTrustState.KEY_CHANGED) {
+                    KBanner(
+                        message = stringResource(R.string.confidential_trust_key_changed_warning),
+                        tone = KBannerTone.Warn,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("confidential-peer-verification-alert"),
                     )
                 } else if (state.verification == ConfidentialVerificationLevel.UNVERIFIED) {
                     KBanner(

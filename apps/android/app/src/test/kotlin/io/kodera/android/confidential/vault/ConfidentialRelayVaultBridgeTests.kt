@@ -858,7 +858,7 @@ class ConfidentialRelayVaultBridgeTests {
             store.vaultDir,
             "vault",
             backend,
-            FileConfidentialWrapStore(store.vaultDir),
+            FileConfidentialWrapStore(File(store.vaultDir, ".custody")),
             { true },
             {},
         )
@@ -937,5 +937,17 @@ class ConfidentialRelayVaultBridgeTests {
         assertFalse("Trust store pins file must be wiped on disk", pinsFile.exists())
         assertTrue("Host keystore custody must be wiped", keys.isEmpty())
         assertTrue("Vault directory must contain no surviving files", store.vaultDir.listFiles().orEmpty().isEmpty())
+
+        // Misconfigured bridge without custody MUST fail loudly with IllegalStateException rather than silently succeeding!
+        val authority2 = ConfidentialAuthorityToken()
+        val store2 = AtomicConfidentialVaultStore(base, "vault-no-custody", {})
+        val claimStore2 = FileConfidentialClaimKeyStore(store2.vaultDir, authority2, checkNotMainThread = {})
+        val bridgeNoCustody = ConfidentialRelayVaultBridge(store2, claimStore2, authority2, provider, enabledGate, trustStore = null, custody = null)
+        try {
+            bridgeNoCustody.teardownOnSelfDeviceRevoked()
+            fail("Expected IllegalStateException when custody is missing")
+        } catch (_: IllegalStateException) {
+            assertFalse("Authority must still be invalidated before failing", authority2.isCurrent())
+        }
     }
 }

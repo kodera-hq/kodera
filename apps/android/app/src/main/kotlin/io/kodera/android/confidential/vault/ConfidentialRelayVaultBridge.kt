@@ -115,6 +115,9 @@ class ConfidentialRelayVaultBridge internal constructor(
      * Self-device revocation teardown wired to [ConfidentialRelayCoordinator.onSelfDeviceRevoked]:
      * irreversibly invalidates [authority], wipes persisted peer trust pins, and tears down & wipes
      * [store] and [custody] (including vault manifests, blobs, claim slots, and trust store files).
+     *
+     * Fails loudly with [IllegalStateException] if no [ConfidentialHostSecretCustody] is provided
+     * so callers never treat an un-wiped vault as a successful teardown.
      */
     fun teardownOnSelfDeviceRevoked(
         custodyOverride: ConfidentialHostSecretCustody? = null,
@@ -122,10 +125,20 @@ class ConfidentialRelayVaultBridge internal constructor(
     ) {
         authority.invalidate()
         runCatching { beforeVaultWipe() }
-        runCatching { trustStore?.wipeAll() }
         val activeCustody = custodyOverride ?: custody
-        if (activeCustody != null) {
-            store.teardownAndWipe(authority, activeCustody)
+        if (activeCustody == null) {
+            runCatching { trustStore?.wipeAll() }
+            throw IllegalStateException("ConfidentialHostSecretCustody is required for self-device revocation vault teardown")
+        }
+        var trustWipeError: Throwable? = null
+        try {
+            trustStore?.wipeAll()
+        } catch (error: Throwable) {
+            trustWipeError = error
+        }
+        store.teardownAndWipe(authority, activeCustody)
+        if (trustWipeError != null) {
+            throw trustWipeError
         }
     }
 

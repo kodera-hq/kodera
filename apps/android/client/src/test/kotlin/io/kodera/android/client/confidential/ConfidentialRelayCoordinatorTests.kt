@@ -195,7 +195,7 @@ class ConfidentialRelayCoordinatorTests {
         }
         var haltHandler: (ConfidentialRoomStop) -> Boolean = { true }
         var ownCrossSigningMasterKeyHandler: () -> String? = { null }
-        var currentGroupDeviceIdsHandler: () -> Set<String> = { emptySet() }
+        var currentGroupDeviceIdsHandler: () -> Set<String>? = { setOf("01950000-0000-7000-8000-0000000000a4") }
         var sealedStop: ConfidentialRoomStop? = null
 
         val confirmCalls = AtomicInteger()
@@ -244,7 +244,7 @@ class ConfidentialRelayCoordinatorTests {
             return prepareVerificationHandler(revision)
         }
         override fun ownCrossSigningMasterKeyBase64(): String? = ownCrossSigningMasterKeyHandler()
-        override fun currentGroupDeviceIds(roomId: String): Set<String> = currentGroupDeviceIdsHandler()
+        override fun currentGroupDeviceIds(roomId: String): Set<String>? = currentGroupDeviceIdsHandler()
         override fun halt(roomId: String, stop: ConfidentialRoomStop): Boolean {
             haltedStops.add(stop)
             val ok = haltHandler(stop)
@@ -2058,8 +2058,163 @@ class ConfidentialRelayCoordinatorTests {
             membershipId = memberId,
             trustStore = brokenStore,
         )
+        // Unreadable trust store MUST NOT block sync() messaging, while refreshDiscovery() fails with STORAGE!
+        val synced = cBroken.sync()
+        assertEquals(ConfidentialRoomPhase.READY, synced.phase)
+        assertTrue(synced.trustStoreUnreadable)
         assertNull(cBroken.refreshDiscovery())
         assertTrue(cBroken.snapshot().trustStoreUnreadable)
         assertEquals(ConfidentialRoomFailure.STORAGE, cBroken.snapshot().failure)
+    }
+
+    @Test fun r2FixesFailClosedNullGroupLiveTrustRefreshLocalEpochRekeyAndFailLoudSelfRevoke() {
+        val memberId = "01950000-0000-7000-8000-0000000000a2"
+
+        // 1) currentGroupDeviceIds == null (or missing ownDeviceId) with rekeyRoom(emptyList()) fails closed
+        //    with UNAUTHORISED and NEVER falls through to stageRotate!
+        for (badGroup in listOf(null, setOf(targetId))) {
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 2L) }
+                listHandler = { after -> emptyPage(2L, after, listOf(ownRosterEntry)) }
+            }
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(2L) }
+                currentGroupDeviceIdsHandler = { badGroup }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertFalse(coordinator.rekeyRoom(emptyList()))
+            assertEquals(ConfidentialRoomFailure.UNAUTHORISED, coordinator.snapshot().failure)
+            assertEquals(0, engine.rotateCalls.get())
+            assertEquals(0, engine.removeCalls.get())
+        }
+
+        // 2) trustDevice refreshes LIVE discovery before pinning: a server-side master-key rotation between
+        //    sheet open and tap is caught and rejected even though the cached discovery had V1!
+        run {
+            val targetSigner = Ed25519ConfidentialRelaySigner(ByteArray(32) { 0x22 })
+            val targetRoster = ConfidentialRosterEntry(
+                targetId,
+                Base64.getEncoder().encodeToString(targetSigner.signingPublicKey),
+                targetSigner.signingPublicKey,
+            )
+            fun makeBundle(rev: Long, masterByte: Byte, selfByte: Byte): ConfidentialVerificationBundleEntry {
+                val p = ConfidentialRelayRequestSigner.prepareVerificationBundle(
+                    ConfidentialRelayScope(orgId, memberId), targetId, rev,
+                    ByteArray(32) { masterByte }, ByteArray(32) { selfByte }, targetSigner,
+                )
+                val obj = (io.kodera.android.client.StrictJson.parse(p.request.body) as io.kodera.android.client.JsonValue.ObjectValue).fields
+                return ConfidentialVerificationBundleEntry(
+                    deviceId = targetId,
+                    membershipId = memberId,
+                    revision = rev,
+                    masterKey = (obj["masterKey"] as io.kodera.android.client.JsonValue.StringValue).value,
+                    selfSigningKey = (obj["selfSigningKey"] as io.kodera.android.client.JsonValue.StringValue).value,
+                    signingKey = targetRoster.signingKey,
+                    crossSigningSignature = (obj["crossSigningSignature"] as io.kodera.android.client.JsonValue.StringValue).value,
+                    deviceSignature = (obj["deviceSignature"] as io.kodera.android.client.JsonValue.StringValue).value,
+                    signature = (obj["signature"] as io.kodera.android.client.JsonValue.StringValue).value,
+                )
+            }
+            val bundleV1 = makeBundle(1L, 0x31, 0x32)
+            val bundleV2 = makeBundle(2L, 0x41, 0x42)
+            var activeBundle = bundleV1
+            val trustStore = InMemoryConfidentialTrustStore()
+            val relay = FakeRelay().apply {
+                discoverHandler = {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialRoomDiscovery(
+                            roomId, channelId, 1L, "io.kodera.mls.v1", false,
+                            listOf(deviceId, targetId), 1L, hex64, "2026-12-17T00:00:00Z", listOf(activeBundle),
+                        )
+                    )
+                }
+                listHandler = { after -> emptyPage(1L, after, listOf(ownRosterEntry, targetRoster)) }
+            }
+            val engine = FakeEngine().apply { restoreHandler = { ConfidentialRestoreResult.State(1L) } }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+                membershipId = memberId,
+                trustStore = trustStore,
+            )
+            coordinator.sync()
+            assertNotNull(coordinator.refreshDiscovery()) // Sheet sees V1
+            activeBundle = bundleV2 // Server rotates key to V2 before user taps "Mark as verified"!
+            assertFalse(coordinator.trustDevice(targetId, bundleV1.masterKey))
+            assertEquals(ConfidentialRoomFailure.CONFLICT, coordinator.snapshot().failure)
+            assertTrue(trustStore.read(ConfidentialTrustScope(orgId, memberId, deviceId)).isEmpty())
+            // Pinning with V2 succeeds once user compares the new code.
+            assertTrue(coordinator.trustDevice(targetId, bundleV2.masterKey))
+            assertEquals(bundleV2.masterKey, trustStore.read(ConfidentialTrustScope(orgId, memberId, deviceId))[targetId])
+        }
+
+        // 3) rekeyPinnedAtEpoch MUST NOT clear when discovery advertises epoch+1 before local MLS epoch advances!
+        run {
+            var discoveryEpoch = 1L
+            var localEpoch = 1L
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = discoveryEpoch) }
+                listHandler = { after ->
+                    if (localEpoch == 1L && discoveryEpoch == 2L && after == 0L) {
+                        val commitEnv = ConfidentialRelayEnvelope(
+                            envId1, ConfidentialEnvelopeKind.COMMIT, 2L, 1L, deviceId, ByteArray(16) { 9 }, listOf(ownRosterEntry),
+                        )
+                        ConfidentialRelayResult.Success(
+                            ConfidentialEnvelopePage(roomId, "io.kodera.mls.v1", 2L, false, false, 1L, listOf(ownRosterEntry), listOf(commitEnv))
+                        )
+                    } else {
+                        emptyPage(localEpoch, after, listOf(ownRosterEntry, targetRosterEntry))
+                    }
+                }
+                retireHandler = { _, _ -> ConfidentialRelayResult.Success(ConfidentialParticipantRetired(1L, rekeyRequired = true)) }
+            }
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(localEpoch) }
+                ingestHandler = { env, _ ->
+                    if (env.kind == ConfidentialEnvelopeKind.COMMIT) {
+                        localEpoch = env.epoch
+                        ConfidentialIngestResult.EpochAdvanced(env.epoch)
+                    } else {
+                        ConfidentialIngestResult.Skipped
+                    }
+                }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertTrue(coordinator.retireParticipant(targetId))
+            assertTrue(coordinator.snapshot().rekeyRequired)
+
+            // Server discovery advertises epoch=2, rekeyRequired=false BEFORE local MLS engine ingests epoch 2!
+            discoveryEpoch = 2L
+            assertNotNull(coordinator.refreshDiscovery())
+            assertTrue("rekeyRequired MUST stay true until local MLS epoch advances past 1", coordinator.snapshot().rekeyRequired)
+
+            // Once sync() ingests the epoch-2 commit locally, rekeyRequired clears cleanly.
+            val synced = coordinator.sync()
+            assertEquals(2L, synced.epoch)
+            assertFalse(synced.rekeyRequired)
+        }
+
+        // 4) Self-revoke with failing onSelfDeviceRevoked teardown MUST keep coordinator fenced,
+        //    record STORAGE failure, and return false (never swallow and return true)!
+        run {
+            val relay = FakeRelay().apply {
+                revokeHandler = { _, _ -> ConfidentialRelayResult.Success(ConfidentialRevokedDevice(deviceId, revoked = true)) }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, FakeEngine(),
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+                onSelfDeviceRevoked = { throw IllegalStateException("custody missing") },
+            )
+            assertFalse(coordinator.revokeDevice(deviceId))
+            assertTrue(coordinator.snapshot().selfDeviceRevoked)
+            assertEquals(ConfidentialRoomFailure.STORAGE, coordinator.snapshot().failure)
+            assertEquals(ConfidentialRoomFailure.UNAUTHORISED, coordinator.sync().failure)
+        }
     }
 }

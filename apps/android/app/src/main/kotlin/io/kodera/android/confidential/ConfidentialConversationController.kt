@@ -13,6 +13,7 @@ import io.kodera.android.client.confidential.ConfidentialComposerValidationError
 import io.kodera.android.client.confidential.ConfidentialComposerValidator
 import io.kodera.android.client.confidential.ConfidentialCoordinatorSnapshot
 import io.kodera.android.client.confidential.ConfidentialDeliveredMessage
+import io.kodera.android.client.confidential.ConfidentialDeviceTrustState
 import io.kodera.android.client.confidential.ConfidentialDeviceVerificationState
 import io.kodera.android.client.confidential.ConfidentialMessageCodec
 import io.kodera.android.client.confidential.ConfidentialMessageDeliveryState
@@ -209,15 +210,19 @@ class CoordinatorBackedConfidentialDriver(
         }
         return when (snap.phase) {
             ConfidentialRoomPhase.READY -> {
-                val evidence = evidenceProvider(snap) ?: snap.takeIf { it.discoveredDevices.isNotEmpty() }?.let {
-                    ConfidentialSessionEvidence(
-                        sessionReady = true,
-                        rekeyRequired = it.rekeyRequired,
-                        roster = it.roster,
-                        devices = it.discoveredDevices,
-                        trustedMasterKeys = it.trustedMasterKeys,
-                        own = ConfidentialOwnDeviceIdentity(ownDeviceId, signingKey),
-                    )
+                val evidence = if (snap.trustStoreUnreadable) {
+                    null
+                } else {
+                    evidenceProvider(snap) ?: snap.takeIf { it.discoveredDevices.isNotEmpty() }?.let {
+                        ConfidentialSessionEvidence(
+                            sessionReady = true,
+                            rekeyRequired = it.rekeyRequired,
+                            roster = it.roster,
+                            devices = it.discoveredDevices,
+                            trustedMasterKeys = it.trustedMasterKeys,
+                            own = ConfidentialOwnDeviceIdentity(ownDeviceId, signingKey),
+                        )
+                    }
                 }
                 val verification = if (evidence != null &&
                     ConfidentialBoundaryTracker.classifySession(evidence) == ConfidentialBoundaryState.ConfidentialVerified
@@ -456,6 +461,10 @@ class ConfidentialConversationController internal constructor(
         private set
 
     var deviceActionNotice by mutableStateOf<ConfidentialDeviceActionNotice?>(null)
+        private set
+
+    /** Non-null when any loaded room device exhibits `KEY_CHANGED` or `INVALID` trust state. */
+    var peerVerificationAlert by mutableStateOf<ConfidentialDeviceTrustState?>(null)
         private set
 
     val canCreateRoom: Boolean
@@ -1239,12 +1248,21 @@ class ConfidentialConversationController internal constructor(
         synchronized(lock) {
             if (activeOwnDeviceId == null) activeOwnDeviceId = loaded.ownDeviceId
         }
+        val hasInvalid = loaded.devices.any { it.trustState == ConfidentialDeviceTrustState.INVALID }
+        val hasKeyChanged = loaded.devices.any { it.trustState == ConfidentialDeviceTrustState.KEY_CHANGED }
+        peerVerificationAlert = when {
+            hasInvalid -> ConfidentialDeviceTrustState.INVALID
+            hasKeyChanged -> ConfidentialDeviceTrustState.KEY_CHANGED
+            else -> null
+        }
+        val allVerified = loaded.devices.isNotEmpty() &&
+            loaded.devices.all { it.trustState == ConfidentialDeviceTrustState.VERIFIED }
         val current = surfaceState
         if (current is ConfidentialSurfaceState.Ready) {
-            val nextVerification = if (loaded.rekeyRequired) {
-                ConfidentialVerificationLevel.UNVERIFIED
-            } else {
-                current.verification
+            val nextVerification = when {
+                loaded.rekeyRequired || hasInvalid || hasKeyChanged || !allVerified ->
+                    ConfidentialVerificationLevel.UNVERIFIED
+                else -> ConfidentialVerificationLevel.VERIFIED
             }
             if (current.rekeyRequired != loaded.rekeyRequired || current.verification != nextVerification) {
                 surfaceState = ConfidentialSurfaceState.Ready(
@@ -1546,6 +1564,7 @@ class ConfidentialConversationController internal constructor(
         roomDevices = null
         deviceActionError = null
         deviceActionNotice = null
+        peerVerificationAlert = null
         isDeviceActionBusy = false
         isBusy = false
     }

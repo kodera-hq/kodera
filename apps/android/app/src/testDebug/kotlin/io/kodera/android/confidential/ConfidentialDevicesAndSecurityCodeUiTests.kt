@@ -491,4 +491,45 @@ class ConfidentialDevicesAndSecurityCodeUiTests : DebugComposeTest() {
         val failed = driver.loadRoomDevices(orgId, channelId, roomId)
         assertEquals(ConfidentialRoomDevicesResult.Failed(ConfidentialRoomFailure.NETWORK), failed)
     }
+
+    @Test
+    fun refreshDevicesDegradesSurfaceVerificationAndShowsAlertOnPeerKeyChanged() {
+        val keyChangedState = ConfidentialRoomDevicesState(
+            ownDeviceId = ownDeviceId,
+            ownSecurityCode = ownCode,
+            ownBundleRevision = 1L,
+            rekeyRequired = false,
+            devices = listOf(
+                ConfidentialRoomDeviceInfo(
+                    deviceId = ownDeviceId, isOwn = true, signingKey = sampleKey, masterKey = sampleKey,
+                    revision = 1L, securityCode = ownCode,
+                    verificationState = ConfidentialDeviceVerificationState.SIGNED,
+                    trustState = ConfidentialDeviceTrustState.VERIFIED,
+                ),
+                ConfidentialRoomDeviceInfo(
+                    deviceId = peerChangedId, isOwn = false, signingKey = sampleKey, masterKey = sampleKey,
+                    revision = 2L, securityCode = peerCode,
+                    verificationState = ConfidentialDeviceVerificationState.SIGNED,
+                    trustState = ConfidentialDeviceTrustState.KEY_CHANGED,
+                ),
+            ),
+        )
+        val driver = RecordingDriver(isAdmin = false, devicesState = keyChangedState, rekeyRequired = false)
+        val controller = ConfidentialConversationController(
+            scope = scope,
+            featureGate = enabledGate,
+            driver = driver,
+            initialStateOverride = ConfidentialSurfaceState.Ready(ConfidentialVerificationLevel.VERIFIED, rekeyRequired = false),
+        ).also { it.seedRoomDevicesForTesting(keyChangedState, roomId) }
+
+        controller.refreshDevices()
+        assertEquals(ConfidentialDeviceTrustState.KEY_CHANGED, controller.peerVerificationAlert)
+        assertEquals(
+            ConfidentialSurfaceState.Ready(ConfidentialVerificationLevel.UNVERIFIED, rekeyRequired = false),
+            controller.surfaceState,
+        )
+
+        compose.setContent { KoderaTheme { ConfidentialConversationScreen(controller, onBack = {}) } }
+        compose.onNodeWithTag("confidential-peer-verification-alert").assertIsDisplayed()
+    }
 }

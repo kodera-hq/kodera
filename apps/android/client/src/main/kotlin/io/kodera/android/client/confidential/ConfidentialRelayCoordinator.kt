@@ -442,8 +442,8 @@ interface ConfidentialRoomEngine {
         throw ConfidentialEngineException(ConfidentialEngineRefusal.UNAUTHORISED)
     /** Locally held 32-byte Ed25519 cross-signing master public key (canonical base64), never from server discovery. */
     fun ownCrossSigningMasterKeyBase64(): String? = null
-    /** Current MLS group member device IDs held in the local engine for [roomId] (used to diff against server discovery during rekey). */
-    fun currentGroupDeviceIds(roomId: String): Set<String> = emptySet()
+    /** Current MLS group member device IDs held in the local engine for [roomId], or `null` if unavailable (fail closed). */
+    fun currentGroupDeviceIds(roomId: String): Set<String>? = null
     fun acknowledgeDelivery(roomId: String, sequence: Long): ConfidentialDeliveryAckResult =
         ConfidentialDeliveryAckResult.ACKNOWLEDGED
     fun halt(roomId: String, stop: ConfidentialRoomStop): Boolean
@@ -720,7 +720,7 @@ class ConfidentialRelayCoordinator(
                 updateState(phase = ConfidentialRoomPhase.OPENING)
             }
             refreshLocalOwnMasterKeyLocked()
-            refreshTrustStoreLocked()
+            refreshTrustStoreBestEffortForSyncLocked()
             snapshot()
         } catch (error: Throwable) {
             rethrowIfCancelled(error)
@@ -842,6 +842,7 @@ class ConfidentialRelayCoordinator(
             failClosed(stop.toFailure())
             return@withGate false
         }
+        clearFailureLocked()
         try {
             honourObligation()
             val spentEpochs = HashSet<Long>()
@@ -948,6 +949,7 @@ class ConfidentialRelayCoordinator(
             failClosed(stop.toFailure())
             return@withGate false
         }
+        clearFailureLocked()
         try {
             honourObligation()
             bindChannel()
@@ -997,6 +999,7 @@ class ConfidentialRelayCoordinator(
             failClosed(stop.toFailure())
             return@withGate false
         }
+        clearFailureLocked()
         try {
             honourObligation()
             bindChannel()
@@ -1070,6 +1073,7 @@ class ConfidentialRelayCoordinator(
             failClosed(stop.toFailure())
             return@withGate false
         }
+        clearFailureLocked()
         try {
             honourObligation()
             bindChannel()
@@ -1140,6 +1144,7 @@ class ConfidentialRelayCoordinator(
             failClosed(stop.toFailure())
             return@withGate false
         }
+        clearFailureLocked()
         try {
             honourObligation()
             val signedBody = engine.signRevokeDevice(targetDeviceId)
@@ -1161,19 +1166,43 @@ class ConfidentialRelayCoordinator(
                             ownLocalSecurityCode = null
                             trustStoreUnreadable = false
                         }
+                        var teardownError: Throwable? = null
                         val store = trustStore
                         if (store != null) {
                             val scope = trustScopeOrNull()
-                            runCatching {
+                            try {
                                 if (scope != null) store.wipeScope(scope) else store.wipeAll()
+                            } catch (error: Throwable) {
+                                rethrowIfCancelled(error)
+                                teardownError = error
                             }
                         }
-                        runCatching { onSelfDeviceRevoked?.invoke() }
+                        try {
+                            onSelfDeviceRevoked?.invoke()
+                        } catch (error: Throwable) {
+                            rethrowIfCancelled(error)
+                            if (teardownError == null) teardownError = error
+                        }
+                        if (teardownError != null) {
+                            synchronized(stateLock) {
+                                selfDeviceRevoked = true
+                                opened = false
+                                phase = ConfidentialRoomPhase.ERROR
+                                failure = ConfidentialRoomFailure.STORAGE
+                            }
+                            return@withGate false
+                        }
                     } else {
                         val scope = trustScopeOrNull()
                         val store = trustStore
                         if (scope != null && store != null) {
-                            runCatching { store.unpin(scope, targetDeviceId) }
+                            try {
+                                store.unpin(scope, targetDeviceId)
+                            } catch (error: Throwable) {
+                                rethrowIfCancelled(error)
+                                failClosed(mapFailure(error))
+                                return@withGate false
+                            }
                             refreshTrustStoreLocked()
                         }
                     }
@@ -1219,6 +1248,7 @@ class ConfidentialRelayCoordinator(
             failClosed(stop.toFailure())
             return@withGate false
         }
+        clearFailureLocked()
         try {
             honourObligation()
             bindChannel()
@@ -1244,9 +1274,17 @@ class ConfidentialRelayCoordinator(
             }
             val activeDiscoverySet = discovery.deviceIds.toSet()
             val groupMembers = engine.currentGroupDeviceIds(roomId)
-            val staleGroupMembers = groupMembers.filter { it != deviceId && it !in activeDiscoverySet }
+            val validGroupMembers = groupMembers?.takeIf { deviceId in it }
+            if (validGroupMembers == null && retiredOrRevokedDeviceIds.isEmpty()) {
+                throw CoordinatorStop(ConfidentialRoomFailure.UNAUTHORISED)
+            }
+            val staleGroupMembers = validGroupMembers
+                ?.filter { it != deviceId && it !in activeDiscoverySet }
+                .orEmpty()
             val explicitTargets = retiredOrRevokedDeviceIds.filter { target ->
-                target in groupMembers || target in activeDiscoverySet || roster.any { it.deviceId == target }
+                (validGroupMembers != null && target in validGroupMembers) ||
+                    target in activeDiscoverySet ||
+                    roster.any { it.deviceId == target }
             }
             val targetsToRemove = LinkedHashSet<String>().apply {
                 addAll(staleGroupMembers)
@@ -1280,6 +1318,9 @@ class ConfidentialRelayCoordinator(
                     }
                 }
             } else {
+                if (validGroupMembers == null) {
+                    throw CoordinatorStop(ConfidentialRoomFailure.UNAUTHORISED)
+                }
                 rotateInternal()
                 synchronized(stateLock) { rekeyPinnedAtEpoch = null }
                 updateState(rekeyRequired = false)
@@ -1319,6 +1360,7 @@ class ConfidentialRelayCoordinator(
         terminalStop?.let { stop ->
             return@withGate ConfidentialVerificationPublishResult.Failure(stop.toFailure())
         }
+        clearFailureLocked()
         try {
             honourObligation()
             var revision = initialRevision
@@ -1400,6 +1442,7 @@ class ConfidentialRelayCoordinator(
             failClosed(stop.toFailure())
             return@withGate null
         }
+        clearFailureLocked()
         try {
             honourObligation()
             refreshDiscoveryLocked(preserveRekeyRequired = false)
@@ -1412,30 +1455,79 @@ class ConfidentialRelayCoordinator(
 
     /**
      * Pins [targetDeviceId]'s locally verified master key in [trustStore].
-     * Succeeds ONLY when:
+     * Always refreshes live discovery & local Ed25519 verification BEFORE pinning, succeeding ONLY when:
      * 1. Live local verification is `SIGNED`,
      * 2. `bundle.signingKey == rosterDevice.signingKey` (constant-time), and
      * 3. `discovered.masterKey == expectedMasterKeyBase64` (constant-time TOCTOU guard against
      *    master-key substitution between rendering the security code and tapping "Mark as verified").
      */
     fun trustDevice(targetDeviceId: String, expectedMasterKeyBase64: String): Boolean = gate.withGate {
-        if (!featureGate.isEnabled || channelMismatch || terminalStop != null || selfDeviceRevoked) return@withGate false
-        if (!TrustPolicy.canonicalNonNilUUID(targetDeviceId) || targetDeviceId == deviceId) return@withGate false
-        val expectedBytes = decodeCanonicalExact(expectedMasterKeyBase64, 32) ?: return@withGate false
-        val store = trustStore ?: return@withGate false
-        val scope = trustScopeOrNull() ?: return@withGate false
+        if (!featureGate.isEnabled) {
+            updateState(failure = ConfidentialRoomFailure.FEATURE_DISABLED)
+            return@withGate false
+        }
+        if (channelMismatch) {
+            updateState(failure = ConfidentialRoomFailure.CHANNEL_MISMATCH)
+            return@withGate false
+        }
+        if (selfDeviceRevoked) {
+            updateState(failure = ConfidentialRoomFailure.UNAUTHORISED)
+            return@withGate false
+        }
+        terminalStop?.let { stop ->
+            updateState(failure = stop.toFailure())
+            return@withGate false
+        }
+        clearFailureLocked()
+        if (!TrustPolicy.canonicalNonNilUUID(targetDeviceId) || targetDeviceId == deviceId) {
+            updateState(failure = ConfidentialRoomFailure.PROTOCOL_VIOLATION)
+            return@withGate false
+        }
+        val expectedBytes = decodeCanonicalExact(expectedMasterKeyBase64, 32) ?: run {
+            updateState(failure = ConfidentialRoomFailure.PROTOCOL_VIOLATION)
+            return@withGate false
+        }
+        val store = trustStore ?: run {
+            updateState(failure = ConfidentialRoomFailure.STORAGE)
+            return@withGate false
+        }
+        val scope = trustScopeOrNull() ?: run {
+            updateState(failure = ConfidentialRoomFailure.STORAGE)
+            return@withGate false
+        }
+        try {
+            honourObligation()
+            // Live discovery refresh before pinning eliminates stale-cache TOCTOU races.
+            refreshDiscoveryLocked(preserveRekeyRequired = false)
+        } catch (error: Throwable) {
+            rethrowIfCancelled(error)
+            failClosed(mapFailure(error))
+            return@withGate false
+        }
         val discovered = synchronized(stateLock) {
             discoveredDevices.firstOrNull { it.deviceId == targetDeviceId }
-        } ?: return@withGate false
-        val currentMasterKey = discovered.masterKey ?: return@withGate false
-        val currentMasterBytes = decodeCanonicalExact(currentMasterKey, 32) ?: return@withGate false
+        } ?: run {
+            updateState(failure = ConfidentialRoomFailure.CONFLICT)
+            return@withGate false
+        }
+        val currentMasterKey = discovered.masterKey ?: run {
+            updateState(failure = ConfidentialRoomFailure.CONFLICT)
+            return@withGate false
+        }
+        val currentMasterBytes = decodeCanonicalExact(currentMasterKey, 32) ?: run {
+            updateState(failure = ConfidentialRoomFailure.CONFLICT)
+            return@withGate false
+        }
         if (!MessageDigest.isEqual(currentMasterBytes, expectedBytes) || currentMasterKey != expectedMasterKeyBase64) {
             updateState(failure = ConfidentialRoomFailure.CONFLICT)
             return@withGate false
         }
         val rosterEntry = synchronized(stateLock) {
             roster.firstOrNull { it.deviceId == targetDeviceId }
-        } ?: return@withGate false
+        } ?: run {
+            updateState(failure = ConfidentialRoomFailure.CONFLICT)
+            return@withGate false
+        }
         val pinned = try {
             store.pinVerifiedDevice(scope, discovered, rosterEntry)
         } catch (error: Throwable) {
@@ -1443,24 +1535,51 @@ class ConfidentialRelayCoordinator(
             updateState(failure = mapFailure(error))
             return@withGate false
         }
-        if (pinned) {
-            try {
-                refreshTrustStoreLocked()
-            } catch (error: Throwable) {
-                rethrowIfCancelled(error)
-                failClosed(mapFailure(error))
-                return@withGate false
-            }
+        if (!pinned) {
+            updateState(failure = ConfidentialRoomFailure.CONFLICT)
+            return@withGate false
         }
-        pinned
+        try {
+            refreshTrustStoreLocked()
+        } catch (error: Throwable) {
+            rethrowIfCancelled(error)
+            failClosed(mapFailure(error))
+            return@withGate false
+        }
+        true
     }
 
     /** Removes a previously pinned master key for [targetDeviceId] from [trustStore]. */
     fun untrustDevice(targetDeviceId: String): Boolean = gate.withGate {
-        if (!featureGate.isEnabled || channelMismatch || terminalStop != null || selfDeviceRevoked) return@withGate false
-        if (!TrustPolicy.canonicalNonNilUUID(targetDeviceId)) return@withGate false
-        val store = trustStore ?: return@withGate false
-        val scope = trustScopeOrNull() ?: return@withGate false
+        if (!featureGate.isEnabled) {
+            updateState(failure = ConfidentialRoomFailure.FEATURE_DISABLED)
+            return@withGate false
+        }
+        if (channelMismatch) {
+            updateState(failure = ConfidentialRoomFailure.CHANNEL_MISMATCH)
+            return@withGate false
+        }
+        if (selfDeviceRevoked) {
+            updateState(failure = ConfidentialRoomFailure.UNAUTHORISED)
+            return@withGate false
+        }
+        terminalStop?.let { stop ->
+            updateState(failure = stop.toFailure())
+            return@withGate false
+        }
+        clearFailureLocked()
+        if (!TrustPolicy.canonicalNonNilUUID(targetDeviceId)) {
+            updateState(failure = ConfidentialRoomFailure.PROTOCOL_VIOLATION)
+            return@withGate false
+        }
+        val store = trustStore ?: run {
+            updateState(failure = ConfidentialRoomFailure.STORAGE)
+            return@withGate false
+        }
+        val scope = trustScopeOrNull() ?: run {
+            updateState(failure = ConfidentialRoomFailure.STORAGE)
+            return@withGate false
+        }
         val removed = try {
             store.unpin(scope, targetDeviceId)
         } catch (error: Throwable) {
@@ -1602,10 +1721,12 @@ class ConfidentialRelayCoordinator(
                 refreshLocalOwnMasterKeyLocked()
                 val effectiveRekey = synchronized(stateLock) {
                     val pinned = rekeyPinnedAtEpoch
-                    if (pinned != null && discovery.epoch > pinned) {
+                    val currentLocal = epoch
+                    // Clear rekeyPinnedAtEpoch ONLY when the local MLS engine epoch strictly advances past pinned.
+                    if (pinned != null && currentLocal != null && currentLocal > pinned) {
                         rekeyPinnedAtEpoch = null
                     }
-                    val heldByRetire = rekeyPinnedAtEpoch != null && discovery.epoch <= rekeyPinnedAtEpoch!!
+                    val heldByRetire = rekeyPinnedAtEpoch != null
                     preserveRekeyRequired || heldByRetire || discovery.rekeyRequired
                 }
                 synchronized(stateLock) {
@@ -1683,6 +1804,36 @@ class ConfidentialRelayCoordinator(
         }
     }
 
+    /**
+     * Non-blocking trust store refresh for [sync]: an unreadable `pins.json` marks
+     * [trustStoreUnreadable] so device verification fails explicitly with `STORAGE`, without
+     * blocking encrypted messaging sync.
+     */
+    private fun refreshTrustStoreBestEffortForSyncLocked() {
+        val store = trustStore ?: return
+        val scope = trustScopeOrNull() ?: return
+        try {
+            val pins = store.read(scope)
+            synchronized(stateLock) {
+                trustStoreUnreadable = false
+                trustedMasterKeys = pins
+            }
+        } catch (error: Throwable) {
+            rethrowIfCancelled(error)
+            if (error is ConfidentialAuthorityInvalidatedException) throw error
+            synchronized(stateLock) {
+                trustStoreUnreadable = true
+                trustedMasterKeys = emptyMap()
+            }
+        }
+    }
+
+    private fun clearFailureLocked() {
+        synchronized(stateLock) {
+            failure = null
+        }
+    }
+
     private fun latchChannelMismatch() {
         synchronized(stateLock) {
             channelMismatch = true
@@ -1710,10 +1861,11 @@ class ConfidentialRelayCoordinator(
             maxHead = maxOf(maxHead, page.epoch)
             val effectiveRekey = synchronized(stateLock) {
                 val pinned = rekeyPinnedAtEpoch
-                if (pinned != null && page.epoch > pinned) {
+                val currentLocal = epoch
+                if (pinned != null && currentLocal != null && currentLocal > pinned) {
                     rekeyPinnedAtEpoch = null
                 }
-                val heldByRetire = rekeyPinnedAtEpoch != null && page.epoch <= rekeyPinnedAtEpoch!!
+                val heldByRetire = rekeyPinnedAtEpoch != null
                 heldByRetire || page.rekeyRequired
             }
             updateState(rekeyRequired = effectiveRekey, roster = page.devices)
@@ -1772,7 +1924,15 @@ class ConfidentialRelayCoordinator(
                     updateState(phase = ConfidentialRoomPhase.OPENING)
                     return false
                 }
-                updateState(phase = ConfidentialRoomPhase.READY, failure = null)
+                val finalRekey = synchronized(stateLock) {
+                    val pinned = rekeyPinnedAtEpoch
+                    val currentLocal = epoch
+                    if (pinned != null && currentLocal != null && currentLocal > pinned) {
+                        rekeyPinnedAtEpoch = null
+                    }
+                    rekeyPinnedAtEpoch != null || page.rekeyRequired
+                }
+                updateState(phase = ConfidentialRoomPhase.READY, failure = null, rekeyRequired = finalRekey)
                 return true
             }
         }
@@ -1926,6 +2086,12 @@ class ConfidentialRelayCoordinator(
         when (reply) {
             is ConfidentialIngestResult.EpochAdvanced -> {
                 persistProgress(reply.epoch, envelope.sequence)
+                synchronized(stateLock) {
+                    val pinned = rekeyPinnedAtEpoch
+                    if (pinned != null && reply.epoch > pinned) {
+                        rekeyPinnedAtEpoch = null
+                    }
+                }
                 updateState(epoch = reply.epoch)
                 claimStore.pruneEpochsBelow(roomId, reply.epoch)
                 return false
@@ -2075,6 +2241,12 @@ class ConfidentialRelayCoordinator(
         persistProgress(confirmedEpoch, cursor)
         mustReach = maxOf(mustReach, commitSequence)
         confirmedInDrain = true
+        synchronized(stateLock) {
+            val pinned = rekeyPinnedAtEpoch
+            if (pinned != null && confirmedEpoch > pinned) {
+                rekeyPinnedAtEpoch = null
+            }
+        }
         updateState(epoch = confirmedEpoch)
         settleOperationClaimTargets(pending.id)
         claimStore.pruneEpochsBelow(roomId, confirmedEpoch)
