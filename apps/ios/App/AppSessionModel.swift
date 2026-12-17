@@ -172,6 +172,7 @@ final class AppSessionModel: ObservableObject {
         didSet {
             if let left = oldValue?.requester, left !== core?.requester {
                 reportMembershipId = nil
+                resetReportSenderResolution()
                 presentationWorkspace = nil
                 presentationOrganisationName = nil
                 left.invalidate()
@@ -400,6 +401,7 @@ final class AppSessionModel: ObservableObject {
 
     /// Cancels and drains all session, workspace, channel and foreground maintenance tasks for test teardown.
     func stopForTeardown() async {
+        let resolutionTasks = Array(reportSenderResolution.tasks.values)
         closeChannel()
         handleScenePhase(.background)
         let startTask = workspaceMatrixStart?.task
@@ -408,6 +410,10 @@ final class AppSessionModel: ObservableObject {
         rotateSignInFence()
         startTask?.cancel()
         maintenanceTask?.cancel()
+        for task in resolutionTasks {
+            task.cancel()
+            await task.value
+        }
         _ = await startTask?.value
         await maintenanceTask?.value
         await stopObservingSessionEnds()
@@ -743,6 +749,7 @@ final class AppSessionModel: ObservableObject {
     func selectOrganisation(id: String? = nil, slug: String? = nil) {
         guard !requestingAccountDeletion else { return }
         router.reset()
+        resetReportSenderResolution()
         if let issuer = vaultIssuer, let subject = vaultSubject,
            let selected = id ?? channels.loadedMemberProfile?.organisations.first(where: { $0.slug == slug })?.id {
             try? sessionVault.reopenWorkspace(issuer: issuer, subject: subject, organisationId: selected)
@@ -1190,6 +1197,205 @@ final class AppSessionModel: ObservableObject {
     /// Supplied only by a verified directory binding, scoped by organisation and full Matrix sender ID.
     /// The timeline itself has no Core membership IDs. An absent binding must keep reporting hidden.
     var reportMembershipId: (@MainActor (String, String) -> UUID?)?
+    /// Bumped whenever the in-memory resolved sender directory changes for the active conversation.
+    @Published private(set) var reportSendersRevision: UInt64 = 0
+
+    private struct ReportSenderResolutionScope: Equatable {
+        let organisationId: String
+        let channelId: String
+        let conversationId: ObjectIdentifier
+    }
+
+    private struct ReportSenderResolutionState {
+        var scope: ReportSenderResolutionScope?
+        var generation: UInt64 = 0
+        var resolved: [String: UUID] = [:]
+        var settled: Set<String> = []
+        var inFlight: Set<String> = []
+        var tasks: [UUID: Task<Void, Never>] = [:]
+    }
+
+    /// Memory-only (`Cache-Control: no-store`), conversation-scoped and generation-fenced directory cache.
+    private var reportSenderResolution = ReportSenderResolutionState()
+
+    private func resetReportSenderResolution() {
+        let hadState = !reportSenderResolution.resolved.isEmpty
+            || !reportSenderResolution.settled.isEmpty
+            || !reportSenderResolution.inFlight.isEmpty
+            || !reportSenderResolution.tasks.isEmpty
+            || reportSenderResolution.scope != nil
+        let tasks = Array(reportSenderResolution.tasks.values)
+        reportSenderResolution.generation &+= 1
+        reportSenderResolution.scope = nil
+        reportSenderResolution.resolved.removeAll()
+        reportSenderResolution.settled.removeAll()
+        reportSenderResolution.inFlight.removeAll()
+        reportSenderResolution.tasks.removeAll()
+        for task in tasks { task.cancel() }
+        if hadState {
+            reportSendersRevision &+= 1
+        }
+    }
+
+    private func resolvedReportMembershipId(for conversation: ChannelConversationModel, sender: String) -> UUID? {
+        if let override = reportMembershipId {
+            return override(conversation.scope.organisationId, sender)
+        }
+        let expected = ReportSenderResolutionScope(
+            organisationId: conversation.scope.organisationId,
+            channelId: conversation.scope.channelId,
+            conversationId: ObjectIdentifier(conversation)
+        )
+        guard reportSenderResolution.scope == expected else { return nil }
+        return reportSenderResolution.resolved[sender]
+    }
+
+    func resolveActiveConversationReportSenders() {
+        guard reportMembershipId == nil,
+              case .signedIn = phase, !signingOut, !requestingAccountDeletion,
+              let requester = core?.requester, !requester.isInvalidated,
+              let conversation = activeConversation, !conversation.fence.isInvalidated,
+              !conversation.accessEnded,
+              let ownUserId = activeMatrixSession?.userId,
+              channels.loadedOrganisation?.id == conversation.scope.organisationId else { return }
+        var seen: Set<String> = []
+        var candidates: [String] = []
+        for message in conversation.messages {
+            guard !message.isRedacted,
+                  message.deliveryStatus == .sent,
+                  let eventId = message.eventId, !eventId.isEmpty,
+                  message.sender != ownUserId,
+                  CoreSafetyClient.isValidMatrixUserId(message.sender),
+                  seen.insert(message.sender).inserted else { continue }
+            candidates.append(message.sender)
+        }
+        enqueueReportSenderResolution(senders: candidates, for: conversation, requester: requester)
+    }
+
+    func resolveReportSenderIfNeeded(for message: MatrixTimelineMessage) {
+        guard reportMembershipId == nil,
+              case .signedIn = phase, !signingOut, !requestingAccountDeletion,
+              let requester = core?.requester, !requester.isInvalidated,
+              let conversation = activeConversation, !conversation.fence.isInvalidated,
+              !conversation.accessEnded,
+              let ownUserId = activeMatrixSession?.userId,
+              channels.loadedOrganisation?.id == conversation.scope.organisationId,
+              !message.isRedacted,
+              message.deliveryStatus == .sent,
+              let eventId = message.eventId, !eventId.isEmpty,
+              message.sender != ownUserId,
+              CoreSafetyClient.isValidMatrixUserId(message.sender),
+              conversation.messages.contains(where: {
+                  $0.eventId == eventId && $0.sender == message.sender && !$0.isRedacted && $0.deliveryStatus == .sent
+              }) else { return }
+        enqueueReportSenderResolution(senders: [message.sender], for: conversation, requester: requester)
+    }
+
+    private func enqueueReportSenderResolution(
+        senders: [String],
+        for conversation: ChannelConversationModel,
+        requester: CoreRequester
+    ) {
+        guard !senders.isEmpty,
+              TrustPolicy.canonicalNonNilUUID(conversation.scope.organisationId),
+              let organisationId = UUID(uuidString: conversation.scope.organisationId),
+              TrustPolicy.canonicalNonNilUUID(conversation.scope.channelId),
+              let channelId = UUID(uuidString: conversation.scope.channelId) else { return }
+        let expectedScope = ReportSenderResolutionScope(
+            organisationId: conversation.scope.organisationId,
+            channelId: conversation.scope.channelId,
+            conversationId: ObjectIdentifier(conversation)
+        )
+        if reportSenderResolution.scope != expectedScope {
+            resetReportSenderResolution()
+            reportSenderResolution.scope = expectedScope
+        }
+        let pending = senders.filter { sender in
+            reportSenderResolution.resolved[sender] == nil
+                && !reportSenderResolution.settled.contains(sender)
+                && !reportSenderResolution.inFlight.contains(sender)
+        }
+        guard !pending.isEmpty else { return }
+        let batchSize = CoreSafetyClient.maxResolveReportSendersBatchSize
+        let chunks = stride(from: 0, to: pending.count, by: batchSize).map { start in
+            Array(pending[start..<min(start + batchSize, pending.count)])
+        }
+        let generation = reportSenderResolution.generation
+        let taskId = UUID()
+        reportSenderResolution.inFlight.formUnion(pending)
+        let task = Task { @MainActor [weak self, weak conversation] in
+            var remaining = Set(pending)
+            defer {
+                if let self, self.reportSenderResolution.generation == generation {
+                    self.reportSenderResolution.tasks.removeValue(forKey: taskId)
+                    self.reportSenderResolution.inFlight.subtract(remaining)
+                }
+            }
+            for chunk in chunks {
+                guard !Task.isCancelled,
+                      let self, let conversation,
+                      self.reportSenderResolution.generation == generation,
+                      self.reportSenderResolution.scope == expectedScope,
+                      self.activeConversation === conversation,
+                      !conversation.fence.isInvalidated,
+                      !conversation.accessEnded,
+                      case .signedIn = self.phase,
+                      !self.signingOut, !self.requestingAccountDeletion,
+                      self.core?.requester === requester, !requester.isInvalidated,
+                      self.channels.loadedOrganisation?.id == conversation.scope.organisationId else {
+                    return
+                }
+                let result = await CoreSafetyClient(requester: requester).resolveReportSenders(
+                    organisationId: organisationId,
+                    channelId: channelId,
+                    matrixUserIds: chunk
+                )
+                if case let .failure(error) = result,
+                   error == .signedOut || error == .signedOutNotWiped,
+                   self.core?.requester === requester {
+                    self.applySafetySessionEnd(error)
+                    return
+                }
+                guard !Task.isCancelled,
+                      self.reportSenderResolution.generation == generation,
+                      self.reportSenderResolution.scope == expectedScope,
+                      self.activeConversation === conversation,
+                      !conversation.fence.isInvalidated,
+                      !conversation.accessEnded,
+                      case .signedIn = self.phase,
+                      !self.signingOut, !self.requestingAccountDeletion,
+                      self.core?.requester === requester, !requester.isInvalidated,
+                      self.channels.loadedOrganisation?.id == conversation.scope.organisationId else {
+                    return
+                }
+                self.reportSenderResolution.inFlight.subtract(chunk)
+                remaining.subtract(chunk)
+                switch result {
+                case let .success(members):
+                    var changed = false
+                    for sender in chunk {
+                        self.reportSenderResolution.settled.insert(sender)
+                        if let membershipId = members[sender],
+                           TrustPolicy.canonicalNonNilUUID(membershipId.uuidString.lowercased()) {
+                            if self.reportSenderResolution.resolved[sender] != membershipId {
+                                self.reportSenderResolution.resolved[sender] = membershipId
+                                changed = true
+                            }
+                        }
+                    }
+                    if changed {
+                        self.reportSendersRevision &+= 1
+                    }
+                case let .failure(error):
+                    if !error.isRetryable {
+                        self.reportSenderResolution.settled.formUnion(chunk)
+                    }
+                    return
+                }
+            }
+        }
+        reportSenderResolution.tasks[taskId] = task
+    }
 
     func reportSubmission(for message: MatrixTimelineMessage) ->
         (@MainActor @Sendable (String, UUID) async -> Result<AbuseReportReceipt, CoreSafetyError>)? {
@@ -1203,7 +1409,7 @@ final class AppSessionModel: ObservableObject {
               let organisationId = UUID(uuidString: conversation.scope.organisationId),
               TrustPolicy.canonicalNonNilUUID(conversation.scope.channelId),
               let channelId = UUID(uuidString: conversation.scope.channelId),
-              let membershipId = reportMembershipId?(conversation.scope.organisationId, message.sender),
+              let membershipId = resolvedReportMembershipId(for: conversation, sender: message.sender),
               TrustPolicy.canonicalNonNilUUID(membershipId.uuidString.lowercased()),
               channels.loadedOrganisation?.id == conversation.scope.organisationId else { return nil }
         return { [weak self, weak conversation] reason, key in
@@ -1213,7 +1419,7 @@ final class AppSessionModel: ObservableObject {
                   self.channels.loadedOrganisation?.id == conversation.scope.organisationId,
                   self.core?.requester === requester, !conversation.fence.isInvalidated,
                   !conversation.accessEnded,
-                  self.reportMembershipId?(conversation.scope.organisationId, message.sender) == membershipId,
+                  self.resolvedReportMembershipId(for: conversation, sender: message.sender) == membershipId,
                   conversation.messages.contains(where: {
                       $0.eventId == eventId && $0.sender == message.sender && !$0.isRedacted && $0.deliveryStatus == .sent
                   }) else { return .failure(.unavailable) }
@@ -1235,6 +1441,7 @@ final class AppSessionModel: ObservableObject {
 
     private func applySafetySessionEnd(_ error: CoreSafetyError) {
         guard error == .signedOut || error == .signedOutNotWiped else { return }
+        resetReportSenderResolution()
         core?.requester.invalidate()
         if let context = channels.beginSignOut() {
             channels.completeSignOut(context, notWiped: error == .signedOutNotWiped)
@@ -1617,6 +1824,7 @@ final class AppSessionModel: ObservableObject {
             return
         }
         nativeCalls?.stop(); nativeCalls = nil
+        resetReportSenderResolution()
         activeConversation?.clear()
         releaseConversationParent()
         let conversationFence = SessionFence()
@@ -1648,11 +1856,16 @@ final class AppSessionModel: ObservableObject {
             },
             onTransportFailure: { [weak self] failure in
                 guard !conversationFence.isInvalidated else { return }
+                if failure == .accessEnded { self?.resetReportSenderResolution() }
                 self?.nativeCalls?.coordinator.consumeTransportFailure(failure)
             },
             onSecurityBoundaryChanged: { [weak self] in
                 guard !conversationFence.isInvalidated else { return }
                 self?.nativeCalls?.coordinator.revoke()
+            },
+            onMessagesChanged: { [weak self] in
+                guard !conversationFence.isInvalidated else { return }
+                self?.resolveActiveConversationReportSenders()
             },
             exchangeNoticeKey: exchangeNoticeKey
         )
@@ -1685,6 +1898,7 @@ final class AppSessionModel: ObservableObject {
 
     func closeChannel() {
         nativeCalls?.stop(); nativeCalls = nil
+        resetReportSenderResolution()
         activeConversation?.clear()
         activeConversation = nil
         activeMatrixTransport = nil
@@ -1701,6 +1915,7 @@ final class AppSessionModel: ObservableObject {
 
     @discardableResult
     private func rotateSessionFence(preservingPendingDeepLink: Bool = false) -> SessionFence {
+        resetReportSenderResolution()
         let retiring = activeSessionFence
         let isSignedIn: Bool
         if case .signedIn = phase { isSignedIn = true } else { isSignedIn = false }
@@ -2098,6 +2313,7 @@ final class AppSessionModel: ObservableObject {
         if activeMatrixSession?.serverName == account.serverName, activeMatrixSession?.userId == account.userId,
            matrixAccessEndedAccounts.generation(accountKey) <= endedGeneration {
             activeMatrixSession = nil
+            resetReportSenderResolution()
         }
         await workspaceMatrixTransport?.forgetCachedSession(matchingServerName: account.serverName,
                                                             userId: account.userId, generationAtMost: endedGeneration)
@@ -2342,6 +2558,7 @@ final class AppSessionModel: ObservableObject {
                 Task { @MainActor in
                     guard let self, maintenanceBinding == nil, !fence.isInvalidated else { return }
                     self.activeMatrixSession = established
+                    self.resolveActiveConversationReportSenders()
                 }
             },
             fetchWorkspace: fetchWorkspace ?? { await clients.workspace.fetch(organisationId: $0) },

@@ -3,8 +3,21 @@ import SwiftUI
 
 /// Scoped to the conversation destination. A sender without a verified Core membership has no action.
 struct SafetyReportActions: Sendable {
+    let revision: UInt64
     let submission: @MainActor @Sendable (MatrixTimelineMessage) ->
         (@MainActor @Sendable (String, UUID) async -> Result<AbuseReportReceipt, CoreSafetyError>)?
+    let prepare: (@MainActor @Sendable (MatrixTimelineMessage) -> Void)?
+
+    init(
+        revision: UInt64 = 0,
+        submission: @escaping @MainActor @Sendable (MatrixTimelineMessage) ->
+            (@MainActor @Sendable (String, UUID) async -> Result<AbuseReportReceipt, CoreSafetyError>)?,
+        prepare: (@MainActor @Sendable (MatrixTimelineMessage) -> Void)? = nil
+    ) {
+        self.revision = revision
+        self.submission = submission
+        self.prepare = prepare
+    }
 }
 
 private struct SafetyReportActionsKey: EnvironmentKey {

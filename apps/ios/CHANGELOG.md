@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Message actions now offer Report message / Signaler ce message for verified workspace members, keeping reporting hidden for your own, redacted, or unverified senders.
 - View mentions, invitations, safety updates, and document notifications from You, and mark them as read individually or together.
 - Around me uses a plain-language open-channel label in English and French and proportional text for nearby handles, badges, counts, and duration choices.
 

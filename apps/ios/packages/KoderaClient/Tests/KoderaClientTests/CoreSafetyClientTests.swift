@@ -274,4 +274,239 @@ final class CoreSafetyClientTests: XCTestCase {
             XCTAssertEqual(receipt.status.rawValue, status)
         }
     }
+
+    // MARK: resolveReportSenders
+
+    func testResolveReportSendersExactRequestDeduplicationAndSubsetResponse() async throws {
+        let client = try client()
+        let alice = "@alice:atelier.kodera.io"
+        let bob = "@bob:atelier.kodera.io"
+        let external = "@guest:other.example"
+        let body = """
+        {"channelId":"\(channel.uuidString.lowercased())","members":{"\(alice)":"\(membership.uuidString.lowercased())"}}
+        """
+        URLProtocolFixture.install(response(200, body))
+
+        let result = await client.resolveReportSenders(
+            organisationId: organisation,
+            channelId: channel,
+            matrixUserIds: [alice, bob, alice, external, bob]
+        )
+        XCTAssertEqual(result, .success([alice: membership]))
+
+        let request = try XCTUnwrap(URLProtocolFixture.requests.first)
+        XCTAssertEqual(URLProtocolFixture.requests.count, 1)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "https://core.test/api/v1/organisations/\(organisation.uuidString.lowercased())/workspace/reports/resolve-senders"
+        )
+        XCTAssertNil(request.url?.query)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+        let sent = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: URLProtocolFixture.bodyData(request)) as? [String: Any]
+        )
+        XCTAssertEqual(Set(sent.keys), ["channelId", "matrixUserIds"])
+        XCTAssertEqual(sent["channelId"] as? String, channel.uuidString.lowercased())
+        XCTAssertEqual(sent["matrixUserIds"] as? [String], [alice, bob, external])
+    }
+
+    func testResolveReportSendersEmptyMembersAndMaxBatchBoundary() async throws {
+        let client = try client()
+        let fiftyUsers = (1...50).map { "@user\($0):atelier.kodera.io" }
+        let emptyBody = """
+        {"channelId":"\(channel.uuidString.lowercased())","members":{}}
+        """
+        URLProtocolFixture.install(response(200, emptyBody))
+        let emptyResult = await client.resolveReportSenders(
+            organisationId: organisation,
+            channelId: channel,
+            matrixUserIds: fiftyUsers
+        )
+        XCTAssertEqual(emptyResult, .success([:]))
+        XCTAssertEqual(URLProtocolFixture.requests.count, 1)
+
+        // Minimum 4-char and maximum 255-char valid MXIDs (including port) are accepted.
+        let maxMxid = "@" + String(repeating: "a", count: 244) + ":x.io:8448"
+        XCTAssertEqual(maxMxid.utf8.count, 255)
+        let boundaryBody = """
+        {"channelId":"\(channel.uuidString.lowercased())","members":{"@a:b":"\(membership.uuidString.lowercased())","\(maxMxid)":"\(key.uuidString.lowercased())"}}
+        """
+        URLProtocolFixture.install(response(200, boundaryBody))
+        let boundaryResult = await client.resolveReportSenders(
+            organisationId: organisation,
+            channelId: channel,
+            matrixUserIds: ["@a:b", maxMxid]
+        )
+        XCTAssertEqual(boundaryResult, .success(["@a:b": membership, maxMxid: key]))
+    }
+
+    func testResolveReportSendersInvalidInputRejectedBeforeTokensOrNetwork() async throws {
+        let tokens = FakeTokens()
+        let client = try client(tokens)
+        URLProtocolFixture.install(.hold)
+
+        let fiftyOneUsers = (1...51).map { "@user\($0):atelier.kodera.io" }
+        let tooLongMxid = "@" + String(repeating: "a", count: 250) + ":x.io"
+        XCTAssertEqual(tooLongMxid.utf8.count, 256)
+
+        let invalidInputs: [(UUID, UUID, [String])] = [
+            (nilID, channel, ["@alice:atelier.kodera.io"]),
+            (organisation, nilID, ["@alice:atelier.kodera.io"]),
+            (organisation, channel, []),
+            (organisation, channel, fiftyOneUsers),
+            (organisation, channel, ["alice:atelier.kodera.io"]),
+            (organisation, channel, ["@alice"]),
+            (organisation, channel, ["@:atelier.kodera.io"]),
+            (organisation, channel, ["@alice:"]),
+            (organisation, channel, ["@a:"]),
+            (organisation, channel, ["@a b:atelier.kodera.io"]),
+            (organisation, channel, ["@alice:atelier.kodera.io\n"]),
+            (organisation, channel, ["@alice\u{0}:atelier.kodera.io"]),
+            (organisation, channel, ["@alice\u{7F}:atelier.kodera.io"]),
+            (organisation, channel, ["@é:atelier.kodera.io"]),
+            (organisation, channel, [tooLongMxid]),
+            (organisation, channel, ["@alice:atelier.kodera.io", "invalid"])
+        ]
+
+        for (org, ch, users) in invalidInputs {
+            let result = await client.resolveReportSenders(organisationId: org, channelId: ch, matrixUserIds: users)
+            XCTAssertEqual(result, .failure(.invalidInput), "expected invalidInput for \(users.prefix(2))")
+        }
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
+        let requested = await tokens.requested
+        XCTAssertEqual(requested, 0)
+    }
+
+    func testResolveReportSendersProtocolViolationsFailClosed() async throws {
+        let client = try client()
+        let alice = "@alice:atelier.kodera.io"
+        let unsolicited = "@mallory:atelier.kodera.io"
+        let hexChannel = UUID(uuidString: "00000000-0000-7000-8000-0000000000ab")!
+        let hexMember = UUID(uuidString: "00000000-0000-7000-8000-0000000000cd")!
+        let ch = hexChannel.uuidString.lowercased()
+        let mem = hexMember.uuidString.lowercased()
+
+        let invalidBodies = [
+            "{}",
+            "[]",
+            "not json",
+            // Channel mismatch / malformed channelId
+            #"{"channelId":"\#(organisation.uuidString.lowercased())","members":{}}"#,
+            #"{"channelId":"\#(nilID.uuidString.lowercased())","members":{}}"#,
+            #"{"channelId":"\#(ch.uppercased())","members":{}}"#,
+            // Unsolicited sender key not in request
+            #"{"channelId":"\#(ch)","members":{"\#(unsolicited)":"\#(mem)"}}"#,
+            #"{"channelId":"\#(ch)","members":{"\#(alice)":"\#(mem)","\#(unsolicited)":"\#(key.uuidString.lowercased())"}}"#,
+            // Malformed membership UUID values
+            #"{"channelId":"\#(ch)","members":{"\#(alice)":"not-a-uuid"}}"#,
+            #"{"channelId":"\#(ch)","members":{"\#(alice)":"\#(nilID.uuidString.lowercased())"}}"#,
+            #"{"channelId":"\#(ch)","members":{"\#(alice)":"\#(mem.uppercased())"}}"#,
+            #"{"channelId":"\#(ch)","members":{"\#(alice)":null}}"#,
+            #"{"channelId":"\#(ch)","members":{"\#(alice)":123}}"#,
+            // Extra root key / wrong members type / duplicate keys
+            #"{"channelId":"\#(ch)","members":{},"extra":true}"#,
+            #"{"channelId":"\#(ch)"}"#,
+            #"{"channelId":"\#(ch)","members":[]}"#,
+            #"{"channelId":"\#(ch)","members":null}"#,
+            #"{"channelId":"\#(ch)","members":{"\#(alice)":"\#(mem)","\#(alice)":"\#(mem)"}}"#
+        ]
+
+        for body in invalidBodies {
+            URLProtocolFixture.install(response(200, body))
+            let result = await client.resolveReportSenders(
+                organisationId: organisation,
+                channelId: hexChannel,
+                matrixUserIds: [alice]
+            )
+            XCTAssertEqual(result, .failure(.protocolViolation), "expected protocolViolation for body: \(body)")
+        }
+
+        let validBody = #"{"channelId":"\#(ch)","members":{"\#(alice)":"\#(mem)"}}"#
+        for status in [201, 202, 204] {
+            URLProtocolFixture.install(response(status, validBody))
+            let result = await client.resolveReportSenders(
+                organisationId: organisation,
+                channelId: hexChannel,
+                matrixUserIds: [alice]
+            )
+            XCTAssertEqual(result, .failure(.protocolViolation), "expected protocolViolation for HTTP \(status)")
+        }
+
+        // Non-ASCII Unicode canonical-equivalent MXID (Kelvin sign U+212A vs ASCII 'K') must fail closed.
+        for kelvinBody in [
+            #"{"channelId":"\#(ch)","members":{"@\u212A:example.test":"\#(mem)"}}"#,
+            "{\"channelId\":\"\(ch)\",\"members\":{\"@\u{212A}:example.test\":\"\(mem)\"}}"
+        ] {
+            URLProtocolFixture.install(response(200, kelvinBody))
+            let result = await client.resolveReportSenders(
+                organisationId: organisation,
+                channelId: hexChannel,
+                matrixUserIds: ["@K:example.test"]
+            )
+            XCTAssertEqual(result, .failure(.protocolViolation), "expected protocolViolation for canonical-equivalent key")
+        }
+    }
+
+    func testResolveReportSendersHTTPErrorsAndAuthRefresh() async throws {
+        let alice = "@alice:atelier.kodera.io"
+        for (status, expected) in [
+            (400, CoreSafetyError.rejected),
+            (403, .forbidden),
+            (404, .notFound),
+            (409, .conflict),
+            (422, .rejected),
+            (429, .unavailable),
+            (500, .unavailable),
+            (503, .unavailable)
+        ] {
+            let tokens = FakeTokens()
+            let client = try client(tokens)
+            URLProtocolFixture.install(response(status))
+            let result = await client.resolveReportSenders(
+                organisationId: organisation,
+                channelId: channel,
+                matrixUserIds: [alice]
+            )
+            XCTAssertEqual(result, .failure(expected), "HTTP \(status)")
+            let refreshes = await tokens.forcedRefreshes
+            let localEnds = await tokens.localEnds
+            XCTAssertEqual(refreshes, 0)
+            XCTAssertEqual(localEnds, 0)
+            XCTAssertEqual(URLProtocolFixture.requests.count, 1)
+        }
+
+        // Single 401 triggers one forced refresh and succeeds without sending Idempotency-Key.
+        let refreshTokens = FakeTokens()
+        let refreshClient = try client(refreshTokens)
+        let okBody = #"{"channelId":"\#(channel.uuidString.lowercased())","members":{"\#(alice)":"\#(membership.uuidString.lowercased())"}}"#
+        URLProtocolFixture.install(sequence: [response(401), response(200, okBody)])
+        let retried = await refreshClient.resolveReportSenders(
+            organisationId: organisation,
+            channelId: channel,
+            matrixUserIds: [alice]
+        )
+        XCTAssertEqual(retried, .success([alice: membership]))
+        XCTAssertEqual(URLProtocolFixture.requests.count, 2)
+        XCTAssertNil(URLProtocolFixture.requests[0].value(forHTTPHeaderField: "Idempotency-Key"))
+        XCTAssertNil(URLProtocolFixture.requests[1].value(forHTTPHeaderField: "Idempotency-Key"))
+        let refreshes = await refreshTokens.forcedRefreshes
+        XCTAssertEqual(refreshes, 1)
+
+        // Repeated 401 ends session cleanly, preserving signedOut vs signedOutNotWiped.
+        for notWiped in [false, true] {
+            let tokens = FakeTokens(keepsStoredCopy: notWiped)
+            let client = try client(tokens)
+            URLProtocolFixture.install(response(401))
+            let result = await client.resolveReportSenders(
+                organisationId: organisation,
+                channelId: channel,
+                matrixUserIds: [alice]
+            )
+            XCTAssertEqual(result, .failure(notWiped ? .signedOutNotWiped : .signedOut))
+            let localEnds = await tokens.localEnds
+            XCTAssertEqual(localEnds, 1)
+        }
+    }
 }
