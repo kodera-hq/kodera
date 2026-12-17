@@ -45,7 +45,8 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
     internal init(
         audioSession: AVAudioSession = .sharedInstance(),
         notificationCenter: NotificationCenter = .default,
-        requestTransaction: (@MainActor (CXTransaction, @escaping @Sendable ((any Error)?) -> Void) -> Void)?
+        requestTransaction: (@MainActor (CXTransaction, @escaping @Sendable ((any Error)?) -> Void) -> Void)?,
+        registerProviderDelegate: Bool = true
     ) {
         let configuration = CXProviderConfiguration()
         configuration.includesCallsInRecents = false
@@ -61,7 +62,9 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
             controller.request(transaction, completion: completion)
         }
         super.init()
-        self.provider.setDelegate(self, queue: .main)
+        if registerProviderDelegate {
+            self.provider.setDelegate(self, queue: .main)
+        }
         refreshRouteState()
         installAudioSessionObservers(on: notificationCenter)
     }
@@ -86,7 +89,15 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
 
         let transaction = CXTransaction(action: startAction)
         do {
-            try await callController.request(transaction)
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                requestTransaction(transaction) { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            }
         } catch {
             #if targetEnvironment(simulator)
             // In iOS Simulator environments where CallKit transactions may be restricted,
@@ -247,13 +258,16 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
     // MARK: - CXProviderDelegate
 
     public func providerDidReset(_ provider: CXProvider) {
+        let hadActiveCall = activeCallUUID != nil
         activeCallUUID = nil
         endingCallUUIDs.removeAll()
         lastReportedMuted = nil
         lastReportedHeld = nil
         pendingSelfActionUUIDs.removeAll()
         userSelectedRoute = nil
-        onAction?(.endCall)
+        if hadActiveCall {
+            onAction?(.endCall)
+        }
     }
 
     public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {

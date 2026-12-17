@@ -231,7 +231,8 @@ final class VoiceCallSessionAppTests: XCTestCase {
             requestTransaction: { transaction, completion in
                 submittedTransactions.append(transaction)
                 completion(nil)
-            }
+            },
+            registerProviderDelegate: false
         )
         var received: [VoiceSystemCallAction] = []
         bridge.onAction = { action in
@@ -263,6 +264,7 @@ final class VoiceCallSessionAppTests: XCTestCase {
         bridge.reportMuted(callUUID: activeUUID, muted: true)
         let muteActions = submittedTransactions.flatMap(\.actions).compactMap { $0 as? CXSetMutedCallAction }
         XCTAssertEqual(muteActions.count, 2)
+        guard muteActions.count == 2 else { return }
         XCTAssertEqual(muteActions[0].isMuted, false)
         XCTAssertEqual(muteActions[1].isMuted, true)
 
