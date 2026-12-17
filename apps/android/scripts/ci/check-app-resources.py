@@ -703,8 +703,11 @@ def findings(root):
         errors.append("AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist")
     for removal in removed_permissions:
         name = removal.get(ANDROID + "name")
-        if (name not in ALLOWED_MANIFEST_PERMISSION_REMOVALS
-                or set(removal.attrib) != {ANDROID + "name", TOOLS + "node"}):
+        allowed_attrs = {ANDROID + "name", TOOLS + "node"}
+        if (name == "android.permission.CAMERA"
+                and removal.get(TOOLS + "ignore") == "PermissionImpliesUnsupportedChromeOsHardware"):
+            allowed_attrs.add(TOOLS + "ignore")
+        if name not in ALLOWED_MANIFEST_PERMISSION_REMOVALS or set(removal.attrib) != allowed_attrs:
             errors.append(f"AndroidManifest.xml declares unreviewed tools:node=\"remove\" permission ({name})")
     for declaration in manifest.findall("uses-permission"):
         if declaration.get(TOOLS + "node") == "remove":
