@@ -14,10 +14,10 @@ private actor BridgeStubRelay: ConfidentialRelayTransport {
     var readOpHandler: @Sendable (String, ConfidentialRecordedOperationName, Data) async throws(ConfidentialRelayError) -> ConfidentialOperationOutcome = { _, op, _ in
         .unknown(operation: op.kind, requestEpoch: 0)
     }
-    var claimHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim = { _, _ in
+    var claimHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim = { (_: Data, _: String) async throws(ConfidentialRelayError) in
         throw ConfidentialRelayError.transport(.other)
     }
-    var commitHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialEpochCommitted = { _, _ in
+    var commitHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialEpochCommitted = { (_: Data, _: String) async throws(ConfidentialRelayError) in
         throw ConfidentialRelayError.transport(.other)
     }
 

@@ -60,6 +60,7 @@ final class ChannelConversationModel: ObservableObject {
     private let onAuthenticatedSync: (String, MatrixSyncBatch) -> Void
     private let onTransportFailure: (MatrixClientFailure) -> Void
     private let onSecurityBoundaryChanged: () -> Void
+    private let onMessagesChanged: () -> Void
     private var reducer: MatrixTimelineReducer
     @Published private var roomId: String?
     private var requiresFullSync = false
@@ -190,12 +191,14 @@ final class ChannelConversationModel: ObservableObject {
         onAuthenticatedSync: @escaping (String, MatrixSyncBatch) -> Void = { _, _ in },
         onTransportFailure: @escaping (MatrixClientFailure) -> Void = { _ in },
         onSecurityBoundaryChanged: @escaping () -> Void = {},
+        onMessagesChanged: @escaping () -> Void = {},
         exchangeNoticeKey: ((MatrixClientFailure) -> String?)? = nil
     ) {
         self.exchangeNoticeKey = exchangeNoticeKey
         self.onAuthenticatedSync = onAuthenticatedSync
         self.onTransportFailure = onTransportFailure
         self.onSecurityBoundaryChanged = onSecurityBoundaryChanged
+        self.onMessagesChanged = onMessagesChanged
         self.scope = scope
         self.isConfidential = scope.isConfidential
         self.transport = transport
@@ -750,6 +753,7 @@ final class ChannelConversationModel: ObservableObject {
             ])
         }
         messages = reducer.messages
+        onMessagesChanged()
     }
 
     func ingestExternalEvents(_ events: [MatrixRawTimelineEvent]) {
@@ -949,6 +953,7 @@ final class ChannelConversationModel: ObservableObject {
             putBack(send, as: row.status)
         }
         messages = reducer.messages
+        onMessagesChanged()
     }
 
     /// Puts an unsent message at the end of the timeline, with its key, reply target and attachments.

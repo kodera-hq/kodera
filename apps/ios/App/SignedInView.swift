@@ -88,9 +88,15 @@ struct SignedInView: View {
            conversation.scope.organisationId == ref.organisationId,
            conversation.scope.channelId == ref.channelId {
             ChannelConversationView(model: conversation, onBack: router.popChannel)
-                .environment(\.safetyReportActions, SafetyReportActions(submission: { [weak session] message in
-                    session?.reportSubmission(for: message)
-                }))
+                .environment(\.safetyReportActions, SafetyReportActions(
+                    revision: session.reportSendersRevision,
+                    submission: { [weak session] message in
+                        session?.reportSubmission(for: message)
+                    },
+                    prepare: { [weak session] message in
+                        session?.resolveReportSenderIfNeeded(for: message)
+                    }
+                ))
                 .background(ChannelBackGesture())
                 .toolbar(.hidden, for: .navigationBar)
                 .toolbar(.hidden, for: .tabBar)

@@ -70,6 +70,7 @@ struct MessageActionSheet: View {
             }
         }
         .kSheetChrome(detents: [.medium, .large])
+        .onAppear { safetyReportActions?.prepare?(message) }
         .sheet(item: $activeReport, onDismiss: onDismiss) { draft in
             ReportMessageSheet(onSubmit: draft.submission, onDismiss: { activeReport = nil })
         }
