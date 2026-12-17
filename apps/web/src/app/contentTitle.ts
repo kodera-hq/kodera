@@ -29,3 +29,47 @@ export function announcedTitleKey(pathname: string, role: OrganisationRole): Mes
   if (pathname.split('/')[2] === 'order') return 'console.order._.title'
   return contentTitleKey(pathname, role)
 }
+
+/** Formats `<Page> — <App>` to match Espace's tab title convention (`useTabTitle.ts`). */
+export function formatDocumentTitle(page: string, app: string): string {
+  return page === '' || page === app ? app : `${page} — ${app}`
+}
+
+export type DocumentTitleLayer = 'route' | 'live' | 'dialog'
+
+const TITLE_LAYERS: Partial<Record<DocumentTitleLayer, { token: symbol; title: string }>> = {}
+const LAYER_PRIORITY: readonly DocumentTitleLayer[] = ['dialog', 'live', 'route']
+let fallbackAppTitle = 'Kodera'
+
+function syncDocumentTitle(): void {
+  if (typeof document === 'undefined') return
+  for (const layer of LAYER_PRIORITY) {
+    const entry = TITLE_LAYERS[layer]
+    if (entry !== undefined) {
+      document.title = entry.title
+      return
+    }
+  }
+  document.title = fallbackAppTitle
+}
+
+/**
+ * Claims a document-title precedence layer (`dialog > live > route`) and returns a release
+ * callback that restores the highest remaining active layer (or `appTitle` when none remain).
+ */
+export function claimDocumentTitle(
+  layer: DocumentTitleLayer,
+  title: string,
+  appTitle: string
+): () => void {
+  fallbackAppTitle = appTitle
+  const token = Symbol()
+  TITLE_LAYERS[layer] = { token, title }
+  syncDocumentTitle()
+  return () => {
+    if (TITLE_LAYERS[layer]?.token === token) {
+      delete TITLE_LAYERS[layer]
+      syncDocumentTitle()
+    }
+  }
+}

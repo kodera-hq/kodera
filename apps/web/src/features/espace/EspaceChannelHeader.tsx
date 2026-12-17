@@ -255,7 +255,7 @@ export function EspaceChannelHeader({
               ))}
             </p>
             {!simpleMode && memberCount !== null && faces.length > 0 ? (
-              <span className="flex shrink-0 gap-1 narrow:hidden">
+              <span className="flex shrink-0 items-center gap-2 narrow:hidden">
                 {faces.map((face) => {
                   const named = isNamedProfile(cleanText(face.name, 80), face.userId)
                   return (
@@ -271,8 +271,9 @@ export function EspaceChannelHeader({
                             : t('console.workspace.presence.online')
                           : undefined
                       }
+                      showPresenceDot={false}
                       anonymous={!named}
-                      size="xs"
+                      size="sm"
                       className="ring-2 ring-c-surface"
                     />
                   )

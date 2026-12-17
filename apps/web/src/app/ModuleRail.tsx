@@ -1,14 +1,13 @@
 import { useWorkspaceLogo } from '../features/workspace/useWorkspaceLogo'
 import { useCachedWorkspace } from '../features/workspace/workspaceCache'
 import { Link } from '@tanstack/react-router'
-import { isDemoActive } from './interactiveDemo'
 import { useTranslation } from 'react-i18next'
 import { moduleGlyphName, railSurfaces } from './railModules'
 import { RailDirectsGroup } from './RailDirects'
 import type { RailSurface, RailSurfaceItem } from './railModules'
 import type { OrganisationRole } from './Sidebar'
 import type { UserBlockUser } from './UserBlock'
-import { otherApplications, useTenantApplications } from './tenantApplications'
+import { hasWorkspaceSurface, otherApplications, useTenantApplications } from './tenantApplications'
 import { openWorkspaceCommand, WorkspaceMenu } from '../features/workspace/WorkspaceMenu'
 import { KoderaIcon, type KoderaIconName } from '../ui/icons/KoderaIcons'
 import { RAIL_TIP_OFFSET } from '../ui/Rail/Rail'
@@ -76,13 +75,10 @@ export function ModuleRail({
   // organisation with no tenant yet lands on the workspace (`landing.ts`), which says how far its
   // setup has come, so the item stays for them; an owner's way to a first workspace is Home. On
   // the workspace itself the item stays, as the current one.
-  const hasMessaging = isDemoActive(org) || tenantApps.some((app) => app.code === 'messaging')
-  const memberBeforeTenant = noTenantYet && role === 'org_member'
+  const workspaceAvailable = hasWorkspaceSurface(org, tenantApps, noTenantYet, role)
   const apps = otherApplications(tenantApps)
   const surfaces = railSurfaces().filter((item) =>
-    item.surface === 'workspace'
-      ? hasMessaging || memberBeforeTenant || surface === 'workspace'
-      : true
+    item.surface === 'workspace' ? workspaceAvailable || surface === 'workspace' : true
   )
   const modules = surfaces.filter((item) => item.surface !== 'console')
   const openInNewTab = t('console.common.a11y-opens-new-tab')

@@ -4,6 +4,7 @@
 
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
+import { claimDocumentTitle } from '../../app/contentTitle'
 import type { RoomSummary } from './matrix/store'
 
 /** The unread messages across the member's rooms; a room counting only mentions counts those. */
@@ -20,11 +21,5 @@ export function useTabTitle(rooms: readonly RoomSummary[]) {
       ? t('console.workspace.live.document-title-unread', { count, app })
       : t('console.workspace.live.document-title', { app })
 
-  useEffect(() => {
-    document.title = title
-    // Unmounted, or about to show another title: the tab's own title until then.
-    return () => {
-      document.title = app
-    }
-  }, [title, app])
+  useEffect(() => claimDocumentTitle('live', title, app), [title, app])
 }

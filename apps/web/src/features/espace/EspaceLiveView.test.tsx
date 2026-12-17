@@ -3766,7 +3766,10 @@ describe("a channel's header says who is in it (G10)", () => {
       // A display name the id does not give: the face is drawn from the name, not the id.
       { userId: BOB, name: 'Robert Dupont' },
     ])
-    show(store)
+    show({
+      ...store,
+      isOnline: (id) => id === ALICE,
+    })
     expect(line().textContent).toBe('Discussions de toute l’équipe · 18 membres')
     // The words stay apart once the separator is left out.
     expect(readText(line())).toBe('Discussions de toute l’équipe 18 membres')
@@ -3775,14 +3778,17 @@ describe("a channel's header says who is in it (G10)", () => {
     // Beside the count it illustrates, on its line: not at the header's far end.
     expect(stack.previousElementSibling).toBe(line())
     expect(stack.parentElement).toHaveClass('flex', 'items-center', 'gap-2')
-    for (const face of Array.from(stack.children)) expect(face).toHaveClass('h-5', 'w-5')
+    for (const face of Array.from(stack.children)) expect(face).toHaveClass('h-6', 'w-6')
     // The count says it in words: the faces are not read, so it is not said twice.
     expect(stack).not.toHaveAttribute('aria-hidden')
     for (const face of Array.from(stack.children)) {
       expect(face).toHaveClass('ring-2', 'ring-c-surface')
     }
-    // Separate the faces so each member's initials stay readable.
-    expect(stack).toHaveClass('gap-1')
+    // Keep presence in the accessible name without drawing a dot over the compact initials.
+    expect(within(stack).getByRole('img', { name: 'Marina Loiseau, en ligne' })).toBeInTheDocument()
+    expect(stack.querySelector('[data-online]')).toBeNull()
+    // Separate the faces so each member's initials and rings stay clear of each other.
+    expect(stack).toHaveClass('gap-2')
     expect(stack).not.toHaveClass('-space-x-1')
     // A narrow screen drops the faces and keeps the count.
     expect(stack).toHaveClass('narrow:hidden')

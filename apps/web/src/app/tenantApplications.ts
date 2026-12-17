@@ -1,5 +1,7 @@
 import { useOrganisationTenant, useTenantStatus } from '../features/status/queries'
 import type { TenantApp } from '../features/status/AppsCard'
+import { isDemoActive } from './interactiveDemo'
+import type { OrganisationRole } from './Sidebar'
 
 /**
  * Where the applications come from — no new endpoint, no new field.
@@ -40,4 +42,21 @@ export function useTenantApplications(organisationId: string): {
  * that surface. In the server's order. */
 export function otherApplications(apps: readonly TenantApp[]): readonly TenantApp[] {
   return apps.filter((app) => app.code !== 'messaging')
+}
+
+/** Whether console chrome (desktop rail and mobile Plus sheet) should expose the Messages
+ * (workspace) surface: demo mode, a tenant running `messaging`, or a member before a tenant
+ * exists. Never driven by cached workspace queries, which can hold failed/uninitialised entries
+ * on non-messaging tenants. */
+export function hasWorkspaceSurface(
+  org: string,
+  apps: readonly TenantApp[],
+  noTenantYet: boolean,
+  role?: OrganisationRole
+): boolean {
+  return (
+    isDemoActive(org) ||
+    apps.some((app) => app.code === 'messaging') ||
+    (noTenantYet && role === 'org_member')
+  )
 }

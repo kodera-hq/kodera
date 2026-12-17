@@ -26,6 +26,13 @@ describe('Avatar', () => {
     expect(screen.getByRole('img', { name: 'Henri Duflot' })).toHaveClass('h-5', 'w-5')
   })
 
+  it('draws the 24 px circle for compact facepiles when size="sm"', () => {
+    const { rerender } = render(<Avatar name="Henri Duflot" size="sm" />)
+    expect(screen.getByText('HD')).toHaveClass('h-6', 'w-6', 'rounded-full')
+    rerender(<Avatar name="Henri Duflot" size="sm" src="/avatars/henri.jpg" />)
+    expect(screen.getByRole('img', { name: 'Henri Duflot' })).toHaveClass('h-6', 'w-6')
+  })
+
   it('draws a person glyph, and no character, for someone with no name, still named', () => {
     render(<Avatar name="9f3c2b1a" anonymous />)
     const avatar = screen.getByRole('img', { name: '9f3c2b1a' })
@@ -109,6 +116,20 @@ describe('workspace member faces', () => {
     expect(face.textContent).toBe('A')
     rerender(<Avatar name="Alice" identity="@alice:example.test" size="lg" />)
     expect(screen.getByRole('img', { name: 'Alice' }).className).toBe(tone)
+    expect(container.querySelector('[data-online]')).toBeNull()
+  })
+
+  it('keeps accessible online state while suppressing the visual dot when showPresenceDot is false', () => {
+    const { container } = render(
+      <Avatar
+        name="Alice"
+        identity="@alice:example.test"
+        size="sm"
+        onlineLabel="en ligne"
+        showPresenceDot={false}
+      />
+    )
+    expect(screen.getByRole('img', { name: 'Alice, en ligne' })).toHaveClass('h-6', 'w-6')
     expect(container.querySelector('[data-online]')).toBeNull()
   })
 })

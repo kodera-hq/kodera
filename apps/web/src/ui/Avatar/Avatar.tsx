@@ -5,19 +5,19 @@ import { PersonIcon } from '../icons/Person'
 
 export type AvatarVariant = 'admin' | 'member' | 'pending'
 
-/** `md` is the 32 px circle every table, list and message draws. `xs` is the
- * 20 px one Espace's sidebar draws beside a person's name: an occupant under
- * an audio room (`RoomRow`), the person a direct message's row leads with
- * (`ChannelRow`'s `leading`), the faces on a thread link
- * (`TimelineMessage`), and the faces beside a channel's member count in its
- * header, which sit on that line of text. It is not a size to pick for
- * anything else. */
-export type AvatarSize = 'md' | 'xs' | 'lg' | 'xl'
+/** `md` is the 32 px circle every table, list and message draws. `sm` is the
+ * 24 px circle for compact inline facepiles such as a channel header beside
+ * its member count. `xs` is the 20 px one Espace's sidebar draws beside a
+ * person's name: an occupant under an audio room (`RoomRow`), the person a
+ * direct message's row leads with (`ChannelRow`'s `leading`), and the faces on
+ * a thread link (`TimelineMessage`). */
+export type AvatarSize = 'md' | 'sm' | 'xs' | 'lg' | 'xl'
 
 const SIZE: Record<AvatarSize, string> = {
-  md: 'h-8 w-8',
-  lg: 'h-10 w-10',
-  xs: 'h-5 w-5',
+  md: 'h-8 w-8 text-xs',
+  lg: 'h-10 w-10 text-xs',
+  sm: 'h-6 w-6 text-xs leading-tight tracking-tight',
+  xs: 'h-5 w-5 text-xs leading-tight tracking-tight',
   /** The Kodera Passport card's portrait (`features/profile/PassportCard.tsx`), and nothing else. */
   xl: 'h-[64px] w-[64px] text-xl',
 }
@@ -54,6 +54,9 @@ export interface AvatarProps extends Omit<HTMLAttributes<HTMLElement>, 'children
   identity?: string | undefined
   /** Localised online suffix; absent means no presence indicator. */
   onlineLabel?: string | undefined
+  /** Draw the visual presence dot when `onlineLabel` is set. Compact facepiles can suppress the
+   * dot to avoid overlapping initials while keeping `onlineLabel` in the accessible name. */
+  showPresenceDot?: boolean
   presenceGround?: 'surface' | 'sunken'
   variant?: AvatarVariant
   /** 32 px unless a room's occupant list asks for the 20 px circle. */
@@ -91,10 +94,10 @@ export function initialsOf(name: string): string {
 }
 
 /**
- * A 32 px circle — COMPONENTS.md gives no other size for this primitive. The
- * one exception is `size="xs"`, the 20 px face beside a name in Espace's
- * sidebar and thread links; the default stays 32 px, so a table row cannot get
- * it wrong.
+ * A circular avatar primitive across the five design-system sizes: `xs` (20 px)
+ * for inline sidebar/thread rows, `sm` (24 px) for compact channel-header
+ * facepiles, `md` (32 px default) for tables, lists and messages, `lg` (40 px)
+ * for prominent member headers, and `xl` (64 px) for the Kodera Passport card.
  *
  * The rendered element is an `<img>` with a photo or a `<span>` without one,
  * so the ref this forwards is typed over their union — either branch below
@@ -105,6 +108,7 @@ export const Avatar = forwardRef<HTMLImageElement | HTMLSpanElement, AvatarProps
     name,
     identity,
     onlineLabel,
+    showPresenceDot = true,
     presenceGround = 'surface',
     variant = 'member',
     size = 'md',
@@ -121,7 +125,7 @@ export const Avatar = forwardRef<HTMLImageElement | HTMLSpanElement, AvatarProps
   const photo = src !== undefined && src !== broken ? src : undefined
   const accessibleName = onlineLabel === undefined ? name : `${name}, ${onlineLabel}`
   const dot =
-    onlineLabel === undefined ? null : (
+    onlineLabel === undefined || !showPresenceDot ? null : (
       <span
         aria-hidden="true"
         data-online=""
@@ -162,7 +166,7 @@ export const Avatar = forwardRef<HTMLImageElement | HTMLSpanElement, AvatarProps
       role="img"
       aria-label={accessibleName}
       className={cx(
-        'relative inline-flex shrink-0 items-center justify-center rounded-full text-xs font-semibold',
+        'relative inline-flex shrink-0 items-center justify-center rounded-full font-semibold',
         SIZE[size],
         variant === 'member' && identity !== undefined ? memberTone(identity) : VARIANT[variant],
         className
