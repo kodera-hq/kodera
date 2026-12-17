@@ -246,6 +246,7 @@ class AtomicConfidentialVaultStore(
         }
     }
     companion object {
+        private val activeRestoreLeases = ConcurrentHashMap.newKeySet<String>()
         private fun fields(json: JSONObject, vararg names: String) {
             valid(json.keys().asSequence().toSet() == names.toSet())
         }
@@ -457,13 +458,22 @@ class AtomicConfidentialVaultStore(
         items.forEach { put(JSONObject().put("id", it.id).put("body", ref(it.ciphertext))) }
     }
 
+    private fun checkDeviceBlobs(checkpoint: ConfidentialBytes, httpRecord: ConfidentialBytes, kmve1: ConfidentialBytes?) {
+        capacity(checkpoint.size <= MAX_DEVICE_CHECKPOINT_BYTES && httpRecord.size <= MAX_DEVICE_HTTP_RECORD_BYTES)
+        kmve1?.let { capacity(it.size <= MAX_KMVE1_BYTES) }
+    }
     private fun checkDevice(req: ConfidentialDeviceCasRequest) {
-        capacity(req.checkpoint.size <= MAX_DEVICE_CHECKPOINT_BYTES && req.httpRecord.size <= MAX_DEVICE_HTTP_RECORD_BYTES)
-        req.kmve1?.let { capacity(it.size <= MAX_KMVE1_BYTES) }
+        checkDeviceBlobs(req.checkpoint, req.httpRecord, req.kmve1)
         nextGeneration(req.expectedHostGen, req.newHostGen)
         valid(req.newNativeGen == req.expectedDeviceNativeGen ||
             (req.expectedDeviceNativeGen != ULong.MAX_VALUE && req.newNativeGen == req.expectedDeviceNativeGen + 1u))
         valid(req.newHostGen >= req.newNativeGen)
+    }
+    private fun checkRestoreDevice(req: ConfidentialDeviceRestoreRequest) {
+        checkDeviceBlobs(req.checkpoint, req.httpRecord, req.kmve1)
+        valid(req.checkpoint.size > 0 && req.httpRecord.size > 0)
+        valid(req.nativeGen >= 1uL)
+        valid(req.hostGen >= req.nativeGen)
     }
     private fun checkpointCap(bytes: ConfidentialBytes, initial: Boolean = false) {
         checkpointLength(bytes.size, initial) { magic, offset -> bytes.startsWith(magic, offset) }
@@ -586,6 +596,50 @@ class AtomicConfidentialVaultStore(
         return access { manifest ->
             authority.requireCurrent(); checkDeviceExpected(manifest, req)
             val device = deviceJson(req, manifest.optJSONObject("device"))
+            manifest.put("device", device)
+            commit(manifest, listOfNotNull(req.checkpoint, req.httpRecord, req.kmve1), authority)
+            deviceAck(device)
+        }
+    }
+    private val restoreLeaseKey: String get() = vaultDir.absoluteFile.normalize().path
+
+    /** Acquires an exclusive process-wide restore lease for this vault; returns false if another restore is active. */
+    fun tryAcquireRestoreLease(): Boolean = activeRestoreLeases.add(restoreLeaseKey)
+
+    /** Releases the process-wide restore lease for this vault. */
+    fun releaseRestoreLease() {
+        activeRestoreLeases.remove(restoreLeaseKey)
+    }
+
+    /** Read-only check that the vault contains no device, rooms, or pins (for DEC-4 restore preflight). */
+    fun isEmpty(): Boolean = access { manifest ->
+        manifest.isNull("device") &&
+            manifest.getJSONArray("rooms").length() == 0 &&
+            manifest.getJSONArray("pins").length() == 0
+    }
+
+    /** Validates restore-device blob bounds and generations without mutating disk. */
+    fun validateRestoreDeviceRequest(req: ConfidentialDeviceRestoreRequest) {
+        checkRestoreDevice(req)
+    }
+
+    /**
+     * Atomically restores a previously authenticated device record into an empty vault, preserving
+     * [ConfidentialDeviceRestoreRequest.hostGen] and [ConfidentialDeviceRestoreRequest.nativeGen] verbatim.
+     */
+    fun restoreDevice(req: ConfidentialDeviceRestoreRequest, authority: ConfidentialAuthorityToken): ConfidentialDeviceAck {
+        checkNotMainThread(); checkRestoreDevice(req); authority.requireCurrent()
+        return access { manifest ->
+            authority.requireCurrent()
+            conflict(
+                manifest.isNull("device") &&
+                    manifest.getJSONArray("rooms").length() == 0 &&
+                    manifest.getJSONArray("pins").length() == 0
+            )
+            val device = putNumber(putNumber(JSONObject(), "host", req.hostGen), "native", req.nativeGen)
+                .put("checkpoint", ref(req.checkpoint))
+                .put("http", ref(req.httpRecord))
+                .put("kmve", req.kmve1?.let(::ref) ?: JSONObject.NULL)
             manifest.put("device", device)
             commit(manifest, listOfNotNull(req.checkpoint, req.httpRecord, req.kmve1), authority)
             deviceAck(device)

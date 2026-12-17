@@ -45,6 +45,7 @@ internal fun KTextField(
     singleLine: Boolean = true,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
     contentDescription: String? = null,
 ) {
     val palette = LocalKoderaPalette.current
@@ -105,6 +106,7 @@ internal fun KTextField(
                 textStyle = typography.bodyCompact.copy(color = if (enabled) palette.ink else palette.onDisabled),
                 keyboardOptions = keyboardOptions,
                 keyboardActions = keyboardActions,
+                visualTransformation = visualTransformation,
                 interactionSource = interactionSource,
                 cursorBrush = SolidColor(if (isError) palette.bad else palette.action),
                 decorationBox = { innerTextField ->
@@ -113,7 +115,7 @@ internal fun KTextField(
                         innerTextField = innerTextField,
                         enabled = enabled,
                         singleLine = singleLine,
-                        visualTransformation = VisualTransformation.None,
+                        visualTransformation = visualTransformation,
                         interactionSource = interactionSource,
                         isError = isError,
                         placeholder = placeholder?.let { { Text(it, style = typography.bodyCompact) } },

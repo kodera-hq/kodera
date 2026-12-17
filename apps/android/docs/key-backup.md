@@ -1,6 +1,14 @@
 # KVKB1 key-backup codec
 
-Status: Implemented in the domain module; application backup and restore flows are not wired.
+Status: Implemented in the domain module (`Kvkb1`), app backup coordinator (`ConfidentialKeyBackupCoordinator`), vault restore (`AtomicConfidentialVaultStore.restoreDevice`), and Debug-gated Compose sheet (`KeyBackupSheet`), strictly fail-closed in Release builds (`REL-10`).
+
+## Application backup and fenced restore (G-10)
+
+- **REL-10 Release fail-closed gate**: `ConfidentialKeyBackupCoordinator` and `KeyBackupEntryGate` unconditionally clamp key backup disabled when `!BuildConfig.DEBUG`. Release builds return `RelayDisabled` for every backup operation and hide the Profile/`You` entry point.
+- **Mobile seal epoch bound**: Mobile sealing clamps `backupEpoch <= 0xFFFF_FFFF` (`UInt32.max`) for browser-worker parity, while restore accepts Web-sealed capsules up to `2^53 - 1`.
+- **DEC-4 authenticate-before-fence restore**: `restoreBackup` inspects the KVKB1 header (reporting a dedicated `KdfKindMismatch` error on mode mismatch), derives and zeroizes key material, decrypts and authenticates the capsule in memory via `ConfidentialKeyBackupEngine.openRestoredIdentityInMemory` with zero vault writes and zero device activation, verifies canonical `organisationId`, `accountId`, `deviceId`, and `membershipId`, establishes the prior-incarnation fence ONLY after authentication succeeds using the authenticated `deviceId` and `membershipId`, verifies the fence receipt, and atomically commits into an empty vault via `AtomicConfidentialVaultStore.restoreDevice` preserving `hostGeneration` and `nativeGeneration` verbatim.
+- **Publish, bounded 409 reseal, and concurrency**: Each sealed capsule retains one `Idempotency-Key`, verifies receipt `backupEpoch`, `capsuleSha256`, `kdfKind`, and `iterations`, performs at most one bounded auto-reseal on HTTP 409 with `X-Kodera-Next-Backup-Epoch`, preserves the reseal secret across retryable failures, and snapshots `expectedIdempotencyKey` to guard against concurrent discard/replace races.
+- **UI secret hygiene**: `KeyBackupModel` clears `displayedRecoveryKey` immediately at `publishPendingBackup()`, guards async callbacks with a monotonic `lifecycleGeneration` counter incremented in `clearSensitiveState()`, discards pending capsules on dismiss, compares passphrase confirmations by exact UTF-8 bytes, and `KeyBackupSheet` redacts any visible recovery key on `ON_PAUSE`/`ON_STOP`.
 
 `Kvkb1` parses the authoritative outer frame from `packages/kodera-rs/src/key_backup.rs` and admits relay capsules only with canonical, non-nil UUID organisation/account bindings, an exact epoch and the 256 KiB relay limit. The structural parser also supports printable ASCII principals, as the Rust parser does. Local encryption supports the browser worker's 20 MiB plaintext limit; relay admission remains a separate check.
 

@@ -49,6 +49,7 @@ data class ConfidentialProblem(
     val nextVerificationRevision: Long? = null,
     val nextBackupEpoch: Long? = null,
     val idempotencyReplayed: Boolean = false,
+    val nextBackupEpochMalformed: Boolean = false,
 )
 
 /** Typed failure returned by [ConfidentialRelayClient]. */
@@ -58,6 +59,7 @@ sealed interface ConfidentialRelayError {
         val status: Int,
         val retryAfterSeconds: Long? = null,
         val requestId: String? = null,
+        val nextBackupEpochMalformed: Boolean = false,
     ) : ConfidentialRelayError
     data object SignedOut : ConfidentialRelayError
     data object IdentityUnavailable : ConfidentialRelayError
