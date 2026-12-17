@@ -23,6 +23,7 @@ public enum ConfidentialCoordinatorError: Error, Equatable, Sendable {
     case channelMismatch
     case conflict
     case forbidden
+    case unauthorised
     case deviceUnavailable
     case operationCap
     case serviceUnavailable(retryAfterSeconds: Int64?)
@@ -139,7 +140,22 @@ public protocol ConfidentialRoomEngine: Sendable {
     func abort(roomId: String, pendingCommitId: String, roster: [ConfidentialRosterEntry]) async throws -> UInt64
     func signClaim(roomId: String, targetDeviceId: String, epoch: UInt64) async throws -> Data
     func stageAdd(roomId: String, claim: ConfidentialKeyPackageClaim, roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit
+    func stageRemove(roomId: String, targetDeviceIds: [String], roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit
     func stageRotate(roomId: String, roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit
+    func signRevokeDevice(targetDeviceId: String) async throws -> Data
+    func signRetireRoomDevice(roomId: String, targetDeviceId: String, epoch: UInt64) async throws -> Data
+    func prepareVerificationBundle(revision: UInt64) async throws -> Data
+    /// Locally held 32-byte cross-signing master public key (standard Base64), or `nil` if unavailable.
+    /// Own security codes are computed EXCLUSIVELY from this value, never from server discovery.
+    func ownCrossSigningMasterKeyBase64() async -> String?
+    /// Current local group member device IDs for `roomId`, or `nil` if unavailable.
+    /// Returning `nil` causes `rekeyRoom` (with no explicit removals) to fail closed rather than silently rotating.
+    func currentGroupDeviceIds(roomId: String) async -> Set<String>?
+}
+
+public extension ConfidentialRoomEngine {
+    func ownCrossSigningMasterKeyBase64() async -> String? { nil }
+    func currentGroupDeviceIds(roomId: String) async -> Set<String>? { nil }
 }
 
 /// Relay HTTP transport abstraction implemented by `ConfidentialRelayClient`.
@@ -170,6 +186,25 @@ public protocol ConfidentialRelayTransport: Sendable {
         signedBody: Data,
         idempotencyKey: String
     ) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim
+
+    func retireRoomDevice(
+        organisationId: String,
+        roomId: String,
+        signedBody: Data,
+        idempotencyKey: String
+    ) async throws(ConfidentialRelayError) -> ConfidentialRetiredDevice
+
+    func revokeDevice(
+        organisationId: String,
+        signedBody: Data,
+        idempotencyKey: String
+    ) async throws(ConfidentialRelayError) -> ConfidentialRevokedDevice
+
+    func publishVerificationBundle(
+        organisationId: String,
+        signedBody: Data,
+        idempotencyKey: String
+    ) async throws(ConfidentialRelayError) -> ConfidentialPublishedVerificationBundle
 
     func readOperation(
         organisationId: String,
@@ -331,6 +366,7 @@ public actor ConfidentialRelayCoordinator {
     public static let defaultSendAttempts = 3
 
     public let organisationId: String
+    public let membershipId: String?
     public let roomId: String
     public let channelId: String
     public let deviceId: String
@@ -342,6 +378,8 @@ public actor ConfidentialRelayCoordinator {
     private let claimKeys: any ConfidentialClaimKeyStore
     private let obligations: any ConfidentialHaltObligationStore
     private let persistenceHook: (any ConfidentialCoordinatorPersistenceHook)?
+    private let trustStore: (any ConfidentialTrustStore)?
+    private let onSelfDeviceRevoked: (@Sendable () async throws -> Void)?
     private let idempotencyKeyGenerator: @Sendable () -> String
     private let onGateWaiterEnqueued: (@Sendable () -> Void)?
     private let pageBudget: Int
@@ -353,6 +391,7 @@ public actor ConfidentialRelayCoordinator {
 
     private var phase: ConfidentialRoomPhase = .idle
     private var opened = false
+    private var selfRevokedLocked = false
     private var channelBound = false
     private var channelMismatch = false
     private var localEpoch: UInt64?
@@ -365,12 +404,17 @@ public actor ConfidentialRelayCoordinator {
     private var mustReach: UInt64 = 0
     private var confirmedInDrain = false
     private var rekeyRequired = false
+    /// Epoch latched when `retireParticipant` returns `rekeyRequired == true`.
+    /// Holds `rekeyRequired == true` until the local engine's committed epoch strictly advances (`localEpoch > pinnedEpoch`).
+    private var rekeyPinnedAtEpoch: UInt64?
+    private var ownKnownVerificationRevision: UInt64?
     private var roster: [ConfidentialRosterEntry] = []
     private var terminalStop: ConfidentialRoomTerminalStop?
     private var lastRetryAfterSeconds: Int64?
 
     public init(
         organisationId: String,
+        membershipId: String? = nil,
         roomId: String,
         channelId: String,
         deviceId: String,
@@ -381,6 +425,8 @@ public actor ConfidentialRelayCoordinator {
         claimKeys: any ConfidentialClaimKeyStore = InMemoryConfidentialClaimKeyStore(),
         obligations: any ConfidentialHaltObligationStore = InMemoryConfidentialHaltObligationStore(),
         persistenceHook: (any ConfidentialCoordinatorPersistenceHook)? = nil,
+        trustStore: (any ConfidentialTrustStore)? = nil,
+        onSelfDeviceRevoked: (@Sendable () async throws -> Void)? = nil,
         initialCursor: UInt64 = 0,
         pageBudget: Int = defaultPageBudget,
         sendAttempts: Int = defaultSendAttempts,
@@ -388,6 +434,7 @@ public actor ConfidentialRelayCoordinator {
     ) {
         self.init(
             organisationId: organisationId,
+            membershipId: membershipId,
             roomId: roomId,
             channelId: channelId,
             deviceId: deviceId,
@@ -398,6 +445,8 @@ public actor ConfidentialRelayCoordinator {
             claimKeys: claimKeys,
             obligations: obligations,
             persistenceHook: persistenceHook,
+            trustStore: trustStore,
+            onSelfDeviceRevoked: onSelfDeviceRevoked,
             initialCursor: initialCursor,
             pageBudget: pageBudget,
             sendAttempts: sendAttempts,
@@ -408,6 +457,7 @@ public actor ConfidentialRelayCoordinator {
 
     init(
         organisationId: String,
+        membershipId: String? = nil,
         roomId: String,
         channelId: String,
         deviceId: String,
@@ -418,6 +468,8 @@ public actor ConfidentialRelayCoordinator {
         claimKeys: any ConfidentialClaimKeyStore = InMemoryConfidentialClaimKeyStore(),
         obligations: any ConfidentialHaltObligationStore = InMemoryConfidentialHaltObligationStore(),
         persistenceHook: (any ConfidentialCoordinatorPersistenceHook)? = nil,
+        trustStore: (any ConfidentialTrustStore)? = nil,
+        onSelfDeviceRevoked: (@Sendable () async throws -> Void)? = nil,
         initialCursor: UInt64 = 0,
         pageBudget: Int = defaultPageBudget,
         sendAttempts: Int = defaultSendAttempts,
@@ -425,6 +477,7 @@ public actor ConfidentialRelayCoordinator {
         onGateWaiterEnqueued: (@Sendable () -> Void)? = nil
     ) {
         self.organisationId = organisationId
+        self.membershipId = membershipId
         self.roomId = roomId
         self.channelId = channelId
         self.deviceId = deviceId
@@ -435,6 +488,8 @@ public actor ConfidentialRelayCoordinator {
         self.claimKeys = claimKeys
         self.obligations = obligations
         self.persistenceHook = persistenceHook
+        self.trustStore = trustStore
+        self.onSelfDeviceRevoked = onSelfDeviceRevoked
         self.cursor = initialCursor
         self.durableCursor = initialCursor
         self.pageBudget = max(1, pageBudget)
@@ -490,6 +545,7 @@ public actor ConfidentialRelayCoordinator {
     @discardableResult
     public func sync() async throws -> Bool {
         try await withSerialGate {
+            try requireNotSelfRevoked()
             try requireEnabled()
             do {
                 try await checkPersistenceBeforeOperation()
@@ -511,6 +567,7 @@ public actor ConfidentialRelayCoordinator {
     /// Enforces room-to-channel binding (`discoverRoom` / `channelMismatch`) before touching commits.
     public func publishPendingCommit(_ pending: ConfidentialPendingCommit) async throws {
         try await withSerialGate {
+            try requireNotSelfRevoked()
             try requireEnabled()
             do {
                 try await checkPersistenceBeforeOperation()
@@ -539,6 +596,7 @@ public actor ConfidentialRelayCoordinator {
     /// (max 1 self-update rotate, max 2 claims). Refuses unless drain reaches head.
     public func addDevice(targetDeviceId: String) async throws {
         try await withSerialGate {
+            try requireNotSelfRevoked()
             try requireEnabled()
             guard TrustPolicy.canonicalNonNilUUID(targetDeviceId) else {
                 throw ConfidentialCoordinatorError.invalidInput
@@ -631,9 +689,481 @@ public actor ConfidentialRelayCoordinator {
         }
     }
 
+    /// Removes `targetDeviceId` from the room via `stageRemove` and the staged-commit publish loop
+    /// (strict NEVER-ABORT-ON-UNKNOWN semantics). Permitted when `rekeyRequired == true`.
+    public func removeDevice(targetDeviceId: String) async throws {
+        try await withSerialGate {
+            try requireNotSelfRevoked()
+            try requireEnabled()
+            guard TrustPolicy.canonicalNonNilUUID(targetDeviceId),
+                  targetDeviceId != deviceId else {
+                throw ConfidentialCoordinatorError.invalidInput
+            }
+            do {
+                try await checkPersistenceBeforeOperation()
+                try await honourObligation()
+                guard try await catchUp() else { throw ConfidentialCoordinatorError.notReady }
+                guard opened, phase == .ready, channelBound, let head = localEpoch, head == headEpoch else {
+                    throw ConfidentialCoordinatorError.notReady
+                }
+                let nextRoster = roster.filter { $0.deviceId != targetDeviceId }
+                guard !nextRoster.isEmpty, nextRoster.contains(where: { $0.deviceId == deviceId }) else {
+                    throw ConfidentialCoordinatorError.conflict
+                }
+                let staged = try await engine.stageRemove(
+                    roomId: roomId,
+                    targetDeviceIds: [targetDeviceId],
+                    roster: nextRoster
+                )
+                switch try await publish(staged) {
+                case .confirmed:
+                    break
+                case let .aborted(reason):
+                    throw reason
+                case let .retainedUndecided(error):
+                    throw error
+                }
+                roster = nextRoster
+                _ = try await drain()
+                lastRetryAfterSeconds = nil
+            } catch is CancellationError {
+                opened = false
+                cursor = durableCursor
+                throw CancellationError()
+            } catch {
+                throw failClosed(error)
+            }
+        }
+    }
+
+    /// Retires `targetDeviceId` (self or admin-targeted peer) via `/participants/retire`.
+    /// Verifies server returned `rekeyRequired == true` (fail-closed) and latches `rekeyPinnedAtEpoch`
+    /// so `rekeyRequired` stays `true` across same-epoch polls until the local engine's committed
+    /// epoch strictly advances (`localEpoch > pinnedEpoch`).
+    @discardableResult
+    public func retireParticipant(targetDeviceId: String) async throws -> ConfidentialRetiredDevice {
+        try await withSerialGate {
+            try requireNotSelfRevoked()
+            try requireEnabled()
+            guard TrustPolicy.canonicalNonNilUUID(targetDeviceId) else {
+                throw ConfidentialCoordinatorError.invalidInput
+            }
+            do {
+                try await checkPersistenceBeforeOperation()
+                try await honourObligation()
+                guard try await catchUp() else { throw ConfidentialCoordinatorError.notReady }
+                guard opened, phase == .ready, channelBound, let head = localEpoch, head == headEpoch else {
+                    throw ConfidentialCoordinatorError.notReady
+                }
+                let signedBody = try await engine.signRetireRoomDevice(
+                    roomId: roomId,
+                    targetDeviceId: targetDeviceId,
+                    epoch: head
+                )
+                let idempotencyKey = idempotencyKeyGenerator()
+                guard TrustPolicy.canonicalNonNilUUID(idempotencyKey) else {
+                    throw ConfidentialCoordinatorError.invalidInput
+                }
+                let retired: ConfidentialRetiredDevice
+                do {
+                    retired = try await relay.retireRoomDevice(
+                        organisationId: organisationId,
+                        roomId: roomId,
+                        signedBody: signedBody,
+                        idempotencyKey: idempotencyKey
+                    )
+                } catch let error as ConfidentialRelayError {
+                    if error.httpStatusCode == 503 { lastRetryAfterSeconds = error.retryAfterSeconds }
+                    throw mapRelayError(error)
+                }
+                guard retired.rekeyRequired else {
+                    throw ConfidentialCoordinatorError.protocolViolation
+                }
+                if let existingPin = rekeyPinnedAtEpoch {
+                    rekeyPinnedAtEpoch = max(existingPin, head)
+                } else {
+                    rekeyPinnedAtEpoch = head
+                }
+                rekeyRequired = true
+                lastRetryAfterSeconds = nil
+                return retired
+            } catch is CancellationError {
+                opened = false
+                cursor = durableCursor
+                throw CancellationError()
+            } catch {
+                throw mapActionError(error)
+            }
+        }
+    }
+
+    /// Remediates `rekeyRequired` by removing stale group members not in fresh discovery (plus any
+    /// valid non-self `explicitRemoveDeviceIds`) via `stageRemove`, or rotating ONLY when local
+    /// membership evidence (`currentGroupDeviceIds`) is present and contains no stale members.
+    /// Fails closed when `currentGroupDeviceIds` is `nil` and `explicitRemoveDeviceIds` is empty.
+    public func rekeyRoom(explicitRemoveDeviceIds: [String] = []) async throws {
+        try await withSerialGate {
+            try requireNotSelfRevoked()
+            try requireEnabled()
+            for candidate in explicitRemoveDeviceIds {
+                guard TrustPolicy.canonicalNonNilUUID(candidate) else {
+                    throw ConfidentialCoordinatorError.invalidInput
+                }
+            }
+            let validExplicit = Set(explicitRemoveDeviceIds.filter { $0 != deviceId })
+            do {
+                try await checkPersistenceBeforeOperation()
+                try await honourObligation()
+                guard try await catchUp() else { throw ConfidentialCoordinatorError.notReady }
+                guard opened, phase == .ready, channelBound, let head = localEpoch, head == headEpoch else {
+                    throw ConfidentialCoordinatorError.notReady
+                }
+                let discovery = try await fetchBoundDiscovery()
+                let mlsMembers = await engine.currentGroupDeviceIds(roomId: roomId)
+                if mlsMembers == nil && validExplicit.isEmpty {
+                    throw ConfidentialCoordinatorError.notReady
+                }
+                let activeSet = Set(discovery.deviceIds)
+                var targetsToRemove = validExplicit
+                if let mlsMembers {
+                    let stale = mlsMembers.subtracting(activeSet).subtracting([deviceId])
+                    targetsToRemove.formUnion(stale)
+                }
+
+                if !targetsToRemove.isEmpty {
+                    let sortedTargets = targetsToRemove.sorted()
+                    let nextRoster = roster.filter { !targetsToRemove.contains($0.deviceId) }
+                    guard !nextRoster.isEmpty, nextRoster.contains(where: { $0.deviceId == deviceId }) else {
+                        throw ConfidentialCoordinatorError.conflict
+                    }
+                    let staged = try await engine.stageRemove(
+                        roomId: roomId,
+                        targetDeviceIds: sortedTargets,
+                        roster: nextRoster
+                    )
+                    switch try await publish(staged) {
+                    case .confirmed:
+                        break
+                    case let .aborted(reason):
+                        throw reason
+                    case let .retainedUndecided(error):
+                        throw error
+                    }
+                    roster = nextRoster
+                    _ = try await drain()
+                } else {
+                    guard mlsMembers != nil else {
+                        throw ConfidentialCoordinatorError.notReady
+                    }
+                    try await performRotate()
+                    _ = try await drain()
+                }
+                lastRetryAfterSeconds = nil
+            } catch is CancellationError {
+                opened = false
+                cursor = durableCursor
+                throw CancellationError()
+            } catch {
+                throw failClosed(error)
+            }
+        }
+    }
+
+    /// Revokes `targetDeviceId` via `/devices/revoke`.
+    /// On self-revoke (`targetDeviceId == deviceId`), permanently locks/fences this coordinator,
+    /// wipes the scoped `ConfidentialTrustStore`, and invokes `onSelfDeviceRevoked` (never swallowing
+    /// teardown errors while reporting success — coordinator stays locked and throws `.storage` if wipe fails).
+    @discardableResult
+    public func revokeDevice(targetDeviceId: String) async throws -> ConfidentialRevokedDevice {
+        try await withSerialGate {
+            try requireNotSelfRevoked()
+            try requireEnabled()
+            guard TrustPolicy.canonicalNonNilUUID(targetDeviceId) else {
+                throw ConfidentialCoordinatorError.invalidInput
+            }
+            do {
+                try await checkPersistenceBeforeOperation()
+                try await honourObligation()
+                let signedBody = try await engine.signRevokeDevice(targetDeviceId: targetDeviceId)
+                let idempotencyKey = idempotencyKeyGenerator()
+                guard TrustPolicy.canonicalNonNilUUID(idempotencyKey) else {
+                    throw ConfidentialCoordinatorError.invalidInput
+                }
+                let revoked: ConfidentialRevokedDevice
+                do {
+                    revoked = try await relay.revokeDevice(
+                        organisationId: organisationId,
+                        signedBody: signedBody,
+                        idempotencyKey: idempotencyKey
+                    )
+                } catch let error as ConfidentialRelayError {
+                    if error.httpStatusCode == 503 { lastRetryAfterSeconds = error.retryAfterSeconds }
+                    throw mapRelayError(error)
+                }
+                guard revoked.deviceId == targetDeviceId, revoked.revoked else {
+                    throw ConfidentialCoordinatorError.protocolViolation
+                }
+                if targetDeviceId == deviceId {
+                    // Permanently fence coordinator before attempting local wipe.
+                    selfRevokedLocked = true
+                    opened = false
+                    cursor = durableCursor
+                    phase = .error(.authorityInvalidated)
+
+                    var wipeFailed = false
+                    if let trustStore {
+                        if let scope = trustScope() {
+                            do {
+                                try await trustStore.wipeScope(scope)
+                            } catch {
+                                wipeFailed = true
+                            }
+                        } else {
+                            do {
+                                try await trustStore.wipeAll()
+                            } catch {
+                                wipeFailed = true
+                            }
+                        }
+                    }
+                    if let onSelfDeviceRevoked {
+                        do {
+                            try await onSelfDeviceRevoked()
+                        } catch {
+                            wipeFailed = true
+                        }
+                    }
+                    if wipeFailed {
+                        phase = .error(.storage)
+                        throw ConfidentialCoordinatorError.storage
+                    }
+                }
+                lastRetryAfterSeconds = nil
+                return revoked
+            } catch is CancellationError {
+                if selfRevokedLocked {
+                    phase = .error(.authorityInvalidated)
+                    throw ConfidentialCoordinatorError.storage
+                }
+                opened = false
+                cursor = durableCursor
+                throw CancellationError()
+            } catch {
+                if selfRevokedLocked {
+                    let mapped = mapCoordinatorError(error)
+                    phase = .error(mapped)
+                    throw mapped
+                }
+                throw mapActionError(error)
+            }
+        }
+    }
+
+    /// Publishes this device's cross-signing verification bundle starting from `startingRevision`
+    /// or `(ownKnownVerificationRevision ?? 0) + 1`, with a single bounded retry on HTTP `409`
+    /// using a strictly increasing `X-Kodera-Next-Verification-Revision` header.
+    @discardableResult
+    public func publishOwnVerificationBundle(
+        startingRevision: UInt64? = nil
+    ) async throws -> ConfidentialPublishedVerificationBundle {
+        try await withSerialGate {
+            try requireNotSelfRevoked()
+            try requireEnabled()
+            do {
+                try await checkPersistenceBeforeOperation()
+                try await honourObligation()
+                var revision: UInt64
+                if let startingRevision {
+                    revision = startingRevision
+                } else {
+                    let known = ownKnownVerificationRevision ?? 0
+                    guard known < ConfidentialCanonicalJSON.maxSafeInteger else {
+                        throw ConfidentialCoordinatorError.invalidInput
+                    }
+                    revision = known + 1
+                }
+                guard (1...ConfidentialCanonicalJSON.maxSafeInteger).contains(revision) else {
+                    throw ConfidentialCoordinatorError.invalidInput
+                }
+
+                for attempt in 0..<2 {
+                    let signedBody = try await engine.prepareVerificationBundle(revision: revision)
+                    guard signedBody.count >= 2,
+                          signedBody.count <= ConfidentialRelayClient.maxVerificationBundleRequestBytes else {
+                        throw ConfidentialCoordinatorError.invalidInput
+                    }
+                    let idempotencyKey = idempotencyKeyGenerator()
+                    guard TrustPolicy.canonicalNonNilUUID(idempotencyKey) else {
+                        throw ConfidentialCoordinatorError.invalidInput
+                    }
+                    do {
+                        let published = try await relay.publishVerificationBundle(
+                            organisationId: organisationId,
+                            signedBody: signedBody,
+                            idempotencyKey: idempotencyKey
+                        )
+                        guard published.deviceId == deviceId, published.revision == revision else {
+                            throw ConfidentialCoordinatorError.protocolViolation
+                        }
+                        ownKnownVerificationRevision = published.revision
+                        lastRetryAfterSeconds = nil
+                        return published
+                    } catch let relayError as ConfidentialRelayError {
+                        if relayError.httpStatusCode == 503 {
+                            lastRetryAfterSeconds = relayError.retryAfterSeconds
+                        }
+                        if attempt == 0 && relayError.httpStatusCode == 409 {
+                            let nextRevision: UInt64? = switch relayError {
+                            case let .problem(problem): problem.nextVerificationRevision
+                            case let .httpStatus(_, _, nextRev, _): nextRev
+                            default: nil
+                            }
+                            guard let nextRevision,
+                                  nextRevision > revision,
+                                  nextRevision <= ConfidentialCanonicalJSON.maxSafeInteger else {
+                                throw ConfidentialCoordinatorError.conflict
+                            }
+                            revision = nextRevision
+                            continue
+                        }
+                        throw mapRelayError(relayError)
+                    }
+                }
+                throw ConfidentialCoordinatorError.conflict
+            } catch is CancellationError {
+                opened = false
+                cursor = durableCursor
+                throw CancellationError()
+            } catch {
+                throw mapActionError(error)
+            }
+        }
+    }
+
+    /// Fetches fresh room discovery, verifies all discovered bundles locally via Ed25519 against
+    /// the authenticated room roster, computes own security code exclusively from local master key,
+    /// and reconciles durable trust pins (propagating storage errors rather than downgrading `.keyChanged`).
+    public func refreshDeviceTrust() async throws -> ConfidentialRoomTrustSnapshot {
+        try await withSerialGate {
+            try requireNotSelfRevoked()
+            try requireEnabled()
+            do {
+                try await checkPersistenceBeforeOperation()
+                try await honourObligation()
+                let discovery = try await fetchBoundDiscovery()
+                updateRekeyState(serverRekeyRequired: discovery.rekeyRequired)
+                return try await buildTrustSnapshot(using: discovery)
+            } catch is CancellationError {
+                opened = false
+                cursor = durableCursor
+                throw CancellationError()
+            } catch {
+                throw mapActionError(error)
+            }
+        }
+    }
+
+    /// Pins `targetDeviceId -> expectedMasterKeyBase64` ONLY after refreshing fresh discovery and
+    /// verifying: (a) live bundle is `.signed`, (b) `bundle.signingKey == roster.signingKey`, and
+    /// (c) constant-time equality `liveBundle.masterKey == expectedMasterKeyBase64` (TOCTOU defense).
+    @discardableResult
+    public func pinDevice(
+        targetDeviceId: String,
+        expectedMasterKeyBase64: String
+    ) async throws -> ConfidentialRoomTrustSnapshot {
+        try await withSerialGate {
+            try requireNotSelfRevoked()
+            try requireEnabled()
+            guard TrustPolicy.canonicalNonNilUUID(targetDeviceId),
+                  targetDeviceId != deviceId,
+                  let expectedRaw = ConfidentialDiscoveryVerifier.decodeCanonicalBase64(expectedMasterKeyBase64, exactBytes: 32) else {
+                throw ConfidentialCoordinatorError.invalidInput
+            }
+            guard let trustStore, let scope = trustScope() else {
+                throw ConfidentialCoordinatorError.storage
+            }
+            do {
+                try await checkPersistenceBeforeOperation()
+                try await honourObligation()
+                let discovery = try await fetchBoundDiscovery()
+                updateRekeyState(serverRekeyRequired: discovery.rekeyRequired)
+
+                let verified = ConfidentialDiscoveryVerifier.verifyDiscoveredDevices(
+                    organisationId: organisationId,
+                    discovery: discovery,
+                    roster: roster
+                )
+                guard let live = verified.first(where: { $0.deviceId == targetDeviceId }),
+                      case .signed = live.status,
+                      let liveMasterB64 = live.masterKeyBase64,
+                      let liveMasterRaw = ConfidentialDiscoveryVerifier.decodeCanonicalBase64(liveMasterB64, exactBytes: 32) else {
+                    throw ConfidentialCoordinatorError.conflict
+                }
+                guard ConfidentialConstantTime.equals(liveMasterRaw, expectedRaw) else {
+                    throw ConfidentialCoordinatorError.conflict
+                }
+                do {
+                    try await trustStore.pin(
+                        deviceId: targetDeviceId,
+                        masterKeyBase64: liveMasterB64,
+                        scope: scope
+                    )
+                } catch let storeError as ConfidentialTrustStoreError {
+                    throw mapTrustStoreError(storeError)
+                } catch {
+                    throw ConfidentialCoordinatorError.storage
+                }
+                return try await buildTrustSnapshot(using: discovery)
+            } catch is CancellationError {
+                opened = false
+                cursor = durableCursor
+                throw CancellationError()
+            } catch {
+                throw mapActionError(error)
+            }
+        }
+    }
+
+    /// Removes the durable verification pin for `targetDeviceId` and returns refreshed trust state.
+    @discardableResult
+    public func unpinDevice(targetDeviceId: String) async throws -> ConfidentialRoomTrustSnapshot {
+        try await withSerialGate {
+            try requireNotSelfRevoked()
+            try requireEnabled()
+            guard TrustPolicy.canonicalNonNilUUID(targetDeviceId),
+                  targetDeviceId != deviceId else {
+                throw ConfidentialCoordinatorError.invalidInput
+            }
+            guard let trustStore, let scope = trustScope() else {
+                throw ConfidentialCoordinatorError.storage
+            }
+            do {
+                try await checkPersistenceBeforeOperation()
+                try await honourObligation()
+                do {
+                    try await trustStore.unpin(deviceId: targetDeviceId, scope: scope)
+                } catch let storeError as ConfidentialTrustStoreError {
+                    throw mapTrustStoreError(storeError)
+                } catch {
+                    throw ConfidentialCoordinatorError.storage
+                }
+                let discovery = try await fetchBoundDiscovery()
+                updateRekeyState(serverRekeyRequired: discovery.rekeyRequired)
+                return try await buildTrustSnapshot(using: discovery)
+            } catch is CancellationError {
+                opened = false
+                cursor = durableCursor
+                throw CancellationError()
+            } catch {
+                throw mapActionError(error)
+            }
+        }
+    }
+
     /// Publishes a self-update rotation commit. Refuses unless the drain reached head.
     public func rotate() async throws {
         try await withSerialGate {
+            try requireNotSelfRevoked()
             try requireEnabled()
             do {
                 try await checkPersistenceBeforeOperation()
@@ -659,6 +1189,7 @@ public actor ConfidentialRelayCoordinator {
     /// Stops immediately on any 4xx, 503, or non-transient protocol/payload failure.
     public func sendApplication(signedBody: Data) async throws -> ConfidentialEnvelopeAccepted {
         try await withSerialGate {
+            try requireNotSelfRevoked()
             try requireEnabled()
             do {
                 try await checkPersistenceBeforeOperation()
@@ -783,7 +1314,7 @@ public actor ConfidentialRelayCoordinator {
             }
             roster = page.devices
             headEpoch = page.epoch
-            rekeyRequired = page.rekeyRequired
+            updateRekeyState(serverRekeyRequired: page.rekeyRequired)
             maxHead = max(maxHead, page.epoch)
 
             if !opened {
@@ -816,6 +1347,9 @@ public actor ConfidentialRelayCoordinator {
                 }
             }
             if reread { continue }
+
+            // Re-evaluate latched `rekeyRequired` after any local epoch advance from `openRoom`/`ingest`.
+            updateRekeyState(serverRekeyRequired: page.rekeyRequired)
 
             let nextCursor = max(workingCursor, page.nextAfter)
             if let epoch = localEpoch {
@@ -1524,6 +2058,129 @@ public actor ConfidentialRelayCoordinator {
         return mapped
     }
 
+    private func requireNotSelfRevoked() throws {
+        if selfRevokedLocked {
+            throw ConfidentialCoordinatorError.authorityInvalidated
+        }
+    }
+
+    private func updateRekeyState(serverRekeyRequired: Bool) {
+        if let pinned = rekeyPinnedAtEpoch {
+            if let local = localEpoch, local > pinned {
+                rekeyPinnedAtEpoch = nil
+                rekeyRequired = serverRekeyRequired
+            } else {
+                rekeyRequired = true
+            }
+        } else {
+            rekeyRequired = serverRekeyRequired
+        }
+    }
+
+    private func fetchBoundDiscovery() async throws -> ConfidentialRoomDiscovery {
+        if channelMismatch { throw ConfidentialCoordinatorError.channelMismatch }
+        guard TrustPolicy.canonicalNonNilUUID(channelId) else {
+            channelMismatch = true
+            channelBound = false
+            throw ConfidentialCoordinatorError.channelMismatch
+        }
+        let discovery: ConfidentialRoomDiscovery
+        do {
+            discovery = try await relay.discoverRoom(
+                organisationId: organisationId,
+                roomId: roomId,
+                deviceId: deviceId
+            )
+        } catch let error {
+            if error.httpStatusCode == 503 { lastRetryAfterSeconds = error.retryAfterSeconds }
+            throw mapRelayError(error)
+        }
+        guard discovery.roomId == roomId,
+              discovery.channelId == channelId,
+              discovery.algorithm == .openMLS else {
+            channelMismatch = true
+            channelBound = false
+            opened = false
+            phase = .error(.channelMismatch)
+            throw ConfidentialCoordinatorError.channelMismatch
+        }
+        channelBound = true
+        return discovery
+    }
+
+    private func trustScope() -> ConfidentialTrustScope? {
+        guard let membershipId else { return nil }
+        return try? ConfidentialTrustScope(
+            organisationId: organisationId,
+            membershipId: membershipId,
+            ownDeviceId: deviceId
+        )
+    }
+
+    private func buildTrustSnapshot(using discovery: ConfidentialRoomDiscovery) async throws -> ConfidentialRoomTrustSnapshot {
+        let pinnedKeys: [String: String]
+        if let trustStore {
+            guard let scope = trustScope() else {
+                throw ConfidentialCoordinatorError.invalidInput
+            }
+            do {
+                pinnedKeys = try await trustStore.pinnedMasterKeys(for: scope)
+            } catch let storeError as ConfidentialTrustStoreError {
+                throw mapTrustStoreError(storeError)
+            } catch {
+                // Never swallow trust-store read errors (would downgrade .keyChanged to .unverifiedSigned).
+                throw ConfidentialCoordinatorError.storage
+            }
+        } else {
+            pinnedKeys = [:]
+        }
+
+        let ownLocalMasterKeyBase64 = await engine.ownCrossSigningMasterKeyBase64()
+        let isReady = opened && phase == .ready && channelBound && terminalStop == nil
+        return ConfidentialDiscoveryVerifier.evaluateRoomTrust(
+            organisationId: organisationId,
+            discovery: discovery,
+            roster: roster,
+            ownDeviceId: deviceId,
+            ownSigningKeyBase64: signingKeyBase64,
+            ownLocalMasterKeyBase64: ownLocalMasterKeyBase64,
+            pinnedMasterKeys: pinnedKeys,
+            effectiveRekeyRequired: rekeyRequired,
+            sessionReady: isReady
+        )
+    }
+
+    private func mapCoordinatorError(_ error: any Error) -> ConfidentialCoordinatorError {
+        if let coordinatorError = error as? ConfidentialCoordinatorError {
+            return coordinatorError
+        }
+        if let storeError = error as? ConfidentialTrustStoreError {
+            return mapTrustStoreError(storeError)
+        }
+        if let relayError = error as? ConfidentialRelayError {
+            return mapRelayError(relayError)
+        }
+        return .storage
+    }
+
+    private func mapActionError(_ error: any Error) -> ConfidentialCoordinatorError {
+        let mapped = mapCoordinatorError(error)
+        switch mapped {
+        case .terminal, .channelMismatch, .authorityInvalidated, .signedOut, .signedOutNotWiped, .relayDisabled:
+            return failClosed(mapped)
+        default:
+            return mapped
+        }
+    }
+
+    private func mapTrustStoreError(_ error: ConfidentialTrustStoreError) -> ConfidentialCoordinatorError {
+        switch error {
+        case .invalidInput: return .invalidInput
+        case .authorityInvalidated: return .authorityInvalidated
+        case .storage: return .storage
+        }
+    }
+
     private func requireEnabled() throws {
         guard featureGate.isEnabled else {
             throw ConfidentialCoordinatorError.relayDisabled
@@ -1574,6 +2231,8 @@ public actor ConfidentialRelayCoordinator {
             return .network
         case let .problem(problem):
             switch problem.status {
+            case 401:
+                return .unauthorised
             case 403:
                 return .forbidden
             case 409:
@@ -1587,6 +2246,8 @@ public actor ConfidentialRelayCoordinator {
             }
         case let .httpStatus(status, retryAfterSeconds, _, _):
             switch status {
+            case 401:
+                return .unauthorised
             case 403:
                 return .forbidden
             case 409:

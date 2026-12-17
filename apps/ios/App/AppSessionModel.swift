@@ -121,8 +121,10 @@ final class AppSessionModel: ObservableObject {
     private let confidentialFeatureGate: ConfidentialRelayFeatureGate
     typealias ConfidentialConversationControllerFactory = @MainActor (ChannelConversationScope, SessionFence) -> (any ConfidentialConversationController)?
     typealias ConfidentialAttachmentSealerFactory = @MainActor (ChannelConversationScope) -> any ConfidentialAttachmentSealer
+    typealias ConfidentialTrustStoreWipe = @Sendable () throws -> Void
     private let confidentialConversationControllerFactory: ConfidentialConversationControllerFactory?
     private let confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory?
+    private let confidentialTrustStoreWipe: ConfidentialTrustStoreWipe
 #if DEBUG
     typealias KeyBackupServiceFactory = @MainActor () -> any KeyBackupService
     /// Injectable DEBUG seam so development builds and integration tests can wire a live
@@ -276,7 +278,8 @@ final class AppSessionModel: ObservableObject {
          confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory? = nil,
          voiceMediaEngine: (any VoiceMediaEngine)? = nil,
          voiceCallSystemBridge: (any VoiceCallSystemBridge)? = nil,
-         voiceGrantProvider: VoiceCallSession.GrantProvider? = nil) {
+         voiceGrantProvider: VoiceCallSession.GrantProvider? = nil,
+         confidentialTrustStoreWipe: ConfidentialTrustStoreWipe? = nil) {
         self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
             gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
         )
@@ -301,6 +304,9 @@ final class AppSessionModel: ObservableObject {
         self.confidentialFeatureGate = confidentialFeatureGate
         self.confidentialConversationControllerFactory = confidentialConversationControllerFactory
         self.confidentialAttachmentSealerFactory = confidentialAttachmentSealerFactory
+        self.confidentialTrustStoreWipe = confidentialTrustStoreWipe ?? {
+            try FileConfidentialTrustStore.wipeDefaultApplicationSupportSync()
+        }
         self.matrixSsoAuthorizerFactory = matrixSsoAuthorizerFactory
         self.matrixProtocolClass = matrixProtocolClass
         self.matrixSessionExchange = matrixSessionExchange
@@ -1304,6 +1310,7 @@ final class AppSessionModel: ObservableObject {
             // requester immediately; signOut rotates the workspace fences and cancels their work.
             requester.invalidate()
             workspaceMatrixStart?.task.cancel()
+            try? confidentialTrustStoreWipe()
             signOut()
         case let .failure(error): applySafetySessionEnd(error)
         }
@@ -1882,6 +1889,7 @@ final class AppSessionModel: ObservableObject {
                 try sessionVault.retireSessions(issuer: binding.issuer, workspace: binding, legacy: binding) {
                     retired.invalidate()
                 }
+                try confidentialTrustStoreWipe()
             } catch {
                 updateSignOutFinishing()
                 workspaceSignOutNotice = "session.workspace_sign_out_retry"
@@ -2483,6 +2491,15 @@ final class AppSessionModel: ObservableObject {
         // cleared it): there is nothing of this app's to wipe, and a whole-vault wipe would take every other
         // issuer's sessions, keys and installation IDs with it.
         if targetIssuer == nil, !vaultUnwiped, !defaults.bool(forKey: Self.vaultUnwipedDefaultsKey) {
+            do {
+                try confidentialTrustStoreWipe()
+            } catch {
+                vaultUnwiped = true
+                defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
+                sessionNotWiped()
+                retiringFence?.invalidate()
+                return false
+            }
             retiringFence?.invalidate()
             return true
         }
@@ -2491,6 +2508,7 @@ final class AppSessionModel: ObservableObject {
             try sessionVault.retireSessions(issuer: targetIssuer, legacy: legacy) {
                 retiringFence?.invalidate()
             }
+            try confidentialTrustStoreWipe()
             guard matrixAccessEndedAccounts.vaultWiped(issuer: targetIssuer) else {
                 // The vault is wiped, but the issuer's held-back accounts are still in their record: the wipe is
                 // retried (and the record cleared) on the next launch or sign-in.

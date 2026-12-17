@@ -96,6 +96,15 @@ private actor MockRelayTransport: ConfidentialRelayTransport {
     var claimHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim = { (_: Data, _: String) async throws(ConfidentialRelayError) in
         throw ConfidentialRelayError.transport(.other)
     }
+    var retireHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialRetiredDevice = { (_: Data, _: String) async throws(ConfidentialRelayError) in
+        throw ConfidentialRelayError.transport(.other)
+    }
+    var revokeHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialRevokedDevice = { (_: Data, _: String) async throws(ConfidentialRelayError) in
+        throw ConfidentialRelayError.transport(.other)
+    }
+    var publishBundleHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialPublishedVerificationBundle = { (_: Data, _: String) async throws(ConfidentialRelayError) in
+        throw ConfidentialRelayError.transport(.other)
+    }
     var readOperationHandler: @Sendable (String, ConfidentialRecordedOperationName, Data) async throws(ConfidentialRelayError) -> ConfidentialOperationOutcome = { _, op, _ in
         .unknown(operation: op.kind, requestEpoch: 0)
     }
@@ -107,6 +116,9 @@ private actor MockRelayTransport: ConfidentialRelayTransport {
     private(set) var listCursors: [UInt64] = []
     private(set) var commitKeys: [String] = []
     private(set) var claimSubmissions: [(key: String, body: Data)] = []
+    private(set) var retireSubmissions: [(key: String, body: Data)] = []
+    private(set) var revokeSubmissions: [(key: String, body: Data)] = []
+    private(set) var publishBundleSubmissions: [(key: String, body: Data)] = []
     private(set) var readOperationCalls: [(String, ConfidentialRecordedOperationName)] = []
     private(set) var sendKeys: [String] = []
 
@@ -142,6 +154,15 @@ private actor MockRelayTransport: ConfidentialRelayTransport {
     func setClaimHandler(_ handler: @escaping @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim) {
         claimHandler = handler
     }
+    func setRetireHandler(_ handler: @escaping @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialRetiredDevice) {
+        retireHandler = handler
+    }
+    func setRevokeHandler(_ handler: @escaping @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialRevokedDevice) {
+        revokeHandler = handler
+    }
+    func setPublishBundleHandler(_ handler: @escaping @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialPublishedVerificationBundle) {
+        publishBundleHandler = handler
+    }
     func setReadOperationHandler(_ handler: @escaping @Sendable (String, ConfidentialRecordedOperationName, Data) async throws(ConfidentialRelayError) -> ConfidentialOperationOutcome) {
         readOperationHandler = handler
     }
@@ -167,6 +188,21 @@ private actor MockRelayTransport: ConfidentialRelayTransport {
     func claimKeyPackage(organisationId: String, roomId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim {
         claimSubmissions.append((idempotencyKey, signedBody))
         return try await claimHandler(signedBody, idempotencyKey)
+    }
+
+    func retireRoomDevice(organisationId: String, roomId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialRetiredDevice {
+        retireSubmissions.append((idempotencyKey, signedBody))
+        return try await retireHandler(signedBody, idempotencyKey)
+    }
+
+    func revokeDevice(organisationId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialRevokedDevice {
+        revokeSubmissions.append((idempotencyKey, signedBody))
+        return try await revokeHandler(signedBody, idempotencyKey)
+    }
+
+    func publishVerificationBundle(organisationId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialPublishedVerificationBundle {
+        publishBundleSubmissions.append((idempotencyKey, signedBody))
+        return try await publishBundleHandler(signedBody, idempotencyKey)
     }
 
     func readOperation(organisationId: String, roomId: String, operationId: String, operation: ConfidentialRecordedOperationName, signedBody: Data) async throws(ConfidentialRelayError) -> ConfidentialOperationOutcome {
@@ -200,8 +236,16 @@ private actor MockRoomEngine: ConfidentialRoomEngine {
     private(set) var abortedIDs: [String] = []
     private(set) var rotateCount = 0
     private(set) var addCount = 0
+    private(set) var removeTargets: [[String]] = []
     private(set) var signClaimCount = 0
+    private(set) var signRevokeTargets: [String] = []
+    private(set) var signRetireCalls: [(String, UInt64)] = []
+    private(set) var preparedBundleRevisions: [UInt64] = []
     private(set) var ingestedSequences: [UInt64] = []
+    var ownMasterKeyBase64Value: String?
+    var groupDeviceIdsValue: Set<String>?
+    let masterSigner = CryptoKitEd25519RelaySigner()
+    let selfSigningSigner = CryptoKitEd25519RelaySigner()
 
     init(orgID: String, memberID: String, roomID: String, deviceID: String, signer: CryptoKitEd25519RelaySigner) {
         self.orgID = orgID
@@ -217,6 +261,8 @@ private actor MockRoomEngine: ConfidentialRoomEngine {
     func setRestoreOverride(_ fn: (@Sendable ([ConfidentialRosterEntry]) async throws -> ConfidentialRestoreResult)?) { restoreOverride = fn }
     func setJoinOverride(_ fn: (@Sendable (ConfidentialRelayEnvelope) async throws -> Result<UInt64, ConfidentialCoordinatorError>)?) { joinOverride = fn }
     func setIngestOverride(_ fn: (@Sendable (ConfidentialRelayEnvelope) -> ConfidentialIngestResult)?) { ingestResultOverride = fn }
+    func setOwnMasterKeyBase64(_ value: String?) { ownMasterKeyBase64Value = value }
+    func setGroupDeviceIds(_ value: Set<String>?) { groupDeviceIdsValue = value }
 
     func readStopMark(roomId: String) async throws -> ConfidentialRoomTerminalStop? { stopMark }
     func sealStop(roomId: String, stop: ConfidentialRoomTerminalStop) async throws { stopMark = stop }
@@ -298,6 +344,70 @@ private actor MockRoomEngine: ConfidentialRoomEngine {
         return pending
     }
 
+    func stageRemove(roomId: String, targetDeviceIds: [String], roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit {
+        removeTargets.append(targetDeviceIds)
+        let signed = try ConfidentialRelayStatementBuilder.sign(
+            statement: .commitEpoch(
+                roomId: roomId,
+                deviceId: deviceID,
+                epoch: epoch,
+                deviceIds: roster.map(\.deviceId),
+                ciphertext: Data(repeating: 0xDD, count: 32),
+                welcome: nil
+            ),
+            organisationId: orgID,
+            membershipId: memberID,
+            signer: signer
+        )
+        let pending = ConfidentialPendingCommit(
+            id: UUID().uuidString.lowercased(),
+            commitRequestBody: signed.body
+        )
+        pendingCommit = pending
+        return pending
+    }
+
+    func signRevokeDevice(targetDeviceId: String) async throws -> Data {
+        signRevokeTargets.append(targetDeviceId)
+        return try ConfidentialRelayStatementBuilder.sign(
+            statement: .revokeDevice(deviceId: deviceID, targetDeviceId: targetDeviceId),
+            organisationId: orgID,
+            membershipId: memberID,
+            signer: signer
+        ).body
+    }
+
+    func signRetireRoomDevice(roomId: String, targetDeviceId: String, epoch: UInt64) async throws -> Data {
+        signRetireCalls.append((targetDeviceId, epoch))
+        return try ConfidentialRelayStatementBuilder.sign(
+            statement: .retireRoomDevice(roomId: roomId, deviceId: deviceID, targetDeviceId: targetDeviceId, epoch: epoch),
+            organisationId: orgID,
+            membershipId: memberID,
+            signer: signer
+        ).body
+    }
+
+    func prepareVerificationBundle(revision: UInt64) async throws -> Data {
+        preparedBundleRevisions.append(revision)
+        return try ConfidentialRelayStatementBuilder.prepareVerificationBundle(
+            deviceId: deviceID,
+            revision: revision,
+            organisationId: orgID,
+            membershipId: memberID,
+            masterSigner: masterSigner,
+            selfSigningSigner: selfSigningSigner,
+            deviceSigner: signer
+        ).body
+    }
+
+    func ownCrossSigningMasterKeyBase64() async -> String? {
+        ownMasterKeyBase64Value
+    }
+
+    func currentGroupDeviceIds(roomId: String) async -> Set<String>? {
+        groupDeviceIdsValue
+    }
+
     func stageRotate(roomId: String, roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit {
         rotateCount += 1
         let signed = try ConfidentialRelayStatementBuilder.sign(
@@ -366,6 +476,8 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
         pageBudget: Int = 1_000,
         claimKeys: InMemoryConfidentialClaimKeyStore = InMemoryConfidentialClaimKeyStore(),
         persistenceHook: (any ConfidentialCoordinatorPersistenceHook)? = nil,
+        trustStore: (any ConfidentialTrustStore)? = nil,
+        onSelfDeviceRevoked: (@Sendable () async throws -> Void)? = nil,
         onGateWaiterEnqueued: (@Sendable () -> Void)? = nil
     ) -> (ConfidentialRelayCoordinator, MockRelayTransport, MockRoomEngine, InMemoryConfidentialClaimKeyStore, CryptoKitEd25519RelaySigner) {
         let signer = CryptoKitEd25519RelaySigner()
@@ -373,6 +485,7 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
         let engine = MockRoomEngine(orgID: orgID, memberID: memberID, roomID: roomID, deviceID: deviceID, signer: signer)
         let coordinator = ConfidentialRelayCoordinator(
             organisationId: orgID,
+            membershipId: memberID,
             roomId: roomID,
             channelId: channelID,
             deviceId: deviceID,
@@ -382,6 +495,8 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             featureGate: gate ?? enabledGate,
             claimKeys: claimKeys,
             persistenceHook: persistenceHook,
+            trustStore: trustStore,
+            onSelfDeviceRevoked: onSelfDeviceRevoked,
             pageBudget: pageBudget,
             onGateWaiterEnqueued: onGateWaiterEnqueued
         )
@@ -1652,6 +1767,490 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             } catch {}
             let keys = await relay.sendKeys
             XCTAssertEqual(keys.count, 1, "Must stop immediately on \(terminalError)")
+        }
+    }
+
+    // MARK: - G-08: Remove, Retire, Rekey, Revoke & G-09: Verification Bundle / Trust Pinning
+
+    func testRemoveDeviceDrainsStagesRemoveAndNeverAbortsOnUnknown() async throws {
+        let (coordinator, relay, engine, _, signer) = makeFixture()
+        let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
+        let targetSigner = CryptoKitEd25519RelaySigner()
+        let targetEntry = rosterEntry(targetID, key: targetSigner.publicKey)
+        await engine.setEpoch(2)
+        await relay.setListHandler { [roomID] _ in
+            ConfidentialEnvelopePage(
+                roomId: roomID, epoch: 2, rekeyRequired: true,
+                hasMore: false, nextAfter: 5, devices: [ownEntry, targetEntry], envelopes: []
+            )
+        }
+        // First attempt: 500 + readOperation == .unknown -> MUST NOT abort staged commit.
+        await relay.setCommitHandler { _, _ throws(ConfidentialRelayError) in
+            throw ConfidentialRelayError.httpStatus(status: 500, retryAfterSeconds: nil, nextVerificationRevision: nil, nextBackupEpoch: nil)
+        }
+        await relay.setReadOperationHandler { _, op, _ in
+            .unknown(operation: op.kind, requestEpoch: 2)
+        }
+
+        do {
+            try await coordinator.removeDevice(targetDeviceId: targetID)
+            XCTFail("Expected network error on unknown commit outcome")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .network)
+        }
+        let aborted = await engine.abortedIDs
+        let removeTargets = await engine.removeTargets
+        XCTAssertTrue(aborted.isEmpty, "NEVER abort staged remove commit on unknown outcome")
+        XCTAssertEqual(removeTargets, [[targetID]])
+
+        // Self-removal must be refused with .invalidInput.
+        do {
+            try await coordinator.removeDevice(targetDeviceId: deviceID)
+            XCTFail("Self removeDevice must be refused")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .invalidInput)
+        }
+    }
+
+    func testRetireParticipantFailsClosedAndLatchesRekeyUntilLocalEpochAdvances() async throws {
+        let (coordinator, relay, engine, _, signer) = makeFixture()
+        let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
+        let targetSigner = CryptoKitEd25519RelaySigner()
+        let targetEntry = rosterEntry(targetID, key: targetSigner.publicKey)
+        await engine.setEpoch(2)
+
+        final class ServerState: @unchecked Sendable {
+            let lock = NSLock()
+            var pageEpoch: UInt64 = 2
+            var rekeyRequired = false
+            var commitEnvelope: ConfidentialRelayEnvelope?
+        }
+        let serverState = ServerState()
+        await relay.setListHandler { [roomID, serverState] _ in
+            let snap = serverState.lock.withLock { (serverState.pageEpoch, serverState.rekeyRequired, serverState.commitEnvelope) }
+            return ConfidentialEnvelopePage(
+                roomId: roomID, epoch: snap.0, rekeyRequired: snap.1,
+                hasMore: false, nextAfter: snap.2?.sequence ?? 5,
+                devices: [ownEntry, targetEntry], envelopes: snap.2.map { [$0] } ?? []
+            )
+        }
+
+        // 1. Server returns rekeyRequired == false -> fail-closed protocolViolation.
+        await relay.setRetireHandler { _, _ in
+            ConfidentialRetiredDevice(epoch: 2, rekeyRequired: false)
+        }
+        do {
+            _ = try await coordinator.retireParticipant(targetDeviceId: targetID)
+            XCTFail("retireParticipant must fail closed if server returns rekeyRequired == false")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .protocolViolation)
+        }
+
+        // 2. Server returns rekeyRequired == true -> latches rekeyPinnedAtEpoch = 2.
+        await relay.setRetireHandler { _, _ in
+            ConfidentialRetiredDevice(epoch: 2, rekeyRequired: true)
+        }
+        let retired = try await coordinator.retireParticipant(targetDeviceId: targetID)
+        XCTAssertTrue(retired.rekeyRequired)
+        var snap = await coordinator.snapshot
+        XCTAssertTrue(snap.rekeyRequired)
+
+        // 3. Same-epoch poll returning server rekeyRequired == false MUST keep rekeyRequired == true!
+        _ = try await coordinator.sync()
+        snap = await coordinator.snapshot
+        XCTAssertTrue(snap.rekeyRequired, "Latch must hold rekeyRequired across same-epoch polls")
+
+        // 4. Server discovery/page showing higher epoch 3 WITHOUT local engine committing epoch 3 MUST STILL hold rekeyRequired == true!
+        serverState.lock.withLock {
+            serverState.pageEpoch = 3
+            serverState.rekeyRequired = false
+        }
+        await relay.setDiscoverHandler { [roomID, channelID, deviceID] in
+            ConfidentialRoomDiscovery(
+                roomId: roomID, channelId: channelID, epoch: 3, algorithm: .openMLS,
+                rekeyRequired: false, deviceIds: [deviceID], commitSequence: 6,
+                commitDigest: String(repeating: "b", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                verificationBundles: []
+            )
+        }
+        let trustWhileLocalStuck = try await coordinator.refreshDeviceTrust()
+        XCTAssertTrue(trustWhileLocalStuck.rekeyRequired, "Server-only epoch advance must NOT release local rekey latch")
+        snap = await coordinator.snapshot
+        XCTAssertTrue(snap.rekeyRequired)
+
+        // 5. Once local engine ingests & commits epoch 3 (> pinnedEpoch 2), latch releases!
+        serverState.lock.withLock {
+            serverState.commitEnvelope = ConfidentialRelayEnvelope(
+                id: envID1, kind: .commit, epoch: 3, sequence: 6,
+                senderDeviceId: deviceID, ciphertext: Data(repeating: 0xEE, count: 32), roster: [ownEntry]
+            )
+        }
+        _ = try await coordinator.sync()
+        snap = await coordinator.snapshot
+        XCTAssertEqual(snap.localEpoch, 3)
+        XCTAssertFalse(snap.rekeyRequired, "Rekey latch releases only after local engine epoch strictly exceeds pinnedEpoch")
+    }
+
+    func testRekeyRoomFailsClosedWithoutMembershipEvidenceRemovesStaleAndRotatesOnlyWhenClean() async throws {
+        // 1. currentGroupDeviceIds == nil AND explicitRemoveDeviceIds empty -> FAIL CLOSED (no silent rotate!).
+        do {
+            let (coordinator, relay, engine, _, signer) = makeFixture()
+            let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
+            await engine.setEpoch(2)
+            await engine.setGroupDeviceIds(nil)
+            await relay.setListHandler { [roomID] _ in
+                ConfidentialEnvelopePage(roomId: roomID, epoch: 2, rekeyRequired: true, hasMore: false, nextAfter: 5, devices: [ownEntry], envelopes: [])
+            }
+            do {
+                try await coordinator.rekeyRoom()
+                XCTFail("rekeyRoom must fail closed when local MLS membership evidence is nil")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .notReady)
+            }
+            let rotates = await engine.rotateCount
+            XCTAssertEqual(rotates, 0, "Must NEVER silently rotate when currentGroupDeviceIds is nil")
+        }
+
+        // 2. Stale MLS member (targetID in local group, absent from fresh discovery) -> calls stageRemove (NOT stageRotate).
+        do {
+            let (coordinator, relay, engine, _, signer) = makeFixture()
+            let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
+            let targetEntry = rosterEntry(targetID, key: CryptoKitEd25519RelaySigner().publicKey)
+            await engine.setEpoch(2)
+            await engine.setGroupDeviceIds([deviceID, targetID])
+            final class EpochBox: @unchecked Sendable {
+                let lock = NSLock()
+                var epoch: UInt64 = 2
+                var rekey = true
+            }
+            let box = EpochBox()
+            await relay.setListHandler { [roomID, box] _ in
+                let s = box.lock.withLock { (box.epoch, box.rekey) }
+                return ConfidentialEnvelopePage(
+                    roomId: roomID, epoch: s.0, rekeyRequired: s.1,
+                    hasMore: false, nextAfter: s.0 == 2 ? 5 : 6,
+                    devices: s.0 == 2 ? [ownEntry, targetEntry] : [ownEntry], envelopes: []
+                )
+            }
+            await relay.setDiscoverHandler { [roomID, channelID, deviceID] in
+                ConfidentialRoomDiscovery(
+                    roomId: roomID, channelId: channelID, epoch: 2, algorithm: .openMLS,
+                    rekeyRequired: true, deviceIds: [deviceID], commitSequence: 5,
+                    commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                    verificationBundles: []
+                )
+            }
+            let expectedDigest = SHA256.hash(data: Data(repeating: 0xDD, count: 32)).map { String(format: "%02x", $0) }.joined()
+            await relay.setCommitHandler { [envID1, deviceID, box] _, _ in
+                box.lock.withLock { box.epoch = 3; box.rekey = false }
+                return ConfidentialEpochCommitted(
+                    epoch: 3, commitEnvelopeId: envID1, commitSequence: 6, headSequence: 6,
+                    deviceIds: [deviceID], commitSha256: expectedDigest
+                )
+            }
+
+            try await coordinator.rekeyRoom()
+            let removes = await engine.removeTargets
+            let rotates = await engine.rotateCount
+            XCTAssertEqual(removes, [[targetID]])
+            XCTAssertEqual(rotates, 0)
+            let snap = await coordinator.snapshot
+            XCTAssertEqual(snap.localEpoch, 3)
+            XCTAssertFalse(snap.rekeyRequired)
+        }
+
+        // 3. currentGroupDeviceIds non-nil AND no stale members -> calls stageRotate.
+        do {
+            let (coordinator, relay, engine, _, signer) = makeFixture()
+            let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
+            await engine.setEpoch(2)
+            await engine.setGroupDeviceIds([deviceID])
+            final class EpochBox: @unchecked Sendable {
+                let lock = NSLock()
+                var epoch: UInt64 = 2
+                var rekey = true
+            }
+            let box = EpochBox()
+            await relay.setListHandler { [roomID, box] _ in
+                let s = box.lock.withLock { (box.epoch, box.rekey) }
+                return ConfidentialEnvelopePage(
+                    roomId: roomID, epoch: s.0, rekeyRequired: s.1,
+                    hasMore: false, nextAfter: s.0 == 2 ? 5 : 6, devices: [ownEntry], envelopes: []
+                )
+            }
+            let expectedDigest = SHA256.hash(data: Data(repeating: 0xCC, count: 32)).map { String(format: "%02x", $0) }.joined()
+            await relay.setCommitHandler { [envID1, deviceID, box] _, _ in
+                box.lock.withLock { box.epoch = 3; box.rekey = false }
+                return ConfidentialEpochCommitted(
+                    epoch: 3, commitEnvelopeId: envID1, commitSequence: 6, headSequence: 6,
+                    deviceIds: [deviceID], commitSha256: expectedDigest
+                )
+            }
+
+            try await coordinator.rekeyRoom()
+            let removes = await engine.removeTargets
+            let rotates = await engine.rotateCount
+            XCTAssertTrue(removes.isEmpty)
+            XCTAssertEqual(rotates, 1)
+        }
+    }
+
+    func testSelfRevokeLocksCoordinatorWipesTrustStoreAndPropagatesTeardownFailure() async throws {
+        // 1. Clean self-revoke wipes trust store, invokes callback, and locks coordinator.
+        do {
+            let trustStore = InMemoryConfidentialTrustStore()
+            let scope = try ConfidentialTrustScope(organisationId: orgID, membershipId: memberID, ownDeviceId: deviceID)
+            try await trustStore.pin(deviceId: targetID, masterKeyBase64: Data(repeating: 0x42, count: 32).base64EncodedString(), scope: scope)
+
+            let callbackFlag = CountingSignal()
+            let (coordinator, relay, _, _, _) = makeFixture(
+                trustStore: trustStore,
+                onSelfDeviceRevoked: { await callbackFlag.signal() }
+            )
+            await relay.setRevokeHandler { [deviceID] _, _ in
+                ConfidentialRevokedDevice(deviceId: deviceID, revoked: true)
+            }
+
+            let revoked = try await coordinator.revokeDevice(targetDeviceId: deviceID)
+            XCTAssertEqual(revoked.deviceId, deviceID)
+            await callbackFlag.wait(for: 1)
+            let remainingPins = try await trustStore.pinnedMasterKeys(for: scope)
+            XCTAssertTrue(remainingPins.isEmpty)
+
+            // Subsequent operations MUST be fenced with .authorityInvalidated.
+            do {
+                _ = try await coordinator.sync()
+                XCTFail("Locked coordinator must refuse subsequent operations")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .authorityInvalidated)
+            }
+        }
+
+        // 2. Teardown callback throws -> NEVER report success; keep coordinator locked and throw .storage!
+        do {
+            let trustStore = InMemoryConfidentialTrustStore()
+            let (coordinator, relay, _, _, _) = makeFixture(
+                trustStore: trustStore,
+                onSelfDeviceRevoked: { throw UntypedEngineFailure() }
+            )
+            await relay.setRevokeHandler { [deviceID] _, _ in
+                ConfidentialRevokedDevice(deviceId: deviceID, revoked: true)
+            }
+
+            do {
+                _ = try await coordinator.revokeDevice(targetDeviceId: deviceID)
+                XCTFail("Self-revoke must throw .storage when teardown fails")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .storage)
+            }
+            // Coordinator MUST remain locked even after teardown failure.
+            do {
+                _ = try await coordinator.sync()
+                XCTFail("Coordinator must stay locked after failed teardown")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .authorityInvalidated)
+            }
+        }
+    }
+
+    func testPublishOwnVerificationBundleBounded409RetryAndStrictValidation() async throws {
+        // 1. Single bounded 409 retry with strictly increasing X-Kodera-Next-Verification-Revision succeeds.
+        do {
+            let (coordinator, relay, engine, _, _) = makeFixture()
+            final class Counter: @unchecked Sendable {
+                let lock = NSLock()
+                var attempts = 0
+            }
+            let counter = Counter()
+            await relay.setPublishBundleHandler { [deviceID, counter] _, _ throws(ConfidentialRelayError) in
+                let attempt = counter.lock.withLock { counter.attempts += 1; return counter.attempts }
+                if attempt == 1 {
+                    throw ConfidentialRelayError.problem(ConfidentialProblem(
+                        type: ConfidentialProblemType.conflict, status: 409, nextVerificationRevision: 5
+                    ))
+                }
+                return ConfidentialPublishedVerificationBundle(deviceId: deviceID, revision: 5)
+            }
+
+            let published = try await coordinator.publishOwnVerificationBundle()
+            XCTAssertEqual(published.revision, 5)
+            let revisions = await engine.preparedBundleRevisions
+            XCTAssertEqual(revisions, [1, 5])
+
+            // Next publish starts from ownKnownRevision + 1 = 6.
+            await relay.setPublishBundleHandler { [deviceID] _, _ in
+                ConfidentialPublishedVerificationBundle(deviceId: deviceID, revision: 6)
+            }
+            let nextPublished = try await coordinator.publishOwnVerificationBundle()
+            XCTAssertEqual(nextPublished.revision, 6)
+        }
+
+        // 2. Non-increasing nextVerificationRevision fails closed without retrying.
+        do {
+            let (coordinator, relay, engine, _, _) = makeFixture()
+            await relay.setPublishBundleHandler { _, _ throws(ConfidentialRelayError) in
+                throw ConfidentialRelayError.problem(ConfidentialProblem(
+                    type: ConfidentialProblemType.conflict, status: 409, nextVerificationRevision: 3
+                ))
+            }
+            do {
+                _ = try await coordinator.publishOwnVerificationBundle(startingRevision: 3)
+                XCTFail("Non-increasing nextVerificationRevision must fail closed")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .conflict)
+            }
+            let revisions = await engine.preparedBundleRevisions
+            XCTAssertEqual(revisions, [3], "Must not retry when next revision is not strictly greater")
+        }
+
+        // 3. Second 409 fails closed (single retry cap).
+        do {
+            let (coordinator, relay, engine, _, _) = makeFixture()
+            final class Counter: @unchecked Sendable {
+                let lock = NSLock()
+                var attempts = 0
+            }
+            let counter = Counter()
+            await relay.setPublishBundleHandler { [counter] _, _ throws(ConfidentialRelayError) in
+                let attempt = counter.lock.withLock { counter.attempts += 1; return counter.attempts }
+                throw ConfidentialRelayError.problem(ConfidentialProblem(
+                    type: ConfidentialProblemType.conflict, status: 409, nextVerificationRevision: UInt64(attempt + 1)
+                ))
+            }
+            do {
+                _ = try await coordinator.publishOwnVerificationBundle()
+                XCTFail("Second 409 must fail closed")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .conflict)
+            }
+            let revisions = await engine.preparedBundleRevisions
+            XCTAssertEqual(revisions, [1, 2])
+        }
+    }
+
+    func testPinDeviceToctouDefenseAndTrustStoreReadErrorPropagation() async throws {
+        let trustStore = InMemoryConfidentialTrustStore()
+        let (coordinator, relay, engine, _, signer) = makeFixture(trustStore: trustStore)
+
+        let peerDeviceSigner = CryptoKitEd25519RelaySigner()
+        let peerMasterA = CryptoKitEd25519RelaySigner()
+        let peerMasterB = CryptoKitEd25519RelaySigner()
+        let peerSelfSigning = CryptoKitEd25519RelaySigner()
+
+        func makeSignedBundle(
+            deviceId: String,
+            master: CryptoKitEd25519RelaySigner,
+            selfSigning: CryptoKitEd25519RelaySigner,
+            device: CryptoKitEd25519RelaySigner,
+            revision: UInt64
+        ) throws -> ConfidentialDiscoveredVerificationBundle {
+            let mB64 = master.publicKey.base64EncodedString()
+            let sB64 = selfSigning.publicKey.base64EncodedString()
+            let dB64 = device.publicKey.base64EncodedString()
+            let crossStmt = try ConfidentialRelayStatementBuilder.verificationStatement(
+                organisationId: orgID, membershipId: memberID, deviceId: deviceId, revision: revision,
+                masterKeyBase64: mB64, selfSigningKeyBase64: sB64, signingKeyBase64: dB64, purpose: "self-signing-key"
+            )
+            let devStmt = try ConfidentialRelayStatementBuilder.verificationStatement(
+                organisationId: orgID, membershipId: memberID, deviceId: deviceId, revision: revision,
+                masterKeyBase64: mB64, selfSigningKeyBase64: sB64, signingKeyBase64: dB64, purpose: "device-verification"
+            )
+            return ConfidentialDiscoveredVerificationBundle(
+                deviceId: deviceId, revision: revision,
+                masterKeyBase64: mB64, selfSigningKeyBase64: sB64,
+                crossSigningSignatureBase64: try master.sign(preimage: crossStmt).base64EncodedString(),
+                deviceSignatureBase64: try selfSigning.sign(preimage: devStmt).base64EncodedString(),
+                signatureBase64: try device.sign(preimage: Data("sig".utf8)).base64EncodedString(),
+                signingKeyBase64: dB64, membershipId: memberID
+            )
+        }
+
+        let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
+        let peerEntry = rosterEntry(targetID, key: peerDeviceSigner.publicKey)
+        let ownBundle = try makeSignedBundle(
+            deviceId: deviceID, master: engine.masterSigner,
+            selfSigning: engine.selfSigningSigner, device: signer, revision: 1
+        )
+        let peerBundleA = try makeSignedBundle(
+            deviceId: targetID, master: peerMasterA,
+            selfSigning: peerSelfSigning, device: peerDeviceSigner, revision: 1
+        )
+        let peerBundleB = try makeSignedBundle(
+            deviceId: targetID, master: peerMasterB,
+            selfSigning: peerSelfSigning, device: peerDeviceSigner, revision: 2
+        )
+
+        await engine.setEpoch(1)
+        await engine.setOwnMasterKeyBase64(engine.masterSigner.publicKey.base64EncodedString())
+        await relay.setListHandler { [roomID] _ in
+            ConfidentialEnvelopePage(
+                roomId: roomID, epoch: 1, rekeyRequired: false,
+                hasMore: false, nextAfter: 1, devices: [ownEntry, peerEntry], envelopes: []
+            )
+        }
+        await relay.setDiscoverHandler { [roomID, channelID, deviceID, targetID] in
+            ConfidentialRoomDiscovery(
+                roomId: roomID, channelId: channelID, epoch: 1, algorithm: .openMLS,
+                rekeyRequired: false, deviceIds: [deviceID, targetID], commitSequence: 1,
+                commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                verificationBundles: [ownBundle, peerBundleA]
+            )
+        }
+        _ = try await coordinator.sync()
+
+        // Peer rotates key to peerBundleB BEFORE user taps "Mark verified" with peerBundleA's masterKey -> TOCTOU rejected!
+        await relay.setDiscoverHandler { [roomID, channelID, deviceID, targetID] in
+            ConfidentialRoomDiscovery(
+                roomId: roomID, channelId: channelID, epoch: 1, algorithm: .openMLS,
+                rekeyRequired: false, deviceIds: [deviceID, targetID], commitSequence: 1,
+                commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                verificationBundles: [ownBundle, peerBundleB]
+            )
+        }
+        do {
+            _ = try await coordinator.pinDevice(
+                targetDeviceId: targetID,
+                expectedMasterKeyBase64: peerMasterA.publicKey.base64EncodedString()
+            )
+            XCTFail("TOCTOU pin against rotated master key must fail with .conflict")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .conflict)
+        }
+
+        // Pinning with fresh matching peerBundleB masterKey succeeds and lifts verificationLevel to .verified.
+        let pinnedTrust = try await coordinator.pinDevice(
+            targetDeviceId: targetID,
+            expectedMasterKeyBase64: peerMasterB.publicKey.base64EncodedString()
+        )
+        XCTAssertEqual(pinnedTrust.verificationLevel, .verified)
+        XCTAssertEqual(pinnedTrust.devices.first(where: { $0.deviceId == targetID })?.status, .verified)
+
+        // Trust store read failure MUST propagate .storage (NEVER silently downgrade .keyChanged).
+        await trustStore.setFailureInjection(read: true)
+        do {
+            _ = try await coordinator.refreshDeviceTrust()
+            XCTFail("Trust store read error must propagate .storage")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .storage)
+        }
+        await trustStore.setFailureInjection(read: false)
+    }
+
+    func testHttp401MapsToUnauthorised() async throws {
+        let (coordinator, relay, engine, _, signer) = makeFixture()
+        let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
+        await engine.setEpoch(1)
+        await relay.setListHandler { [roomID] _ in
+            ConfidentialEnvelopePage(roomId: roomID, epoch: 1, rekeyRequired: false, hasMore: false, nextAfter: 1, devices: [ownEntry], envelopes: [])
+        }
+        await relay.setRevokeHandler { _, _ throws(ConfidentialRelayError) in
+            throw ConfidentialRelayError.httpStatus(status: 401, retryAfterSeconds: nil, nextVerificationRevision: nil, nextBackupEpoch: nil)
+        }
+        do {
+            _ = try await coordinator.revokeDevice(targetDeviceId: targetID)
+            XCTFail("Expected .unauthorised on HTTP 401")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .unauthorised)
         }
     }
     #endif

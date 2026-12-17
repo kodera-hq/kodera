@@ -201,10 +201,38 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
         return Self.parseStopCheckpoint(record.request.checkpoint)
     }
 
+    /// Tears down and wipes the local vault, host secret custody, and trust store on self-device revocation.
+    /// NEVER swallows errors: invalidates authority immediately, attempts both wipes, and throws
+    /// `ConfidentialVaultError.teardownIncomplete` if either fails.
+    public func teardownAndWipeForSelfRevocation(
+        custody: ConfidentialHostSecretCustody,
+        trustStore: (any ConfidentialTrustStore)? = nil
+    ) async throws {
+        authority.invalidate(.revocation)
+        inMemoryObligations.removeAll()
+        var wipeFailed = false
+        if let trustStore {
+            do {
+                try await trustStore.wipeAll()
+            } catch {
+                wipeFailed = true
+            }
+        }
+        do {
+            try await store.teardownAndWipeAsync(authority: authority, custody: custody)
+        } catch {
+            wipeFailed = true
+        }
+        if wipeFailed {
+            throw ConfidentialVaultError.teardownIncomplete
+        }
+    }
+
     // MARK: - Factory
 
-    /// Builds a `ConfidentialRelayCoordinator` wired to this vault bridge and a durable
-    /// `FileConfidentialClaimKeyStore` scoped under the vault directory (unless an explicit store is injected).
+    /// Builds a `ConfidentialRelayCoordinator` wired to this vault bridge, a durable
+    /// `FileConfidentialClaimKeyStore`, and a durable `FileConfidentialTrustStore` scoped under the
+    /// vault directory (unless explicit stores are injected).
     /// Seeds `initialCursor` from the room's persisted vault cursor unless explicitly overridden.
     public func makeCoordinator(
         channelId: String,
@@ -212,6 +240,9 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
         relay: any ConfidentialRelayTransport,
         engine: any ConfidentialRoomEngine,
         claimKeys: (any ConfidentialClaimKeyStore)? = nil,
+        trustStore: (any ConfidentialTrustStore)? = nil,
+        custody: ConfidentialHostSecretCustody? = nil,
+        onSelfDeviceRevoked: (@Sendable () async throws -> Void)? = nil,
         initialCursor: UInt64? = nil,
         pageBudget: Int = ConfidentialRelayCoordinator.defaultPageBudget,
         sendAttempts: Int = ConfidentialRelayCoordinator.defaultSendAttempts
@@ -221,6 +252,25 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
             resolvedClaimKeys = claimKeys
         } else {
             resolvedClaimKeys = try FileConfidentialClaimKeyStore(vaultStore: store, authority: authority)
+        }
+        let resolvedTrustStore: any ConfidentialTrustStore
+        if let trustStore {
+            resolvedTrustStore = trustStore
+        } else {
+            resolvedTrustStore = try FileConfidentialTrustStore(vaultStore: store, authority: authority)
+        }
+        let resolvedSelfRevokedCallback: (@Sendable () async throws -> Void)?
+        if let onSelfDeviceRevoked {
+            resolvedSelfRevokedCallback = onSelfDeviceRevoked
+        } else if let custody {
+            resolvedSelfRevokedCallback = { [self, custody, resolvedTrustStore] in
+                try await self.teardownAndWipeForSelfRevocation(
+                    custody: custody,
+                    trustStore: resolvedTrustStore
+                )
+            }
+        } else {
+            resolvedSelfRevokedCallback = nil
         }
         let resolvedInitialCursor: UInt64
         if let initialCursor {
@@ -233,6 +283,7 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
         }
         return ConfidentialRelayCoordinator(
             organisationId: scope.orgID,
+            membershipId: scope.membershipID,
             roomId: scope.roomID,
             channelId: channelId,
             deviceId: scope.deviceID,
@@ -243,6 +294,8 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
             claimKeys: resolvedClaimKeys,
             obligations: self,
             persistenceHook: self,
+            trustStore: resolvedTrustStore,
+            onSelfDeviceRevoked: resolvedSelfRevokedCallback,
             initialCursor: resolvedInitialCursor,
             pageBudget: pageBudget,
             sendAttempts: sendAttempts

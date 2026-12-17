@@ -1201,10 +1201,333 @@ final class ConfidentialConversationAppTests: XCTestCase {
         await session.stopForTeardown()
     }
 
+    // MARK: - G-08 / G-09 Device Management, Trust Propagation & Sign-Out Wipe
+
+    func testRefreshDevicesImmediatelyPropagatesRekeyRequiredAndDisablesComposer() async throws {
+        let ownCode = ["0123", "4567", "8901", "2345", "6789", "0123", "4567", "8901"]
+        let controller = DeviceActionsMockConfidentialController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                canManageDevices: true
+            ),
+            refreshResult: .success(ConfidentialRoomTrustSnapshot(
+                epoch: 2,
+                rekeyRequired: true,
+                ownDeviceId: ownDeviceId,
+                ownSecurityCode: ownCode,
+                devices: [
+                    ConfidentialRoomDeviceTrust(
+                        deviceId: ownDeviceId, isOwnDevice: true, status: .verified,
+                        securityCode: ownCode, masterKeyBase64: nil, revision: 1
+                    ),
+                ],
+                verificationLevel: .unverified,
+                hasTrustWarning: false
+            ))
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+        model.composerText = "Hello"
+        XCTAssertTrue(model.canSend)
+        XCTAssertTrue(model.canManageDevices)
+
+        let refreshed = await model.refreshDevices()
+        guard case .success = refreshed else {
+            return XCTFail("Expected successful device refresh")
+        }
+        XCTAssertEqual(model.surfaceState, .ready(verification: .unverified, rekeyRequired: true))
+        XCTAssertFalse(model.surfaceState.isComposerEnabled)
+        XCTAssertFalse(model.canSend, "Composer MUST immediately refuse send when device refresh sets rekeyRequired")
+        let sent = await model.sendEncryptedMessage()
+        XCTAssertFalse(sent)
+    }
+
+    func testRefreshDevicesImmediatelyPropagatesPeerKeyChangedAndInvalidWarnings() async throws {
+        let ownCode = ["1111", "2222", "3333", "4444", "5555", "6666", "7777", "8888"]
+        let peerCode = ["9999", "8888", "7777", "6666", "5555", "4444", "3333", "2222"]
+        let peerMasterB64 = Data(repeating: 0x33, count: 32).base64EncodedString()
+
+        let controller = DeviceActionsMockConfidentialController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 3,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId
+            ),
+            refreshResult: .success(ConfidentialRoomTrustSnapshot(
+                epoch: 3,
+                rekeyRequired: false,
+                ownDeviceId: ownDeviceId,
+                ownSecurityCode: ownCode,
+                devices: [
+                    ConfidentialRoomDeviceTrust(
+                        deviceId: ownDeviceId, isOwnDevice: true, status: .verified,
+                        securityCode: ownCode, masterKeyBase64: nil, revision: 1
+                    ),
+                    ConfidentialRoomDeviceTrust(
+                        deviceId: peerDeviceId, isOwnDevice: false, status: .keyChanged,
+                        securityCode: peerCode, masterKeyBase64: peerMasterB64, revision: 2
+                    ),
+                ],
+                verificationLevel: .unverified,
+                hasTrustWarning: true
+            ))
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+        XCTAssertFalse(model.hasTrustWarning)
+
+        _ = await model.refreshDevices()
+        XCTAssertTrue(model.hasTrustWarning)
+        XCTAssertEqual(model.surfaceState, .ready(verification: .unverified, rekeyRequired: false))
+        XCTAssertEqual(model.boundaryState, .confidentialUnverified)
+    }
+
+    func testMutatingDeviceActionsSerializeAndDecoupleFromMessageRetryGeneration() async throws {
+        let controller = SerializedDeviceActionController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .unverified, rekeyRequired: false),
+                epoch: 1,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                canManageDevices: true
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+
+        let firstAction = Task { @MainActor in
+            await model.addDevice(targetDeviceId: peerDeviceId)
+        }
+        await controller.waitForAddEntry()
+
+        // Queue a second mutating device action while the first is in flight.
+        let secondAction = Task { @MainActor in
+            await model.rekeyRoom()
+        }
+
+        // Trigger a message load/send cycle on the separate message generation while device action runs.
+        await model.load()
+
+        await controller.releaseAdd()
+        let firstOutcome = await firstAction.value
+        let secondOutcome = await secondAction.value
+
+        guard case .succeeded = firstOutcome, case .succeeded = secondOutcome else {
+            return XCTFail("Device actions must survive concurrent message loads and complete cleanly")
+        }
+        let log = await controller.eventLog
+        XCTAssertEqual(log, ["add:start", "add:end", "rekey:start", "rekey:end"], "Mutating device actions must serialize FIFO")
+    }
+
+    func testMutatingDeviceActionsClearStaleFailureAndPreserveTypedOutcomes() async throws {
+        let controller = DeviceActionsMockConfidentialController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 1,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                canManageDevices: true
+            ),
+            refreshResult: .failure(.storage)
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+
+        let failures: [ConfidentialRoomFailure] = [.forbidden, .rekeyRequired, .unauthorised, .conflict, .storage, .network]
+        for expected in failures {
+            await controller.setNextActionResult(.failed(expected, snapshot: nil))
+            let outcome = await model.removeDevice(targetDeviceId: peerDeviceId)
+            XCTAssertEqual(outcome, .failed(expected, snapshot: nil))
+            XCTAssertEqual(model.deviceActionFailure, expected)
+        }
+
+        // Next succeeding action MUST clear stale failure cleanly (no error bleed).
+        let successSnapshot = ConfidentialConversationSnapshot(
+            surfaceState: .ready(verification: .verified, rekeyRequired: false),
+            epoch: 2,
+            roomId: roomId,
+            ownDeviceId: ownDeviceId,
+            canManageDevices: true
+        )
+        await controller.setNextActionResult(.succeeded(snapshot: successSnapshot, trustSnapshot: nil))
+        let ok = await model.rekeyRoom()
+        XCTAssertEqual(ok, .succeeded(snapshot: successSnapshot, trustSnapshot: nil))
+        XCTAssertNil(model.deviceActionFailure, "Per-action failure state must be cleared on every new mutating action")
+    }
+
+    func testSelfRevokeWipesConversationAndTransitionsToDeviceSetupRequired() async throws {
+        let controller = DeviceActionsMockConfidentialController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [
+                    ConfidentialTimelineItem(
+                        id: "secret-1", sequence: 1, senderDeviceId: peerDeviceId,
+                        isOwn: false, state: .delivered, text: "Confidential plaintext"
+                    ),
+                ]
+            ),
+            refreshResult: .failure(.notReady)
+        )
+        await controller.setNextActionResult(.selfRevoked)
+
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+        XCTAssertEqual(model.items.count, 1)
+
+        let result = await model.revokeDevice(targetDeviceId: ownDeviceId)
+        XCTAssertEqual(result, .selfRevoked)
+        XCTAssertEqual(model.surfaceState, .deviceSetupRequired)
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertNil(model.trustSnapshot)
+        XCTAssertTrue(model.fence.isInvalidated)
+    }
+
+    func testPinDevicePassesExpectedMasterKeyBase64ToController() async throws {
+        let expectedKey = Data(repeating: 0x5A, count: 32).base64EncodedString()
+        let controller = DeviceActionsMockConfidentialController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .unverified, rekeyRequired: false),
+                epoch: 1,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId
+            ),
+            refreshResult: .failure(.notReady)
+        )
+        let readySnap = ConfidentialConversationSnapshot(
+            surfaceState: .ready(verification: .verified, rekeyRequired: false),
+            epoch: 1,
+            roomId: roomId,
+            ownDeviceId: ownDeviceId
+        )
+        await controller.setNextActionResult(.succeeded(snapshot: readySnap, trustSnapshot: nil))
+
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+
+        let result = await model.pinDevice(targetDeviceId: peerDeviceId, expectedMasterKeyBase64: expectedKey)
+        XCTAssertEqual(result, .succeeded(snapshot: readySnap, trustSnapshot: nil))
+        let captured = await controller.lastPinned
+        XCTAssertEqual(captured?.deviceId, peerDeviceId)
+        XCTAssertEqual(captured?.expectedMasterKeyBase64, expectedKey)
+    }
+
+    func testSecurityCodeAccessibilitySpokenFormatAndSheetsInstantiateBehindDebugGate() throws {
+        #if DEBUG
+        let groups = ["0123", "4567", "8901", "2345", "6789", "0123", "4567", "8901"]
+        XCTAssertEqual(
+            SecurityCodeVerificationSheet.accessibilitySpokenCode(groups),
+            "0123, 4567, 8901, 2345, 6789, 0123, 4567, 8901"
+        )
+        XCTAssertEqual(ConfidentialDevicesSheet.badgeKey(for: .verified), "confidential.trust_badge_verified")
+        XCTAssertEqual(ConfidentialDevicesSheet.badgeKey(for: .unverifiedSigned), "confidential.trust_badge_unverified")
+        XCTAssertEqual(ConfidentialDevicesSheet.badgeKey(for: .keyChanged), "confidential.trust_badge_key_changed")
+        XCTAssertEqual(ConfidentialDevicesSheet.badgeKey(for: .invalid), "confidential.trust_badge_invalid")
+        XCTAssertEqual(ConfidentialDevicesSheet.badgeKey(for: .missing), "confidential.trust_badge_missing")
+
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate
+        )
+        _ = ConfidentialDevicesSheet(model: model)
+        let peer = ConfidentialRoomDeviceTrust(
+            deviceId: peerDeviceId, isOwnDevice: false, status: .unverifiedSigned,
+            securityCode: groups, masterKeyBase64: Data(repeating: 0x11, count: 32).base64EncodedString(), revision: 1
+        )
+        _ = SecurityCodeVerificationSheet(model: model, device: peer, ownSecurityCode: groups)
+        #endif
+    }
+
+    func testSignOutWipesConfidentialTrustStore() async throws {
+        let channel = WorkspaceChannel(
+            id: channelId, kind: .text, name: "secret-ops", templateKey: nil,
+            topic: "", lifecycle: .active, roomState: .ready, isConfidential: true
+        )
+        let workspaceBox = ConfidentialWorkspaceBox(snapshot: WorkspaceSnapshot(
+            organisationId: orgId, state: .initialised,
+            setup: WorkspaceSetup(state: .ready, reason: nil),
+            canInitialise: false, id: "ws-1", categories: [], uncategorisedChannels: [channel]
+        ))
+
+        let wipeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kodera-signout-trust-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: wipeDir) }
+        let trustStore = try FileConfidentialTrustStore(directory: wipeDir)
+        let trustScope = try ConfidentialTrustScope(
+            organisationId: orgId,
+            membershipId: "11111111-2222-4333-8444-555555555555",
+            ownDeviceId: ownDeviceId
+        )
+        try await trustStore.pin(
+            deviceId: peerDeviceId,
+            masterKeyBase64: Data(repeating: 0x77, count: 32).base64EncodedString(),
+            scope: trustScope
+        )
+        let beforeWipe = try await trustStore.pinnedMasterKeys(for: trustScope)
+        XCTAssertEqual(beforeWipe.count, 1)
+
+        final class WipeCounter: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+        }
+        let counter = WipeCounter()
+
+        let (session, cleanup) = try await makeLoadedSession(
+            workspaceBox: workspaceBox,
+            confidentialTrustStoreWipe: {
+                counter.lock.withLock { counter.count += 1 }
+                try FileConfidentialTrustStore.wipeDirectorySync(wipeDir)
+            }
+        )
+        defer { cleanup() }
+
+        session.signOut()
+        try await waitUntil {
+            if case .signedOut = session.phase { return true }
+            return false
+        }
+
+        XCTAssertGreaterThanOrEqual(counter.lock.withLock { counter.count }, 1)
+        let afterWipe = try await trustStore.pinnedMasterKeys(for: trustScope)
+        XCTAssertTrue(afterWipe.isEmpty, "Sign-out MUST wipe durable confidential trust store pins")
+        await session.stopForTeardown()
+    }
+
     private func makeLoadedSession(
         workspaceBox: ConfidentialWorkspaceBox,
         controller: (any ConfidentialConversationController)? = nil,
-        conversationTransportFactory: AppSessionModel.ConversationTransportFactory? = nil
+        conversationTransportFactory: AppSessionModel.ConversationTransportFactory? = nil,
+        confidentialTrustStoreWipe: AppSessionModel.ConfidentialTrustStoreWipe? = nil
     ) async throws -> (AppSessionModel, () -> Void) {
         let defaultsSuite = "io.kodera.tests.confidential.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))
@@ -1276,7 +1599,8 @@ final class ConfidentialConversationAppTests: XCTestCase {
                 return .loaded(await workspaceBox.current())
             },
             confidentialFeatureGate: enabledDebugGate,
-            confidentialConversationControllerFactory: controllerFactory
+            confidentialConversationControllerFactory: controllerFactory,
+            confidentialTrustStoreWipe: confidentialTrustStoreWipe
         )
         session.setForeground(true)
         await session.start()
@@ -1613,4 +1937,92 @@ private final class ConfidentialMeURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private actor DeviceActionsMockConfidentialController: ConfidentialConversationController {
+    private let initial: ConfidentialConversationSnapshot
+    private var refreshResult: Result<ConfidentialRoomTrustSnapshot, ConfidentialRoomFailure>
+    private var nextActionResult: ConfidentialDeviceActionResult = .failed(.notReady, snapshot: nil)
+    private(set) var lastPinned: (deviceId: String, expectedMasterKeyBase64: String)?
+
+    init(
+        initial: ConfidentialConversationSnapshot,
+        refreshResult: Result<ConfidentialRoomTrustSnapshot, ConfidentialRoomFailure>
+    ) {
+        self.initial = initial
+        self.refreshResult = refreshResult
+    }
+
+    func setNextActionResult(_ result: ConfidentialDeviceActionResult) {
+        nextActionResult = result
+    }
+
+    func loadInitialState() async -> ConfidentialConversationSnapshot { initial }
+    func retry() async -> ConfidentialConversationSnapshot { initial }
+    func unlockDevice() async -> ConfidentialConversationSnapshot { initial }
+    func createRoom() async -> ConfidentialConversationSnapshot { initial }
+    func sendMessage(text: String, attachments: [ConfidentialSealedAttachment]) async -> ConfidentialConversationSnapshot { initial }
+    func refreshDevices() async -> Result<ConfidentialRoomTrustSnapshot, ConfidentialRoomFailure> { refreshResult }
+    func addDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult { nextActionResult }
+    func removeDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult { nextActionResult }
+    func retireParticipant(targetDeviceId: String) async -> ConfidentialDeviceActionResult { nextActionResult }
+    func rekeyRoom() async -> ConfidentialDeviceActionResult { nextActionResult }
+    func revokeDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult { nextActionResult }
+    func publishOwnVerificationBundle() async -> ConfidentialDeviceActionResult { nextActionResult }
+    func pinDevice(targetDeviceId: String, expectedMasterKeyBase64: String) async -> ConfidentialDeviceActionResult {
+        lastPinned = (targetDeviceId, expectedMasterKeyBase64)
+        return nextActionResult
+    }
+    func unpinDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult { nextActionResult }
+    func close() async {}
+}
+
+private actor SerializedDeviceActionController: ConfidentialConversationController {
+    private let initial: ConfidentialConversationSnapshot
+    private var addEntered = false
+    private var addReleased = false
+    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var eventLog: [String] = []
+
+    init(initial: ConfidentialConversationSnapshot) {
+        self.initial = initial
+    }
+
+    func waitForAddEntry() async {
+        if addEntered { return }
+        await withCheckedContinuation { entryWaiters.append($0) }
+    }
+
+    func releaseAdd() {
+        addReleased = true
+        for waiter in releaseWaiters { waiter.resume() }
+        releaseWaiters.removeAll()
+    }
+
+    func loadInitialState() async -> ConfidentialConversationSnapshot { initial }
+    func retry() async -> ConfidentialConversationSnapshot { initial }
+    func unlockDevice() async -> ConfidentialConversationSnapshot { initial }
+    func createRoom() async -> ConfidentialConversationSnapshot { initial }
+    func sendMessage(text: String, attachments: [ConfidentialSealedAttachment]) async -> ConfidentialConversationSnapshot { initial }
+
+    func addDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        eventLog.append("add:start")
+        addEntered = true
+        for waiter in entryWaiters { waiter.resume() }
+        entryWaiters.removeAll()
+        if !addReleased {
+            await withCheckedContinuation { releaseWaiters.append($0) }
+        }
+        eventLog.append("add:end")
+        return .succeeded(snapshot: initial, trustSnapshot: nil)
+    }
+
+    func rekeyRoom() async -> ConfidentialDeviceActionResult {
+        eventLog.append("rekey:start")
+        eventLog.append("rekey:end")
+        return .succeeded(snapshot: initial, trustSnapshot: nil)
+    }
+
+    func close() async {}
 }
