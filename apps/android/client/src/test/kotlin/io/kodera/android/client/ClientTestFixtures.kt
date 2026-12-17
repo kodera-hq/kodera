@@ -75,7 +75,7 @@ internal data class WireReply(val status: Int = 200, val body: ByteArray = Fixtu
     val keepAlive: Boolean = false, val afterHeaders: CountDownLatch? = null)
 
 /** Finite, owned loopback fixture; the production client must still perform a real TLS/HTTP exchange. */
-internal class WireFixture(val tls: Boolean = true, private val reply: (RecordedRequest) -> WireReply = { WireReply() }) : AutoCloseable {
+internal class WireFixture(val tls: Boolean = true, private val maxRequestBytes: Int = 16384, private val reply: (RecordedRequest) -> WireReply = { WireReply() }) : AutoCloseable {
     private val context: SSLContext? = if (tls) tlsContext() else null
     private val server: ServerSocket = (context?.serverSocketFactory ?: ServerSocketFactoryHolder.plain)
         .createServerSocket(0, 8, InetAddress.getLoopbackAddress()).also { it.soTimeout = 100 }
@@ -212,7 +212,7 @@ internal class WireFixture(val tls: Boolean = true, private val reply: (Recorded
             val pair = text.split(':', limit = 2); check(pair.size == 2)
             headers[pair[0].lowercase()] = pair[1].trim()
         }
-        val length = headers["content-length"]?.toInt() ?: 0; check(length in 0..16384)
+        val length = headers["content-length"]?.toInt() ?: 0; check(length in 0..maxRequestBytes)
         val body = ByteArray(length); var read = 0
         while (read < length) { val n = input.read(body, read, length - read); check(n > 0); read += n }
         return RecordedRequest(parts[0], parts[1], headers, body, connectionId)
