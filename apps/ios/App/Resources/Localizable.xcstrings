@@ -6656,6 +6656,1094 @@
           }
         }
       }
+    },
+    "kit.channel.confidential": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confidential"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confidentiel"
+          }
+        }
+      }
+    },
+    "confidential.badge_short": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chiffré"
+          }
+        }
+      }
+    },
+    "confidential.boundary_verified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted · Verified"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chiffré · Vérifié"
+          }
+        }
+      }
+    },
+    "confidential.boundary_unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted · Unverified"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chiffré · Non vérifié"
+          }
+        }
+      }
+    },
+    "confidential.boundary_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted · Unavailable"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chiffré · Indisponible"
+          }
+        }
+      }
+    },
+    "confidential.boundary_quarantined": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted · Protected"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chiffré · Protégé"
+          }
+        }
+      }
+    },
+    "confidential.key_generation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Key version %lld"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version de clés %lld"
+          }
+        }
+      }
+    },
+    "confidential.release_disabled_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confidential channel"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salon confidentiel"
+          }
+        }
+      }
+    },
+    "confidential.release_disabled_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confidential messaging is not yet available on this device. This channel stays end-to-end encrypted: nothing is shown or sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La messagerie confidentielle n’est pas encore disponible sur cet appareil. Ce salon reste chiffré de bout en bout : rien n’est affiché ni envoyé en clair."
+          }
+        }
+      }
+    },
+    "confidential.feature_disabled_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confidential messaging is turned off right now. This channel stays protected and nothing is shown or sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La messagerie confidentielle est désactivée pour l’instant. Ce salon reste protégé et rien n’est affiché ni envoyé en clair."
+          }
+        }
+      }
+    },
+    "confidential.device_locked_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock this device"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Déverrouiller cet appareil"
+          }
+        }
+      }
+    },
+    "confidential.device_locked_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device holds your encryption keys for this workspace. Unlock it to read and send confidential messages."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet appareil détient vos clés de chiffrement pour cet espace. Déverrouillez-le pour lire et envoyer des messages confidentiels."
+          }
+        }
+      }
+    },
+    "confidential.device_unlock_action": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock device"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Déverrouiller l’appareil"
+          }
+        }
+      }
+    },
+    "confidential.device_setup_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set up this device"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configurer cet appareil"
+          }
+        }
+      }
+    },
+    "confidential.device_setup_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device is not set up for confidential messaging yet. Set it up in Security settings, then return here."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet appareil n’est pas encore configuré pour la messagerie confidentielle. Configurez-le dans les paramètres de sécurité, puis revenez ici."
+          }
+        }
+      }
+    },
+    "confidential.resolving_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Looking for this channel’s encrypted session…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recherche de la session chiffrée de ce salon…"
+          }
+        }
+      }
+    },
+    "confidential.service_unavailable_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confidential messaging is unavailable on this server right now. This channel stays end-to-end encrypted: nothing is shown or sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La messagerie confidentielle est indisponible sur ce serveur pour l’instant. Ce salon reste chiffré de bout en bout : rien n’est affiché ni envoyé en clair."
+          }
+        }
+      }
+    },
+    "confidential.awaiting_keys_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for access"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "En attente d’accès"
+          }
+        }
+      }
+    },
+    "confidential.awaiting_keys_no_session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device is not yet in this confidential channel. Share this device identifier with an owner or administrator so they can add it, or create the encrypted channel if you manage it."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet appareil ne fait pas encore partie de ce salon confidentiel. Partagez cet identifiant d’appareil avec un propriétaire ou un administrateur pour qu’il l’ajoute, ou créez le salon chiffré si vous le gérez."
+          }
+        }
+      }
+    },
+    "confidential.awaiting_keys_exists": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This confidential channel is already active. Share this device identifier with an owner or administrator so they can add this device."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce salon confidentiel est déjà actif. Partagez cet identifiant d’appareil avec un propriétaire ou un administrateur pour qu’il ajoute cet appareil."
+          }
+        }
+      }
+    },
+    "confidential.device_id_label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet appareil"
+          }
+        }
+      }
+    },
+    "confidential.copy_device_id": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy identifier"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copier l’identifiant"
+          }
+        }
+      }
+    },
+    "confidential.device_id_copied": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device identifier copied"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identifiant d’appareil copié"
+          }
+        }
+      }
+    },
+    "confidential.create_action": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create encrypted channel"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Créer le salon chiffré"
+          }
+        }
+      }
+    },
+    "confidential.retry_action": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try again"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réessayer"
+          }
+        }
+      }
+    },
+    "confidential.quarantined_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Channel protected"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salon protégé"
+          }
+        }
+      }
+    },
+    "confidential.quarantined_marker_removed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This channel was marked confidential, and its security setting changed unexpectedly. To protect your messages, nothing is shown or sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce salon était marqué comme confidentiel et son réglage de sécurité a changé de façon inattendue. Pour protéger vos messages, rien n’est affiché ni envoyé en clair."
+          }
+        }
+      }
+    },
+    "confidential.quarantined_channel_mismatch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The server pointed to a different encrypted channel. It was not opened here and nothing was sent."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le serveur a désigné un autre salon chiffré. Il n’a pas été ouvert ici et rien n’a été envoyé."
+          }
+        }
+      }
+    },
+    "confidential.quarantined_invalid": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This channel’s encryption details could not be verified. Nothing is shown or sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les informations de chiffrement de ce salon n’ont pas pu être vérifiées. Rien n’est affiché ni envoyé en clair."
+          }
+        }
+      }
+    },
+    "confidential.terminal_readmission_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New device setup required"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nouvelle configuration requise"
+          }
+        }
+      }
+    },
+    "confidential.terminal_readmission_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device was added again, but its older local copy cannot continue and has stopped permanently. Previous messages remain read-only here. To continue, set up encryption on a new device and ask an owner or administrator to add it."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet appareil a été ajouté de nouveau, mais son ancienne copie locale ne peut pas continuer et s’est arrêtée définitivement. Les messages précédents restent en lecture seule ici. Pour continuer, configurez le chiffrement sur un nouvel appareil et demandez à un propriétaire ou à un administrateur de l’ajouter."
+          }
+        }
+      }
+    },
+    "confidential.terminal_catchup_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New device setup required"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nouvelle configuration requise"
+          }
+        }
+      }
+    },
+    "confidential.terminal_catchup_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An older membership change in this channel can no longer be checked, so this device stopped permanently. Previous messages remain read-only here. To continue, set up encryption on a new device and ask an owner or administrator to add it."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un ancien changement de membres dans ce salon ne peut plus être vérifié : cet appareil s’est arrêté définitivement. Les messages précédents restent en lecture seule ici. Pour continuer, configurez le chiffrement sur un nouvel appareil et demandez à un propriétaire ou à un administrateur de l’ajouter."
+          }
+        }
+      }
+    },
+    "confidential.unsupported_legacy_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Older encryption format"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ancien format de chiffrement"
+          }
+        }
+      }
+    },
+    "confidential.unsupported_legacy_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This channel uses an older encryption format that is not supported here. Nothing is shown or sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce salon utilise un ancien format de chiffrement qui n’est pas pris en charge ici. Rien n’est affiché ni envoyé en clair."
+          }
+        }
+      }
+    },
+    "confidential.unsupported_calls_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Calls unavailable in confidential channels"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appels indisponibles dans les salons confidentiels"
+          }
+        }
+      }
+    },
+    "confidential.unsupported_calls_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice and video calls are not available in confidential channels yet, so an unencrypted call will never be started here."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les appels audio et vidéo ne sont pas encore disponibles dans les salons confidentiels ; aucun appel non chiffré ne sera lancé ici."
+          }
+        }
+      }
+    },
+    "confidential.unsupported_pages_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pages unavailable in confidential channels"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pages indisponibles dans les salons confidentiels"
+          }
+        }
+      }
+    },
+    "confidential.unsupported_pages_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared pages are not available in confidential channels yet, so nothing is opened in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les pages partagées ne sont pas encore disponibles dans les salons confidentiels ; rien n’est ouvert en clair."
+          }
+        }
+      }
+    },
+    "confidential.unverified_banner": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages are end-to-end encrypted, but not every device in this channel is verified by you."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les messages sont chiffrés de bout en bout, mais vous n’avez pas vérifié tous les appareils de ce salon."
+          }
+        }
+      }
+    },
+    "confidential.rekey_banner": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A removed device is still listed in the current keys. Sending is paused until an owner or administrator rotates the keys."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un appareil retiré figure encore dans les clés actuelles. L’envoi est suspendu jusqu’à ce qu’un propriétaire ou un administrateur renouvelle les clés."
+          }
+        }
+      }
+    },
+    "confidential.empty_timeline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No confidential messages since this device joined."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aucun message confidentiel depuis l’arrivée de cet appareil."
+          }
+        }
+      }
+    },
+    "confidential.sender_you": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous"
+          }
+        }
+      }
+    },
+    "confidential.sender_device": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appareil %@"
+          }
+        }
+      }
+    },
+    "confidential.state_sending": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Envoi…"
+          }
+        }
+      }
+    },
+    "confidential.state_delivered": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivered"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Distribué"
+          }
+        }
+      }
+    },
+    "confidential.state_unsaved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivered · saving locally pending"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Distribué · enregistrement local en attente"
+          }
+        }
+      }
+    },
+    "confidential.state_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not sent"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non envoyé"
+          }
+        }
+      }
+    },
+    "confidential.undecryptable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This message cannot be decrypted on this device."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce message ne peut pas être déchiffré sur cet appareil."
+          }
+        }
+      }
+    },
+    "confidential.attachment_protected": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protected file “%@” (%@) — encrypted files cannot be opened here yet."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fichier protégé « %@ » (%@) — les fichiers chiffrés ne s’ouvrent pas encore ici."
+          }
+        }
+      }
+    },
+    "confidential.composer_placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Write an encrypted message"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Écrire un message chiffré"
+          }
+        }
+      }
+    },
+    "confidential.composer_label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confidential message"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message confidentiel"
+          }
+        }
+      }
+    },
+    "confidential.send_action": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send encrypted"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Envoyer chiffré"
+          }
+        }
+      }
+    },
+    "confidential.validation_too_long": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This message is too long to send encrypted. Shorten it and try again."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce message est trop long pour être envoyé chiffré. Raccourcissez-le puis réessayez."
+          }
+        }
+      }
+    },
+    "confidential.validation_attachment_limit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can attach up to 4 protected files per message."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous pouvez joindre jusqu’à 4 fichiers protégés par message."
+          }
+        }
+      }
+    },
+    "confidential.validation_attachment_too_large": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file is too large to seal and send in a confidential channel."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce fichier est trop volumineux pour être scellé et envoyé dans un salon confidentiel."
+          }
+        }
+      }
+    },
+    "confidential.validation_attachment_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted file sending is unavailable right now. Nothing was sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’envoi de fichiers chiffrés est indisponible pour l’instant. Rien n’a été envoyé en clair."
+          }
+        }
+      }
+    },
+    "confidential.failure_network": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The server could not be reached. Nothing was sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le serveur est injoignable. Rien n’a été envoyé en clair."
+          }
+        }
+      }
+    },
+    "confidential.failure_conflict": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This channel changed at the same time. Try again to continue from the latest state."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce salon a changé au même moment. Réessayez pour repartir de l’état le plus récent."
+          }
+        }
+      }
+    },
+    "confidential.failure_operation_cap": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Too many channel updates are waiting right now. Your change was kept safely and nothing was sent in plain text. Try again in a moment."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trop de mises à jour du salon attendent pour l’instant. Votre changement est conservé en sécurité et rien n’a été envoyé en clair. Réessayez dans un instant."
+          }
+        }
+      }
+    },
+    "confidential.failure_forbidden": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You cannot post or manage devices in this channel right now. Nothing was sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous ne pouvez pas publier ni gérer les appareils de ce salon pour l’instant. Rien n’a été envoyé en clair."
+          }
+        }
+      }
+    },
+    "confidential.failure_device_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That device is no longer active or its encryption key is not ready yet. Nothing changed in the channel."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet appareil n’est plus actif ou sa clé de chiffrement n’est pas encore prête. Rien n’a changé dans le salon."
+          }
+        }
+      }
+    },
+    "confidential.failure_not_ready": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The encrypted session is not ready yet."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La session chiffrée n’est pas encore prête."
+          }
+        }
+      }
+    },
+    "confidential.failure_restore_required": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The encrypted session was closed. Unlock this device again."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La session chiffrée a été fermée. Déverrouillez à nouveau cet appareil."
+          }
+        }
+      }
+    },
+    "confidential.failure_ineligible": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device cannot act for this channel right now while another device update is pending."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet appareil ne peut pas agir pour ce salon pendant qu’une autre mise à jour d’appareil est en attente."
+          }
+        }
+      }
+    },
+    "confidential.failure_unauthorised": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device is not allowed to make that change."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet appareil n’est pas autorisé à effectuer ce changement."
+          }
+        }
+      }
+    },
+    "confidential.failure_storage": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device could not save the encrypted session state. Nothing was sent in plain text. Free some space and try again."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet appareil n’a pas pu enregistrer l’état de la session chiffrée. Rien n’a été envoyé en clair. Libérez de l’espace puis réessayez."
+          }
+        }
+      }
+    },
+    "confidential.failure_generic": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The encrypted session refused this action. Nothing was sent in plain text."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La session chiffrée a refusé cette action. Rien n’a été envoyé en clair."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

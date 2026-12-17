@@ -304,10 +304,10 @@ private final class HarnessHTTP: @unchecked Sendable {
         let proximityName = lock.withLock { hasNamedProximityChannel } ? "PROXIMITY" : "Another channel"
         return Data("""
         {"organisation_id":"\(Self.organisation)","state":"initialised","setup":{"state":"ready","reason":null},"can_initialise":false,"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd","categories":[{"id":"0192f3a4-5b6c-7d8e-9f01-23456789abce","name":"\(label) Section","template_key":null,"channels":[]}],"uncategorised_channels":[
-        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcf","kind":"text","name":"General","template_key":null,"topic":"","lifecycle":"active","room_state":"ready"},
-        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abd0","kind":"text","name":"\(proximityName)","template_key":null,"topic":"","lifecycle":"active","room_state":"ready"},
-        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abd1","kind":"audio","name":"Old audio","template_key":null,"topic":"","lifecycle":"archived","room_state":"ready"},
-        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abd2","kind":"audio","name":"Audio","template_key":null,"topic":"","lifecycle":"active","room_state":"ready"}]}
+        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcf","kind":"text","name":"General","template_key":null,"topic":"","lifecycle":"active","room_state":"ready","is_confidential":false},
+        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abd0","kind":"text","name":"\(proximityName)","template_key":null,"topic":"","lifecycle":"active","room_state":"ready","is_confidential":false},
+        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abd1","kind":"audio","name":"Old audio","template_key":null,"topic":"","lifecycle":"archived","room_state":"ready","is_confidential":false},
+        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abd2","kind":"audio","name":"Audio","template_key":null,"topic":"","lifecycle":"active","room_state":"ready","is_confidential":false}]}
         """.utf8)
     }
 }

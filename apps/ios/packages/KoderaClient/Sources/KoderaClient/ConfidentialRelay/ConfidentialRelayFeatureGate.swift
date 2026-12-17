@@ -46,6 +46,10 @@ public struct ConfidentialRelayFeatureGate: Equatable, Sendable {
         #endif
     }
 
+    public static var current: ConfidentialRelayFeatureGate {
+        ConfidentialRelayFeatureGate()
+    }
+
     public static var disabled: ConfidentialRelayFeatureGate {
         ConfidentialRelayFeatureGate(buildChannel: .release, environment: { _ in nil })
     }

@@ -101,6 +101,7 @@ public struct MatrixRawTimelineEvent: Equatable, Sendable {
     public let isRedactedUnsigned: Bool
     public let callId: String?
     public let callPartyId: String?
+    public let encryptionAlgorithm: String?
     public let attachments: [AttachmentMetadataRef]
 
     public init(
@@ -120,9 +121,11 @@ public struct MatrixRawTimelineEvent: Equatable, Sendable {
         isRedactedUnsigned: Bool = false,
         attachments: [AttachmentMetadataRef] = [],
         callId: String? = nil,
-        callPartyId: String? = nil
+        callPartyId: String? = nil,
+        encryptionAlgorithm: String? = nil
     ) {
         self.callId = callId; self.callPartyId = callPartyId
+        self.encryptionAlgorithm = encryptionAlgorithm
         self.type = type
         self.eventId = eventId
         self.sender = sender

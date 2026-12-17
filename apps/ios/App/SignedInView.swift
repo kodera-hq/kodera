@@ -48,6 +48,10 @@ struct SignedInView: View {
         }
         // The shell stays mounted across channel pushes and tab switches.
         .onDisappear { session.leaveProximitySession() }
+        .sheet(item: $session.confidentialUnsupportedPrompt) { prompt in
+            ConfidentialUnsupportedSheet(reason: prompt.reason, channelName: prompt.channelName)
+                .kSheetChrome()
+        }
     }
 
     private var workspaceShell: some View {
@@ -83,23 +87,31 @@ struct SignedInView: View {
 
     @ViewBuilder
     private func channelDestination(_ route: AppRoute) -> some View {
-        if case let .channel(ref) = route,
-           let conversation = session.activeConversation,
-           conversation.scope.organisationId == ref.organisationId,
-           conversation.scope.channelId == ref.channelId {
-            ChannelConversationView(model: conversation, onBack: router.popChannel)
-                .environment(\.safetyReportActions, SafetyReportActions(
-                    revision: session.reportSendersRevision,
-                    submission: { [weak session] message in
-                        session?.reportSubmission(for: message)
-                    },
-                    prepare: { [weak session] message in
-                        session?.resolveReportSenderIfNeeded(for: message)
-                    }
-                ))
-                .background(ChannelBackGesture())
-                .toolbar(.hidden, for: .navigationBar)
-                .toolbar(.hidden, for: .tabBar)
+        if case let .channel(ref) = route {
+            if let confidential = session.activeConfidentialConversation,
+               confidential.scope.organisationId == ref.organisationId,
+               confidential.scope.channelId == ref.channelId {
+                ConfidentialConversationView(model: confidential, onBack: router.popChannel)
+                    .background(ChannelBackGesture())
+                    .toolbar(.hidden, for: .navigationBar)
+                    .toolbar(.hidden, for: .tabBar)
+            } else if let conversation = session.activeConversation,
+                      conversation.scope.organisationId == ref.organisationId,
+                      conversation.scope.channelId == ref.channelId {
+                ChannelConversationView(model: conversation, onBack: router.popChannel)
+                    .environment(\.safetyReportActions, SafetyReportActions(
+                        revision: session.reportSendersRevision,
+                        submission: { [weak session] message in
+                            session?.reportSubmission(for: message)
+                        },
+                        prepare: { [weak session] message in
+                            session?.resolveReportSenderIfNeeded(for: message)
+                        }
+                    ))
+                    .background(ChannelBackGesture())
+                    .toolbar(.hidden, for: .navigationBar)
+                    .toolbar(.hidden, for: .tabBar)
+            }
         }
     }
 
@@ -134,7 +146,8 @@ struct SignedInView: View {
             onRefresh: session.retryChannels,
             onOpenProximity: { router.tab = .aroundMe },
             onSignOutWorkspace: session.signOutWorkspace,
-            onOpenChannel: router.openChannel
+            onOpenChannel: router.openChannel,
+            confidentialChannelIds: snapshot.map(session.confidentialOrQuarantinedChannelIds(in:)) ?? []
         )
         .id(snapshot?.organisationId)
     }
@@ -199,6 +212,7 @@ struct SignedInView: View {
                 voiceScope: voiceScope,
                 passkeyOrganisationId: soundScope?.organisationId,
                 docsScope: docsScope,
+                confidentialDocsChannelName: confidentialDocsChannelName,
                 soundScope: soundScope,
                 pollScope: pollScope,
                 preferencesScope: preferencesScope,
@@ -208,21 +222,46 @@ struct SignedInView: View {
     }
 
     /// Current authenticated workspace metadata supplies context, never live-media authority.
+    /// Excludes confidential/quarantined channels (D-G5: never start an unencrypted call).
     private var voiceScope: VoiceCallScope? {
         guard case .signedIn = session.phase, case .loaded = session.member,
               case let .loaded(snapshot) = session.workspace else { return nil }
         let channels = snapshot.categories.flatMap(\.channels) + snapshot.uncategorisedChannels
-        guard let channel = channels.first(where: { $0.kind == .audio && $0.lifecycle == .active }) else { return nil }
+        guard let channel = channels.first(where: {
+            $0.kind == .audio && $0.lifecycle == .active && $0.isConfidential == false
+                && !session.isChannelConfidentialOrQuarantined(organisationId: snapshot.organisationId, channelId: $0.id)
+        }) else { return nil }
         return try? VoiceCallScope(organisationId: snapshot.organisationId, channelId: channel.id)
     }
 
     /// Current workspace context is not a provisioned Docs session or document-access grant.
+    /// Excludes confidential/quarantined channels (KDE1 / D-G5: never open a plaintext Page).
     private var docsScope: DocsWorkspaceScope? {
+        guard session.activeConfidentialConversation == nil else { return nil }
         guard case .signedIn = session.phase, case .loaded = session.member,
               case let .loaded(snapshot) = session.workspace else { return nil }
         let channels = snapshot.categories.flatMap(\.channels) + snapshot.uncategorisedChannels
-        guard let channel = channels.first(where: { $0.kind == .text && $0.lifecycle == .active }) else { return nil }
+        guard let channel = channels.first(where: {
+            $0.kind == .text && $0.lifecycle == .active && $0.isConfidential == false
+                && !session.isChannelConfidentialOrQuarantined(organisationId: snapshot.organisationId, channelId: $0.id)
+        }) else { return nil }
         return try? DocsWorkspaceScope(organisationId: snapshot.organisationId, channelId: channel.id)
+    }
+
+    /// Names the confidential channel when Pages/Docs is blocked by D-G5 so the clean refusal sheet can present.
+    private var confidentialDocsChannelName: String? {
+        if let activeConfidential = session.activeConfidentialConversation {
+            return activeConfidential.scope.channelName
+        }
+        guard docsScope == nil,
+              case .signedIn = session.phase, case .loaded = session.member,
+              case let .loaded(snapshot) = session.workspace else { return nil }
+        let channels = snapshot.categories.flatMap(\.channels) + snapshot.uncategorisedChannels
+        return channels.first(where: {
+            $0.kind == .text && $0.lifecycle == .active
+                && ($0.isConfidential == true
+                    || session.isChannelConfidentialOrQuarantined(organisationId: snapshot.organisationId, channelId: $0.id))
+        })?.name
     }
 
     /// Current workspace metadata supplies local preference scope, never audio-hardware authority.

@@ -1477,6 +1477,11 @@ public struct MatrixSyncBatch: Equatable, Sendable {
     public var plaintextAllowedRooms: Set<String> = []
     /// Membership loss or a security boundary that no longer permits this transport.
     public var authorityLostRooms: Set<String> = []
+    /// Rooms where Matrix sync observed encryption or confidential/security markers (`m.room.encryption`,
+    /// `m.room.encrypted`, `io.kodera.room.confidential`, `io.kodera.room.security`).
+    public var encryptedRooms: Set<String> = []
+    /// Encryption algorithm advertised by `m.room.encryption` (`content.algorithm`) per room ID, when present.
+    public var roomEncryptionAlgorithms: [String: String] = [:]
     public let roomEvents: [String: [MatrixRawTimelineEvent]]
     public let roomDeltas: [String: MatrixRoomSyncDelta]
 
@@ -1968,6 +1973,8 @@ public actor MatrixRoomClient {
                 throw .protocolViolation
             }
         }
+        var observedEncryptedRooms: Set<String> = []
+        var observedAlgorithms: [String: String] = [:]
         if let joinedRooms = root["rooms"]?.object?["join"]?.object {
             for (roomKey, roomVal) in joinedRooms {
                 guard roomKey == roomId, let roomObject = roomVal.object else { throw .protocolViolation }
@@ -2004,9 +2011,16 @@ public actor MatrixRoomClient {
                     guard let eventObj = event.object else { throw .protocolViolation }
                     if let rawType = eventObj["type"], rawType.string == nil { throw .protocolViolation }
                     let type = eventObj["type"]?.string
-                    if ["m.room.encryption", "io.kodera.room.security", "io.kodera.room.confidential"].contains(type) {
+                    if ["m.room.encryption", "m.room.encrypted", "io.kodera.room.security", "io.kodera.room.confidential"].contains(type) {
                         // These boundaries require encrypted transport; unknown classifications also fail closed.
                         state.blocked = true
+                        observedEncryptedRooms.insert(roomKey)
+                        if type == "m.room.encryption",
+                           let rawAlgorithm = eventObj["content"]?.object?["algorithm"]?.string?
+                            .trimmingCharacters(in: .whitespacesAndNewlines),
+                           !rawAlgorithm.isEmpty {
+                            observedAlgorithms[roomKey] = rawAlgorithm
+                        }
                     }
                 }
                 security[key] = state
@@ -2025,6 +2039,8 @@ public actor MatrixRoomClient {
             }
         }
         var batch = MatrixSyncBatch(nextBatch: nextBatch, roomDeltas: roomDeltas)
+        batch.encryptedRooms = observedEncryptedRooms
+        batch.roomEncryptionAlgorithms = observedAlgorithms
         if (try? requirePlaintextAllowed(origin: homeserverOrigin, roomId: roomId)) != nil { batch.plaintextAllowedRooms.insert(roomId) }
         if !batch.plaintextAllowedRooms.contains(roomId) { batch.authorityLostRooms.insert(roomId) }
         completed = true
@@ -2978,7 +2994,10 @@ public actor MatrixRoomClient {
             isRedactedUnsigned: isRedactedUnsigned,
             attachments: attachments,
             callId: content?["call_id"]?.string,
-            callPartyId: content?["party_id"]?.string
+            callPartyId: content?["party_id"]?.string,
+            encryptionAlgorithm: (type == "m.room.encryption" || type == "m.room.encrypted")
+                ? content?["algorithm"]?.string
+                : nil
         )
     }
 
