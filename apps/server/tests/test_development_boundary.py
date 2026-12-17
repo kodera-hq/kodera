@@ -417,6 +417,7 @@ def assert_image_boundary(ignore):
         "!apps/workspaces/custom_emojis.py",
         "!apps/workspaces/experience.py",
         "!apps/workspaces/api/experience.py",
+        "!apps/workspaces/matrix_senders.py",
         "!apps/workspaces/api/iam.py",
         "!apps/workspaces/api/moderation.py",
         "!apps/workspaces/api/moderation_urls.py",
