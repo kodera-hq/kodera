@@ -340,10 +340,10 @@ class ConfidentialRelayCoordinatorTests {
         claimStore.retainOrLoad(roomId, targetId, 2L) {
             ConfidentialRetainedClaim(claimKey, signedClaimBody(targetId, 2L))
         }
+        claimStore.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, claimKey)))
         val pending = ConfidentialPendingCommit(
             id = commitOpId,
             commitRequestBody = commitBody,
-            claimTargets = listOf(ConfidentialClaimTarget(targetId, 2L, claimKey)),
         )
 
         val undecidedErrors = listOf(
@@ -432,11 +432,11 @@ class ConfidentialRelayCoordinatorTests {
         run {
             val claimStore = InMemoryConfidentialClaimKeyStore()
             claimStore.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(claimKey, signedClaimBody(targetId, 2L)) }
+            claimStore.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, claimKey)))
             val parked = ConfidentialParkedCommit(
                 id = commitOpId,
                 commitRequestBody = commitBody,
                 targets = listOf(ConfidentialParkedTarget(targetId, targetPub)),
-                claimTargets = listOf(ConfidentialClaimTarget(targetId, 2L, claimKey)),
             )
             val recordedRoster = listOf(ownRosterEntry, targetRosterEntry)
             val listAfters = mutableListOf<Long>()
@@ -495,11 +495,11 @@ class ConfidentialRelayCoordinatorTests {
         run {
             val claimStore = InMemoryConfidentialClaimKeyStore()
             claimStore.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(claimKey, signedClaimBody(targetId, 2L)) }
+            claimStore.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, claimKey)))
             val parked = ConfidentialParkedCommit(
                 id = commitOpId,
                 commitRequestBody = commitBody,
                 targets = listOf(ConfidentialParkedTarget(targetId, targetPub)),
-                claimTargets = listOf(ConfidentialClaimTarget(targetId, 2L, claimKey)),
             )
             val relay = FakeRelay().apply {
                 discoverHandler = { discoveryOk(epoch = 3L) }
@@ -528,11 +528,11 @@ class ConfidentialRelayCoordinatorTests {
         run {
             val claimStore = InMemoryConfidentialClaimKeyStore()
             claimStore.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(claimKey, signedClaimBody(targetId, 2L)) }
+            claimStore.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, claimKey)))
             val parked = ConfidentialParkedCommit(
                 id = commitOpId,
                 commitRequestBody = commitBody,
                 targets = listOf(ConfidentialParkedTarget(targetId, targetPub)),
-                claimTargets = listOf(ConfidentialClaimTarget(targetId, 2L, claimKey)),
             )
             val relay = FakeRelay().apply {
                 discoverHandler = { discoveryOk(epoch = 2L) }
@@ -919,6 +919,7 @@ class ConfidentialRelayCoordinatorTests {
             ConfidentialPersistenceAck.Committed(epoch = 1L, cursor = 4L),
             ConfidentialPersistenceAck.VerifiedReplay(epoch = 99L, persistedCursor = 5L),
             ConfidentialPersistenceAck.VerifiedReplay(epoch = 1L, persistedCursor = 1L),
+            ConfidentialPersistenceAck.VerifiedReplay(epoch = 1L, persistedCursor = 3L), // durable=2, newCursor=5 -> 3 < 5 rejected!
         )
         for (badAck in badAcks) {
             val persistence = object : ConfidentialRoomPersistence {
@@ -981,14 +982,21 @@ class ConfidentialRelayCoordinatorTests {
         val env = ConfidentialRelayEnvelope(envId1, ConfidentialEnvelopeKind.APPLICATION, 1L, 3L, targetId, ByteArray(16) { 9 })
         val deliveredMessages = mutableListOf<ConfidentialDeliveredMessage>()
         val ackedSequences = mutableListOf<Long>()
-        val retiredCursors = mutableListOf<Long>()
-        var acceptDelivery = false
+        val retiredCalls = mutableListOf<Pair<Long, List<ConfidentialDeliveryReceipt>>>()
+        val expectedReceipt = ConfidentialDeliveryReceipt(3L, "mls:3:$hex64", hex64)
+        var returnedReceipts: List<ConfidentialDeliveryReceipt>? = null
+        var emitPin = true
 
         val persistence = object : ConfidentialRoomPersistence {
-            override fun didAdvanceState(roomId: String, epoch: Long, cursor: Long) = ConfidentialPersistenceAck.Committed(epoch, cursor)
-            override fun didDeliverVisibleHistory(roomId: String, visibleCursor: Long): Boolean {
-                retiredCursors.add(visibleCursor)
-                return true
+            override fun didAdvanceState(roomId: String, epoch: Long, cursor: Long) =
+                ConfidentialPersistenceAck.Committed(epoch, cursor, hasHistoryPin = emitPin)
+            override fun didDeliverVisibleHistory(
+                roomId: String,
+                sequence: Long,
+                visibleReceipts: List<ConfidentialDeliveryReceipt>,
+            ): Boolean {
+                retiredCalls.add(sequence to visibleReceipts)
+                return visibleReceipts == listOf(expectedReceipt)
             }
             override fun readHaltObligation(roomId: String) = ConfidentialHaltReadResult.None
             override fun writeHaltObligation(roomId: String, stop: ConfidentialRoomStop) = true
@@ -1014,28 +1022,228 @@ class ConfidentialRelayCoordinatorTests {
                 return true
             }
         }
+
+        // 1) Missing onMessageDelivered handler when a history pin was committed MUST fail closed (STORAGE)!
+        val noHandlerCoordinator = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            InMemoryConfidentialClaimKeyStore(), persistence, enabledGate,
+            onMessageDelivered = null,
+        )
+        assertEquals(ConfidentialRoomFailure.STORAGE, noHandlerCoordinator.sync().failure)
+        assertTrue(retiredCalls.isEmpty())
+        assertTrue(ackedSequences.isEmpty())
+
+        // 2) Returning null or empty receipts fails closed WITHOUT retiring pin or acknowledging!
         val coordinator = ConfidentialRelayCoordinator(
             orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
             InMemoryConfidentialClaimKeyStore(), persistence, enabledGate,
             onMessageDelivered = { msg ->
                 deliveredMessages.add(msg)
-                acceptDelivery
+                returnedReceipts
             },
         )
-
-        // When onMessageDelivered refuses, coordinator fails closed WITHOUT retiring pin or acknowledging!
-        val failed = coordinator.sync()
-        assertEquals(ConfidentialRoomFailure.STORAGE, failed.failure)
-        assertTrue(retiredCursors.isEmpty())
+        assertEquals(ConfidentialRoomFailure.STORAGE, coordinator.sync().failure)
+        assertTrue(retiredCalls.isEmpty())
         assertTrue(ackedSequences.isEmpty())
 
-        // Once delivery succeeds, visible history retires and engine acknowledges sequence 3!
-        acceptDelivery = true
+        returnedReceipts = emptyList()
+        assertEquals(ConfidentialRoomFailure.STORAGE, coordinator.sync().failure)
+        assertTrue(retiredCalls.isEmpty())
+        assertTrue(ackedSequences.isEmpty())
+
+        // 3) Returning real visible-history receipts retires the exact pin and acknowledges sequence 3!
+        returnedReceipts = listOf(expectedReceipt)
         val ok = coordinator.sync()
         assertEquals(ConfidentialRoomPhase.READY, ok.phase)
-        assertEquals(listOf(3L), retiredCursors)
+        assertEquals(listOf(3L to listOf(expectedReceipt)), retiredCalls)
         assertEquals(listOf(3L), ackedSequences)
         assertArrayEquals("secret-msg".toByteArray(), deliveredMessages.last().plaintextPayload)
+    }
+
+    @Test fun secondaryParkedRestoreRejectsMismatchedCommitRequestBodyInAcceptedAndUndecidedPaths() {
+        val (parkedBody, commitSha) = signedCommitBody(epoch = 2L, ciphertextBytes = ByteArray(16) { 0x11 })
+        val (otherBody, _) = signedCommitBody(epoch = 2L, ciphertextBytes = ByteArray(16) { 0x99.toByte() })
+        val claimKey = "01950000-0000-7000-8000-0000000000f3"
+        val parked = ConfidentialParkedCommit(
+            id = commitOpId,
+            commitRequestBody = parkedBody,
+            targets = listOf(ConfidentialParkedTarget(targetId, targetPub)),
+        )
+
+        // 1) Accepted path: secondary restore returns same id but DIFFERENT commitRequestBody -> CONFLICT, 0 confirms!
+        run {
+            val recordedRoster = listOf(ownRosterEntry, targetRosterEntry)
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 3L) }
+                listHandler = { after ->
+                    when (after) {
+                        0L -> emptyPage(epoch = 3L, after = 0L, devices = listOf(ownRosterEntry))
+                        9L -> ConfidentialRelayResult.Success(
+                            ConfidentialEnvelopePage(
+                                roomId, "io.kodera.mls.v1", 3L, false, false, 10L, recordedRoster,
+                                listOf(ConfidentialRelayEnvelope(envId1, ConfidentialEnvelopeKind.COMMIT, 3L, 10L, deviceId, ByteArray(16) { 3 }, recordedRoster)),
+                            )
+                        )
+                        else -> emptyPage(3L, after, recordedRoster)
+                    }
+                }
+                readOpHandler = { id, _, _ ->
+                    ConfidentialRelayResult.Success(ConfidentialOperationOutcome.AcceptedCommit(id, 3L, 2L, 3L, 10L, commitSha))
+                }
+            }
+            var restores = 0
+            val engine = FakeEngine().apply {
+                restoreHandler = {
+                    restores++
+                    if (restores == 1) ConfidentialRestoreResult.Withheld(2L, parked)
+                    else ConfidentialRestoreResult.State(2L, pendingCommit = ConfidentialPendingCommit(commitOpId, otherBody))
+                }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertEquals(ConfidentialRoomFailure.CONFLICT, coordinator.sync().failure)
+            assertEquals(0, engine.confirmCalls.get())
+            assertEquals(0, relay.commitCalls.get())
+        }
+
+        // 2) Undecided path: secondary restore returns same id but DIFFERENT commitRequestBody -> CONFLICT, 0 publishes!
+        run {
+            val claimStore = InMemoryConfidentialClaimKeyStore()
+            claimStore.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(claimKey, signedClaimBody(targetId, 2L)) }
+            claimStore.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, claimKey)))
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 2L) }
+                listHandler = { after -> emptyPage(epoch = 2L, after = after) }
+                readOpHandler = { id, op, _ ->
+                    if (op == ConfidentialRecordedOperation.COMMIT_EPOCH) {
+                        ConfidentialRelayResult.Success(ConfidentialOperationOutcome.Unknown(op, 2L))
+                    } else {
+                        ConfidentialRelayResult.Success(ConfidentialOperationOutcome.AcceptedClaim(id, 2L, 2L, 2L, targetId, keyPkgId))
+                    }
+                }
+                claimHandler = { _, _ ->
+                    ConfidentialRelayResult.Success(
+                        ConfidentialKeyPackageClaim(keyPkgId, targetId, targetSigningKey, targetPub, ByteArray(32) { 4 }, 2L)
+                    )
+                }
+            }
+            var restores = 0
+            val engine = FakeEngine().apply {
+                restoreHandler = {
+                    restores++
+                    if (restores == 1) ConfidentialRestoreResult.Withheld(2L, parked)
+                    else ConfidentialRestoreResult.State(2L, pendingCommit = ConfidentialPendingCommit(commitOpId, otherBody))
+                }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                claimStore, InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertEquals(ConfidentialRoomFailure.CONFLICT, coordinator.sync().failure)
+            assertEquals(0, relay.commitCalls.get())
+            assertEquals(0, engine.confirmCalls.get())
+        }
+    }
+
+    @Test fun diskOnlyOperationClaimsRejectConflictingReplacementAndPreserveBindingOnSettleFailure() {
+        val (commitBody, _) = signedCommitBody(epoch = 2L)
+        val boundKey = "01950000-0000-7000-8000-0000000000f4"
+        val replacementKey = "01950000-0000-7000-8000-0000000000f5"
+
+        // 1) Undecided parked recovery MUST reject slot holding conflicting replacementKey != boundKey!
+        run {
+            val claimStore = InMemoryConfidentialClaimKeyStore()
+            claimStore.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(replacementKey, signedClaimBody(targetId, 2L)) }
+            claimStore.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, boundKey)))
+            val parked = ConfidentialParkedCommit(
+                id = commitOpId,
+                commitRequestBody = commitBody,
+                targets = listOf(ConfidentialParkedTarget(targetId, targetPub)),
+                claimTargets = listOf(ConfidentialClaimTarget(targetId, 2L, replacementKey)), // inline must be ignored!
+            )
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 2L) }
+                listHandler = { after -> emptyPage(epoch = 2L, after = after) }
+                readOpHandler = { _, op, _ -> ConfidentialRelayResult.Success(ConfidentialOperationOutcome.Unknown(op, 2L)) }
+            }
+            val engine = FakeEngine().apply { restoreHandler = { ConfidentialRestoreResult.Withheld(2L, parked) } }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                claimStore, InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertEquals(ConfidentialRoomFailure.NETWORK, coordinator.sync().failure)
+            assertEquals("Conflicting replacement key must not be re-claimed", 0, relay.claimCalls.get())
+            assertEquals(0, relay.commitCalls.get())
+        }
+
+        // 2) Failed claimStore.settle MUST propagate STORAGE and preserve durable operation binding (no clearOperationClaims)!
+        run {
+            val backing = InMemoryConfidentialClaimKeyStore()
+            backing.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(boundKey, signedClaimBody(targetId, 2L)) }
+            backing.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, boundKey)))
+            var clearCalls = 0
+            val failingSettleStore = object : ConfidentialClaimKeyStore by backing {
+                override fun settle(roomId: String, targetDeviceId: String, epoch: Long, expectedKey: String): Boolean {
+                    throw ConfidentialClaimStorageException()
+                }
+                override fun clearOperationClaims(roomId: String, operationId: String) {
+                    clearCalls++
+                    backing.clearOperationClaims(roomId, operationId)
+                }
+            }
+            val pending = ConfidentialPendingCommit(commitOpId, commitBody)
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 2L) }
+                listHandler = { after -> emptyPage(epoch = 2L, after = after) }
+                commitHandler = { _, _ -> ConfidentialRelayResult.Failure(ConfidentialRelayError.Problem(ConfidentialProblem(ConfidentialProblemTypes.FORBIDDEN, 403))) }
+                readOpHandler = { id, _, _ ->
+                    ConfidentialRelayResult.Success(ConfidentialOperationOutcome.Refused(id, 2L, 2L, ConfidentialRecordedOperation.COMMIT_EPOCH, 403))
+                }
+            }
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(2L, pendingCommit = pending) }
+                abortHandler = { _, _ -> 2L }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                failingSettleStore, InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertEquals(CommitSettlement.RetainedUndecided(ConfidentialRoomFailure.STORAGE), coordinator.publishPendingCommit(pending))
+            assertEquals("Binding must NOT be cleared when settle fails", 0, clearCalls)
+            assertEquals(1, backing.loadOperationClaims(roomId, commitOpId).size)
+            assertNotNull(backing.load(roomId, targetId, 2L))
+        }
+
+        // 3) Inline caller-supplied claimTargets WITHOUT a persisted disk binding are NOT settled!
+        run {
+            val claimStore = InMemoryConfidentialClaimKeyStore()
+            claimStore.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(boundKey, signedClaimBody(targetId, 2L)) }
+            val pendingWithOnlyInline = ConfidentialPendingCommit(
+                id = commitOpId,
+                commitRequestBody = commitBody,
+                claimTargets = listOf(ConfidentialClaimTarget(targetId, 2L, boundKey)),
+            )
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 2L) }
+                listHandler = { after -> emptyPage(epoch = 2L, after = after) }
+                commitHandler = { _, _ -> ConfidentialRelayResult.Failure(ConfidentialRelayError.Problem(ConfidentialProblem(ConfidentialProblemTypes.FORBIDDEN, 403))) }
+                readOpHandler = { id, _, _ ->
+                    ConfidentialRelayResult.Success(ConfidentialOperationOutcome.Refused(id, 2L, 2L, ConfidentialRecordedOperation.COMMIT_EPOCH, 403))
+                }
+            }
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(2L, pendingCommit = pendingWithOnlyInline) }
+                abortHandler = { _, _ -> 2L }
+            }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                claimStore, InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertEquals(CommitSettlement.Aborted(ConfidentialCommitAbortReason.Forbidden), coordinator.publishPendingCommit(pendingWithOnlyInline))
+            assertNotNull("Unbound slot must NOT be settled from caller-supplied inline claimTargets", claimStore.load(roomId, targetId, 2L))
+        }
     }
 
     @Test fun rotateSucceedsWhenRekeyRequiredWhileSendApplicationIsBlocked() {

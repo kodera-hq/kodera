@@ -1,5 +1,6 @@
 package io.kodera.android
 
+import io.kodera.android.client.confidential.ConfidentialRelayFeatureGate
 import io.kodera.android.client.confidential.ConfidentialRoomStop
 import io.kodera.android.confidential.vault.AtomicConfidentialVaultStore
 import io.kodera.android.confidential.vault.ConfidentialAuthorityToken
@@ -41,5 +42,15 @@ class ConfidentialRelayReleaseTests {
         }
         val bridge = ConfidentialRelayVaultBridge(store, claimStore, authority, provider, flagValue = "true")
         assertFalse(bridge.featureGate.isEnabled)
+
+        // Even invoking the internal constructor with a debug-enabled gate MUST remain disabled in Release!
+        val forcedInternal = ConfidentialRelayVaultBridge(
+            store,
+            claimStore,
+            authority,
+            provider,
+            ConfidentialRelayFeatureGate(isDebugBuild = true, flagValue = "true"),
+        )
+        assertFalse(forcedInternal.featureGate.isEnabled)
     }
 }

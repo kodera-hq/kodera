@@ -11,8 +11,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import java.nio.channels.ClosedByInterruptException
 import java.nio.channels.FileChannel
+import java.nio.channels.FileLockInterruptionException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -24,6 +28,7 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -194,6 +199,21 @@ class FileConfidentialClaimKeyStore internal constructor(
                         block()
                     }
                 }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Claim store interrupted").apply { initCause(error) }
+            } catch (error: ClosedByInterruptException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Claim store interrupted").apply { initCause(error) }
+            } catch (error: FileLockInterruptionException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Claim store interrupted").apply { initCause(error) }
+            } catch (error: InterruptedIOException) {
+                if (error is SocketTimeoutException) throw ConfidentialClaimStorageException()
+                Thread.currentThread().interrupt()
+                throw CancellationException("Claim store interrupted").apply { initCause(error) }
             } catch (error: ConfidentialAuthorityInvalidatedException) {
                 throw error
             } catch (error: ConfidentialClaimStorageException) {

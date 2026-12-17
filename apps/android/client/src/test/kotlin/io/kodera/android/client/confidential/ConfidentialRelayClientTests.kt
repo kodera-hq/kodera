@@ -15,8 +15,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.nio.channels.ClosedByInterruptException
+import java.nio.channels.FileLockInterruptionException
 import java.util.Base64
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class ConfidentialRelayClientTests {
 
@@ -191,7 +199,12 @@ class ConfidentialRelayClientTests {
                         idempotencyKey = idemKey,
                     ),
                 )
-                // Generic CoreRequester.get/post refuses confidential paths even without query params!
+                // Generic CoreRequester.get/post refuses confidential paths even without query params,
+                // including 5-segment `/confidential` and uppercase org UUID variants!
+                val upperBase = "/api/v1/organisations/${orgId.uppercase()}/confidential"
+                assertEquals(CoreReply.PathRefused, requester.get(base) { it.code })
+                assertEquals(CoreReply.PathRefused, requester.get(upperBase) { it.code })
+                assertEquals(CoreReply.PathRefused, requester.get("$upperBase/key-backup") { it.code })
                 assertEquals(CoreReply.PathRefused, requester.get(backup) { it.code })
                 assertEquals(CoreReply.PathRefused, requester.post(commits, "{}".toByteArray()) { it.code })
                 assertEquals(0, tokens.requested.get())
@@ -384,6 +397,47 @@ class ConfidentialRelayClientTests {
                 )
                 assertEquals(0, tokens.requested.get())
                 assertTrue(wire.requests.isEmpty())
+            }
+        }
+    }
+
+    @Test fun interruptedConfidentialRequestPropagatesCancellationInsteadOfTimeout() {
+        // 1) Distinguish SocketTimeoutException (network timeout) from non-timeout interrupt I/O exceptions.
+        assertFalse(CoreRequester.isInterruptIoException(SocketTimeoutException("read timed out")))
+        assertTrue(CoreRequester.isInterruptIoException(InterruptedIOException("interrupted")))
+        assertTrue(CoreRequester.isInterruptIoException(ClosedByInterruptException()))
+        assertTrue(CoreRequester.isInterruptIoException(FileLockInterruptionException()))
+
+        // 2) Live thread interruption during sendConfidential propagates CancellationException and preserves interrupt flag.
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        WireFixture(reply = {
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            jsonReply(200, "{}")
+        }).use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                var caught: Throwable? = null
+                var interruptedFlagAfter = false
+                val worker = Thread {
+                    try {
+                        requester.sendConfidential(
+                            ConfidentialHttpMethod.GET,
+                            "/api/v1/organisations/$orgId/confidential/key-backup",
+                        )
+                    } catch (error: Throwable) {
+                        caught = error
+                        interruptedFlagAfter = Thread.currentThread().isInterrupted
+                    }
+                }
+                worker.start()
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                worker.interrupt()
+                release.countDown()
+                worker.join(5_000)
+
+                assertTrue("Expected CancellationException on interrupted I/O, got $caught", caught is CancellationException)
+                assertTrue("Thread interrupt flag must be preserved", interruptedFlagAfter)
             }
         }
     }

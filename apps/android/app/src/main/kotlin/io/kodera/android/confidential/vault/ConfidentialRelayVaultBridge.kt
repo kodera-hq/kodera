@@ -3,8 +3,10 @@ package io.kodera.android.confidential.vault
 import io.kodera.android.BuildConfig
 import io.kodera.android.client.confidential.CONFIDENTIAL_MAX_SAFE_INTEGER
 import io.kodera.android.client.confidential.ConfidentialAuthorityInvalidatedException
+import io.kodera.android.client.confidential.ConfidentialDeliveryReceipt
 import io.kodera.android.client.confidential.ConfidentialHaltReadResult
 import io.kodera.android.client.confidential.ConfidentialKrs1
+import io.kodera.android.client.confidential.ConfidentialPendingDelivery
 import io.kodera.android.client.confidential.ConfidentialPersistenceAck
 import io.kodera.android.client.confidential.ConfidentialRelayFeatureGate
 import io.kodera.android.client.confidential.ConfidentialRoomPersistence
@@ -17,6 +19,9 @@ import io.kodera.android.client.confidential.ConfidentialRoomStop
 object ConfidentialRelayAppFeatureGate {
     fun create(flagValue: String? = null): ConfidentialRelayFeatureGate =
         ConfidentialRelayFeatureGate(isDebugBuild = BuildConfig.DEBUG, flagValue = flagValue)
+
+    fun releaseDisabled(): ConfidentialRelayFeatureGate =
+        ConfidentialRelayFeatureGate.disabled()
 }
 
 /**
@@ -77,8 +82,15 @@ class ConfidentialRelayVaultBridge internal constructor(
     val claimStore: FileConfidentialClaimKeyStore,
     private val authority: ConfidentialAuthorityToken,
     private val transactions: ConfidentialEngineTransactionProvider,
-    val featureGate: ConfidentialRelayFeatureGate,
+    featureGate: ConfidentialRelayFeatureGate,
 ) : ConfidentialRoomPersistence {
+
+    /**
+     * Unconditionally disabled in Release builds (`BuildConfig.DEBUG == false`), even if internal
+     * callers supply a debug-configured [ConfidentialRelayFeatureGate].
+     */
+    val featureGate: ConfidentialRelayFeatureGate =
+        if (!BuildConfig.DEBUG) ConfidentialRelayAppFeatureGate.releaseDisabled() else featureGate
 
     /** Production constructor: feature gate is unconditionally bound to [BuildConfig.DEBUG]. */
     constructor(
@@ -88,10 +100,6 @@ class ConfidentialRelayVaultBridge internal constructor(
         transactions: ConfidentialEngineTransactionProvider,
         flagValue: String? = null,
     ) : this(store, claimStore, authority, transactions, ConfidentialRelayAppFeatureGate.create(flagValue))
-
-    private data class VerifiedPin(val pin: ConfidentialHistoryPin, val ack: ConfidentialCasAck)
-    private val pinLock = Any()
-    private val pendingPins = LinkedHashMap<String, MutableList<VerifiedPin>>()
 
     /**
      * Reads the persisted cursor for [roomId] to seed coordinator `initialCursor` after restart.
@@ -186,15 +194,29 @@ class ConfidentialRelayVaultBridge internal constructor(
             if (pin != null) {
                 store.pinHistory(pin, authority)
             }
-            val outcome = store.compareAndSwapRoom(request, authority) as ConfidentialCasOutcome.Committed
+            val outcome = try {
+                store.compareAndSwapRoom(request, authority) as ConfidentialCasOutcome.Committed
+            } catch (error: ConfidentialVaultException) {
+                if (pin != null &&
+                    error.error != ConfidentialVaultError.CommittedDuringAbort &&
+                    authority.isCurrent()) {
+                    try {
+                        store.discardUncommittedHistoryPin(pin, authority)
+                    } catch (discardError: ConfidentialVaultException) {
+                        rethrowIfAuthorityInvalidated(discardError)
+                    }
+                }
+                throw error
+            }
             if (pin != null) {
                 val verified = store.verifyHistoryPin(pin, outcome.acknowledgement, authority)
                 if (!verified) return ConfidentialPersistenceAck.Unavailable
-                synchronized(pinLock) {
-                    pendingPins.getOrPut(roomId) { ArrayList() }.add(VerifiedPin(pin, outcome.acknowledgement))
-                }
             }
-            ConfidentialPersistenceAck.Committed(tx.epoch.toLong(), tx.cursor.toLong())
+            ConfidentialPersistenceAck.Committed(
+                epoch = tx.epoch.toLong(),
+                cursor = tx.cursor.toLong(),
+                hasHistoryPin = pin != null,
+            )
         } catch (error: ConfidentialVaultException) {
             rethrowIfAuthorityInvalidated(error)
             ConfidentialPersistenceAck.Unavailable
@@ -202,30 +224,83 @@ class ConfidentialRelayVaultBridge internal constructor(
     }
 
     /**
-     * Retires verified two-phase G-05 history pins up to [visibleCursor] once visible delivery succeeds.
+     * Reloads committed, unretired G-05 history pins for [roomId] directly from durable vault storage
+     * so crash recovery replays visible-history delivery before normal feed advancement.
      */
-    override fun didDeliverVisibleHistory(roomId: String, visibleCursor: Long): Boolean {
+    override fun pendingVisibleDeliveries(roomId: String): List<ConfidentialPendingDelivery> {
         requireAuthority()
-        if (visibleCursor !in 0L..CONFIDENTIAL_MAX_SAFE_INTEGER) return false
-        val due = synchronized(pinLock) {
-            val list = pendingPins[roomId] ?: return true
-            list.filter { it.pin.cursor <= visibleCursor.toULong() }
+        val records = try {
+            store.pendingHistoryPinRecords()
+        } catch (error: ConfidentialVaultException) {
+            rethrowIfAuthorityInvalidated(error)
+            throw error
         }
-        for (entry in due) {
+        return records
+            .filter { it.committedAck != null && it.pin.scope.roomId == roomId }
+            .sortedBy { it.pin.cursor }
+            .map { record ->
+                ConfidentialPendingDelivery(
+                    roomId = roomId,
+                    cursor = record.pin.cursor.coerceAtMost(CONFIDENTIAL_MAX_SAFE_INTEGER.toULong()).toLong(),
+                    receipts = record.pin.receipts.map { receipt ->
+                        ConfidentialDeliveryReceipt(
+                            sequence = receipt.sequence.coerceAtMost(CONFIDENTIAL_MAX_SAFE_INTEGER.toULong()).toLong(),
+                            receiptId = receipt.receiptId,
+                            digest = receipt.digest,
+                        )
+                    },
+                    sealedHistory = record.pin.sealedHistory.copyBytes(),
+                )
+            }
+    }
+
+    /**
+     * Retires ONLY the exact committed G-05 history pin at [sequence] using the caller-supplied
+     * [visibleReceipts] produced by the visible-history writer.
+     */
+    override fun didDeliverVisibleHistory(
+        roomId: String,
+        sequence: Long,
+        visibleReceipts: List<ConfidentialDeliveryReceipt>,
+    ): Boolean {
+        requireAuthority()
+        if (sequence !in 0L..CONFIDENTIAL_MAX_SAFE_INTEGER) return false
+        val records = try {
+            store.pendingHistoryPinRecords()
+        } catch (error: ConfidentialVaultException) {
+            rethrowIfAuthorityInvalidated(error)
+            return false
+        }
+        val matching = records.filter { record ->
+            record.committedAck != null &&
+                record.pin.scope.roomId == roomId &&
+                record.pin.cursor == sequence.toULong()
+        }
+        if (matching.isEmpty()) return true
+        if (visibleReceipts.isEmpty()) return false
+        val mappedReceipts = ConfidentialList(
+            visibleReceipts.map { receipt ->
+                if (receipt.sequence !in 0L..CONFIDENTIAL_MAX_SAFE_INTEGER) return false
+                ConfidentialHistoryReceipt(
+                    sequence = receipt.sequence.toULong(),
+                    receiptId = receipt.receiptId,
+                    digest = receipt.digest,
+                )
+            }
+        )
+        for (record in matching) {
+            val ack = record.committedAck ?: continue
             try {
                 store.retireHistoryPin(
-                    pin = entry.pin,
-                    ack = entry.ack,
-                    visibleCursor = visibleCursor.toULong(),
-                    visibleReceipts = entry.pin.receipts,
+                    pin = record.pin,
+                    ack = ack,
+                    visibleCursor = sequence.toULong(),
+                    visibleReceipts = mappedReceipts,
                     authority = authority,
                 )
             } catch (error: ConfidentialVaultException) {
                 rethrowIfAuthorityInvalidated(error)
                 return false
-            }
-            synchronized(pinLock) {
-                pendingPins[roomId]?.remove(entry)
             }
         }
         return true
@@ -264,7 +339,24 @@ class ConfidentialRelayVaultBridge internal constructor(
             historyPin = tx.historyPin,
         )
         return try {
-            store.compareAndSwapRoom(request, authority)
+            val pin = tx.historyPin
+            if (pin != null) {
+                store.pinHistory(pin, authority)
+            }
+            try {
+                store.compareAndSwapRoom(request, authority)
+            } catch (error: ConfidentialVaultException) {
+                if (pin != null &&
+                    error.error != ConfidentialVaultError.CommittedDuringAbort &&
+                    authority.isCurrent()) {
+                    try {
+                        store.discardUncommittedHistoryPin(pin, authority)
+                    } catch (discardError: ConfidentialVaultException) {
+                        rethrowIfAuthorityInvalidated(discardError)
+                    }
+                }
+                throw error
+            }
             true
         } catch (error: ConfidentialVaultException) {
             rethrowIfAuthorityInvalidated(error)

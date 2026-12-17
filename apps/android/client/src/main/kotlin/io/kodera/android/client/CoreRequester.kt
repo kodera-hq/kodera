@@ -15,8 +15,12 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.nio.channels.ClosedByInterruptException
+import java.nio.channels.FileLockInterruptionException
 import java.util.Locale
+import java.util.concurrent.CancellationException
 import javax.net.ssl.SSLException
 
 /** Why an access token could not be supplied. */
@@ -226,7 +230,7 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         idempotencyKey: String? = null,
         maxRequestBytes: Int = CONFIDENTIAL_MAX_REQUEST_BODY_BYTES,
     ): ConfidentialRequesterReply {
-        if (!staysOnOrigin(path) || !isConfidentialPath(path)) return ConfidentialRequesterReply.PathRefused
+        if (!staysOnOrigin(path) || !isCanonicalConfidentialPath(path)) return ConfidentialRequesterReply.PathRefused
         val encodedQuery = encodeConfidentialQuery(path, query) ?: return ConfidentialRequesterReply.PathRefused
         if (idempotencyKey != null) {
             if (method != ConfidentialHttpMethod.POST || isConfidentialOperationReadPath(path) ||
@@ -247,7 +251,10 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
                 jsonBody.copyOf()
             }
         }
-        if (closed || Thread.currentThread().isInterrupted) {
+        if (Thread.currentThread().isInterrupted) {
+            throw CancellationException("Confidential request interrupted")
+        }
+        if (closed) {
             return ConfidentialRequesterReply.Transport(TransportFailure.OTHER)
         }
         val url = origin + path + encodedQuery
@@ -256,7 +263,10 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
             is ConfidentialAttempt.Done -> return result.reply
             ConfidentialAttempt.Unauthorized -> Unit
         }
-        if (closed || Thread.currentThread().isInterrupted) {
+        if (Thread.currentThread().isInterrupted) {
+            throw CancellationException("Confidential request interrupted")
+        }
+        if (closed) {
             return ConfidentialRequesterReply.Transport(TransportFailure.OTHER)
         }
         val second = try { accessToken(true) } catch (error: AccessTokenException) { return confidentialReply(error) }
@@ -288,7 +298,10 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         jsonBody: ByteArray?,
         idempotencyKey: String?,
     ): ConfidentialAttempt {
-        if (closed || Thread.currentThread().isInterrupted) {
+        if (Thread.currentThread().isInterrupted) {
+            throw CancellationException("Confidential request interrupted")
+        }
+        if (closed) {
             return ConfidentialAttempt.Done(ConfidentialRequesterReply.Transport(TransportFailure.OTHER))
         }
         val request = try {
@@ -312,7 +325,10 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
             return ConfidentialAttempt.Done(ConfidentialRequesterReply.Unsendable)
         }
         admissions.before()
-        if (closed || Thread.currentThread().isInterrupted) {
+        if (Thread.currentThread().isInterrupted) {
+            throw CancellationException("Confidential request interrupted")
+        }
+        if (closed) {
             return ConfidentialAttempt.Done(ConfidentialRequesterReply.Transport(TransportFailure.OTHER))
         }
         if (ownerRequired && (owner == null || !owner.service.admitSend(owner, token))) {
@@ -333,6 +349,9 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
                 }
                 val bodyBytes = readConfidentialBounded(response.body.byteStream(), call)
                     ?: return ConfidentialAttempt.Done(ConfidentialRequesterReply.ResponseTooLarge)
+                if (Thread.currentThread().isInterrupted) {
+                    throw CancellationException("Confidential request interrupted")
+                }
                 ConfidentialAttempt.Done(
                     ConfidentialRequesterReply.Answered(
                         ConfidentialHttpResponse(response.code, headers, bodyBytes)
@@ -340,6 +359,10 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
                 )
             }
         } catch (error: IOException) {
+            if (isInterruptIoException(error) || Thread.currentThread().isInterrupted) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Confidential request interrupted").apply { initCause(error) }
+            }
             ConfidentialAttempt.Done(ConfidentialRequesterReply.Transport(reason(error)))
         }
     }
@@ -348,6 +371,10 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(4096)
         while (true) {
+            if (Thread.currentThread().isInterrupted) {
+                call.cancel()
+                throw CancellationException("Confidential request interrupted")
+            }
             val maxRead = minOf(buffer.size, CONFIDENTIAL_RESPONSE_BODY_LIMIT - output.size() + 1)
             val n = it.read(buffer, 0, maxRead)
             if (n < 0) break
@@ -477,6 +504,14 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
     }
 
     internal companion object {
+        internal fun isInterruptIoException(error: IOException): Boolean {
+            if (error is SocketTimeoutException) return false
+            if (error is InterruptedIOException) {
+                if (error.message == "timeout" && !Thread.currentThread().isInterrupted) return false
+                return true
+            }
+            return error is ClosedByInterruptException || error is FileLockInterruptionException
+        }
         const val BODY_LIMIT = 4 * 1024 * 1024
         private const val REQUEST_BODY_LIMIT = 65536
         const val CONFIDENTIAL_MAX_REQUEST_BODY_BYTES = 787_456
@@ -484,7 +519,22 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         private const val CONFIDENTIAL_MAX_SAFE_INTEGER = 9_007_199_254_740_991L
         private val PLAIN_NON_NEGATIVE_DECIMAL = Regex("^(?:0|[1-9][0-9]{0,15})$")
 
+        private val ANY_CASE_UUID = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+        /** Broad confidential-route fence blocking generic `send()` for 5+ segments and any-case org UUIDs. */
         internal fun isConfidentialPath(path: String): Boolean {
+            if (!staysOnOrigin(path)) return false
+            val segments = path.substring(1).split('/')
+            return segments.size >= 5 &&
+                segments[0] == "api" &&
+                segments[1] == "v1" &&
+                segments[2] == "organisations" &&
+                ANY_CASE_UUID.matches(segments[3]) &&
+                segments[4] == "confidential"
+        }
+
+        /** Strict canonical confidential route accepted by `sendConfidential()`. */
+        internal fun isCanonicalConfidentialPath(path: String): Boolean {
             if (!staysOnOrigin(path)) return false
             val segments = path.substring(1).split('/')
             return segments.size >= 6 &&
@@ -496,7 +546,7 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         }
 
         internal fun isConfidentialEnvelopesPath(path: String): Boolean {
-            if (!isConfidentialPath(path)) return false
+            if (!isCanonicalConfidentialPath(path)) return false
             val segments = path.substring(1).split('/')
             return segments.size == 8 &&
                 segments[5] == "rooms" &&
@@ -505,7 +555,7 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         }
 
         internal fun isConfidentialDiscoveryPath(path: String): Boolean {
-            if (!isConfidentialPath(path)) return false
+            if (!isCanonicalConfidentialPath(path)) return false
             val segments = path.substring(1).split('/')
             return segments.size == 8 &&
                 segments[5] == "rooms" &&
@@ -514,7 +564,7 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         }
 
         internal fun isConfidentialOperationReadPath(path: String): Boolean {
-            if (!isConfidentialPath(path)) return false
+            if (!isCanonicalConfidentialPath(path)) return false
             val segments = path.substring(1).split('/')
             return segments.size == 9 &&
                 segments[5] == "rooms" &&
@@ -524,7 +574,7 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         }
 
         internal fun encodeConfidentialQuery(path: String, query: List<Pair<String, String>>): String? {
-            if (!isConfidentialPath(path)) return null
+            if (!isCanonicalConfidentialPath(path)) return null
             if (query.isEmpty()) return ""
             val allowEnvelopes = isConfidentialEnvelopesPath(path)
             val allowDiscovery = isConfidentialDiscoveryPath(path)

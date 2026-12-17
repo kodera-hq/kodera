@@ -4,6 +4,7 @@ import io.kodera.android.client.confidential.CommitSettlement
 import io.kodera.android.client.confidential.ConfidentialAuthorityInvalidatedException
 import io.kodera.android.client.confidential.ConfidentialClaimStorageException
 import io.kodera.android.client.confidential.ConfidentialClaimTarget
+import io.kodera.android.client.confidential.ConfidentialDeliveryReceipt
 import io.kodera.android.client.confidential.ConfidentialEnvelopeKind
 import io.kodera.android.client.confidential.ConfidentialEnvelopePage
 import io.kodera.android.client.confidential.ConfidentialEpochCommitted
@@ -46,10 +47,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.concurrent.CancellationException
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], manifest = Config.NONE)
@@ -119,10 +123,11 @@ class ConfidentialRelayVaultBridgeTests {
         val store1 = openStore()
         seedInitialRoom(store1, authority1, epoch = 2uL, cursor = 5uL)
 
-        // Retain a claim slot on disk before simulated restart.
+        // Retain a claim slot and bind operationId -> claimKey1 on disk before simulated restart.
         val claimStore1 = FileConfidentialClaimKeyStore(store1.vaultDir, authority1, checkNotMainThread = {})
         val claimBody = """{"deviceId":"$deviceId","epoch":2,"targetDeviceId":"$targetId"}""".toByteArray(Charsets.US_ASCII)
         claimStore1.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(claimKey1, claimBody) }
+        claimStore1.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, claimKey1)))
 
         // Verify POSIX permissions on claim-slots dir and slots.json when supported.
         val slotsDir = File(store1.vaultDir, FileConfidentialClaimKeyStore.DIRECTORY_NAME)
@@ -532,12 +537,15 @@ class ConfidentialRelayVaultBridgeTests {
         assertEquals("Replacement claimKey2 MUST remain untouched!", claimKey2, claimStore2.load(roomId, targetId, 2L)?.idempotencyKey)
     }
 
-    @Test fun vaultBridgePinsVerifiesAndRetiresTwoPhaseHistoryPinOnVisibleDelivery() {
+    @Test fun vaultBridgePinsVerifiesRetiresExactPinAndDiscardsUncommittedPinOnCasFailure() {
         val authority = ConfidentialAuthorityToken()
         val store = openStore()
         seedInitialRoom(store, authority, epoch = 1uL, cursor = 1uL)
         val claimStore = FileConfidentialClaimKeyStore(store.vaultDir, authority, checkNotMainThread = {})
 
+        val digest2 = "56".repeat(32)
+        val digest3 = "78".repeat(32)
+        var forceCasConflict = false
         val provider = object : ConfidentialEngineTransactionProvider {
             override fun nextRoomTransaction(
                 roomId: String,
@@ -546,7 +554,7 @@ class ConfidentialRelayVaultBridgeTests {
                 effectiveCursor: ULong,
             ): ConfidentialEngineRoomTransaction {
                 val nextCp = checkpoint(false, "msg-$effectiveCursor")
-                val digest = "56".repeat(32)
+                val digest = if (effectiveCursor == 2uL) digest2 else digest3
                 val pin = ConfidentialHistoryPin(
                     scope = current.scope,
                     expectedGeneration = current.generation,
@@ -554,15 +562,16 @@ class ConfidentialRelayVaultBridgeTests {
                     checkpointSha256 = nextCp.digest(),
                     cursor = effectiveCursor,
                     receipts = ConfidentialList(listOf(ConfidentialHistoryReceipt(effectiveCursor, "mls:$effectiveCursor:$digest", digest))),
-                    sealedHistory = ConfidentialBytes("KRY1-msg".toByteArray()),
+                    sealedHistory = ConfidentialBytes("KRY1-msg-$effectiveCursor".toByteArray()),
                 )
                 return ConfidentialEngineRoomTransaction(
+                    // When forceCasConflict is true, pinHistory succeeds at current.generation while CAS conflicts on marksGen!
                     expectedRoomGeneration = current.generation,
-                    expectedMarksGeneration = current.marksGeneration,
+                    expectedMarksGeneration = if (forceCasConflict) current.marksGeneration + 99uL else current.marksGeneration,
                     epoch = epoch,
                     cursor = effectiveCursor,
                     checkpoint = nextCp,
-                    marks = ConfidentialBytes("marks-msg".toByteArray()),
+                    marks = ConfidentialBytes("marks-msg-$effectiveCursor".toByteArray()),
                     historyPin = pin,
                 )
             }
@@ -570,10 +579,148 @@ class ConfidentialRelayVaultBridgeTests {
         }
         val bridge = ConfidentialRelayVaultBridge(store, claimStore, authority, provider, enabledGate)
 
-        assertEquals(ConfidentialPersistenceAck.Committed(1L, 2L), bridge.didAdvanceState(roomId, 1L, 2L))
-        assertEquals("Pin must remain pending until visible delivery completes", 1, store.pendingHistoryPins().size)
-        assertTrue(bridge.didDeliverVisibleHistory(roomId, 2L))
-        assertTrue("Pin must be retired after visible delivery", store.pendingHistoryPins().isEmpty())
+        // 1) CAS failure AFTER pinHistory MUST discard the uncommitted pin cleanly!
+        forceCasConflict = true
+        assertEquals(ConfidentialPersistenceAck.Unavailable, bridge.didAdvanceState(roomId, 1L, 2L))
+        assertTrue("Uncommitted pin MUST be discarded after CAS failure", store.pendingHistoryPins().isEmpty())
+
+        // 2) Commit two pins at seq=2 and seq=3.
+        forceCasConflict = false
+        assertEquals(ConfidentialPersistenceAck.Committed(1L, 2L, hasHistoryPin = true), bridge.didAdvanceState(roomId, 1L, 2L))
+        assertEquals(ConfidentialPersistenceAck.Committed(1L, 3L, hasHistoryPin = true), bridge.didAdvanceState(roomId, 1L, 3L))
+        assertEquals(2, store.pendingHistoryPins().size)
+
+        // 3) Empty or wrong visible receipts MUST return false WITHOUT retiring the pin!
+        assertFalse(bridge.didDeliverVisibleHistory(roomId, 2L, emptyList()))
+        assertFalse(bridge.didDeliverVisibleHistory(roomId, 2L, listOf(ConfidentialDeliveryReceipt(2L, "wrong-id", digest2))))
+        assertEquals(2, store.pendingHistoryPins().size)
+
+        // 4) Retiring seq=3 with its real receipt retires ONLY seq=3 (NEVER bulk-retiring seq=2)!
+        val receipt3 = ConfidentialDeliveryReceipt(3L, "mls:3:$digest3", digest3)
+        assertTrue(bridge.didDeliverVisibleHistory(roomId, 3L, listOf(receipt3)))
+        assertEquals(1, store.pendingHistoryPins().size)
+        assertEquals(2uL, store.pendingHistoryPins().single().cursor)
+
+        // 5) Retiring seq=2 with its real receipt retires the remaining pin.
+        val receipt2 = ConfidentialDeliveryReceipt(2L, "mls:2:$digest2", digest2)
+        assertTrue(bridge.didDeliverVisibleHistory(roomId, 2L, listOf(receipt2)))
+        assertTrue(store.pendingHistoryPins().isEmpty())
+    }
+
+    @Test fun crashRestartReloadsCommittedHistoryPinAndReplaysBeforeFeedAdvancement() {
+        val authority1 = ConfidentialAuthorityToken()
+        val store1 = openStore()
+        seedInitialRoom(store1, authority1, epoch = 1uL, cursor = 1uL)
+        val claimStore1 = FileConfidentialClaimKeyStore(store1.vaultDir, authority1, checkNotMainThread = {})
+        val digest2 = "ab".repeat(32)
+        val provider1 = object : ConfidentialEngineTransactionProvider {
+            override fun nextRoomTransaction(
+                roomId: String,
+                current: ConfidentialRoomRecord,
+                epoch: ULong,
+                effectiveCursor: ULong,
+            ): ConfidentialEngineRoomTransaction {
+                val nextCp = checkpoint(false, "msg-$effectiveCursor")
+                val pin = ConfidentialHistoryPin(
+                    scope = current.scope,
+                    expectedGeneration = current.generation,
+                    generation = current.generation + 1uL,
+                    checkpointSha256 = nextCp.digest(),
+                    cursor = effectiveCursor,
+                    receipts = ConfidentialList(listOf(ConfidentialHistoryReceipt(effectiveCursor, "mls:$effectiveCursor:$digest2", digest2))),
+                    sealedHistory = ConfidentialBytes("KRY1-crash-recovery".toByteArray()),
+                )
+                return ConfidentialEngineRoomTransaction(
+                    expectedRoomGeneration = current.generation,
+                    expectedMarksGeneration = current.marksGeneration,
+                    epoch = epoch,
+                    cursor = effectiveCursor,
+                    checkpoint = nextCp,
+                    marks = ConfidentialBytes("marks-crash".toByteArray()),
+                    historyPin = pin,
+                )
+            }
+            override fun terminalStopTransaction(roomId: String, current: ConfidentialRoomRecord, stop: ConfidentialRoomStop) = null
+        }
+        val bridge1 = ConfidentialRelayVaultBridge(store1, claimStore1, authority1, provider1, enabledGate)
+        // Commit room CAS + history pin at cursor=2, then simulate process crash BEFORE visible delivery!
+        assertEquals(ConfidentialPersistenceAck.Committed(1L, 2L, hasHistoryPin = true), bridge1.didAdvanceState(roomId, 1L, 2L))
+        assertEquals(1, store1.pendingHistoryPins().size)
+
+        // Full restart with brand-new store, claim store, bridge, and coordinator!
+        val authority2 = ConfidentialAuthorityToken()
+        val store2 = openStore()
+        val claimStore2 = FileConfidentialClaimKeyStore(store2.vaultDir, authority2, checkNotMainThread = {})
+        val bridge2 = ConfidentialRelayVaultBridge(store2, claimStore2, authority2, provider1, enabledGate)
+        assertEquals(2L, bridge2.initialCursor(roomId))
+        val pending = bridge2.pendingVisibleDeliveries(roomId)
+        assertEquals(1, pending.size)
+        assertEquals(2L, pending.single().cursor)
+        assertArrayEquals("KRY1-crash-recovery".toByteArray(), pending.single().sealedHistory)
+
+        val relay = object : ConfidentialRelayApi {
+            override fun discoverRoom(organisationId: String, roomId: String, deviceId: String) =
+                ConfidentialRelayResult.Success(ConfidentialRoomDiscovery(roomId, channelId, 1L, "io.kodera.mls.v1", false, listOf(deviceId), 2L, "a".repeat(64), "2026-12-17T00:00:00Z", emptyList()))
+            override fun listEnvelopes(organisationId: String, roomId: String, deviceId: String, after: Long) =
+                ConfidentialRelayResult.Success(ConfidentialEnvelopePage(roomId, "io.kodera.mls.v1", 1L, false, false, after, listOf(ownRosterEntry), emptyList()))
+            override fun registerDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun revokeDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun publishKeyPackage(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun createRoom(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun claimKeyPackage(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun commitEpoch(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun retireRoomDevice(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun sendEnvelope(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun readOperation(organisationId: String, roomId: String, operationId: String, operation: ConfidentialRecordedOperation, signedBody: ByteArray) = throw UnsupportedOperationException()
+            override fun publishVerificationBundle(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun getKeyBackup(organisationId: String) = throw UnsupportedOperationException()
+            override fun publishKeyBackup(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun discardKeyBackup(organisationId: String) = throw UnsupportedOperationException()
+        }
+        val acked = mutableListOf<Long>()
+        val engine = object : ConfidentialRoomEngine {
+            override fun restore(roomId: String, roster: List<ConfidentialRosterEntry>) = ConfidentialRestoreResult.State(1L, confirmedSequence = 2L)
+            override fun create(roomId: String) = 0L
+            override fun join(roomId: String, welcome: ConfidentialRelayEnvelope, roster: List<ConfidentialRosterEntry>) = 1L
+            override fun ingest(roomId: String, envelope: ConfidentialRelayEnvelope, roster: List<ConfidentialRosterEntry>) = ConfidentialIngestResult.Skipped
+            override fun stageAdd(roomId: String, target: ConfidentialKeyPackageClaim, roster: List<ConfidentialRosterEntry>) = throw UnsupportedOperationException()
+            override fun stageRotate(roomId: String, roster: List<ConfidentialRosterEntry>) = throw UnsupportedOperationException()
+            override fun confirmPendingCommit(roomId: String, pendingCommitId: String, sequence: Long) = 1L
+            override fun abortPendingCommit(roomId: String, pendingCommitId: String, roster: List<ConfidentialRosterEntry>) = 1L
+            override fun prepareApplicationMessage(roomId: String, plaintext: ByteArray) = throw UnsupportedOperationException()
+            override fun signClaimKeyPackage(roomId: String, targetDeviceId: String, epoch: Long) = throw UnsupportedOperationException()
+            override fun acknowledgeDelivery(roomId: String, sequence: Long): Boolean {
+                acked.add(sequence)
+                return true
+            }
+            override fun halt(roomId: String, stop: ConfidentialRoomStop) = true
+            override fun readStop(roomId: String): ConfidentialRoomStop? = null
+        }
+
+        // 1) Without onReplayPendingDelivery, coordinator MUST fail closed (STORAGE) and leave pin intact!
+        val cNoReplay = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            claimStore2, bridge2, enabledGate, initialCursor = bridge2.initialCursor(roomId),
+        )
+        assertEquals(ConfidentialRoomFailure.STORAGE, cNoReplay.sync().failure)
+        assertEquals(1, store2.pendingHistoryPins().size)
+
+        // 2) With real onReplayPendingDelivery returning visible receipts, pin is replayed, retired, and room reaches READY!
+        val replayedPayloads = mutableListOf<ByteArray>()
+        val cReplay = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            claimStore2, bridge2, enabledGate, initialCursor = bridge2.initialCursor(roomId),
+            onReplayPendingDelivery = { delivery ->
+                replayedPayloads.add(delivery.sealedHistory)
+                delivery.receipts
+            },
+        )
+        val snap = cReplay.sync()
+        assertEquals(ConfidentialRoomPhase.READY, snap.phase)
+        assertEquals(1, replayedPayloads.size)
+        assertArrayEquals("KRY1-crash-recovery".toByteArray(), replayedPayloads.single())
+        assertEquals(listOf(2L), acked)
+        assertTrue("Replayed pin MUST be retired durably on disk", openStore().pendingHistoryPins().isEmpty())
     }
 
     @Test fun claimStoreEnforcesStrictPosixHonestFsyncPostMoveAuthorityAndInitialCursorPropagatesCorruption() {
@@ -615,6 +762,24 @@ class ConfidentialRelayVaultBridgeTests {
             fail("Expected ConfidentialClaimStorageException on fsync IOException")
         } catch (_: ConfidentialClaimStorageException) {
             // Expected.
+        }
+
+        // Interruption exceptions (ClosedByInterruptException / InterruptedIOException) propagate as CancellationException!
+        for ((index, interruptError) in listOf<IOException>(ClosedByInterruptException(), InterruptedIOException("interrupted")).withIndex()) {
+            val interruptStore = FileConfidentialClaimKeyStore(
+                vaultDir = store.vaultDir,
+                authority = authority,
+                maxSlots = 16,
+                checkNotMainThread = {},
+                afterMoveObserver = null,
+                directorySync = { throw interruptError },
+            )
+            try {
+                interruptStore.retainOrLoad(roomId, targetId, 98L - index) { ConfidentialRetainedClaim(claimKey2, body) }
+                fail("Expected CancellationException for $interruptError")
+            } catch (_: CancellationException) {
+                assertTrue("Interrupt flag must be preserved", Thread.interrupted())
+            }
         }
 
         // Post-move authority invalidation check MUST throw ConfidentialAuthorityInvalidatedException!

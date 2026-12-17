@@ -197,9 +197,39 @@ class InMemoryConfidentialClaimKeyStore(
 
 /** Explicit persistence acknowledgement separating durable commits from verified replays and failures. */
 sealed interface ConfidentialPersistenceAck {
-    data class Committed(val epoch: Long, val cursor: Long) : ConfidentialPersistenceAck
+    data class Committed(
+        val epoch: Long,
+        val cursor: Long,
+        val hasHistoryPin: Boolean = false,
+    ) : ConfidentialPersistenceAck
     data class VerifiedReplay(val epoch: Long, val persistedCursor: Long) : ConfidentialPersistenceAck
     data object Unavailable : ConfidentialPersistenceAck
+}
+
+/** Receipt returned by the visible-history writer to prove durable visible delivery before pin retirement. */
+data class ConfidentialDeliveryReceipt(
+    val sequence: Long,
+    val receiptId: String,
+    val digest: String,
+) {
+    init {
+        require(sequence in 0L..CONFIDENTIAL_MAX_SAFE_INTEGER) { "Invalid receipt sequence" }
+        require(receiptId.isNotEmpty() && digest.length == 64) { "Invalid delivery receipt" }
+    }
+}
+
+/** Committed but unretired history pin reloaded from durable vault storage after a crash or restart. */
+class ConfidentialPendingDelivery(
+    val roomId: String,
+    val cursor: Long,
+    receipts: List<ConfidentialDeliveryReceipt>,
+    sealedHistory: ByteArray,
+) {
+    val receipts: List<ConfidentialDeliveryReceipt> = receipts.toList()
+    private val rawHistory: ByteArray = sealedHistory.copyOf()
+    val sealedHistory: ByteArray get() = rawHistory.copyOf()
+
+    override fun toString(): String = "ConfidentialPendingDelivery(roomId=$roomId, cursor=$cursor, receipts=${receipts.size})"
 }
 
 sealed interface ConfidentialHaltReadResult {
@@ -214,7 +244,12 @@ sealed interface ConfidentialHaltReadResult {
 /** Persistence and halt-obligation bridge implemented by `:app`'s G-05 vault bridge. */
 interface ConfidentialRoomPersistence {
     fun didAdvanceState(roomId: String, epoch: Long, cursor: Long): ConfidentialPersistenceAck
-    fun didDeliverVisibleHistory(roomId: String, visibleCursor: Long): Boolean = true
+    fun didDeliverVisibleHistory(
+        roomId: String,
+        sequence: Long,
+        visibleReceipts: List<ConfidentialDeliveryReceipt>,
+    ): Boolean = true
+    fun pendingVisibleDeliveries(roomId: String): List<ConfidentialPendingDelivery> = emptyList()
     fun readHaltObligation(roomId: String): ConfidentialHaltReadResult
     fun writeHaltObligation(roomId: String, stop: ConfidentialRoomStop): Boolean
     fun clearHaltObligation(roomId: String)
@@ -535,7 +570,8 @@ class ConfidentialRelayCoordinator(
     initialCursor: Long = 0L,
     private val pageBudget: Int = DEFAULT_PAGE_BUDGET,
     private val uuidGenerator: () -> String = { UUID.randomUUID().toString() },
-    private val onMessageDelivered: ((ConfidentialDeliveredMessage) -> Boolean)? = null,
+    private val onMessageDelivered: ((ConfidentialDeliveredMessage) -> List<ConfidentialDeliveryReceipt>?)? = null,
+    private val onReplayPendingDelivery: ((ConfidentialPendingDelivery) -> List<ConfidentialDeliveryReceipt>?)? = null,
     onWaiterEnqueued: (() -> Unit)? = null,
 ) {
     init {
@@ -653,10 +689,7 @@ class ConfidentialRelayCoordinator(
                         !authoritative.commitRequestBody.contentEquals(pending.commitRequestBody)) {
                         throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
                     }
-                    val merged = authoritative.withClaimTargets(
-                        pending.claimTargets + claimStore.loadOperationClaims(roomId, pending.id)
-                    )
-                    publishCommitInternal(merged)
+                    publishCommitInternal(authoritative)
                 }
                 is ConfidentialRestoreResult.Withheld -> {
                     stopOnReadmission(headPage, restored.epoch, cursor)
@@ -666,7 +699,7 @@ class ConfidentialRelayCoordinator(
                         !parked.commitRequestBody.contentEquals(pending.commitRequestBody)) {
                         throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
                     }
-                    settleWithheldForSettlement(parked, pending.claimTargets)
+                    settleWithheldForSettlement(parked)
                 }
                 ConfidentialRestoreResult.Absent -> throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
                 is ConfidentialRestoreResult.Refused -> {
@@ -974,6 +1007,9 @@ class ConfidentialRelayCoordinator(
                 maxHead = maxOf(maxHead, localEpoch)
             }
 
+            // Crash recovery: replay & retire any committed unretired history pins BEFORE normal feed advancement.
+            flushPendingDeliveries()
+
             var reread = false
             for (envelope in page.envelopes) {
                 checkNotCancelled()
@@ -1161,19 +1197,27 @@ class ConfidentialRelayCoordinator(
             is ConfidentialIngestResult.MessageDelivered -> {
                 val activeEpoch = epoch ?: envelope.epoch
                 val previousDurable = durableCursor
-                persistProgress(activeEpoch, envelope.sequence)
+                val committedHasPin = persistProgress(activeEpoch, envelope.sequence)
                 try {
-                    val delivered = onMessageDelivered?.invoke(
-                        ConfidentialDeliveredMessage(
-                            roomId = roomId,
-                            sequence = reply.sequence,
-                            senderDeviceId = reply.senderDeviceId,
-                            plaintextPayload = reply.plaintextPayload,
-                        )
-                    ) ?: true
-                    if (!delivered) throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-                    if (!persistence.didDeliverVisibleHistory(roomId, envelope.sequence)) {
-                        throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                    val deliveryHandler = onMessageDelivered
+                    if (deliveryHandler == null) {
+                        // Fail closed whenever a durable history pin was committed without a visible-delivery handler.
+                        if (committedHasPin) throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                    } else {
+                        val receipts = deliveryHandler.invoke(
+                            ConfidentialDeliveredMessage(
+                                roomId = roomId,
+                                sequence = reply.sequence,
+                                senderDeviceId = reply.senderDeviceId,
+                                plaintextPayload = reply.plaintextPayload,
+                            )
+                        ) ?: throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                        if (committedHasPin && receipts.isEmpty()) {
+                            throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                        }
+                        if (!persistence.didDeliverVisibleHistory(roomId, envelope.sequence, receipts)) {
+                            throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                        }
                     }
                     if (!engine.acknowledgeDelivery(roomId, envelope.sequence)) {
                         throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
@@ -1262,7 +1306,7 @@ class ConfidentialRelayCoordinator(
                 val abortedEpoch = engine.abortPendingCommit(roomId, pending.id, roster)
                 persistProgress(abortedEpoch, cursor)
                 updateState(epoch = abortedEpoch)
-                settleOperationClaimTargets(pending.id, pending.claimTargets)
+                settleOperationClaimTargets(pending.id)
                 CommitSettlement.Aborted(
                     if (decision.status == 403) ConfidentialCommitAbortReason.Forbidden
                     else ConfidentialCommitAbortReason.Refused(decision.status)
@@ -1272,7 +1316,7 @@ class ConfidentialRelayCoordinator(
                 val abortedEpoch = engine.abortPendingCommit(roomId, pending.id, roster)
                 persistProgress(abortedEpoch, cursor)
                 updateState(epoch = abortedEpoch)
-                settleOperationClaimTargets(pending.id, pending.claimTargets)
+                settleOperationClaimTargets(pending.id)
                 CommitSettlement.Aborted(ConfidentialCommitAbortReason.Superseded)
             }
             CommitDecision.Undecided -> {
@@ -1291,13 +1335,13 @@ class ConfidentialRelayCoordinator(
         mustReach = maxOf(mustReach, commitSequence)
         confirmedInDrain = true
         updateState(epoch = confirmedEpoch)
-        settleOperationClaimTargets(pending.id, pending.claimTargets)
+        settleOperationClaimTargets(pending.id)
         claimStore.pruneEpochsBelow(roomId, confirmedEpoch)
         return CommitSettlement.Confirmed(commitSequence, confirmedEpoch)
     }
 
     private fun settleWithheld(parked: ConfidentialParkedCommit?) {
-        when (val settlement = settleWithheldForSettlement(parked, emptyList())) {
+        when (val settlement = settleWithheldForSettlement(parked)) {
             is CommitSettlement.Confirmed -> Unit
             is CommitSettlement.Aborted -> {
                 val mapped = when (settlement.reason) {
@@ -1313,13 +1357,11 @@ class ConfidentialRelayCoordinator(
 
     private fun settleWithheldForSettlement(
         parked: ConfidentialParkedCommit?,
-        extraClaimTargets: List<ConfidentialClaimTarget>,
     ): CommitSettlement {
         honourObligation()
         if (parked == null) throw CoordinatorStop(ConfidentialRoomFailure.UNAUTHORISED)
         val staged = parseCommitIdentity(parked.commitRequestBody)
             ?: throw CoordinatorStop(ConfidentialRoomFailure.UNAUTHORISED)
-        val combinedTargets = (parked.claimTargets + extraClaimTargets).distinct()
 
         return when (val decision = decideCommit(parked.id, parked.commitRequestBody, staged)) {
             is CommitDecision.Accepted -> {
@@ -1330,18 +1372,19 @@ class ConfidentialRelayCoordinator(
                     throw CoordinatorStop(ConfidentialRoomFailure.NOT_READY)
                 }
                 val pending = restored.pendingCommit
-                if (pending == null || pending.id != parked.id) {
+                if (pending == null ||
+                    pending.id != parked.id ||
+                    !pending.commitRequestBody.contentEquals(parked.commitRequestBody)) {
                     throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
                 }
                 // Confirm directly at Core's sequence with 0 commitEpoch publish attempts!
-                val mergedPending = pending.withClaimTargets(combinedTargets)
-                finalizeConfirmedCommit(mergedPending, decision.commitSequence)
+                finalizeConfirmedCommit(pending, decision.commitSequence)
             }
             is CommitDecision.Refused -> {
                 val abortedEpoch = engine.abortPendingCommit(roomId, parked.id, roster)
                 persistProgress(abortedEpoch, cursor)
                 updateState(epoch = abortedEpoch)
-                settleOperationClaimTargets(parked.id, combinedTargets)
+                settleOperationClaimTargets(parked.id)
                 CommitSettlement.Aborted(
                     if (decision.status == 403) ConfidentialCommitAbortReason.Forbidden
                     else ConfidentialCommitAbortReason.Refused(decision.status)
@@ -1351,7 +1394,7 @@ class ConfidentialRelayCoordinator(
                 val abortedEpoch = engine.abortPendingCommit(roomId, parked.id, roster)
                 persistProgress(abortedEpoch, cursor)
                 updateState(epoch = abortedEpoch)
-                settleOperationClaimTargets(parked.id, combinedTargets)
+                settleOperationClaimTargets(parked.id)
                 CommitSettlement.Aborted(ConfidentialCommitAbortReason.Superseded)
             }
             CommitDecision.Undecided -> {
@@ -1362,11 +1405,12 @@ class ConfidentialRelayCoordinator(
                     throw CoordinatorStop(ConfidentialRoomFailure.NETWORK)
                 }
                 val pending = restored.pendingCommit
-                if (pending == null || pending.id != parked.id) {
+                if (pending == null ||
+                    pending.id != parked.id ||
+                    !pending.commitRequestBody.contentEquals(parked.commitRequestBody)) {
                     throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
                 }
-                val mergedPending = pending.withClaimTargets(combinedTargets)
-                publishCommitInternal(mergedPending)
+                publishCommitInternal(pending)
             }
         }
     }
@@ -1390,10 +1434,16 @@ class ConfidentialRelayCoordinator(
             roster.none { it.deviceId == target.deviceId }
         }
         if (missing.isEmpty() || headEpoch != stagedEpoch) return null
+        // Use ONLY the persisted operationClaims binding as authority for expectedKey matching.
+        val boundClaims = claimStore.loadOperationClaims(roomId, parked.id)
         val admitted = ArrayList<ConfidentialRosterEntry>(missing.size)
         for (target in missing) {
             checkNotCancelled()
+            val bound = boundClaims.firstOrNull {
+                it.targetDeviceId == target.deviceId && it.epoch == stagedEpoch
+            } ?: return null
             val retained = claimStore.load(roomId, target.deviceId, stagedEpoch) ?: return null
+            if (retained.idempotencyKey != bound.expectedKey) return null
             val outcomeResult = relay.readOperation(
                 organisationId = organisationId,
                 roomId = roomId,
@@ -1505,29 +1555,18 @@ class ConfidentialRelayCoordinator(
         }
     }
 
-    private fun settleOperationClaimTargets(operationId: String, inlineTargets: List<ConfidentialClaimTarget>) {
-        val persistedTargets = try {
-            claimStore.loadOperationClaims(roomId, operationId)
-        } catch (error: Throwable) {
-            rethrowIfCancelled(error)
-            if (error is ConfidentialAuthorityInvalidatedException) throw error
-            emptyList()
+    /**
+     * Authoritative disk-only settlement: loads bound targets strictly from [claimStore], settles
+     * each bound slot with its exact `expectedKey`, and clears the binding ONLY after every
+     * settlement completes without failure.
+     */
+    private fun settleOperationClaimTargets(operationId: String) {
+        val persistedTargets = claimStore.loadOperationClaims(roomId, operationId)
+        for (target in persistedTargets) {
+            claimStore.settle(roomId, target.targetDeviceId, target.epoch, target.expectedKey)
         }
-        val allTargets = (inlineTargets + persistedTargets).distinct()
-        for (target in allTargets) {
-            try {
-                claimStore.settle(roomId, target.targetDeviceId, target.epoch, target.expectedKey)
-            } catch (error: Throwable) {
-                rethrowIfCancelled(error)
-                if (error is ConfidentialAuthorityInvalidatedException) throw error
-                // Settlement is best-effort cleanup after commit outcome is durable; never mask commit result.
-            }
-        }
-        try {
+        if (persistedTargets.isNotEmpty()) {
             claimStore.clearOperationClaims(roomId, operationId)
-        } catch (error: Throwable) {
-            rethrowIfCancelled(error)
-            if (error is ConfidentialAuthorityInvalidatedException) throw error
         }
     }
 
@@ -1577,9 +1616,10 @@ class ConfidentialRelayCoordinator(
         }
     }
 
-    private fun persistProgress(newEpoch: Long, newCursor: Long) {
+    /** Returns `true` if a durable G-05 history pin was committed with this state advance. */
+    private fun persistProgress(newEpoch: Long, newCursor: Long): Boolean {
         val ack = persistence.didAdvanceState(roomId, newEpoch, newCursor)
-        when (ack) {
+        return when (ack) {
             is ConfidentialPersistenceAck.Committed -> {
                 if (ack.epoch != newEpoch || ack.cursor < newCursor || ack.cursor < durableCursor) {
                     throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
@@ -1588,18 +1628,48 @@ class ConfidentialRelayCoordinator(
                     durableCursor = ack.cursor
                     cursor = ack.cursor
                 }
+                ack.hasHistoryPin
             }
             is ConfidentialPersistenceAck.VerifiedReplay -> {
-                if (ack.epoch != newEpoch || ack.persistedCursor < durableCursor) {
+                if (ack.epoch != newEpoch || ack.persistedCursor < newCursor || ack.persistedCursor < durableCursor) {
                     throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
                 }
                 synchronized(stateLock) {
                     durableCursor = ack.persistedCursor
                     cursor = maxOf(cursor, ack.persistedCursor)
                 }
+                false
             }
             ConfidentialPersistenceAck.Unavailable -> {
                 throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+            }
+        }
+    }
+
+    /** Replays and retires any committed unretired history pins reloaded from durable vault storage. */
+    private fun flushPendingDeliveries() {
+        val pending = persistence.pendingVisibleDeliveries(roomId)
+        if (pending.isEmpty()) return
+        val replayHandler = onReplayPendingDelivery
+            ?: throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+        for (delivery in pending) {
+            checkNotCancelled()
+            val receipts = replayHandler.invoke(delivery)
+                ?: throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+            if (receipts.isEmpty()) throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+            if (!persistence.didDeliverVisibleHistory(roomId, delivery.cursor, receipts)) {
+                throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+            }
+            if (!engine.acknowledgeDelivery(roomId, delivery.cursor)) {
+                throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+            }
+            synchronized(stateLock) {
+                if (delivery.cursor > durableCursor) {
+                    durableCursor = delivery.cursor
+                }
+                if (delivery.cursor > cursor) {
+                    cursor = delivery.cursor
+                }
             }
         }
     }
