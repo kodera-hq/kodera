@@ -87,19 +87,19 @@ private actor FailingPersistenceHook: ConfidentialCoordinatorPersistenceHook {
 
 private actor MockRelayTransport: ConfidentialRelayTransport {
     var discoverHandler: @Sendable () async throws(ConfidentialRelayError) -> ConfidentialRoomDiscovery
-    var listHandler: @Sendable (UInt64) async throws(ConfidentialRelayError) -> ConfidentialEnvelopePage = { _ in
+    var listHandler: @Sendable (UInt64) async throws(ConfidentialRelayError) -> ConfidentialEnvelopePage = { (_: UInt64) async throws(ConfidentialRelayError) in
         throw ConfidentialRelayError.transport(.other)
     }
-    var commitHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialEpochCommitted = { _, _ in
+    var commitHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialEpochCommitted = { (_: Data, _: String) async throws(ConfidentialRelayError) in
         throw ConfidentialRelayError.transport(.other)
     }
-    var claimHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim = { _, _ in
+    var claimHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim = { (_: Data, _: String) async throws(ConfidentialRelayError) in
         throw ConfidentialRelayError.transport(.other)
     }
     var readOperationHandler: @Sendable (String, ConfidentialRecordedOperationName, Data) async throws(ConfidentialRelayError) -> ConfidentialOperationOutcome = { _, op, _ in
         .unknown(operation: op.kind, requestEpoch: 0)
     }
-    var sendHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialEnvelopeAccepted = { _, _ in
+    var sendHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialEnvelopeAccepted = { (_: Data, _: String) async throws(ConfidentialRelayError) in
         throw ConfidentialRelayError.transport(.other)
     }
 
