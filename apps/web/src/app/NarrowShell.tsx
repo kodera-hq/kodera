@@ -9,16 +9,14 @@ import { Drawer } from '../ui/Drawer/Drawer'
 import { KoderaMark } from '../ui/icons/KoderaMark'
 import { ModuleGlyph } from '../ui/icons/ModuleGlyph'
 import { openWorkspaceCommand } from '../features/workspace/WorkspaceMenu'
-import { useCachedWorkspace } from '../features/workspace/workspaceCache'
 import { TabGlyph } from '../ui/icons/TabGlyph'
 import type { TabGlyphName } from '../ui/icons/TabGlyph'
 import { ACCOUNT_ITEMS, accountRoleLabelKey } from './accountItems'
 import type { AccountItem } from './accountItems'
-import { isDemoActive } from './interactiveDemo'
 import { OrgSwitcher } from './OrgSwitcher'
 import type { OrgSwitcherMembership, OrgSwitcherOrganisation } from './OrgSwitcher'
 import { consoleSurface, moduleGlyphName, railSurfaces, type ModuleGlyphName } from './railModules'
-import { otherApplications, useTenantApplications } from './tenantApplications'
+import { hasWorkspaceSurface, otherApplications, useTenantApplications } from './tenantApplications'
 import { navItemsFor } from './Sidebar'
 import type { NavArea, OrganisationRole } from './Sidebar'
 import type { UserBlockUser } from './UserBlock'
@@ -389,13 +387,9 @@ export function NarrowTabBar({ org, organisationId, role }: NarrowTabBarProps) {
   usePublishedHeight(bar, '--shell-tab-bar-block')
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const { apps: tenantApps, noTenantYet } = useTenantApplications(organisationId)
-  const cachedWorkspace = useCachedWorkspace(organisationId)
   const workspaceSurface = railSurfaces().find((item) => item.surface === 'workspace')
-  const hasMessaging = isDemoActive(org) || tenantApps.some((app) => app.code === 'messaging')
-  const memberBeforeTenant = noTenantYet && role === 'org_member'
   const showWorkspace =
-    workspaceSurface !== undefined &&
-    (hasMessaging || memberBeforeTenant || cachedWorkspace !== undefined)
+    workspaceSurface !== undefined && hasWorkspaceSurface(org, tenantApps, noTenantYet, role)
   const allowed = navItemsFor(role)
   const tabs = allowed.flatMap((item) => {
     const placement = NAV_PLACEMENT[item.area]

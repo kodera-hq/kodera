@@ -81,13 +81,21 @@ const UNREAD_ROOMS: readonly RoomSummary[] = [
   },
 ]
 
+const workspaceState = vi.hoisted(() => ({ live: true }))
+
 function WorkspaceStub() {
+  if (!workspaceState.live) return <h1>Votre espace de travail est en préparation</h1>
+  return <LiveWorkspaceStub />
+}
+
+function LiveWorkspaceStub() {
   useTabTitle(UNREAD_ROOMS)
   return <h1>Espace</h1>
 }
 
 beforeEach(() => {
   document.title = 'Kodera'
+  workspaceState.live = true
 })
 
 afterEach(async () => {
@@ -197,5 +205,16 @@ describe('distinct document titles across organisation routes', () => {
       await i18n.changeLanguage('en')
     })
     await waitFor(() => expect(document.title).toBe('People — Kodera'))
+  })
+
+  it('sets a distinct route fallback title on non-live workspace setup/failed screens', async () => {
+    workspaceState.live = false
+    await openLayout('/acme-sa/workspace')
+    await waitFor(() => expect(document.title).toBe('Espace de travail — Kodera'))
+
+    await act(async () => {
+      await i18n.changeLanguage('en')
+    })
+    await waitFor(() => expect(document.title).toBe('Workspace — Kodera'))
   })
 })

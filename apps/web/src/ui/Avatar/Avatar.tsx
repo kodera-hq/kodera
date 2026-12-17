@@ -94,10 +94,10 @@ export function initialsOf(name: string): string {
 }
 
 /**
- * A 32 px circle — COMPONENTS.md gives no other size for this primitive. The
- * one exception is `size="xs"`, the 20 px face beside a name in Espace's
- * sidebar and thread links; the default stays 32 px, so a table row cannot get
- * it wrong.
+ * A circular avatar primitive across the five design-system sizes: `xs` (20 px)
+ * for inline sidebar/thread rows, `sm` (24 px) for compact channel-header
+ * facepiles, `md` (32 px default) for tables, lists and messages, `lg` (40 px)
+ * for prominent member headers, and `xl` (64 px) for the Kodera Passport card.
  *
  * The rendered element is an `<img>` with a photo or a `<span>` without one,
  * so the ref this forwards is typed over their union — either branch below
@@ -124,15 +124,13 @@ export const Avatar = forwardRef<HTMLImageElement | HTMLSpanElement, AvatarProps
   const [broken, setBroken] = useState<string | null>(null)
   const photo = src !== undefined && src !== broken ? src : undefined
   const accessibleName = onlineLabel === undefined ? name : `${name}, ${onlineLabel}`
-  const compactDot = size === 'xs' || size === 'sm'
   const dot =
     onlineLabel === undefined || !showPresenceDot ? null : (
       <span
         aria-hidden="true"
         data-online=""
         className={cx(
-          'absolute rounded-full bg-c-ok ring-2',
-          compactDot ? '-right-[1px] -bottom-[1px] h-[6px] w-[6px]' : 'right-0 bottom-0 h-2 w-2',
+          'absolute right-0 bottom-0 h-2 w-2 rounded-full bg-c-ok ring-2',
           presenceGround === 'sunken' ? 'ring-c-sunken' : 'ring-c-surface'
         )}
       />

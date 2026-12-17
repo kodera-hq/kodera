@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { announcedTitleKey, contentTitleKey, formatDocumentTitle } from './contentTitle'
+import {
+  announcedTitleKey,
+  claimDocumentTitle,
+  contentTitleKey,
+  formatDocumentTitle,
+} from './contentTitle'
 
 describe('contextual page title', () => {
   it('keeps the billing area on nested invoice routes', () => {
@@ -61,5 +66,32 @@ describe('document title formatting', () => {
   it('falls back to the app title when the page title is empty or identical', () => {
     expect(formatDocumentTitle('', 'Kodera')).toBe('Kodera')
     expect(formatDocumentTitle('Kodera', 'Kodera')).toBe('Kodera')
+  })
+
+  it('enforces dialog > live > route title precedence and restores lower layers on release', () => {
+    const releaseRoute = claimDocumentTitle('route', 'Espace de travail — Kodera', 'Kodera')
+    expect(document.title).toBe('Espace de travail — Kodera')
+
+    const releaseLive1 = claimDocumentTitle('live', '(1) Espace — Kodera', 'Kodera')
+    expect(document.title).toBe('(1) Espace — Kodera')
+
+    const releaseDialog = claimDocumentTitle('dialog', 'Réglages — Kodera', 'Kodera')
+    expect(document.title).toBe('Réglages — Kodera')
+
+    // Live updates while dialog is open do not steal document.title.
+    releaseLive1()
+    const releaseLive3 = claimDocumentTitle('live', '(3) Espace — Kodera', 'Kodera')
+    expect(document.title).toBe('Réglages — Kodera')
+
+    // Releasing dialog reveals the updated live title immediately.
+    releaseDialog()
+    expect(document.title).toBe('(3) Espace — Kodera')
+
+    // Releasing live falls back to the active route title, then the app title.
+    releaseLive3()
+    expect(document.title).toBe('Espace de travail — Kodera')
+
+    releaseRoute()
+    expect(document.title).toBe('Kodera')
   })
 })

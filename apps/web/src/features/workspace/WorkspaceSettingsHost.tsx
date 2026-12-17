@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { formatDocumentTitle } from '../../app/contentTitle'
+import { claimDocumentTitle, formatDocumentTitle } from '../../app/contentTitle'
 import type { OrganisationRole } from '../../app/Sidebar'
 import { WORKSPACE_COMMAND_EVENT } from './WorkspaceMenu'
 import { isSection, modeOf, type Section, type SettingsMode } from './admin/sections'
@@ -39,20 +39,12 @@ export function WorkspaceSettingsHost(props: WorkspaceSettingsProps) {
   const returnFocus = useRef<HTMLElement | null>(null)
   const { t } = useTranslation()
   const open = openedEpoch === epoch
-  const settingsTitle = formatDocumentTitle(
-    t('console.shell.rail.title-settings'),
-    t('console.common.app-title')
-  )
+  const appTitle = t('console.common.app-title')
+  const settingsTitle = formatDocumentTitle(t('console.shell.rail.title-settings'), appTitle)
   useEffect(() => {
     if (!open) return
-    const previous = document.title
-    document.title = settingsTitle
-    return () => {
-      if (document.title === settingsTitle) {
-        document.title = previous
-      }
-    }
-  }, [open, settingsTitle])
+    return claimDocumentTitle('dialog', settingsTitle, appTitle)
+  }, [open, settingsTitle, appTitle])
   useEffect(() => {
     const show = (section: Section, mode: SettingsMode = modeOf(section), channelId?: string) => {
       returnFocus.current =

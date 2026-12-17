@@ -1,6 +1,8 @@
 import { act, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import i18n from '@/i18n'
+import { useTabTitle } from '../espace/useTabTitle'
+import type { RoomSummary } from '../espace/matrix/store'
 import { WorkspaceSettingsHost } from './WorkspaceSettingsHost'
 import { clearWorkspaceSettingsRuntime } from './settingsRuntime'
 import { openWorkspaceCommand, WORKSPACE_COMMAND_EVENT } from './WorkspaceMenu'
@@ -143,9 +145,21 @@ it('carries channel identity into administration and resets it for other opening
   )
 })
 
-it('sets a distinct settings document title while open and restores the previous title on close', async () => {
-  document.title = '(2) Espace — Kodera'
-  render(
+function room(unread: number): RoomSummary {
+  return {
+    roomId: '!general:matrix.acme.kodera.io',
+    name: 'general',
+    alias: null,
+    kind: 'text',
+    unread,
+    mentions: 0,
+    occupancy: null,
+  }
+}
+
+function LiveWorkspaceWithSettings({ unread }: { unread: number }) {
+  useTabTitle([room(unread)])
+  return (
     <WorkspaceSettingsHost
       org="community"
       organisationId="org-community"
@@ -154,41 +168,30 @@ it('sets a distinct settings document title while open and restores the previous
       role={role}
     />
   )
+}
+
+it('keeps Settings precedence while live unread count changes and restores the latest unread title on close', async () => {
+  const { rerender } = render(<LiveWorkspaceWithSettings unread={1} />)
+  expect(document.title).toBe('(1) Espace — Kodera')
+
   act(() => openWorkspaceCommand('settings'))
   await screen.findByRole('dialog', { name: 'Settings' })
   expect(document.title).toBe('Réglages — Kodera')
 
+  // Unread messages arrive while Settings stay open: Settings keeps precedence.
+  rerender(<LiveWorkspaceWithSettings unread={3} />)
+  expect(document.title).toBe('Réglages — Kodera')
+
+  // Switching language updates the Settings title in place.
   await act(async () => {
     await i18n.changeLanguage('en')
   })
   expect(document.title).toBe('Settings — Kodera')
 
+  // Closing Settings restores the LATEST unread count, never the stale pre-open value.
   act(() => {
     screen.getByRole('button', { name: 'Close' }).click()
   })
   expect(screen.queryByRole('dialog')).toBeNull()
-  expect(document.title).toBe('(2) Espace — Kodera')
-})
-
-it('does not clobber a newer workspace title updated while settings were open', async () => {
-  document.title = '(1) Espace — Kodera'
-  render(
-    <WorkspaceSettingsHost
-      org="community"
-      organisationId="org-community"
-      organisationName="Community"
-      displayName="Member"
-      role={role}
-    />
-  )
-  act(() => openWorkspaceCommand('settings'))
-  await screen.findByRole('dialog', { name: 'Settings' })
-  expect(document.title).toBe('Réglages — Kodera')
-
-  // Simulate Espace's useTabTitle updating the unread count while settings stay open.
-  document.title = '(3) Espace — Kodera'
-  act(() => {
-    screen.getByRole('button', { name: 'Close' }).click()
-  })
   expect(document.title).toBe('(3) Espace — Kodera')
 })

@@ -154,6 +154,20 @@ test.describe('on a phone', () => {
     await expect(tabs).toBeVisible()
     await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
     await expectAxeClean(page)
+  })
+
+  test('workspace/navigation: round-trips from console back to Messages via the Plus sheet on a phone', async ({
+    page,
+  }) => {
+    await useScenario(page, [SHELL, 'home.default', 'status.with-messaging', 'workspace.ready'])
+    await openWorkspace(page)
+    const modules = page.getByRole('navigation', { name: 'Modules' })
+    const tabs = page.getByRole('navigation', { name: 'Navigation par onglets' })
+
+    await modules.getByRole('link', { name: 'Accueil', exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(`/${ORG}/home$`))
+    await expect(page).toHaveTitle('Accueil — Kodera')
+    await expect(tabs).toBeVisible()
 
     // Round-trip back to Messages from the console Plus sheet so mobile users are never stranded.
     await tabs.getByRole('button', { name: 'Plus', exact: true }).click()
@@ -185,11 +199,12 @@ test('workspace/header: keeps channel header avatars non-overlapping and page ti
   await expect(page).toHaveTitle(/Espace — Kodera$/)
 
   const header = heading.locator('xpath=ancestor::header[1]')
-  const faces = header.locator('[role="img"]')
+  const faces = header.locator('img, [role="img"]')
   await expect(faces.first()).toBeVisible()
   const overlapCheck = await faces.evaluateAll((nodes) => {
     const boxes = nodes.map((node) => node.getBoundingClientRect())
     let hasOverlap = false
+    let minHorizontalGap = Infinity
     for (let i = 0; i < boxes.length; i += 1) {
       for (let j = i + 1; j < boxes.length; j += 1) {
         const a = boxes[i]!
@@ -197,13 +212,24 @@ test('workspace/header: keeps channel header avatars non-overlapping and page ti
         if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) {
           hasOverlap = true
         }
+        if (a.top < b.bottom && b.top < a.bottom) {
+          const gap = Math.max(b.left - a.right, a.left - b.right)
+          minHorizontalGap = Math.min(minHorizontalGap, gap)
+        }
       }
     }
-    return { count: boxes.length, hasOverlap, minWidth: Math.min(...boxes.map((b) => b.width)) }
+    return {
+      count: boxes.length,
+      hasOverlap,
+      minWidth: Math.min(...boxes.map((b) => b.width)),
+      minHorizontalGap,
+    }
   })
   expect(overlapCheck.count).toBeGreaterThanOrEqual(2)
   expect(overlapCheck.hasOverlap).toBe(false)
   expect(overlapCheck.minWidth).toBeGreaterThanOrEqual(24)
+  // `ring-2` adds 2 px on each side (4 px combined); `gap-2` (8 px) keeps >= 4 px clear separation.
+  expect(overlapCheck.minHorizontalGap).toBeGreaterThanOrEqual(8)
   await expect(header.locator('[data-online]')).toHaveCount(0)
 
   // Opening Settings sets a distinct tab title and closing restores Espace's title.

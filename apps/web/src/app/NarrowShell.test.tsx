@@ -165,28 +165,50 @@ describe('NarrowTabBar workspace navigation coherence', () => {
     expect(links[0]).toHaveAttribute('href', '/$org/workspace')
   })
 
-  it('offers Messages in the Plus sheet when a workspace was already visited in cache', async () => {
+  it('does not expose Messages for a Visio-only tenant even when a failed or uninitialised workspace is cached', async () => {
+    tenant.apps = [
+      { code: 'visio', name: 'Visio', url: 'https://visio.acme.example/', state: 'live' },
+    ]
     const client = new QueryClient()
-    client.setQueryData(['workspace', 'org-1'], { workspace: { id: 'ws-1' } })
+    client.setQueryData(['workspace', 'org-1'], {
+      workspace: {
+        id: null,
+        state: 'uninitialised',
+        setup: { state: 'failed', reason: 'provision_failed' },
+      },
+    })
     const user = userEvent.setup()
     render(
       <QueryClientProvider client={client}>
-        <NarrowTabBar org="acme-sa" organisationId="org-1" role={MEMBER_ROLE} />
+        <NarrowTabBar org="acme-sa" organisationId="org-1" role={OWNER_ROLE} />
       </QueryClientProvider>
     )
 
     await user.click(screen.getByRole('button', { name: 'Plus' }))
     const sheet = screen.getByRole('dialog', { name: 'Plus' })
-    const links = within(sheet).getAllByRole('link')
-    expect(links.map((link) => link.textContent)).toEqual([
-      'Messages',
-      'Sécurité et connexion',
-      'Apparence',
-    ])
-    expect(links[0]).toHaveAttribute('href', '/$org/workspace')
+    expect(within(sheet).queryByRole('link', { name: 'Messages' })).toBeNull()
   })
 
-  it('omits Messages from the Plus sheet when the tenant has no messaging and no cached workspace', async () => {
+  it('offers Messages to a member before a tenant exists, matching the desktop rail, but not to an owner', async () => {
+    tenant.noTenantYet = true
+    const user = userEvent.setup()
+    const view = render(<NarrowTabBar org="acme-sa" organisationId="org-1" role={MEMBER_ROLE} />)
+
+    await user.click(screen.getByRole('button', { name: 'Plus' }))
+    const memberSheet = screen.getByRole('dialog', { name: 'Plus' })
+    expect(within(memberSheet).getByRole('link', { name: 'Messages' })).toHaveAttribute(
+      'href',
+      '/$org/workspace'
+    )
+
+    view.unmount()
+    render(<NarrowTabBar org="acme-sa" organisationId="org-1" role={OWNER_ROLE} />)
+    await user.click(screen.getByRole('button', { name: 'Plus' }))
+    const ownerSheet = screen.getByRole('dialog', { name: 'Plus' })
+    expect(within(ownerSheet).queryByRole('link', { name: 'Messages' })).toBeNull()
+  })
+
+  it('omits Messages from the Plus sheet when the tenant has no messaging app', async () => {
     const user = userEvent.setup()
     render(<NarrowTabBar org="acme-sa" organisationId="org-1" role={OWNER_ROLE} />)
 
