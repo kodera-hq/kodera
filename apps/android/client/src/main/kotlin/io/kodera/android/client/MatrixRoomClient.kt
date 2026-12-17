@@ -281,6 +281,8 @@ data class MatrixSyncBatch(
     val roomDeltas: Map<String, MatrixRoomSyncDelta> = roomEvents.mapValues { MatrixRoomSyncDelta(it.value) },
     val plaintextAllowedRooms: Set<String> = emptySet(),
     val authorityLostRooms: Set<String> = emptySet(),
+    val encryptedRooms: Set<String> = emptySet(),
+    val roomEncryptionAlgorithms: Map<String, String> = emptyMap(),
 ) {
     companion object {
         fun fromDeltas(nextBatch: String, deltas: Map<String, MatrixRoomSyncDelta>): MatrixSyncBatch =
@@ -665,6 +667,8 @@ class MatrixRoomClient private constructor(
                     throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
                 }
             }
+            val batchEncryptedRooms = HashSet<String>()
+            val batchEncryptionAlgorithms = LinkedHashMap<String, String>()
             val joined = ((root["rooms"] as? JsonValue.ObjectValue)?.fields?.get("join") as? JsonValue.ObjectValue)?.fields
             if (joined != null) {
                 for ((roomKey, roomVal) in joined) {
@@ -702,14 +706,29 @@ class MatrixRoomClient private constructor(
                             throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
                         }
                     }
+                    val observedEncrypted = HashSet<String>()
+                    val observedAlgorithms = LinkedHashMap<String, String>()
                     synchronized(securityLock) {
                         val state = security.getOrPut(securityKey(homeserverOrigin, roomId)) { RoomSecurity(false) }
                         if (effectiveSince == null) state.matrixKnown = stateEvents != null
                         // Only security types are requested; unclassified entries also block plaintext.
                         if (!stateEvents.isNullOrEmpty()) state.blocked = true
                         for (event in (stateEvents ?: emptyList()) + rawEvents) {
-                            val type = ((event as? JsonValue.ObjectValue)?.fields?.get("type") as? JsonValue.StringValue)?.value
-                            if (type in setOf("m.room.encryption", "io.kodera.room.security", "io.kodera.room.confidential")) state.blocked = true
+                            val fields = (event as? JsonValue.ObjectValue)?.fields
+                            val type = (fields?.get("type") as? JsonValue.StringValue)?.value
+                            if (type in setOf("m.room.encryption", "io.kodera.room.security", "io.kodera.room.confidential")) {
+                                state.blocked = true
+                                observedEncrypted.add(roomKey)
+                                val content = (fields?.get("content") as? JsonValue.ObjectValue)?.fields
+                                val alg = when (type) {
+                                    "m.room.encryption" -> (content?.get("algorithm") as? JsonValue.StringValue)?.value
+                                    "io.kodera.room.confidential" -> (content?.get("io.kodera.room.confidential") as? JsonValue.StringValue)?.value
+                                    else -> null
+                                }
+                                if (!alg.isNullOrBlank()) {
+                                    observedAlgorithms[roomKey] = alg
+                                }
+                            }
                         }
                     }
                     val limited = (timelineObj?.get("limited") as? JsonValue.BooleanValue)?.value ?: false
@@ -719,6 +738,8 @@ class MatrixRoomClient private constructor(
                         limited = limited,
                         prevBatch = prevBatch,
                     )
+                    batchEncryptedRooms.addAll(observedEncrypted)
+                    batchEncryptionAlgorithms.putAll(observedAlgorithms)
                 }
             }
             val allowed = runCatching { requirePlaintextAllowed(homeserverOrigin, roomId) }.isSuccess
@@ -727,6 +748,8 @@ class MatrixRoomClient private constructor(
             return MatrixSyncBatch.fromDeltas(nextBatch = nextBatch, deltas = roomDeltas).copy(
                 plaintextAllowedRooms = if (allowed) setOf(roomId) else emptySet(),
                 authorityLostRooms = if (authorityLost) setOf(roomId) else emptySet(),
+                encryptedRooms = batchEncryptedRooms.toSet(),
+                roomEncryptionAlgorithms = batchEncryptionAlgorithms.toMap(),
             )
         } finally {
             if (!completed) synchronized(securityLock) { security[securityKey(homeserverOrigin, roomId)]?.matrixKnown = false }

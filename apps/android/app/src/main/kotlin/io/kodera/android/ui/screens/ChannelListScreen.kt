@@ -53,6 +53,7 @@ import io.kodera.android.session.workspaceRoomLabel
 import io.kodera.android.settings.ChannelSectionCollapseStore
 import io.kodera.android.ui.kit.KBanner
 import io.kodera.android.ui.kit.KBannerTone
+import io.kodera.android.ui.kit.KButton
 import io.kodera.android.ui.kit.KChannelKind
 import io.kodera.android.ui.kit.KChannelRow
 import io.kodera.android.ui.kit.KEmptyState
@@ -63,9 +64,11 @@ import io.kodera.android.ui.kit.KIconSize
 import io.kodera.android.ui.kit.KMarkTile
 import io.kodera.android.ui.kit.KMarkTileSize
 import io.kodera.android.ui.kit.KSectionHeader
+import io.kodera.android.ui.kit.KSheet
 import io.kodera.android.ui.kit.KSkeleton
 import io.kodera.android.ui.kit.KTextField
 import io.kodera.android.ui.kit.kHitTarget
+import io.kodera.android.ui.kit.redactChannelExcerpt
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
@@ -87,6 +90,9 @@ internal fun ChannelListScreen(
     collapseStore: ChannelSectionCollapseStore? = null,
     proximityCard: (@Composable () -> Unit)? = null,
     @StringRes workspaceSignOutNotice: Int? = null,
+    isChannelConfidentialOrQuarantined: (WorkspaceChannel, String) -> Boolean = { channel, _ ->
+        channel.isConfidential == true
+    },
 ) {
     val snapshot = when (workspace) {
         is WorkspaceViewState.Loaded -> workspace
@@ -267,12 +273,17 @@ internal fun ChannelListScreen(
                                         key = { "channel:${section.id}:${it.id}" },
                                         contentType = { "channel" },
                                     ) { channel ->
+                                        val confidentialRow = isChannelConfidentialOrQuarantined(channel, snapshot.organisationId)
                                         WorkspaceChannelRow(
-                                            channel,
+                                            channel = channel,
+                                            isConfidentialOrQuarantined = confidentialRow,
                                             onOpen = onOpenChannel
                                                 ?.takeIf { actionsEnabled && !refreshing && failure == null }
                                                 ?.let { open -> { open(channel, snapshot.organisationId) } },
                                             onVoiceSoon = { sheet = ChannelListSheet.VoiceSoon(channel.name) },
+                                            onConfidentialVoiceRefused = {
+                                                sheet = ChannelListSheet.ConfidentialCallsRefused
+                                            },
                                         )
                                     }
                                 }
@@ -296,6 +307,7 @@ internal fun ChannelListScreen(
             onDismiss = { sheet = null },
         )
         is ChannelListSheet.VoiceSoon -> VoiceSoonSheet(currentSheet.channelName, onDismiss = { sheet = null })
+        ChannelListSheet.ConfidentialCallsRefused -> ConfidentialCallsRefusedSheet(onDismiss = { sheet = null })
         null -> Unit
     }
 }
@@ -305,6 +317,7 @@ private data class ChannelSection(val id: String, val title: String, val channel
 private sealed interface ChannelListSheet {
     data object WorkspaceMenu : ChannelListSheet
     data class VoiceSoon(val channelName: String) : ChannelListSheet
+    data object ConfidentialCallsRefused : ChannelListSheet
 }
 
 private val channelListSheetSaver = listSaver<ChannelListSheet?, String>(
@@ -313,12 +326,14 @@ private val channelListSheetSaver = listSaver<ChannelListSheet?, String>(
             null -> emptyList()
             ChannelListSheet.WorkspaceMenu -> listOf("workspace")
             is ChannelListSheet.VoiceSoon -> listOf("voice", sheet.channelName)
+            ChannelListSheet.ConfidentialCallsRefused -> listOf("confidential-calls-refused")
         }
     },
     restore = { saved ->
         when (saved.firstOrNull()) {
             "workspace" -> ChannelListSheet.WorkspaceMenu
             "voice" -> saved.getOrNull(1)?.let { ChannelListSheet.VoiceSoon(it) }
+            "confidential-calls-refused" -> ChannelListSheet.ConfidentialCallsRefused
             else -> null
         }
     },
@@ -430,28 +445,66 @@ private fun ChannelListEmptyState(isSearching: Boolean) {
 }
 
 @Composable
-private fun WorkspaceChannelRow(channel: WorkspaceChannel, onOpen: (() -> Unit)?, onVoiceSoon: () -> Unit) {
+private fun WorkspaceChannelRow(
+    channel: WorkspaceChannel,
+    isConfidentialOrQuarantined: Boolean,
+    onOpen: (() -> Unit)?,
+    onVoiceSoon: () -> Unit,
+    onConfidentialVoiceRefused: () -> Unit,
+) {
     val presentation = channelRowPresentation(channel)
     val isVoice = channel.kind == ChannelKind.AUDIO
-    val isVoiceSoon = isVoice && presentation.isActive
-    val subtitle = when {
-        !presentation.isActive -> R.string.workspace_channel_archived
-        !isVoice -> workspaceRoomLabel(channel.roomState)
+    val isVoiceSoon = isVoice && presentation.isActive && !isConfidentialOrQuarantined
+    val isConfidentialVoice = isVoice && presentation.isActive && isConfidentialOrQuarantined
+    val rawSubtitle = when {
+        !presentation.isActive -> stringResource(R.string.workspace_channel_archived)
+        isConfidentialOrQuarantined -> null
+        !isVoice -> workspaceRoomLabel(channel.roomState)?.let { stringResource(it) }
         else -> null
+    }
+    val subtitle = when {
+        !presentation.isActive -> rawSubtitle
+        isConfidentialOrQuarantined -> stringResource(R.string.confidential_channel_row_redacted)
+        else -> redactChannelExcerpt(rawSubtitle, isConfidentialOrQuarantined = false)
     }
     val action = when {
         !presentation.isActive -> null
+        isConfidentialVoice -> onConfidentialVoiceRefused
         isVoiceSoon -> onVoiceSoon
         else -> onOpen
     }
+    val rowKind = if (isVoice) KChannelKind.Voice else KChannelKind.Text
     KChannelRow(
         title = presentation.name,
         onClick = { action?.invoke() },
-        subtitle = subtitle?.let { stringResource(it) },
-        kind = if (isVoice) KChannelKind.Voice else KChannelKind.Text,
+        subtitle = subtitle,
+        kind = rowKind,
         isArchived = !presentation.isActive,
         isVoiceSoon = isVoiceSoon,
         trailingBadgeText = if (isVoiceSoon) stringResource(R.string.channel_voice_soon_badge) else null,
         enabled = action != null,
+        isConfidential = isConfidentialOrQuarantined,
     )
+}
+
+@Composable
+private fun ConfidentialCallsRefusedSheet(onDismiss: () -> Unit) {
+    val palette = LocalKoderaPalette.current
+    KSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.confidential_unsupported_calls_title),
+        skipPartiallyExpanded = true,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4),
+        ) {
+            Text(
+                text = stringResource(R.string.confidential_unsupported_calls),
+                style = NativeTypography.mobile.body,
+                color = palette.ink2,
+            )
+            KButton(label = stringResource(R.string.kit_sheet_close), onClick = onDismiss, fullWidth = true)
+        }
+    }
 }

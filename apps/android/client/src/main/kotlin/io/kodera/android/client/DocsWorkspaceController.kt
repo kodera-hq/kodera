@@ -1,5 +1,8 @@
 package io.kodera.android.client
 
+import io.kodera.android.client.confidential.ConfidentialBoundaryTracker
+import io.kodera.android.client.confidential.ConfidentialRequestedFeature
+import io.kodera.android.client.confidential.ConfidentialUnsupportedReason
 import io.kodera.android.domain.DocsPadSummary
 import io.kodera.android.domain.DocsWorkspaceError
 import io.kodera.android.domain.DocsWorkspaceFailure
@@ -15,14 +18,31 @@ class DocsPreviewContext internal constructor(private val owner: Any, private va
 }
 
 /** No Docs API or browser integration is provisioned here; callers can only supply local metadata. */
-class DocsWorkspaceController(scope: DocsWorkspaceScope) {
+class DocsWorkspaceController(
+    scope: DocsWorkspaceScope,
+    private val isConfidentialChannel: Boolean = false,
+    private val isScopeConfidential: (DocsWorkspaceScope) -> Boolean = { isConfidentialChannel },
+) {
     private val owner = Any()
     private var generation = Any()
     private var state = DocsWorkspaceState.unprovisioned(scope)
     private val observers = mutableMapOf<Any, () -> Unit>()
 
+    /** Clean D-G5 / KDE1 refusal when the backing channel is confidential or quarantined. */
+    fun confidentialRefusal(targetScope: DocsWorkspaceScope = state.scope): ConfidentialUnsupportedReason? =
+        ConfidentialBoundaryTracker.checkFeatureSupport(
+            isConfidentialOrQuarantined = isConfidentialChannel || isScopeConfidential(targetScope),
+            requestedFeature = ConfidentialRequestedFeature.PAGES_DOCUMENT,
+        )
+
     @Synchronized fun snapshot(): DocsWorkspaceState = state
     @Synchronized fun beginLocalPreview(pads: List<DocsPadSummary>): DocsPreviewContext {
+        if (confidentialRefusal(state.scope) != null) {
+            if (state.phase != DocsWorkspacePhase.STOPPED) {
+                clear(DocsWorkspaceState.unprovisioned(state.scope))
+            }
+            throw DocsWorkspaceFailure(DocsWorkspaceError.UNAUTHORISED_UPDATE)
+        }
         val next = state.localPreview(pads)
         generation = Any()
         state = next
@@ -31,6 +51,12 @@ class DocsWorkspaceController(scope: DocsWorkspaceScope) {
         return context
     }
     @Synchronized fun replacePads(context: DocsPreviewContext?, pads: List<DocsPadSummary>) {
+        if (confidentialRefusal(state.scope) != null) {
+            if (state.phase != DocsWorkspacePhase.STOPPED) {
+                clear(DocsWorkspaceState.unprovisioned(state.scope))
+            }
+            throw DocsWorkspaceFailure(DocsWorkspaceError.UNAUTHORISED_UPDATE)
+        }
         requireContext(context)
         val next = state.replacingPads(pads)
         state = next
@@ -45,9 +71,20 @@ class DocsWorkspaceController(scope: DocsWorkspaceScope) {
     @Synchronized fun stop() = clear(DocsWorkspaceState.stopped(state.scope))
     @Synchronized fun switchScope(scope: DocsWorkspaceScope) {
         if (state.phase == DocsWorkspacePhase.STOPPED) throw DocsWorkspaceFailure(DocsWorkspaceError.STOPPED)
+        if (confidentialRefusal(scope) != null) {
+            // Fail closed: clear any active preview before refusing switch into a confidential/quarantined channel.
+            clear(DocsWorkspaceState.unprovisioned(state.scope))
+            throw DocsWorkspaceFailure(DocsWorkspaceError.UNAUTHORISED_UPDATE)
+        }
         clear(DocsWorkspaceState.unprovisioned(scope))
     }
-    @Synchronized fun previewSnapshot(context: DocsPreviewContext?): DocsWorkspaceState? = if (valid(context)) state else null
+    @Synchronized fun previewSnapshot(context: DocsPreviewContext?): DocsWorkspaceState? {
+        if (state.phase == DocsWorkspacePhase.LOCAL_PREVIEW_ONLY && confidentialRefusal(state.scope) != null) {
+            clear(DocsWorkspaceState.unprovisioned(state.scope))
+            return null
+        }
+        return if (valid(context)) state else null
+    }
 
     /** Bounded local subscriptions; close releases callbacks captured by a disposed card. */
     @Synchronized fun observe(context: DocsPreviewContext?, observer: (DocsWorkspaceState?) -> Unit): AutoCloseable {

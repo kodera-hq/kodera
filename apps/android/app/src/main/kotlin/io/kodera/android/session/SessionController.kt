@@ -120,6 +120,14 @@ import io.kodera.android.client.WorkspaceChannelLifecycle
 import io.kodera.android.client.WorkspaceFailure
 import io.kodera.android.client.WorkspaceOutcome
 import io.kodera.android.client.WorkspaceSnapshot
+import io.kodera.android.client.DocsWorkspaceController
+import io.kodera.android.client.confidential.ConfidentialBoundaryState
+import io.kodera.android.client.confidential.ConfidentialBoundaryTracker
+import io.kodera.android.client.confidential.ConfidentialChannelObservation
+import io.kodera.android.client.confidential.ConfidentialRequestedFeature
+import io.kodera.android.client.confidential.ConfidentialUnsupportedReason
+import io.kodera.android.confidential.ConfidentialConversationController
+import io.kodera.android.domain.DocsWorkspaceScope
 import io.kodera.android.domain.ChannelRoomState
 import io.kodera.android.domain.MatrixSessionRecord
 import io.kodera.android.domain.MatrixSessionRole
@@ -320,6 +328,12 @@ class SessionController internal constructor(
     private val reportMembershipId: ((organisationId: String, sender: String) -> String?)? = null,
     private val requestResolveSenders: (CoreSafetyClient, String, String, List<String>) -> SafetyOutcome<Map<String, String>> =
         CoreSafetyClient::resolveReportSenders,
+    /** Optional debug/test seam supplying a live confidential conversation controller. */
+    private val confidentialConversationFactory: ((
+        ChannelConversationScope,
+        SessionFence,
+        ConfidentialBoundaryTracker,
+    ) -> ConfidentialConversationController?)? = null,
 ) : AutoCloseable {
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
@@ -614,7 +628,11 @@ class SessionController internal constructor(
     val proximityV2Controller = ProximityV2CheckInController()
     val inviteCoordinator = ChannelInviteCoordinator()
     val passkeyCoordinator = PasskeySessionCoordinator()
+    private val confidentialBoundaryTracker = ConfidentialBoundaryTracker()
+    private val observedChannelAlgorithms = HashMap<String, String>()
     var activeConversation by mutableStateOf<ChannelConversationController?>(null)
+        private set
+    var activeConfidentialConversation by mutableStateOf<ConfidentialConversationController?>(null)
         private set
 
     /** Whether this build can sign in at all; when false, entry says sign-in is not offered yet. */
@@ -637,6 +655,8 @@ class SessionController internal constructor(
         invalidateRead(retainPresentation = false)
         clearReportSenderCache()
         closeChannel()
+        confidentialBoundaryTracker.clear()
+        observedChannelAlgorithms.clear()
         if (phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
     }
 
@@ -647,7 +667,12 @@ class SessionController internal constructor(
             // The event already owns its receipt; listeners must never query/reenter the service here.
             val endedOwner = event.owner
             // Purge bodies at the service's retirement event, before queued UI publication.
-            if (endedOwner != null && generation === endedOwner) failedSendStore.end()
+            if (endedOwner != null && generation === endedOwner) {
+                failedSendStore.end()
+                activeConfidentialConversation?.wipeAndClose()
+                confidentialBoundaryTracker.clear()
+                observedChannelAlgorithms.clear()
+            }
             main.execute { if (!closed && endedOwner != null && generation === endedOwner) onSessionEnded(event) }
         }
         voluntaryProximityController?.onAuthenticatedRebootstrapRequired = { deadline ->
@@ -988,6 +1013,7 @@ class SessionController internal constructor(
                 val binding = SessionVaultBinding(owner.session.issuer, VaultAccount(server, "@$subject:$server"), org.id, loadOrCreateVaultDeviceId())
                 account.markEndedNow()
                 main.execute { if (generation === owner && activeMemberOrganisation?.id == org.id) {
+                    activeConfidentialConversation?.onAccessEnded()
                     closeChannel(); stopWorkspaceMessages()
                     workspaceMessages = WorkspaceMessagesState.Failed(MatrixClientError.ACCESS_ENDED)
                 } }
@@ -1400,6 +1426,8 @@ class SessionController internal constructor(
             val exchangeRetired = retireExchangeState(issuerAtSignOut)
             clearReportSenderCache()
             invalidateRead(retainPresentation = false)
+            confidentialBoundaryTracker.clear()
+            observedChannelAlgorithms.clear()
             endCore()
             if (signOutIntents != null) {
                 fullSignOutRunning = true
@@ -1516,6 +1544,8 @@ class SessionController internal constructor(
             val exchangeRetired = retireExchangeState(endedIssuer)
             clearReportSenderCache()
             invalidateRead(retainPresentation = false)
+            confidentialBoundaryTracker.clear()
+            observedChannelAlgorithms.clear()
             endCore()
             if (phase is SessionPhase.SignedIn) member = MemberState.CoreUnavailable
             if (matrixToClose != null || rustSessionVault != null || sessionStateDir != null) {
@@ -1561,6 +1591,8 @@ class SessionController internal constructor(
         val exchangeRetired = retireExchangeState(endedIssuer)
         clearReportSenderCache()
         invalidateRead(retainPresentation = false)
+        confidentialBoundaryTracker.clear()
+        observedChannelAlgorithms.clear()
         endCore()
         phase = SessionPhase.SignedOut
         member = MemberState.Loading
@@ -2241,11 +2273,50 @@ class SessionController internal constructor(
         if (outcome is WorkspaceOutcome.Loaded && matrixSessionExchange.isEnabled &&
             workspace is WorkspaceViewState.Loaded) startWorkspaceMessages(outcome.workspace)
         if (outcome is WorkspaceOutcome.Loaded) {
+            val loadedChannels = outcome.workspace.uncategorisedChannels + outcome.workspace.categories.flatMap { it.channels }
+            for (workspaceChannel in loadedChannels) {
+                confidentialBoundaryTracker.observeChannelFlag(
+                    "${outcome.workspace.organisationId}:${workspaceChannel.id}",
+                    workspaceChannel.isConfidential,
+                )
+            }
             activeConversation?.let { conversation ->
-                val channels = outcome.workspace.uncategorisedChannels + outcome.workspace.categories.flatMap { it.channels }
-                val channel = channels.firstOrNull { it.id == conversation.scope.channelId }
+                val channel = loadedChannels.firstOrNull { it.id == conversation.scope.channelId }
                 if (outcome.workspace.organisationId != conversation.scope.organisationId || channel == null || channel.lifecycle != WorkspaceChannelLifecycle.ACTIVE) closeChannel()
-                else conversation.updateChannelSecurity(channel.isConfidential)
+                else {
+                    val boundary = confidentialBoundaryTracker.observeChannelFlag(
+                        conversation.scope.key,
+                        channel.isConfidential,
+                    )
+                    val observedAlg = observedChannelAlgorithms[conversation.scope.key]
+                    val unsupportedReason = ConfidentialBoundaryTracker.checkFeatureSupport(
+                        isConfidentialOrQuarantined = !boundary.permitsPlaintext,
+                        algorithm = observedAlg,
+                        requestedFeature = ConfidentialRequestedFeature.MESSAGING,
+                    )
+                    val wasOrdinary = activeConfidentialConversation == null
+                    if ((!boundary.permitsPlaintext || unsupportedReason != null) && wasOrdinary) {
+                        // Invariant 1: synchronously revoke plaintext, invalidate fence, and tear down
+                        // ordinary conversation BEFORE attempting confidential replacement.
+                        conversation.updateChannelSecurity(channel.isConfidential)
+                        if (boundary is ConfidentialBoundaryState.Quarantined) {
+                            conversation.latchQuarantine()
+                        }
+                        val nextScope = conversation.scope.copy(isConfidential = channel.isConfidential)
+                        closeChannel()
+                        if (outcome.workspace.state == WorkspaceState.INITIALISED &&
+                            outcome.workspace.setup.state == WorkspaceSetupState.READY
+                        ) {
+                            openConfidentialReplacement(nextScope, boundary)
+                        }
+                    } else {
+                        conversation.updateChannelSecurity(channel.isConfidential)
+                        if (boundary is ConfidentialBoundaryState.Quarantined) {
+                            conversation.latchQuarantine()
+                            activeConfidentialConversation?.quarantine(boundary.reason)
+                        }
+                    }
+                }
             }
         } else if (
             outcome is WorkspaceOutcome.Unavailable &&
@@ -2268,7 +2339,18 @@ class SessionController internal constructor(
         val visible = snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels }
         if (visible.none { it == channel && it.kind == ChannelKind.TEXT && it.lifecycle == WorkspaceChannelLifecycle.ACTIVE }) return
         val scope = ChannelConversationScope.fromChannel(organisationId, channel) ?: return
+        val boundary = confidentialBoundaryTracker.observeChannelFlag(scope.key, channel.isConfidential)
+        val observedAlg = observedChannelAlgorithms[scope.key]
+        val unsupportedReason = ConfidentialBoundaryTracker.checkFeatureSupport(
+            isConfidentialOrQuarantined = !boundary.permitsPlaintext,
+            algorithm = observedAlg,
+            requestedFeature = ConfidentialRequestedFeature.MESSAGING,
+        )
         closeChannel()
+        if (!boundary.permitsPlaintext || unsupportedReason != null) {
+            openConfidentialReplacement(scope, boundary)
+            return
+        }
         val conversationFence = SessionFence()
         activeSessionFence.registerCancellation { conversationFence.invalidate() }
         val owner = generation ?: return
@@ -2311,10 +2393,42 @@ class SessionController internal constructor(
             initialForeground = _isForeground.value,
             failedSendStore = failedSendStore,
             onAuthenticatedSync = { roomId, batch ->
-                if (!conversationFence.isInvalidated) nativeCalls?.coordinator?.consumeAuthenticatedSync(batch, roomId)
+                if (!conversationFence.isInvalidated) {
+                    nativeCalls?.coordinator?.consumeAuthenticatedSync(batch, roomId)
+                    val observedAlg = batch.roomEncryptionAlgorithms[roomId]
+                    val sawEncryption = roomId in batch.encryptedRooms || observedAlg != null
+                    if (sawEncryption) {
+                        if (observedAlg != null) {
+                            observedChannelAlgorithms[scope.key] = observedAlg
+                        }
+                        val nextBoundary = confidentialBoundaryTracker.observeRoomState(
+                            scope.key,
+                            ConfidentialChannelObservation(
+                                isConfidential = scope.isConfidential,
+                                hasEncryptionState = true,
+                                algorithm = observedAlg,
+                            ),
+                        )
+                        // Invariant 1 & 2: immediately tear down ordinary conversation on encryption detection.
+                        val current = activeConversation
+                        if (current != null && current.scope.key == scope.key && activeConfidentialConversation == null) {
+                            current.updateChannelSecurity(true)
+                            if (nextBoundary is ConfidentialBoundaryState.Quarantined) {
+                                current.latchQuarantine()
+                            }
+                            closeChannel()
+                            openConfidentialReplacement(scope, nextBoundary)
+                        }
+                    }
+                }
             },
             onTransportFailure = { failure ->
-                if (!conversationFence.isInvalidated) nativeCalls?.coordinator?.consumeTransportFailure(failure)
+                if (!conversationFence.isInvalidated) {
+                    nativeCalls?.coordinator?.consumeTransportFailure(failure)
+                    if (failure.reason == MatrixClientError.ACCESS_ENDED) {
+                        activeConfidentialConversation?.onAccessEnded()
+                    }
+                }
                 if (failure.reason == MatrixClientError.ACCESS_ENDED) clearReportSenderCache()
             },
             onSecurityBoundaryChanged = {
@@ -2333,12 +2447,136 @@ class SessionController internal constructor(
         requireMain()
         check(phase is SessionPhase.SignedIn && member is MemberState.Loaded)
         val scope = activeConversation?.scope ?: error("channel unavailable")
-        check(scope.kind == ChannelKind.AUDIO && activeConversation?.isConfidential == false)
+        check(
+            scope.kind == ChannelKind.AUDIO &&
+                activeConversation?.isConfidential == false &&
+                activeConversation?.isQuarantined != true &&
+                activeConfidentialConversation == null &&
+                !confidentialBoundaryTracker.isProtected(scope.key)
+        )
         val transport = activeMatrixTransport ?: error("transport unavailable")
         nativeCalls?.stop(); nativeCalls = null
         val coordinator = NativeCallCoordinator(scope.organisationId, localPartyId, resolver, media, transport, clockUnixSeconds)
         val runtime = NativeTelecomRuntime(context.applicationContext, coordinator)
         runtime.start(); nativeCalls = runtime
+    }
+
+    /** Returns true when a channel is confidential or sticky-quarantined in this session. */
+    fun isChannelConfidentialOrQuarantined(
+        organisationId: String,
+        channelId: String,
+        isConfidential: Boolean?,
+    ): Boolean {
+        val key = "$organisationId:$channelId"
+        return isConfidential == true || confidentialBoundaryTracker.isProtected(key)
+    }
+
+    /** Clean refusal per D-G5 / KDE1: Pages are never opened on confidential, unknown, or quarantined channels. */
+    fun refusePagesIfConfidential(
+        docsScope: DocsWorkspaceScope,
+        isConfidential: Boolean? = null,
+    ): ConfidentialUnsupportedReason? {
+        val resolvedFlag = resolveChannelConfidentialityForPages(docsScope, isConfidential)
+        val nonPlaintext = resolvedFlag != false ||
+            confidentialBoundaryTracker.isProtected("${docsScope.organisationId}:${docsScope.channelId}")
+        return ConfidentialBoundaryTracker.checkFeatureSupport(
+            isConfidentialOrQuarantined = nonPlaintext,
+            requestedFeature = ConfidentialRequestedFeature.PAGES_DOCUMENT,
+        )
+    }
+
+    /**
+     * Opens a Docs controller strictly bound to [docsScope]. Refuses confidential, unknown, or
+     * quarantined channels and revalidates live on every scope switch and preview start.
+     */
+    fun createDocsControllerForChannel(
+        docsScope: DocsWorkspaceScope,
+        isConfidential: Boolean? = null,
+    ): DocsWorkspaceController? {
+        if (refusePagesIfConfidential(docsScope, isConfidential) != null) {
+            return null
+        }
+        return DocsWorkspaceController(
+            scope = docsScope,
+            isConfidentialChannel = false,
+            isScopeConfidential = { target ->
+                refusePagesIfConfidential(target) != null
+            },
+        )
+    }
+
+    private fun resolveChannelConfidentialityForPages(
+        docsScope: DocsWorkspaceScope,
+        explicitFlag: Boolean?,
+    ): Boolean? {
+        if (explicitFlag == true) return true
+        val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot
+        val loadedChannel = if (snapshot != null && snapshot.organisationId == docsScope.organisationId) {
+            (snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels })
+                .firstOrNull { it.id == docsScope.channelId }
+        } else {
+            null
+        }
+        return when {
+            loadedChannel != null -> loadedChannel.isConfidential
+            else -> explicitFlag
+        }
+    }
+
+    private fun openConfidentialReplacement(
+        scope: ChannelConversationScope,
+        boundary: ConfidentialBoundaryState,
+    ) {
+        val conversationFence = SessionFence()
+        activeSessionFence.registerCancellation { conversationFence.invalidate() }
+        val observedAlgorithm = observedChannelAlgorithms[scope.key]
+        val unsupportedReason = ConfidentialBoundaryTracker.checkFeatureSupport(
+            isConfidentialOrQuarantined = !boundary.permitsPlaintext,
+            algorithm = observedAlgorithm,
+            requestedFeature = ConfidentialRequestedFeature.MESSAGING,
+        )
+        val confidentialController = if (boundary is ConfidentialBoundaryState.Quarantined ||
+            boundary == ConfidentialBoundaryState.Unknown ||
+            unsupportedReason != null
+        ) {
+            ConfidentialConversationController.createDefault(
+                scope = scope,
+                boundary = boundary,
+                boundaryTracker = confidentialBoundaryTracker,
+                fence = conversationFence,
+                mainExecutor = main,
+                workerExecutor = workers,
+                unsupportedReason = unsupportedReason,
+            )
+        } else {
+            confidentialConversationFactory?.invoke(
+                scope,
+                conversationFence,
+                confidentialBoundaryTracker,
+            ) ?: ConfidentialConversationController.createDefault(
+                scope = scope,
+                boundary = boundary,
+                boundaryTracker = confidentialBoundaryTracker,
+                fence = conversationFence,
+                mainExecutor = main,
+                workerExecutor = workers,
+            )
+        }
+        activeConfidentialConversation = confidentialController
+        val wrapper = ChannelConversationController(
+            scope = scope,
+            transport = null,
+            ownUserId = "@me:kodera.local",
+            mainExecutor = main,
+            workerExecutor = workers,
+            fence = conversationFence,
+            initialForeground = _isForeground.value,
+            failedSendStore = failedSendStore,
+        )
+        if (boundary is ConfidentialBoundaryState.Quarantined) {
+            wrapper.latchQuarantine()
+        }
+        activeConversation = wrapper
     }
 
     fun closeChannel() {
@@ -2347,6 +2585,8 @@ class SessionController internal constructor(
         nativeCalls?.stop(); nativeCalls = null
         activeConversationMatrixSession?.second?.set(null)
         activeConversationMatrixSession = null
+        activeConfidentialConversation?.wipeAndClose()
+        activeConfidentialConversation = null
         activeConversation?.clear()
         activeConversation = null
         val matrixToClose = activeMatrixTransport
@@ -2481,14 +2721,11 @@ class SessionController internal constructor(
             val transport = workspaceMatrixTransport ?: return
             if (workspaceMessages is WorkspaceMessagesState.Synced) workers.execute {
                 val result = runCatching { transport.syncWorkspace(revalidateTenant = true) }
-                main.execute { if (workspaceMatrixTransport === transport && !running.second.isInvalidated) {
-                    val next = result.fold({ WorkspaceMessagesState.Synced },
-                        { WorkspaceMessagesState.Failed((it as? MatrixClientException)?.reason) })
-                    workspaceMessages = next
-                    if ((next as? WorkspaceMessagesState.Failed)?.reason == MatrixClientError.ACCESS_ENDED) {
-                        clearReportSenderCache()
+                main.execute {
+                    if (workspaceMatrixTransport === transport && !running.second.isInvalidated) {
+                        handleWorkspaceMessagesResult(result)
                     }
-                } }
+                }
             }
             return
         }
@@ -2508,12 +2745,23 @@ class SessionController internal constructor(
             val result = runCatching { transport.syncWorkspace() }
             main.execute {
                 if (workspaceMatrixTransport !== transport || fence.isInvalidated) return@execute
-                val next = result.fold({ WorkspaceMessagesState.Synced },
-                    { WorkspaceMessagesState.Failed((it as? MatrixClientException)?.reason) })
-                workspaceMessages = next
-                if ((next as? WorkspaceMessagesState.Failed)?.reason == MatrixClientError.ACCESS_ENDED) {
-                    clearReportSenderCache()
-                }
+                handleWorkspaceMessagesResult(result)
+            }
+        }
+    }
+
+    internal fun handleWorkspaceMessagesResult(result: Result<*>) {
+        val next = result.fold(
+            { WorkspaceMessagesState.Synced },
+            { WorkspaceMessagesState.Failed((it as? MatrixClientException)?.reason) },
+        )
+        workspaceMessages = next
+        if ((next as? WorkspaceMessagesState.Failed)?.reason == MatrixClientError.ACCESS_ENDED) {
+            clearReportSenderCache()
+            val confidential = activeConfidentialConversation
+            if (confidential != null) {
+                confidential.onAccessEnded()
+                closeChannel()
             }
         }
     }
@@ -3689,6 +3937,8 @@ class SessionController internal constructor(
         rotateSessionFence()
         clearReportSenderCache()
         invalidateRead(retainPresentation = false)
+        confidentialBoundaryTracker.clear()
+        observedChannelAlgorithms.clear()
         endCore()
         telecomCoordinator.stop()
         proximityV2Controller.close()

@@ -799,7 +799,7 @@ class SessionControllerTests {
         "0192f3a4-5b6c-7d8e-9f01-23456789abcd", listOf(WorkspaceCategory(
             "0192f3a4-5b6c-7d8e-9f01-23456789abce", "Section", null, listOf(WorkspaceChannel(
                 "0192f3a4-5b6c-7d8e-9f01-23456789abcf", ChannelKind.TEXT, label, null, "",
-                WorkspaceChannelLifecycle.ACTIVE, ChannelRoomState.READY)))), emptyList())
+                WorkspaceChannelLifecycle.ACTIVE, ChannelRoomState.READY, isConfidential = false)))), emptyList())
     private fun loaded(label: String, organisation: String = organisationA): WorkspaceOutcome =
         WorkspaceOutcome.Loaded(tree(label, organisation))
 
@@ -3194,7 +3194,7 @@ class SessionControllerTests {
     private val exchangedDevice = "KDR" + "C".repeat(26)
     private val exchangeUrl = url(ConnectionPolicy.HTTPS, "$tenantServer/_kodera/matrix/session")
     private val exchangeChannel = WorkspaceChannel("0192f3a4-5b6c-7d8e-9f01-23456789abcf", ChannelKind.TEXT, "General", null, "",
-        WorkspaceChannelLifecycle.ACTIVE, ChannelRoomState.READY)
+        WorkspaceChannelLifecycle.ACTIVE, ChannelRoomState.READY, isConfidential = false)
 
     /** The exchange service and the tenant's homeserver, scripted; every request is recorded. */
     private inner class ExchangeWorld(var exchangeStatus: Int = 200, var fallbackAvailable: Boolean = false, var enabled: Boolean = true,
