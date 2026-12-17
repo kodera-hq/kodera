@@ -35,7 +35,29 @@ class DocsWorkspaceController(
             requestedFeature = ConfidentialRequestedFeature.PAGES_DOCUMENT,
         )
 
-    @Synchronized fun snapshot(): DocsWorkspaceState = state
+    /**
+     * Revalidates confidentiality for the current scope. When the backing channel has become
+     * confidential or quarantined, clears any active preview and retained pads immediately and
+     * notifies all active observers so they receive `null`.
+     *
+     * Returns `true` when the scope remains non-confidential, `false` when revoked.
+     */
+    @Synchronized fun revalidateConfidentiality(): Boolean {
+        if (confidentialRefusal(state.scope) != null) {
+            if (state.phase != DocsWorkspacePhase.STOPPED &&
+                (state.phase == DocsWorkspacePhase.LOCAL_PREVIEW_ONLY || state.pads.isNotEmpty())
+            ) {
+                clear(DocsWorkspaceState.unprovisioned(state.scope))
+            }
+            return false
+        }
+        return true
+    }
+
+    @Synchronized fun snapshot(): DocsWorkspaceState {
+        revalidateConfidentiality()
+        return state
+    }
     @Synchronized fun beginLocalPreview(pads: List<DocsPadSummary>): DocsPreviewContext {
         if (confidentialRefusal(state.scope) != null) {
             if (state.phase != DocsWorkspacePhase.STOPPED) {
@@ -79,10 +101,7 @@ class DocsWorkspaceController(
         clear(DocsWorkspaceState.unprovisioned(scope))
     }
     @Synchronized fun previewSnapshot(context: DocsPreviewContext?): DocsWorkspaceState? {
-        if (state.phase == DocsWorkspacePhase.LOCAL_PREVIEW_ONLY && confidentialRefusal(state.scope) != null) {
-            clear(DocsWorkspaceState.unprovisioned(state.scope))
-            return null
-        }
+        if (!revalidateConfidentiality()) return null
         return if (valid(context)) state else null
     }
 

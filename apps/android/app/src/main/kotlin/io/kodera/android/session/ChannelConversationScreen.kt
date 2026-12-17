@@ -681,7 +681,12 @@ class ChannelConversationController internal constructor(
                 isSyncing = false
                 noteFailure(failure)
                 result.onSuccess { (batch, backfilled, encryptedInBatch) ->
-                    if (encryptedInBatch || isCleared || fence.isInvalidated || cycleFence.isInvalidated || isQuarantined) {
+                    if (isCleared || fence.isInvalidated || cycleFence.isInvalidated) {
+                        return@execute
+                    }
+                    if (encryptedInBatch || isConfidential != false || isQuarantined) {
+                        plaintextAllowed = false
+                        syncStatusRes = R.string.conversation_status_secure_transport_required
                         return@execute
                     }
                     val snapshot = synchronized(lock) {

@@ -630,6 +630,7 @@ class SessionController internal constructor(
     val passkeyCoordinator = PasskeySessionCoordinator()
     private val confidentialBoundaryTracker = ConfidentialBoundaryTracker()
     private val observedChannelAlgorithms = HashMap<String, String>()
+    private val activeDocsControllers = java.util.Collections.newSetFromMap(java.util.WeakHashMap<DocsWorkspaceController, Boolean>())
     var activeConversation by mutableStateOf<ChannelConversationController?>(null)
         private set
     var activeConfidentialConversation by mutableStateOf<ConfidentialConversationController?>(null)
@@ -655,6 +656,7 @@ class SessionController internal constructor(
         invalidateRead(retainPresentation = false)
         clearReportSenderCache()
         closeChannel()
+        stopAllDocsControllers()
         confidentialBoundaryTracker.clear()
         observedChannelAlgorithms.clear()
         if (phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
@@ -1426,6 +1428,7 @@ class SessionController internal constructor(
             val exchangeRetired = retireExchangeState(issuerAtSignOut)
             clearReportSenderCache()
             invalidateRead(retainPresentation = false)
+            stopAllDocsControllers()
             confidentialBoundaryTracker.clear()
             observedChannelAlgorithms.clear()
             endCore()
@@ -1544,6 +1547,7 @@ class SessionController internal constructor(
             val exchangeRetired = retireExchangeState(endedIssuer)
             clearReportSenderCache()
             invalidateRead(retainPresentation = false)
+            stopAllDocsControllers()
             confidentialBoundaryTracker.clear()
             observedChannelAlgorithms.clear()
             endCore()
@@ -1591,6 +1595,7 @@ class SessionController internal constructor(
         val exchangeRetired = retireExchangeState(endedIssuer)
         clearReportSenderCache()
         invalidateRead(retainPresentation = false)
+        stopAllDocsControllers()
         confidentialBoundaryTracker.clear()
         observedChannelAlgorithms.clear()
         endCore()
@@ -2318,6 +2323,8 @@ class SessionController internal constructor(
                     }
                 }
             }
+            // Notify Docs observers strictly AFTER ordinary plaintext permissions have been revoked.
+            revalidateDocsConfidentiality()
         } else if (
             outcome is WorkspaceOutcome.Unavailable &&
             (outcome.failure == WorkspaceFailure.Forbidden || outcome.failure == WorkspaceFailure.NotFound)
@@ -2409,7 +2416,8 @@ class SessionController internal constructor(
                                 algorithm = observedAlg,
                             ),
                         )
-                        // Invariant 1 & 2: immediately tear down ordinary conversation on encryption detection.
+                        // Invariant 1 & 2: immediately tear down ordinary conversation on encryption detection
+                        // BEFORE notifying Docs observers so reentrant callbacks never observe active plaintext.
                         val current = activeConversation
                         if (current != null && current.scope.key == scope.key && activeConfidentialConversation == null) {
                             current.updateChannelSecurity(true)
@@ -2419,6 +2427,7 @@ class SessionController internal constructor(
                             closeChannel()
                             openConfidentialReplacement(scope, nextBoundary)
                         }
+                        revalidateDocsConfidentiality()
                     }
                 }
             },
@@ -2502,7 +2511,23 @@ class SessionController internal constructor(
             isScopeConfidential = { target ->
                 refusePagesIfConfidential(target) != null
             },
-        )
+        ).also { controller ->
+            synchronized(activeDocsControllers) {
+                activeDocsControllers.add(controller)
+            }
+        }
+    }
+
+    private fun revalidateDocsConfidentiality() {
+        val snapshot = synchronized(activeDocsControllers) { activeDocsControllers.toList() }
+        snapshot.forEach { runCatching { it.revalidateConfidentiality() } }
+    }
+
+    private fun stopAllDocsControllers() {
+        val snapshot = synchronized(activeDocsControllers) {
+            activeDocsControllers.toList().also { activeDocsControllers.clear() }
+        }
+        snapshot.forEach { runCatching { it.stop() } }
     }
 
     private fun resolveChannelConfidentialityForPages(
@@ -3937,6 +3962,7 @@ class SessionController internal constructor(
         rotateSessionFence()
         clearReportSenderCache()
         invalidateRead(retainPresentation = false)
+        stopAllDocsControllers()
         confidentialBoundaryTracker.clear()
         observedChannelAlgorithms.clear()
         endCore()

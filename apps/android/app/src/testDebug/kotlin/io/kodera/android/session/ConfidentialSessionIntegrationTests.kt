@@ -45,9 +45,11 @@ import io.kodera.android.domain.AdmittedIssuer
 import io.kodera.android.domain.AttachmentMetadataRef
 import io.kodera.android.domain.ChannelKind
 import io.kodera.android.domain.ChannelRoomState
+import io.kodera.android.domain.DocsPadSummary
 import io.kodera.android.domain.DocsWorkspaceError
 import io.kodera.android.domain.DocsWorkspaceFailure
 import io.kodera.android.domain.DocsWorkspaceScope
+import io.kodera.android.domain.DocsWorkspaceState
 import io.kodera.android.domain.LoopbackPolicy
 import io.kodera.android.entry.Deployment
 import org.junit.Assert.assertEquals
@@ -288,11 +290,43 @@ class ConfidentialSessionIntegrationTests {
             controller.signIn(url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/atelier"))
             drainUntil("workspace loaded") { controller.workspace is WorkspaceViewState.Loaded }
 
-            // Open ordinary channel and verify Matrix `/sync` reporting Megolm tears down plaintext synchronously!
+            // Open ordinary channel and an active Docs preview on that channel;
+            // verify Matrix `/sync` reporting Megolm tears down plaintext synchronously AND
+            // immediately revokes the active Docs preview and notifies its observer!
+            val ordinaryDocs = checkNotNull(controller.createDocsControllerForChannel(DocsWorkspaceScope(orgA, ordinaryChannelId)))
+            val docsCtx = ordinaryDocs.beginLocalPreview(
+                listOf(
+                    DocsPadSummary(
+                        DocsWorkspaceScope(orgA, ordinaryChannelId),
+                        "pad-live",
+                        "Live Pad",
+                        url(ConnectionPolicy.HTTPS, "docs.kodera.test/p/live"),
+                        1_700_000_010L,
+                    )
+                )
+            )
+            val docsUpdates = mutableListOf<DocsWorkspaceState?>()
+            var ordinaryConvRef: ChannelConversationController? = null
+            var canSendInsideRevocationObserver: Boolean? = null
+            var plaintextAllowedInsideRevocationObserver: Boolean? = null
+            val docsSub = ordinaryDocs.observe(docsCtx) { state ->
+                docsUpdates.add(state)
+                if (state == null) {
+                    ordinaryConvRef?.let { conv ->
+                        canSendInsideRevocationObserver = conv.canSend
+                        plaintextAllowedInsideRevocationObserver = conv.plaintextAllowed
+                    }
+                }
+            }
+            assertNotNull(docsUpdates.last())
+
             controller.openChannel(ordinary, orgA)
             val ordinaryConv = checkNotNull(controller.activeConversation)
+            ordinaryConvRef = ordinaryConv
             ordinaryConv.bootstrap()
             drainUntil("bootstrapped") { ordinaryConv.isBootstrapped }
+            ordinaryConv.updateComposerText("Draft before encryption")
+            assertTrue(ordinaryConv.canSend)
             assertNull(controller.activeConfidentialConversation)
 
             syncBatchRef.set(
@@ -308,6 +342,13 @@ class ConfidentialSessionIntegrationTests {
             )
             ordinaryConv.refreshSync()
             drainUntil("torn down on encryption detection") { controller.activeConfidentialConversation != null }
+
+            // Active Docs preview was revoked AFTER ordinary plaintext permissions were already revoked!
+            assertNull(docsUpdates.last())
+            assertEquals(false, canSendInsideRevocationObserver)
+            assertEquals(false, plaintextAllowedInsideRevocationObserver)
+            assertTrue(ordinaryDocs.snapshot().pads.isEmpty())
+            docsSub.close()
 
             // Ordinary conversation was synchronously cleared & fenced before confidential replacement!
             assertTrue(ordinaryConv.isCleared)
@@ -522,6 +563,9 @@ class ConfidentialSessionIntegrationTests {
         )
         conv.bootstrap()
         assertTrue(conv.isBootstrapped)
+        assertTrue(conv.plaintextAllowed)
+        conv.updateComposerText("Draft before encryption")
+        assertTrue(conv.canSend)
         assertEquals(1, authSyncCalls)
 
         syncBatchRef.set(encryptedLimitedBatch)
@@ -529,5 +573,9 @@ class ConfidentialSessionIntegrationTests {
         assertEquals(2, authSyncCalls)
         assertEquals(0, transport.backfillCalls)
         assertTrue(conv.messages.isEmpty())
+        // Synchronously revokes plaintextAllowed and blocks canSend even without upstream teardown!
+        assertFalse(conv.plaintextAllowed)
+        assertFalse(conv.canSend)
+        assertEquals(io.kodera.android.R.string.conversation_status_secure_transport_required, conv.syncStatusRes)
     }
 }

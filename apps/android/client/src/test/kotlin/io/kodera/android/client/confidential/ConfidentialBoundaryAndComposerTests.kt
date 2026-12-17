@@ -290,6 +290,33 @@ class ConfidentialBoundaryAndComposerTests {
         assertNotNull(guardedDocs.previewSnapshot(snapshotPreview))
         flippedConfidential = true
         assertNull(guardedDocs.previewSnapshot(snapshotPreview))
+
+        // Direct snapshot() guard clears retained pads & preview immediately without waiting for previewSnapshot().
+        flippedConfidential = false
+        guardedDocs.beginLocalPreview(
+            listOf(DocsPadSummary(ordinaryDocsScope, "pad-6", "Public 4", "https://docs.kodera.test/p/6", 1_700_000_003L))
+        )
+        assertEquals(1, guardedDocs.snapshot().pads.size)
+        flippedConfidential = true
+        assertTrue(guardedDocs.snapshot().pads.isEmpty())
+
+        // Explicit revalidateConfidentiality() clears retained pads and notifies active observe() listeners immediately.
+        flippedConfidential = false
+        val observedPreview = guardedDocs.beginLocalPreview(
+            listOf(DocsPadSummary(ordinaryDocsScope, "pad-7", "Observed", "https://docs.kodera.test/p/7", 1_700_000_004L))
+        )
+        val updates = mutableListOf<io.kodera.android.domain.DocsWorkspaceState?>()
+        val sub = guardedDocs.observe(observedPreview) { updates.add(it) }
+        try {
+            assertEquals(1, updates.size)
+            assertNotNull(updates.last())
+            flippedConfidential = true
+            assertFalse(guardedDocs.revalidateConfidentiality())
+            assertTrue(guardedDocs.snapshot().pads.isEmpty())
+            assertNull(updates.last())
+        } finally {
+            sub.close()
+        }
     }
 
     @Test
