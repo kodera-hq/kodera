@@ -47,6 +47,10 @@ internal enum class KChannelKind(val icon: KIconName) {
     AroundMe(KIconName.AroundMe),
 }
 
+/** Suppresses plaintext message excerpts on confidential or quarantined channel rows. */
+internal fun redactChannelExcerpt(excerpt: String?, isConfidentialOrQuarantined: Boolean): String? =
+    if (isConfidentialOrQuarantined) null else excerpt
+
 @Immutable
 internal data class KChannelRowColors(
     val background: Color,
@@ -115,10 +119,11 @@ internal fun KChannelRow(
     trailingBadgeText: String? = null,
     enabled: Boolean = true,
     isArchived: Boolean = false,
+    isConfidential: Boolean = false,
 ) {
     val palette = LocalKoderaPalette.current
     val colors = resolveKChannelRowColors(isUnread, mentionCount, isSelected, isMuted, isVoiceSoon, palette, isArchived)
-    val state = kChannelRowStateDescription(kind, mentionCount, isUnread, isMuted, isVoiceSoon, colors)
+    val state = kChannelRowStateDescription(kind, mentionCount, isUnread, isMuted, isVoiceSoon, colors, isConfidential)
     val pill = trailingBadgeText?.trim()?.takeIf {
         !colors.showsMentionBadge && !colors.showsUnreadDot && it.isNotEmpty()
     }
@@ -174,7 +179,9 @@ internal fun KChannelRow(
                     horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
                     verticalAlignment = alignment,
                 ) {
-                    KIcon(kind.icon, contentDescription = null, tint = colors.icon)
+                    val leadingIcon = if (isConfidential && kind == KChannelKind.Text) KIconName.Lock else kind.icon
+                    val leadingTint = if (isConfidential && !isArchived && !isMuted) palette.accentInk else colors.icon
+                    KIcon(leadingIcon, contentDescription = null, tint = leadingTint)
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = title,
@@ -218,13 +225,18 @@ private fun kChannelRowStateDescription(
     isMuted: Boolean,
     isVoiceSoon: Boolean,
     colors: KChannelRowColors,
+    isConfidential: Boolean = false,
 ): String {
-    val channelKind = when (kind) {
-        KChannelKind.PrivateText -> stringResource(R.string.kit_channel_private)
-        KChannelKind.ReadOnly -> stringResource(R.string.kit_channel_read_only)
-        KChannelKind.Voice -> stringResource(R.string.kit_channel_voice)
-        KChannelKind.Text, KChannelKind.AroundMe -> null
+    val channelKind = when {
+        isConfidential && kind == KChannelKind.Text -> stringResource(R.string.kit_channel_confidential)
+        kind == KChannelKind.PrivateText -> stringResource(R.string.kit_channel_private)
+        kind == KChannelKind.ReadOnly -> stringResource(R.string.kit_channel_read_only)
+        kind == KChannelKind.Voice -> stringResource(R.string.kit_channel_voice)
+        else -> null
     }
+    val confidentialVoice = if (isConfidential && kind == KChannelKind.Voice) {
+        stringResource(R.string.kit_channel_confidential)
+    } else null
     val mentions = if (colors.showsMentionBadge) {
         when {
             mentionCount == 1 -> stringResource(R.string.kit_channel_mention_one)
@@ -234,7 +246,7 @@ private fun kChannelRowStateDescription(
     } else null
     val unread = if (isUnread && !isVoiceSoon) stringResource(R.string.kit_channel_unread) else null
     val muted = if (isMuted) stringResource(R.string.kit_channel_muted) else null
-    return listOfNotNull(channelKind, mentions, unread, muted).joinToString(", ")
+    return listOfNotNull(channelKind, confidentialVoice, mentions, unread, muted).joinToString(", ")
 }
 
 @Composable

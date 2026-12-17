@@ -98,6 +98,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
 import io.kodera.android.R
+import io.kodera.android.confidential.ConfidentialConversationController
+import io.kodera.android.confidential.ConfidentialConversationScreen
+import io.kodera.android.ui.kit.KBanner
+import io.kodera.android.ui.kit.KBannerTone
 import io.kodera.android.client.AttachmentUploadPayload
 import io.kodera.android.client.ChannelConversationTransport
 import io.kodera.android.client.MatrixClientError
@@ -343,14 +347,19 @@ class ChannelConversationController internal constructor(
             else -> ConversationTimelineState.LOADING
         }
 
+    private var everObservedConfidential = scope.isConfidential == true
+
     var isConfidential by mutableStateOf(scope.isConfidential)
+        private set
+
+    var isQuarantined by mutableStateOf(false)
         private set
 
     var plaintextAllowed by mutableStateOf(false)
         private set
 
     val composerEnabled: Boolean
-        get() = timelineState != ConversationTimelineState.FAILED
+        get() = timelineState != ConversationTimelineState.FAILED && !isQuarantined
 
     /**
      * The loaded timeline's status line. An exchange notice (access ended above all) comes before the
@@ -360,10 +369,11 @@ class ChannelConversationController internal constructor(
     val headerStatusRes: Int?
         get() = if (!hasLoadedTimeline || timelineState == ConversationTimelineState.FAILED) null
             else noticeRes(messagesNotice)
-                ?: if (isConfidential != false) R.string.conversation_status_secure_transport_required else syncStatusRes
+                ?: if (isConfidential != false || isQuarantined) R.string.conversation_status_secure_transport_required else syncStatusRes
 
     val canRetrySend: Boolean
-        get() = !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed)
+        get() = !isCleared && _isForeground.value && isConfidential == false && !isQuarantined &&
+            (transport == null || plaintextAllowed)
 
     @get:StringRes
     val failedSendHintRes: Int?
@@ -412,11 +422,25 @@ class ChannelConversationController internal constructor(
 
     fun updateChannelSecurity(confidential: Boolean?) {
         if (isCleared || isConfidential == confidential) return
+        if (confidential == true) {
+            everObservedConfidential = true
+        } else if (everObservedConfidential) {
+            isQuarantined = true
+        }
         isConfidential = confidential
-        if (confidential != false) onSecurityBoundaryChanged()
+        if (confidential != false || isQuarantined) onSecurityBoundaryChanged()
         plaintextAllowed = false
         syncStatusRes = R.string.conversation_status_secure_transport_required
         transport?.updateChannelSecurity(scope.organisationId, scope.channelId, confidential)
+    }
+
+    internal fun latchQuarantine() {
+        if (isCleared) return
+        everObservedConfidential = true
+        isQuarantined = true
+        plaintextAllowed = false
+        syncStatusRes = R.string.conversation_status_secure_transport_required
+        onSecurityBoundaryChanged()
     }
 
     fun updateComposerText(value: String) {
@@ -434,7 +458,7 @@ class ChannelConversationController internal constructor(
     }
 
     fun stageAttachment(payload: AttachmentUploadPayload) {
-        if (isConfidential != false || (transport != null && !plaintextAllowed)) return
+        if (isConfidential != false || isQuarantined || (transport != null && !plaintextAllowed)) return
         if (!isCleared && stagedAttachments.size < AttachmentMetadataRef.MAX_REFS_PER_MESSAGE) {
             stagedAttachments = stagedAttachments + payload
         }
@@ -519,6 +543,7 @@ class ChannelConversationController internal constructor(
                 noteFailure(result.exceptionOrNull())
                 result.onSuccess { boot ->
                     onAuthenticatedSync(boot.roomId, boot.initialBatch)
+                    if (isCleared || fence.isInvalidated) return@execute
                     val snapshot = synchronized(lock) {
                         reducer.clear()
                         reducer.updateOwnUserId(activeTransport.ownUserId)
@@ -537,7 +562,7 @@ class ChannelConversationController internal constructor(
                     hasLoadedTimeline = true
                     timelineLoadFailed = false
                     refreshFailures = 0
-                    plaintextAllowed = isConfidential == false && boot.initialBatch.plaintextAllowedRooms.contains(boot.roomId)
+                    plaintextAllowed = isConfidential == false && !isQuarantined && boot.initialBatch.plaintextAllowedRooms.contains(boot.roomId)
                     syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
                     onMessagesUpdated(snapshot)
                     if (shouldCatchUpAfterSso) {
@@ -599,9 +624,14 @@ class ChannelConversationController internal constructor(
             }
             val result = runCatching {
                 val batch = transportCall(activeTransport, asMember) { activeTransport.syncRoom(currentRoom, currentSince, cycleFence) }
+                val encryptedInBatch = currentRoom in batch.encryptedRooms ||
+                    currentRoom in batch.roomEncryptionAlgorithms
                 // Deliver authority and answer events before optional backfill can block.
                 mainExecutor.execute {
                     if (!isCleared && !cycleFence.isInvalidated) onAuthenticatedSync(currentRoom, batch)
+                }
+                if (encryptedInBatch || isConfidential != false || isQuarantined) {
+                    return@runCatching Triple(batch, emptyList<MatrixRawTimelineEvent>(), encryptedInBatch)
                 }
                 val delta = batch.roomDeltas[currentRoom]
                 val prevBatch = delta?.prevBatch
@@ -622,7 +652,7 @@ class ChannelConversationController internal constructor(
                     } else {
                         emptyList()
                     }
-                batch to backfilled
+                Triple(batch, backfilled, false)
             }
             mainExecutor.execute {
                 val stillCurrentCycle = synchronized(lock) {
@@ -650,7 +680,15 @@ class ChannelConversationController internal constructor(
                 }
                 isSyncing = false
                 noteFailure(failure)
-                result.onSuccess { (batch, backfilled) ->
+                result.onSuccess { (batch, backfilled, encryptedInBatch) ->
+                    if (isCleared || fence.isInvalidated || cycleFence.isInvalidated) {
+                        return@execute
+                    }
+                    if (encryptedInBatch || isConfidential != false || isQuarantined) {
+                        plaintextAllowed = false
+                        syncStatusRes = R.string.conversation_status_secure_transport_required
+                        return@execute
+                    }
                     val snapshot = synchronized(lock) {
                         reducer.updateOwnUserId(activeTransport.ownUserId)
                         requiresFullSync = false
@@ -667,7 +705,7 @@ class ChannelConversationController internal constructor(
                     hasLoadedTimeline = true
                     timelineLoadFailed = false
                     refreshFailures = 0
-                    plaintextAllowed = isConfidential == false && batch.plaintextAllowedRooms.contains(currentRoom)
+                    plaintextAllowed = isConfidential == false && !isQuarantined && batch.plaintextAllowedRooms.contains(currentRoom)
                     syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
                     onMessagesUpdated(snapshot)
                 }.onFailure { failure ->
@@ -765,7 +803,7 @@ class ChannelConversationController internal constructor(
     }
 
     fun toggleReaction(message: MatrixTimelineMessage, emojiKey: String) {
-        if (isConfidential != false || (transport != null && !plaintextAllowed)) return
+        if (isConfidential != false || isQuarantined || (transport != null && !plaintextAllowed)) return
         if (isCleared || !canReact(message) || !ReactionKeyValidator.isValid(emojiKey)) return
         val liveTargetEventId = message.eventId ?: return
         val existing: MatrixReactionSummary? = message.reactions.firstOrNull { it.key == emojiKey }
@@ -879,7 +917,7 @@ class ChannelConversationController internal constructor(
         stagedPayloads: List<AttachmentUploadPayload>,
         uploadedRefs: List<AttachmentMetadataRef>,
     ) {
-        if (isConfidential != false || (transport != null && !plaintextAllowed)) return
+        if (isConfidential != false || isQuarantined || (transport != null && !plaintextAllowed)) return
         val activeTransport = transport
         val currentRoom = synchronized(lock) { roomId }
         if (activeTransport == null || currentRoom == null || isCleared) {
@@ -1027,7 +1065,20 @@ private fun rememberConversationClock(isForeground: Boolean): ZonedDateTime {
 fun ChannelConversationScreen(
     controller: ChannelConversationController,
     onBack: () -> Unit,
+    confidentialController: ConfidentialConversationController? = null,
 ) {
+    if (confidentialController != null) {
+        ConfidentialConversationScreen(
+            controller = confidentialController,
+            onBack = onBack,
+            accessEnded = controller.messagesNotice == MatrixClientError.ACCESS_ENDED,
+        )
+        return
+    }
+    if (controller.isConfidential != false || controller.isQuarantined) {
+        ConfidentialFallbackSurface(controller = controller, onBack = onBack)
+        return
+    }
     val palette = LocalKoderaPalette.current
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -1940,4 +1991,89 @@ private fun readPickedDocument(
     }.getOrNull() ?: return null
     if (bytes.isEmpty() || isCancelled()) return null
     return runCatching { AttachmentUploadPayload(displayName, mime, bytes) }.getOrNull()
+}
+
+/**
+ * Fail-closed non-plaintext fallback rendered whenever a confidential or quarantined channel is
+ * opened without a live [ConfidentialConversationController]. Never renders plaintext timeline
+ * items or the ordinary plaintext composer.
+ */
+@Composable
+private fun ConfidentialFallbackSurface(
+    controller: ChannelConversationController,
+    onBack: () -> Unit,
+) {
+    val palette = LocalKoderaPalette.current
+    val scope = controller.scope
+    val accessEnded = controller.messagesNotice == MatrixClientError.ACCESS_ENDED
+    val openMessagesRequired = !accessEnded && !controller.isQuarantined &&
+        controller.messagesNotice == MatrixClientError.OPEN_MESSAGES_REQUIRED
+    Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surface)
+                    .padding(horizontal = KoderaTokens.Space.s4, vertical = KoderaTokens.Space.s2),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+            ) {
+                KIconButton(KIconName.Back, stringResource(R.string.conversation_back), onBack)
+                KIcon(icon = KIconName.Lock, contentDescription = null, size = KIconSize.Sm, tint = palette.accentInk)
+                Text(
+                    text = scope.channelName,
+                    style = NativeTypography.mobile.headline,
+                    color = palette.ink,
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            HorizontalDivider(thickness = KoderaTokens.Mobile.Border.hairline, color = palette.borderSoft)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(KoderaTokens.Space.s4),
+                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
+            ) {
+                when {
+                    accessEnded -> {
+                        KBanner(
+                            message = stringResource(R.string.messages_access_ended),
+                            tone = KBannerTone.Error,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    controller.isQuarantined -> {
+                        KBanner(
+                            message = stringResource(R.string.confidential_quarantined_marker_removed),
+                            tone = KBannerTone.Error,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    else -> {
+                        KBanner(
+                            message = stringResource(R.string.conversation_status_secure_transport_required),
+                            tone = KBannerTone.Info,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (openMessagesRequired) {
+                            KButton(
+                                label = stringResource(R.string.messages_open),
+                                onClick = controller::retryByMember,
+                                variant = KButtonVariant.Secondary,
+                                size = KButtonSize.Sm,
+                                enabled = !controller.isSyncing,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

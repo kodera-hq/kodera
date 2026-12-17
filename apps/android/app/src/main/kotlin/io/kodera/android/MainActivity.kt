@@ -195,6 +195,10 @@ class MainActivity : ComponentActivity() {
                                     inviteCoordinator = session.inviteCoordinator,
                                     passkeyCoordinator = session.passkeyCoordinator,
                                     activeConversation = session.activeConversation,
+                                    activeConfidentialConversation = session.activeConfidentialConversation,
+                                    isChannelConfidentialOrQuarantined = { channel, orgId ->
+                                        session.isChannelConfidentialOrQuarantined(orgId, channel.id, channel.isConfidential)
+                                    },
                                     onOpenChannel = session::openChannel,
                                     onCloseChannel = session::closeChannel,
                                     onActivateProximity = ::activateProximityWithPermissionCheck,

@@ -87,6 +87,7 @@ import io.kodera.android.app.AppRoute
 import io.kodera.android.app.AppRouter
 import io.kodera.android.app.AppTab
 import io.kodera.android.app.rememberAppRouter
+import io.kodera.android.confidential.ConfidentialConversationController
 import io.kodera.android.ui.kit.KBanner
 import io.kodera.android.ui.kit.KBannerTone
 import io.kodera.android.diagnostics.DeveloperDiagnostics
@@ -153,6 +154,10 @@ fun SignedInScreen(
     passkeyCoordinator: PasskeySessionCoordinator? = null,
     onCopyInviteText: ((String) -> Unit)? = null,
     activeConversation: ChannelConversationController? = null,
+    activeConfidentialConversation: ConfidentialConversationController? = null,
+    isChannelConfidentialOrQuarantined: (WorkspaceChannel, String) -> Boolean = { channel, _ ->
+        channel.isConfidential == true
+    },
     onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
     onCloseChannel: (() -> Unit)? = null,
     onActivateProximity: (() -> Unit)? = null,
@@ -261,6 +266,9 @@ fun SignedInScreen(
                         ChannelConversationScreen(
                             controller = targetConversation,
                             onBack = navigateBack,
+                            confidentialController = activeConfidentialConversation?.takeIf {
+                                it.scope.key == targetConversation.scope.key
+                            },
                         )
                     }
                     return@AnimatedContent
@@ -307,6 +315,7 @@ fun SignedInScreen(
                                             { ProximityQuickCard(controller, onOpen = openProximity) }
                                         },
                                         workspaceSignOutNotice = workspaceSignOutNotice,
+                                        isChannelConfidentialOrQuarantined = isChannelConfidentialOrQuarantined,
                                     )
                                 }
                                 WorkspaceTab.PROXIMITY -> tabState.SaveableStateProvider(WorkspaceTab.PROXIMITY.name) {
