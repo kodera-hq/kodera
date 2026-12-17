@@ -403,6 +403,19 @@ public final class AtomicConfidentialVaultStore: @unchecked Sendable {
             throw ConfidentialVaultError.invalidInput
         }
     }
+    private func validateRestoredDevice(_ req: ConfidentialDeviceCasRequest) throws {
+        try cap(req.kmve1, ConfidentialVaultBounds.maxKmve1Bytes)
+        try cap(req.checkpoint, ConfidentialVaultBounds.maxDeviceCheckpointBytes)
+        try cap(req.httpRecord, ConfidentialVaultBounds.maxDeviceHttpRecordBytes)
+        guard req.kmve1.starts(with: Data("KMVE1".utf8)),
+              req.checkpoint.starts(with: Data("KDV1".utf8)),
+              req.checkpoint.count > 4,
+              !req.httpRecord.isEmpty,
+              req.expectedHostGen == 0, req.expectedDeviceNativeGen == 0,
+              req.newHostGen >= 1, req.newNativeGen >= 1, req.newHostGen >= req.newNativeGen else {
+            throw ConfidentialVaultError.invalidInput
+        }
+    }
     private func validateCheckpoint(_ record: Data, initial: Bool) throws {
         try cap(record, ConfidentialVaultBounds.maxKrh1Bytes)
         if record.starts(with: Data("KRS1".utf8)) {
@@ -517,6 +530,20 @@ public final class AtomicConfidentialVaultStore: @unchecked Sendable {
         try validateDevice(req)
         try authority.checkCurrent()
         return try transaction { manifest, created in try deviceAck(saveDevice(req, manifest: &manifest, created: &created)) }
+    }
+    /// Atomically restores an empty vault directly to `req.newHostGen` (`>= 1`) and `req.newNativeGen`
+    /// (`<= req.newHostGen`), preserving the backup's host/native generation bindings verbatim.
+    /// Refuses with `.hostStorageConflict` if any device or room record already exists.
+    @available(*, noasync, message: "Use restoreDeviceAsync from asynchronous contexts")
+    public func restoreDevice(_ req: ConfidentialDeviceCasRequest) throws -> ConfidentialDeviceAck {
+        try validateRestoredDevice(req)
+        try authority.checkCurrent()
+        return try transaction { manifest, created in
+            guard manifest.device == nil, manifest.rooms.isEmpty else {
+                throw ConfidentialVaultError.hostStorageConflict
+            }
+            return try deviceAck(saveDevice(req, manifest: &manifest, created: &created))
+        }
     }
     @available(*, noasync, message: "Use compareAndSwapInitialRoomAsync from asynchronous contexts")
     public func compareAndSwapInitialRoom(_ req: ConfidentialInitialRoomCasRequest) throws -> ConfidentialCasOutcome {
@@ -782,6 +809,9 @@ public final class AtomicConfidentialVaultStore: @unchecked Sendable {
     }
     public func compareAndSwapDeviceAsync(_ req: ConfidentialDeviceCasRequest) async throws -> ConfidentialDeviceAck {
         try await asyncExecutor.run { try self.compareAndSwapDevice(req) }
+    }
+    public func restoreDeviceAsync(_ req: ConfidentialDeviceCasRequest) async throws -> ConfidentialDeviceAck {
+        try await asyncExecutor.run { try self.restoreDevice(req) }
     }
     public func compareAndSwapInitialRoomAsync(_ req: ConfidentialInitialRoomCasRequest) async throws -> ConfidentialCasOutcome {
         try await asyncExecutor.run { try self.compareAndSwapInitialRoom(req) }

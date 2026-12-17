@@ -176,4 +176,245 @@ final class Kvkb1Tests: XCTestCase {
             XCTAssertThrowsError(try Kvkb1.sealKvkb1WithPassphrase(plaintext, context: context(), passphrase: value))
         }
     }
+
+    func testMobileBackupEpochCapAllowsUInt32MaxAndRejectsOverflow() throws {
+        let secret = Data(0..<32)
+        let salt = Data(16..<32)
+        let plaintext = Data("mobile sealed payload".utf8)
+
+        XCTAssertEqual(Kvkb1.maxMobileBackupEpoch, UInt64(UInt32.max))
+
+        let maxCtx = context(Kvkb1.maxMobileBackupEpoch)
+        let sealedRecovery = try Kvkb1.sealKvkb1WithRecoveryKey(plaintext, context: maxCtx, recoveryKey: secret)
+        XCTAssertEqual(try Kvkb1.openKvkb1WithRecoveryKey(sealedRecovery, context: maxCtx, recoveryKey: secret), plaintext)
+
+        let sealedMobile = try Kvkb1.sealMobileKvkb1WithSecret(
+            plaintext,
+            context: maxCtx,
+            kdfKind: "passphrase",
+            iterations: 600_000,
+            secret32: secret,
+            explicitSalt: salt
+        )
+        XCTAssertEqual(try Kvkb1.openKvkb1WithSecret(sealedMobile, context: maxCtx, secret32: secret), plaintext)
+
+        let overflowCtx = context(Kvkb1.maxMobileBackupEpoch + 1)
+        let zeroCtx = context(0)
+        for badCtx in [overflowCtx, zeroCtx] {
+            XCTAssertThrowsError(try Kvkb1.sealKvkb1WithRecoveryKey(plaintext, context: badCtx, recoveryKey: secret)) {
+                XCTAssertEqual($0 as? Kvkb1Error, .invalidEpoch)
+            }
+            XCTAssertThrowsError(try Kvkb1.sealKvkb1WithPassphrase(plaintext, context: badCtx, passphrase: "ValidPassphrase12")) {
+                XCTAssertEqual($0 as? Kvkb1Error, .invalidEpoch)
+            }
+            XCTAssertThrowsError(try Kvkb1.sealMobileKvkb1WithSecret(
+                plaintext,
+                context: badCtx,
+                kdfKind: "recovery-key",
+                iterations: 0,
+                secret32: secret
+            )) {
+                XCTAssertEqual($0 as? Kvkb1Error, .invalidEpoch)
+            }
+        }
+    }
+
+    func testPassphraseUtf16BoundsAndLoneSurrogateRejection() throws {
+        // Exactly 12 and 1024 UTF-16 code units pass.
+        XCTAssertEqual(try Kvkb1.validatePassphrase(String(repeating: "a", count: 12)).count, 12)
+        XCTAssertEqual(try Kvkb1.validatePassphrase(String(repeating: "a", count: 1024)).count, 1024)
+        // 6 astral emoji = 12 UTF-16 code units -> accepted.
+        let sixEmoji = String(repeating: "\u{1F512}", count: 6)
+        XCTAssertEqual(sixEmoji.utf16.count, 12)
+        XCTAssertEqual(try Kvkb1.validatePassphrase(sixEmoji).count, 24)
+        // 11 and 1025 UTF-16 code units fail.
+        for bad in [String(repeating: "a", count: 11), String(repeating: "a", count: 1025), String(repeating: "\u{1F512}", count: 513)] {
+            XCTAssertThrowsError(try Kvkb1.validatePassphrase(bad)) {
+                XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+            }
+        }
+        // Lone high and lone low UTF-16 surrogates (raw UTF-16 and NSString) must fail before KDF.
+        let loneHighUnits: [unichar] = [0xD800] + Array("abcdefghijk".utf16)
+        let loneHigh = NSString(characters: loneHighUnits, length: loneHighUnits.count)
+        XCTAssertEqual(loneHigh.length, 12)
+        XCTAssertThrowsError(try Kvkb1.validatePassphrase(loneHigh)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+        XCTAssertThrowsError(try Kvkb1.validatePassphraseUTF16(loneHighUnits)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+        let loneLowUnits: [unichar] = Array("abcdefghijk".utf16) + [0xDC00]
+        let loneLow = NSString(characters: loneLowUnits, length: loneLowUnits.count)
+        XCTAssertEqual(loneLow.length, 12)
+        XCTAssertThrowsError(try Kvkb1.validatePassphrase(loneLow)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+        XCTAssertThrowsError(try Kvkb1.validatePassphraseUTF16(loneLowUnits)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+        // Reversed surrogate pair (low followed by high) must also fail.
+        let reversedPair: [UInt16] = [0xDC00, 0xD800] + Array("abcdefghij".utf16)
+        XCTAssertThrowsError(try Kvkb1.validatePassphraseUTF16(reversedPair)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+    }
+
+    func testRecoveryKeyChecksumRejectionBeforeKdf() throws {
+        let key = Data((0..<32).map { UInt8($0 * 7 & 0xff) })
+        let formatted = try Kvkb1.formatRecoveryKey(key)
+        XCTAssertEqual(formatted.split(separator: "-").count, 17)
+        XCTAssertEqual(try Kvkb1.parseRecoveryKey(formatted), key)
+        XCTAssertEqual(try Kvkb1.parseRecoveryKey(formatted.uppercased()), key)
+
+        // Flip last hex digit (checksum mismatch).
+        let lastChar = formatted.last!
+        let flippedChar: Character = (lastChar == "0") ? "1" : "0"
+        let badChecksum = String(formatted.dropLast()) + String(flippedChar)
+        XCTAssertThrowsError(try Kvkb1.parseRecoveryKey(badChecksum)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+        // Flip first hex digit (body mutated against checksum).
+        let firstChar = formatted.first!
+        let flippedFirst: Character = (firstChar == "0") ? "1" : "0"
+        let badBody = String(flippedFirst) + String(formatted.dropFirst())
+        XCTAssertThrowsError(try Kvkb1.parseRecoveryKey(badBody)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+        // Truncated group count or bad separator.
+        XCTAssertThrowsError(try Kvkb1.parseRecoveryKey(String(formatted.dropLast(5)))) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+    }
+
+    func testAuthenticationFailedIsStrictlySeparatedFromStructuralErrors() throws {
+        let secret = Data(repeating: 0x22, count: 32)
+        let wrongSecret = Data(repeating: 0x33, count: 32)
+        let plaintext = Data("confidential vault backup".utf8)
+        let ctx = context(3)
+        let capsule = try Kvkb1.sealMobileKvkb1WithSecret(
+            plaintext,
+            context: ctx,
+            kdfKind: "recovery-key",
+            iterations: 0,
+            secret32: secret
+        )
+
+        // Wrong secret -> strictly authenticationFailed.
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(capsule, context: ctx, secret32: wrongSecret)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .authenticationFailed)
+        }
+        // Tampered GCM tag byte -> strictly authenticationFailed.
+        var tamperedTag = capsule
+        tamperedTag[tamperedTag.count - 1] ^= 0x01
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(tamperedTag, context: ctx, secret32: secret)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .authenticationFailed)
+        }
+
+        // Every structural error must remain distinct from authenticationFailed.
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(Data(repeating: 0, count: 10), context: ctx, secret32: secret)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .capsuleBounds)
+        }
+        var badMagic = capsule
+        badMagic[0] = UInt8(ascii: "X")
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(badMagic, context: ctx, secret32: secret)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidMagic)
+        }
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(
+            capsule,
+            context: Kvkb1Context(organisationId: account, accountId: account, backupEpoch: 3),
+            secret32: secret
+        )) {
+            XCTAssertEqual($0 as? Kvkb1Error, .organisationMismatch)
+        }
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(
+            capsule,
+            context: Kvkb1Context(organisationId: org, accountId: org, backupEpoch: 3),
+            secret32: secret
+        )) {
+            XCTAssertEqual($0 as? Kvkb1Error, .accountMismatch)
+        }
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(capsule, context: context(4), secret32: secret)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .backupEpochMismatch)
+        }
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(
+            capsule,
+            context: ctx,
+            secret32: secret,
+            expectedCapsuleSha256: String(repeating: "0", count: 64)
+        )) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidHeader)
+        }
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(capsule, context: ctx, secret32: Data(count: 16))) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+        let truncated = Data(capsule.prefix(try Kvkb1.parseKvkb1Capsule(capsule).ciphertextOffset + 16))
+        XCTAssertThrowsError(try Kvkb1.openKvkb1WithSecret(truncated, context: ctx, secret32: secret)) {
+            XCTAssertEqual($0 as? Kvkb1Error, .ciphertextTooShort)
+        }
+    }
+
+    func testSealedBoxConstructionErrorsAreDistinctFromAuthenticationFailed() throws {
+        // Empty ciphertext -> ciphertextTooShort (never authenticationFailed)
+        XCTAssertThrowsError(try Kvkb1.constructSealedBox(
+            iv: Data(repeating: 1, count: 12),
+            ciphertext: Data(),
+            tag: Data(repeating: 2, count: 16)
+        )) {
+            XCTAssertEqual($0 as? Kvkb1Error, .ciphertextTooShort)
+        }
+        // Short GCM tag -> ciphertextTooShort (never authenticationFailed)
+        XCTAssertThrowsError(try Kvkb1.constructSealedBox(
+            iv: Data(repeating: 1, count: 12),
+            ciphertext: Data([0xaa]),
+            tag: Data(repeating: 2, count: 15)
+        )) {
+            XCTAssertEqual($0 as? Kvkb1Error, .ciphertextTooShort)
+        }
+        // Invalid nonce length (0 bytes) -> invalidEncoding (never authenticationFailed)
+        XCTAssertThrowsError(try Kvkb1.constructSealedBox(
+            iv: Data(),
+            ciphertext: Data([0xaa]),
+            tag: Data(repeating: 2, count: 16)
+        )) {
+            XCTAssertEqual($0 as? Kvkb1Error, .invalidEncoding)
+        }
+    }
+
+    func testWebInteropRestoreAcceptsEpochsAboveUInt32MaxUpToMaxSafeInteger() throws {
+        let secret = Data(repeating: 0x42, count: 32)
+        let plaintext = Data("web-sealed archive above uint32".utf8)
+        let webEpochs: [UInt64] = [Kvkb1.maxMobileBackupEpoch + 1, Kvkb1.maxEpoch]
+        for epoch in webEpochs {
+            let ctx = context(epoch)
+            // Mobile sealing refuses > UInt32.max
+            XCTAssertThrowsError(try Kvkb1.sealMobileKvkb1WithSecret(
+                plaintext,
+                context: ctx,
+                kdfKind: "recovery-key",
+                iterations: 0,
+                secret32: secret
+            )) {
+                XCTAssertEqual($0 as? Kvkb1Error, .invalidEpoch)
+            }
+            // Web-sealed capsule (via internal seal supporting up to maxEpoch) inspects & opens cleanly!
+            let webCapsule = try Kvkb1.seal(
+                plaintext,
+                context: ctx,
+                secret: secret,
+                kind: "recovery-key",
+                iterations: 0,
+                salt: Data(0..<16),
+                iv: Data(16..<28)
+            )
+            let header = try Kvkb1.inspectKvkb1Header(
+                webCapsule,
+                expectedOrganisationId: org,
+                expectedAccountId: account,
+                expectedEpoch: epoch
+            )
+            XCTAssertEqual(header.context.backupEpoch, epoch)
+            let opened = try Kvkb1.openKvkb1WithSecret(webCapsule, context: ctx, secret32: secret)
+            XCTAssertEqual(opened, plaintext)
+        }
+    }
 }
