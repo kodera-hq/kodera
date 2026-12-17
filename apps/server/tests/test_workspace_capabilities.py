@@ -96,10 +96,10 @@ def _all_channels(body: dict) -> dict[str, dict]:
 
 
 def _get_workspace(client: Client, org_id, bearer: str, *, if_none_match: str | None = None):
-    headers = {"HTTP_AUTHORIZATION": f"Bearer {bearer}"}
+    headers: dict[str, str] = {"Authorization": f"Bearer {bearer}"}
     if if_none_match is not None:
-        headers["HTTP_IF_NONE_MATCH"] = if_none_match
-    return client.get(f"/api/v1/organisations/{org_id}/workspace", **headers)
+        headers["If-None-Match"] = if_none_match
+    return client.get(f"/api/v1/organisations/{org_id}/workspace", headers=headers)
 
 
 def _create_invite_link(client: Client, org_id, bearer: str, *, channel_id=None):
