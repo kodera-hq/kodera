@@ -341,6 +341,7 @@ config/settings/deploy_worker.py
 !apps/workspaces/iam.py
 !apps/workspaces/iam_validation.py
 !apps/workspaces/vip_entitlements.py
+!apps/workspaces/matrix_senders.py
 !apps/workspaces/moderation.py
 !apps/workspaces/moderation_policy.py
 !apps/workspaces/moderation_wire.py

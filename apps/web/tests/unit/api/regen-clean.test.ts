@@ -36,7 +36,7 @@ const regenerated = execFileSync('node', ['scripts/api/generate.ts', '--out', ou
 
 describe('npm run api:generate', () => {
   it('reports what it read from the pinned contract', () => {
-    expect(regenerated).toContain('288 operations')
+    expect(regenerated).toContain('289 operations')
   })
 
   it.each(GENERATED)('regenerates %s byte for byte', (relative) => {
