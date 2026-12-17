@@ -252,6 +252,7 @@ export const handlers: HttpHandler[] = [
   http.delete(BASE + "/organisations/:organisation_id/workspace/moderators/:membership_id", () => answer(EXAMPLES["revokeWorkspaceModerator"])),
   http.get(BASE + "/organisations/:organisation_id/workspace/reports", () => answer(EXAMPLES["listAbuseReports"])),
   http.post(BASE + "/organisations/:organisation_id/workspace/reports", ({ request }) => answerIdempotent(EXAMPLES["createAbuseReport"], request)),
+  http.post(BASE + "/organisations/:organisation_id/workspace/reports/resolve-senders", () => answer(EXAMPLES["resolveAbuseReportSenders"])),
   http.patch(BASE + "/organisations/:organisation_id/workspace/reports/:report_id", ({ request }) => answerRequiringIfMatch(EXAMPLES["resolveAbuseReport"], request)),
   http.get(BASE + "/organisations/:organisation_id/workspace/invite-links", () => answer(EXAMPLES["listWorkspaceInviteLinks"])),
   http.post(BASE + "/organisations/:organisation_id/workspace/invite-links", ({ request }) => answerIdempotent(EXAMPLES["createWorkspaceInviteLink"], request)),

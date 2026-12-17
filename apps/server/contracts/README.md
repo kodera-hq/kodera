@@ -589,3 +589,8 @@ the error and label-refusal assertions. Every remaining override has a deletion 
   `matrix_session_exchange_url` (null until eligible, with a recorded member set and host,
   and a serving report at most 300 seconds old). The URL is exactly
   `https://{matrix_client_api_host}/_kodera/matrix/session` (SRV-ADR-0027 IC-3, IC-4).
+- `core-api.openapi.yaml` 0.74.0 → 0.75.0, additive: adds `resolveAbuseReportSenders`
+  (`POST /organisations/{organisation_id}/workspace/reports/resolve-senders`,
+  `workspace_report:create`), a current-authority read that resolves up to 50 Matrix sender IDs in
+  a visible channel to canonical Core membership UUIDs under strict tenant homeserver domain
+  verification, with silent omission of unmatched/foreign/non-visible senders and `Cache-Control: no-store`.

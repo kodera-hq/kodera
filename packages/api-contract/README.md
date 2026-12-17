@@ -2,7 +2,7 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.74.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.75.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
@@ -22,6 +22,17 @@ Every `409`, `429` and `503` carries a required `Retry-After`. Its four
 problem types, `account-not-ready`, `access-ended`, `exchange-unavailable` and `header-too-large`,
 are registered in their own table of `apps/server/docs/api/CONVENTIONS.md` §14, not in §6. Neither
 the Core nor the Agent API changes.
+
+## Verified Matrix sender resolution for abuse reports 0.75.0
+
+Adds `resolveAbuseReportSenders` (`POST /organisations/{organisation_id}/workspace/reports/resolve-senders`,
+scope `workspace_report:create`), a current-authority read that maps up to 50 Matrix user IDs in a
+visible channel to canonical Core membership UUIDs. Uses `POST` with a strict JSON body so Matrix
+user IDs never appear in URL query strings or access logs, takes no `Idempotency-Key`, and stores
+no replay record. Every candidate sender is verified strictly against the organisation tenant's
+authoritative Matrix homeserver domains, active organisation membership, usable realm subject, and
+current channel visibility (`may_view`); unmatched, malformed, foreign-domain, inactive, or
+non-visible senders are silently omitted from `members`, and no private member facts are disclosed.
 
 ## Native Matrix session discovery 0.74.0
 

@@ -1178,7 +1178,8 @@ N4_PATH = "/organisations/{organisation_id}/bootstrap"
 # Rebound at 0.72.0: publishDeviceVerificationBundle 409 names the next revision; assurance guards unchanged.
 # Rebound at 0.73.0: the confidential relay operation read and its commit and claim answers; assurance guards unchanged.
 # Rebound at 0.74.0: Tenant exchange discovery fields; assurance guards unchanged.
-N4_VERSION = "0.74.0"
+# Rebound at 0.75.0: resolveAbuseReportSenders additive read; assurance guards unchanged.
+N4_VERSION = "0.75.0"
 # Rebound at 0.19.0 (2026-10-21, on top of 0.18.1): the notice-contacts delta and the Plan example's EU hosting.
 # Rebound at 0.22.0: the ten structure operations, their schemas and Problem.reason's first value;
 # then room_state on WorkspaceChannel, the starter's lounge (template version 2) and AppCode messaging;
@@ -1252,7 +1253,8 @@ N4_VERSION = "0.74.0"
 # Rebound at 0.73.0: the confidential relay operation read, its outcome schemas and the commit and claim answers; N4 assurance guards unchanged.
 # Rebound at 0.73.0: key binding (422), current admission on accepted retries, an optional commit roster and a lock-free read; N4 assurance guards unchanged.
 # Rebound at 0.74.0: only Tenant exchange fields and disabled tenant examples added.
-N4_OLD_CONTRACT = "5502e4e6d40c02bc1975ef6918cbe296a2aee323b255ff3f20d4496768fc1b15"
+# Rebound at 0.75.0: resolveAbuseReportSenders additive read and schemas added.
+N4_OLD_CONTRACT = "170de497278025ce1758daa20d5b260329950acfda42376ee8c1ad4187f56cdc"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.

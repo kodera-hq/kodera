@@ -102,6 +102,13 @@ def _uuid(value: Any) -> UUID:
         raise service.RefusalError(422) from None
 
 
+def _canonical_uuid(value: Any) -> UUID:
+    parsed = _uuid(value)
+    if str(parsed) != value:
+        raise service.RefusalError(422)
+    return parsed
+
+
 def _time(value: Any) -> datetime:
     if not isinstance(value, str):
         raise service.RefusalError(422)
@@ -111,7 +118,9 @@ def _time(value: Any) -> datetime:
         raise service.RefusalError(422) from None
 
 
-def _serve(request: HttpRequest, handlers: dict[str, Any]) -> HttpResponse:
+def _serve(
+    request: HttpRequest, handlers: dict[str, Any], *, idempotent: bool = True
+) -> HttpResponse:
     request_id = responses.request_id(request)
     method = request.method or ""
     try:
@@ -138,7 +147,7 @@ def _serve(request: HttpRequest, handlers: dict[str, Any]) -> HttpResponse:
                 except service.RefusalError as error:
                     return _problem(error.status, request_id, error.kind, error.current_etag)
 
-            if method == "POST":
+            if method == "POST" and idempotent:
                 # Authorization is checked again inside the effect transaction. Also check
                 # current access before replay so revocation cannot replay a disclosed response.
                 handlers["AUTHORIZE"](verified)
@@ -261,6 +270,25 @@ def reports(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
             "AUTHORIZE": lambda verified: _authorize(verified, organisation_id),
         },
     )
+
+
+@declares(Operation("POST", "resolveAbuseReportSenders", "workspace_report:create"))
+def resolve_report_senders(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
+    def parse_payload() -> tuple[UUID, Any]:
+        if request.GET or request.content_type != "application/json":
+            raise service.RefusalError(400)
+        data = _body(request, {"channelId", "matrixUserIds"}, {"channelId", "matrixUserIds"})
+        return _canonical_uuid(data["channelId"]), data["matrixUserIds"]
+
+    def post(verified: Any, _request_id: str) -> HttpResponse:
+        result = service.resolve_report_senders(
+            verified=verified,
+            organisation_id=organisation_id,
+            parse_payload=parse_payload,
+        )
+        return _json(result)
+
+    return _serve(request, {"POST": post}, idempotent=False)
 
 
 def _page(request: HttpRequest, verified: Any, organisation_id: UUID, kind: str) -> HttpResponse:

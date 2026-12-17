@@ -5210,6 +5210,24 @@ export const EXAMPLES = {
     idempotent: true,
     requiresIfMatch: false,
   },
+  "resolveAbuseReportSenders": {
+    operationId: "resolveAbuseReportSenders",
+    method: "post",
+    path: "/organisations/{organisation_id}/workspace/reports/resolve-senders",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "channelId": "01950000-0000-7000-8000-0000000000c1",
+      "members": {
+        "@member-sub:acme.kodera.io": "01950000-0000-7000-8000-0000000000a2"
+      }
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
   "resolveAbuseReport": {
     operationId: "resolveAbuseReport",
     method: "patch",

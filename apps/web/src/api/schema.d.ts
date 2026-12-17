@@ -3335,6 +3335,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/organisations/{organisation_id}/workspace/reports/resolve-senders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve visible channel Matrix senders to Core membership identifiers
+         * @description Current-authority read that resolves Matrix user IDs to canonical Core membership UUIDs for active members who can currently view the target channel, verified strictly against the organisation tenant authoritative Matrix homeserver domains. Uses POST with a JSON body so Matrix user IDs never appear in URL query strings or access logs. Unmatched, malformed, foreign-domain, inactive, banned/kicked, or non-visible senders are silently omitted from members to prevent directory enumeration; no private member facts are disclosed. Responses are Cache-Control: no-store. This current-authority read takes no Idempotency-Key and stores no replay record.
+         */
+        post: operations["resolveAbuseReportSenders"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/organisations/{organisation_id}/workspace/reports/{report_id}": {
         parameters: {
             query?: never;
@@ -6745,6 +6765,28 @@ export interface components {
             channelId?: string;
             eventId?: string;
             reason: string;
+        };
+        /** AbuseReportResolveSendersRequest */
+        AbuseReportResolveSendersRequest: {
+            /** Format: uuid */
+            channelId: string;
+            matrixUserIds: string[];
+        };
+        /**
+         * AbuseReportResolveSendersResponse
+         * @example {
+         *       "channelId": "01950000-0000-7000-8000-0000000000c1",
+         *       "members": {
+         *         "@member-sub:acme.kodera.io": "01950000-0000-7000-8000-0000000000a2"
+         *       }
+         *     }
+         */
+        AbuseReportResolveSendersResponse: {
+            /** Format: uuid */
+            channelId: string;
+            members: {
+                [key: string]: string;
+            };
         };
         /**
          * AbuseReport
@@ -24239,6 +24281,41 @@ export interface operations {
             409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationError"];
             429: components["responses"]["RateLimited"];
+        };
+    };
+    resolveAbuseReportSenders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AbuseReportResolveSendersRequest"];
+            };
+        };
+        responses: {
+            /** @description Verified sender-to-membership mapping for the visible channel. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AbuseReportResolveSendersResponse"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["WorkspaceBusy"];
         };
     };
     resolveAbuseReport: {
