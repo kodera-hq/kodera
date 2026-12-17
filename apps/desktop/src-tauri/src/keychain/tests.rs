@@ -563,7 +563,9 @@ fn os_native_backend_persists_across_restarts_never_leaks_argv_and_purges_expire
             );
             let mac_calls = runner.macos_calls.lock().unwrap();
             assert!(!mac_calls.is_empty());
-            assert!(mac_calls.iter().all(|(_, _, _, policy)| policy.local_only));
+            assert!(mac_calls
+                .iter()
+                .all(|(_, _, _, policy)| *policy == MacOsKeychainItemPolicy::LocalOnly));
         }
         for (_, argv, _) in runner.invocations.lock().unwrap().iter() {
             for arg in argv {
@@ -1519,7 +1521,164 @@ fn macos_native_security_framework_maps_errors_zeroizes_and_never_spawns_securit
     assert!(runner.invocations.lock().unwrap().is_empty());
     let mac_calls = runner.macos_calls.lock().unwrap();
     assert!(mac_calls.len() >= 5);
-    assert!(mac_calls.iter().all(|(_, _, _, p)| p.local_only));
+    assert!(mac_calls
+        .iter()
+        .all(|(_, _, _, p)| *p == MacOsKeychainItemPolicy::LocalOnly));
+
+    // 4. Delete-before-add ACL migration helper deletes pre-existing entries before adding fresh
+    //    items and aborts before adding if deletion returns a non-not-found error.
+    let seq = std::cell::RefCell::new(Vec::new());
+    os_backend::macos_delete_then_add_generic_password(
+        || {
+            seq.borrow_mut().push("delete_absent");
+            Ok(false)
+        },
+        || {
+            seq.borrow_mut().push("add");
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(*seq.borrow(), vec!["delete_absent", "add"]);
+
+    let overwrite_seq = std::cell::RefCell::new(Vec::new());
+    os_backend::macos_delete_then_add_generic_password(
+        || {
+            overwrite_seq.borrow_mut().push("delete_existing");
+            Ok(true)
+        },
+        || {
+            overwrite_seq.borrow_mut().push("add_fresh_acl");
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        *overwrite_seq.borrow(),
+        vec!["delete_existing", "add_fresh_acl"]
+    );
+
+    let failed_delete_seq = std::cell::RefCell::new(Vec::new());
+    assert_eq!(
+        os_backend::macos_delete_then_add_generic_password(
+            || {
+                failed_delete_seq.borrow_mut().push("delete_err");
+                Err(KeychainError::BackendUnavailable)
+            },
+            || {
+                failed_delete_seq.borrow_mut().push("must_not_run");
+                Ok(())
+            },
+        ),
+        Err(KeychainError::BackendUnavailable)
+    );
+    assert_eq!(*failed_delete_seq.borrow(), vec!["delete_err"]);
+
+    // 5. Malformed, empty, invalid-UTF-8, or newline-framed native macOS lookup payloads fail
+    //    closed with BackendFailure and preserve the metadata index (never treated as ConfirmedAbsent).
+    struct RawBytesMacOsClient {
+        payload: Mutex<Option<Vec<u8>>>,
+    }
+    impl MacOsKeychainClient for RawBytesMacOsClient {
+        fn set_generic_password(
+            &self,
+            _service: &str,
+            _account: &str,
+            secret: &[u8],
+            _policy: MacOsKeychainItemPolicy,
+        ) -> Result<(), KeychainError> {
+            *self.payload.lock().unwrap() = Some(secret.to_vec());
+            Ok(())
+        }
+        fn get_generic_password(
+            &self,
+            _service: &str,
+            _account: &str,
+            _policy: MacOsKeychainItemPolicy,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+            Ok(self
+                .payload
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|b| Zeroizing::new(b.clone())))
+        }
+        fn delete_generic_password(
+            &self,
+            _service: &str,
+            _account: &str,
+            _policy: MacOsKeychainItemPolicy,
+        ) -> Result<bool, KeychainError> {
+            Ok(self.payload.lock().unwrap().take().is_some())
+        }
+    }
+
+    let malformed_dir = fresh_keychain_test_dir("macos-native-malformed");
+    let malformed_index = malformed_dir.join("keychain-index.json");
+    let raw_client = Arc::new(RawBytesMacOsClient {
+        payload: Mutex::new(None),
+    });
+    let malformed_backend = Arc::new(OsNativeKeychainBackend::with_macos_client(
+        Some(malformed_index.clone()),
+        raw_client.clone(),
+        Arc::new(|| 1_762_520_100),
+    ));
+    let mut malformed_store = KeychainCredentialStore::with_backend(malformed_backend);
+    malformed_store
+        .store_credential(
+            KeychainSecretKind::MatrixSession,
+            ORG,
+            "@alice:kodera.io",
+            "MAC_MALFORMED_01",
+            1_762_520_000,
+            None,
+            SAMPLE_OPAQUE_PAYLOAD,
+        )
+        .unwrap();
+    malformed_store.clear_ram_cache();
+
+    for bad_bytes in [
+        Vec::new(),
+        vec![0xff, 0xfe, 0xfd],
+        format!("{SAMPLE_OPAQUE_PAYLOAD}\n").into_bytes(),
+        format!(" {SAMPLE_OPAQUE_PAYLOAD}").into_bytes(),
+        b"short".to_vec(),
+    ] {
+        *raw_client.payload.lock().unwrap() = Some(bad_bytes);
+        assert_eq!(
+            malformed_store.load_credential_status(
+                KeychainSecretKind::MatrixSession,
+                ORG,
+                "@alice:kodera.io"
+            ),
+            Err(KeychainError::BackendFailure)
+        );
+        assert!(matches!(
+            malformed_store.load_credential_secret(
+                KeychainSecretKind::MatrixSession,
+                ORG,
+                "@alice:kodera.io"
+            ),
+            Err(KeychainError::BackendFailure)
+        ));
+        assert!(
+            fs::read_to_string(&malformed_index)
+                .unwrap()
+                .contains("MAC_MALFORMED_01"),
+            "malformed native payload must NOT delete metadata index entry"
+        );
+    }
+
+    // Genuine errSecItemNotFound (`Ok(None)`) still removes orphaned index entry cleanly.
+    *raw_client.payload.lock().unwrap() = None;
+    let absent = malformed_store
+        .load_credential_status(KeychainSecretKind::MatrixSession, ORG, "@alice:kodera.io")
+        .unwrap();
+    assert!(!absent.present);
+    assert!(!fs::read_to_string(&malformed_index)
+        .unwrap()
+        .contains("MAC_MALFORMED_01"));
+    let _ = fs::remove_dir_all(&malformed_dir);
 
     #[cfg(target_os = "macos")]
     {
@@ -2356,7 +2515,7 @@ fn exchange_commands_are_local_and_never_put_credentials_on_argv() {
             assert!(!mac_calls.is_empty());
             for (_, service, account, policy) in mac_calls.iter() {
                 assert_eq!(service, MACOS_LOCAL_EXCHANGE_SERVICE);
-                assert!(policy.local_only);
+                assert_eq!(*policy, MacOsKeychainItemPolicy::LocalOnly);
                 for forbidden in [
                     entry.installation_id(),
                     "access_fixture_0123456789",
@@ -2828,7 +2987,9 @@ fn macos_maximum_payload_roundtrips_with_framing_and_delete_confirmation() {
         .lock()
         .unwrap()
         .iter()
-        .all(|(_, svc, _, policy)| svc == MACOS_LOCAL_EXCHANGE_SERVICE && policy.local_only));
+        .all(|(_, svc, _, policy)| {
+            svc == MACOS_LOCAL_EXCHANGE_SERVICE && *policy == MacOsKeychainItemPolicy::LocalOnly
+        }));
     // Read-back mismatch fails closed rather than claiming durable storage.
     runner.corrupt_readback.store(true, Ordering::SeqCst);
     assert_eq!(

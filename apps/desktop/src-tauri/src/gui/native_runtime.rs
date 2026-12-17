@@ -266,6 +266,9 @@ pub(super) fn configure_gui_window_builder(
 /// Launches the native OS desktop window, WebView custom protocol + IPC handler, and event loop.
 pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShellError> {
     let _ = DesktopShellHost::self_check()?;
+    if options.self_host_env_invalid {
+        return Err(DesktopShellError::SelfCheckFailed("csp_policy"));
+    }
     let embedded_csp = verify_embedded_tauri_conf_csp()
         .map_err(|_| DesktopShellError::SelfCheckFailed("csp_policy"))?;
     let runtime_csp = resolve_desktop_csp(
@@ -284,14 +287,10 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
 
     let mut policy = DeepLinkAdmissionPolicy::kodera_default();
     if let Some(ref scope) = self_host_nav {
+        // Admit ONLY the workspace/Matrix host for deep-links — never the external OIDC host.
         policy
             .add_domain(scope.host())
             .map_err(|_| DesktopShellError::SelfCheckFailed("csp_policy"))?;
-        if let Some(oidc_host) = scope.oidc_host() {
-            policy
-                .add_domain(oidc_host)
-                .map_err(|_| DesktopShellError::SelfCheckFailed("csp_policy"))?;
-        }
     }
     let startup_url = if let Some(ref custom_url) = options.override_url {
         match validate_navigation_url_with_self_host(
@@ -338,7 +337,8 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
     let nav_policy = policy.clone();
     let popup_policy = policy;
     let nav_self_host = self_host_nav.clone();
-    let popup_self_host = self_host_nav;
+    let popup_self_host = self_host_nav.clone();
+    let bridge_self_host = self_host_nav;
     let allow_dev = options.allow_dev_origin;
     let asset_root = options.asset_root.clone();
     let csp_for_protocol = runtime_csp;
@@ -485,7 +485,11 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
             let _ = update_proxy.send_event(DesktopUserEvent::UpdateReady(update));
         }
     });
-    let mut bridge = DesktopWebViewBridge::new(options.allow_dev_origin, options.initial_deep_link);
+    let mut bridge = DesktopWebViewBridge::new_with_self_host(
+        options.allow_dev_origin,
+        options.initial_deep_link,
+        bridge_self_host.as_ref(),
+    );
     let mut live_state = SavedWindowState {
         bounds: WindowBounds {
             x: placement.bounds.x,

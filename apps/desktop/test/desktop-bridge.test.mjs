@@ -538,6 +538,10 @@ test('tauri.conf.json and capabilities/default.json satisfy security invariants 
 
   for (const badHost of [
     '',
+    'kodera.io',
+    'auth.kodera.io',
+    'app.kodera.io',
+    'community.kodera.io',
     '*.acme.example',
     '127.0.0.1',
     'localhost',
@@ -547,6 +551,7 @@ test('tauri.conf.json and capabilities/default.json satisfy security invariants 
     'chat.acme.example/path',
     'user@chat.acme.example',
     'CHAT.ACME.EXAMPLE',
+    ' chat.acme.example ',
     'chat.acme.example; default-src *',
   ]) {
     assert.throws(
@@ -556,12 +561,16 @@ test('tauri.conf.json and capabilities/default.json satisfy security invariants 
     );
   }
   for (const badOidc of [
+    'https://kodera.io',
+    'https://auth.kodera.io',
+    'https://app.kodera.io',
     'http://sso.acme.example',
     'ws://sso.acme.example',
     'https://*.acme.example',
     'https://127.0.0.1',
     'https://sso.acme.example:8443',
     'https://sso.acme.example/realms/main',
+    ' https://sso.acme.example ',
   ]) {
     assert.throws(
       () => buildDesktopCspForSelfHost(conf.app.security.csp, 'chat.acme.example', badOidc),
@@ -599,11 +608,15 @@ test('multi-OS packaging planner covers macOS, Linux, and Windows without leakin
 });
 
 /**
- * Resolves ordered candidate paths for the compiled `kodera-desktop` binary.
+ * Resolves ordered debug candidate paths for the compiled `kodera-desktop` binary.
+ *
+ * The credential restart smoke test relies on `KODERA_DESKTOP_DEBUG_KEYCHAIN_VAULT`, which is
+ * compiled strictly under `#[cfg(debug_assertions)]`; `release/` binaries are intentionally
+ * excluded so smoke tests never fall back to mutating the developer's OS login keychain.
  *
  * When `KODERA_DESKTOP_BIN` is set, only that explicit binary path is accepted.
- * Otherwise searches `CARGO_TARGET_DIR/{debug,release}`, workspace `../../target/{debug,release}`,
- * and fallback `.cargo-target/{debug,release}` (with `.exe` on Windows).
+ * Otherwise searches `CARGO_TARGET_DIR/debug`, workspace `../../target/debug`, and fallback
+ * `.cargo-target/debug` (with `.exe` on Windows).
  *
  * @param {NodeJS.ProcessEnv} [env]
  * @param {NodeJS.Platform} [platform]
@@ -624,22 +637,17 @@ function resolveDesktopBinaryCandidates(
   const candidates = [];
   const cargoTargetDir = typeof env.CARGO_TARGET_DIR === 'string' ? env.CARGO_TARGET_DIR.trim() : '';
   if (cargoTargetDir.length > 0) {
-    candidates.push(
-      join(cargoTargetDir, 'debug', binName),
-      join(cargoTargetDir, 'release', binName),
-    );
+    candidates.push(join(cargoTargetDir, 'debug', binName));
   }
   candidates.push(
     join(desktopDirectory, '..', '..', 'target', 'debug', binName),
-    join(desktopDirectory, '..', '..', 'target', 'release', binName),
     resolve(desktopDirectory, '..', '..', '..', '.cargo-target', 'debug', binName),
-    resolve(desktopDirectory, '..', '..', '..', '.cargo-target', 'release', binName),
   );
   return [...new Set(candidates)];
 }
 
 /**
- * Resolves the compiled `kodera-desktop` binary path or fails closed when absent.
+ * Resolves the compiled debug `kodera-desktop` binary path or fails closed when absent.
  *
  * @param {NodeJS.ProcessEnv} [env]
  * @param {NodeJS.Platform} [platform]
@@ -657,14 +665,14 @@ function requireDesktopBinaryPath(
   const binPath = candidates.find((candidate) => pathExists(candidate));
   if (!binPath) {
     assert.fail(
-      `compiled kodera-desktop binary is required for smoke tests (searched: ${candidates.join(', ')}); `
+      `compiled debug kodera-desktop binary is required for smoke tests (searched: ${candidates.join(', ')}); `
       + 'build it with: cargo build --locked -p kodera-desktop --features desktop-app --bin kodera-desktop',
     );
   }
   return binPath;
 }
 
-test('compiled desktop binary resolver supports env/target paths, Windows .exe, and fails closed when absent', () => {
+test('compiled desktop binary resolver selects debug-only paths, supports Windows .exe, and fails closed when absent', () => {
   const explicitPath = resolve('/opt/kodera/kodera-desktop');
   assert.deepEqual(
     resolveDesktopBinaryCandidates({ KODERA_DESKTOP_BIN: '/opt/kodera/kodera-desktop' }, 'linux', '/repo/apps/desktop'),
@@ -686,18 +694,20 @@ test('compiled desktop binary resolver supports env/target paths, Windows .exe, 
     '/repo/apps/desktop',
   );
   assert.equal(winCandidates[0], join('/custom-target', 'debug', 'kodera-desktop.exe'));
-  assert.equal(winCandidates[1], join('/custom-target', 'release', 'kodera-desktop.exe'));
-  assert.equal(winCandidates[2], join('/repo/apps/desktop', '..', '..', 'target', 'debug', 'kodera-desktop.exe'));
-  assert.equal(winCandidates[3], join('/repo/apps/desktop', '..', '..', 'target', 'release', 'kodera-desktop.exe'));
+  assert.equal(winCandidates[1], join('/repo/apps/desktop', '..', '..', 'target', 'debug', 'kodera-desktop.exe'));
+  assert.ok(
+    winCandidates.every((candidate) => !candidate.includes('release')),
+    `release binaries must never be selected for debug-vault smoke tests: ${winCandidates.join(', ')}`,
+  );
 
-  // Missing binary MUST fail closed both locally and in CI (never silently skip).
+  // Missing debug binary MUST fail closed both locally and in CI (never silently skip or pick release).
   assert.throws(
-    () => requireDesktopBinaryPath({}, 'darwin', '/repo/apps/desktop', () => false),
-    /compiled kodera-desktop binary is required for smoke tests/u,
+    () => requireDesktopBinaryPath({}, 'darwin', '/repo/apps/desktop', (p) => p.includes('release')),
+    /compiled debug kodera-desktop binary is required for smoke tests/u,
   );
   assert.throws(
     () => requireDesktopBinaryPath({ KODERA_DESKTOP_BIN: '/missing/kodera-desktop' }, 'linux', '/repo/apps/desktop', () => false),
-    /compiled kodera-desktop binary is required for smoke tests/u,
+    /compiled debug kodera-desktop binary is required for smoke tests/u,
   );
 });
 
@@ -807,6 +817,11 @@ test('compiled kodera-desktop binary passes --self-check, --health, and --ipc-st
     });
     assert.equal(proc1.status, 0, proc1.stderr);
     assert.ok(!proc1.stdout.includes(SAMPLE_SECRET), 'stdout must never echo raw keychain secret');
+    assert.equal(
+      existsSync(vaultPath),
+      true,
+      'debug keychain vault file must be created so smoke tests never touch the OS login keychain',
+    );
     const p1Replies = proc1.stdout.trim().split('\n').map((line) => JSON.parse(line));
     assert.equal(p1Replies.length, 6);
     assert.equal(p1Replies[1].ok, true);

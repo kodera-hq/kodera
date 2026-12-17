@@ -71,8 +71,12 @@ impl std::error::Error for CspPolicyError {}
 
 /// Validates a canonical lowercase public DNS hostname for a Self-Host Wizard deployment.
 ///
-/// Rejects wildcards, IP literals, loopback, `.localhost`/`.local`/`.internal`, schemes,
-/// ports, paths, userinfo, uppercase letters, whitespace, and control characters.
+/// Validation is strictly lexical (canonical lowercase public DNS syntax via
+/// [`kodera_rs::validate_docs_host`]; does not perform DNS resolution). Rejects `kodera.io` and
+/// any `*.kodera.io` subdomain (so first-party cloud hosts such as `auth.kodera.io` cannot be
+/// supplied as a self-host domain to bypass path-scoped navigation restrictions), as well as
+/// wildcards, IP literals, loopback, `.localhost`/`.local`/`.internal`, schemes, ports, paths,
+/// userinfo, uppercase letters, whitespace, and control characters.
 pub fn validate_self_host_domain(raw: &str) -> Result<String, CspPolicyError> {
     if raw.is_empty()
         || raw
@@ -82,14 +86,18 @@ pub fn validate_self_host_domain(raw: &str) -> Result<String, CspPolicyError> {
         return Err(CspPolicyError::InvalidSelfHostDomain);
     }
     validate_docs_host(raw).map_err(|_| CspPolicyError::InvalidSelfHostDomain)?;
+    if raw == "kodera.io" || raw.ends_with(".kodera.io") {
+        return Err(CspPolicyError::InvalidSelfHostDomain);
+    }
     Ok(raw.to_owned())
 }
 
 /// Validates an optional external OIDC provider origin (`https://<valid-host>`) and returns its
 /// canonical hostname.
 ///
-/// Rejects cleartext `http:`, ports, paths, queries, fragments, userinfo, wildcards, IP literals,
-/// loopback, and control characters.
+/// Validation is strictly lexical (does not perform DNS resolution). Rejects `kodera.io` and
+/// `*.kodera.io` (covered by the baseline policy), cleartext `http:`, ports, paths, queries,
+/// fragments, userinfo, wildcards, IP literals, loopback, and control characters.
 pub fn validate_self_host_oidc_origin(raw: &str) -> Result<String, CspPolicyError> {
     if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
         return Err(CspPolicyError::InvalidOidcOrigin);
@@ -504,9 +512,14 @@ mod tests {
             Err(CspPolicyError::UnapprovedConnectOrigin)
         );
 
-        // Reject wildcards, IP literals, loopback, schemes, ports, paths, userinfo, control chars.
+        // Reject wildcards, IP literals, loopback, first-party kodera.io hosts, schemes, ports,
+        // paths, userinfo, whitespace, and control chars.
         for bad_domain in [
             "",
+            "kodera.io",
+            "auth.kodera.io",
+            "app.kodera.io",
+            "community.kodera.io",
             "*.acme.example",
             "127.0.0.1",
             "[::1]",
@@ -521,6 +534,7 @@ mod tests {
             "chat.acme.example/path",
             "user@chat.acme.example",
             "CHAT.ACME.EXAMPLE",
+            " chat.acme.example ",
             "chat.acme.example; script-src 'unsafe-inline'",
             "chat.acme.example\n",
         ] {
@@ -533,6 +547,9 @@ mod tests {
 
         for bad_oidc in [
             "",
+            "https://kodera.io",
+            "https://auth.kodera.io",
+            "https://app.kodera.io",
             "http://sso.acme.example",
             "ws://sso.acme.example",
             "sso.acme.example",
@@ -543,6 +560,7 @@ mod tests {
             "https://sso.acme.example/realms/main",
             "https://sso.acme.example/",
             "https://user@sso.acme.example",
+            " https://sso.acme.example ",
             "https://sso.acme.example; default-src *",
         ] {
             assert_eq!(

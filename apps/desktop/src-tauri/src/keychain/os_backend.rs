@@ -48,18 +48,32 @@ pub const fn map_macos_os_status(status: i32) -> KeychainError {
     }
 }
 
-/// Attribute policy for a native macOS `Security.framework` generic-password operation.
+/// Attribute policy for native macOS `Security.framework` generic-password operations.
+///
+/// Only non-synchronizable local-only storage (`kSecAttrSynchronizable = false`) is
+/// representable, preventing desktop session tokens and device-local exchange items from
+/// roaming to iCloud Keychain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MacOsKeychainItemPolicy {
-    /// Enforces `kSecAttrSynchronizable = false` so items stay strictly local to this machine
-    /// and never sync via iCloud Keychain.
-    pub local_only: bool,
+pub enum MacOsKeychainItemPolicy {
+    LocalOnly,
 }
 
 impl MacOsKeychainItemPolicy {
     pub const fn local_only() -> Self {
-        Self { local_only: true }
+        Self::LocalOnly
     }
+}
+
+/// Deletes any existing generic-password entry before adding a fresh one so that legacy items
+/// previously written by `/usr/bin/security` never retain an ACL allowing `/usr/bin/security`
+/// silent access or fail in-place updates with `errSecAuthFailed` / `errSecUserCanceled`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn macos_delete_then_add_generic_password(
+    delete_existing: impl FnOnce() -> Result<bool, KeychainError>,
+    add_fresh: impl FnOnce() -> Result<(), KeychainError>,
+) -> Result<(), KeychainError> {
+    let _ = delete_existing()?;
+    add_fresh()
 }
 
 /// Safe, `unsafe`-free seam for native macOS Apple `Security.framework` generic-password storage.
@@ -112,15 +126,22 @@ impl SecurityFrameworkKeychainClient {
             security_framework::passwords::PasswordOptions::new_generic_password(service, account);
         // Desktop session tokens and device-local exchange items must never roam to iCloud
         // Keychain. `set_access_synchronized(Some(false))` pins `kSecAttrSynchronizable = false`
-        // across add, update, lookup, and delete queries.
-        let _ = policy.local_only;
-        options.set_access_synchronized(Some(false));
+        // across add, lookup, and delete queries.
+        match policy {
+            MacOsKeychainItemPolicy::LocalOnly => options.set_access_synchronized(Some(false)),
+        }
         options
     }
 }
 
 #[cfg(target_os = "macos")]
 impl MacOsKeychainClient for SecurityFrameworkKeychainClient {
+    /// Stores a secret in the non-synchronizable local Keychain by deleting any pre-existing
+    /// `(service, account)` entry first and creating a fresh item with an app-only ACL.
+    ///
+    /// Note on memory lifetime: transient `CFData` buffers inside Apple's CoreFoundation heap are
+    /// managed by the OS framework, whereas all Rust-owned buffers use `Zeroizing` /
+    /// [`RedactedSessionSecret`].
     fn set_generic_password(
         &self,
         service: &str,
@@ -134,11 +155,21 @@ impl MacOsKeychainClient for SecurityFrameworkKeychainClient {
         if secret.len() > MAX_KEYCHAIN_SECRET_BYTES {
             return Err(KeychainError::SecretTooLarge);
         }
-        let options = Self::build_options(service, account, policy);
-        security_framework::passwords::set_generic_password_options(secret, options)
-            .map_err(|err| map_macos_os_status(err.code()))
+        macos_delete_then_add_generic_password(
+            || self.delete_generic_password(service, account, policy),
+            || {
+                let options = Self::build_options(service, account, policy);
+                security_framework::passwords::set_generic_password_options(secret, options)
+                    .map_err(|err| map_macos_os_status(err.code()))
+            },
+        )
     }
 
+    /// Reads a secret from the non-synchronizable local Keychain into a [`Zeroizing`] Rust buffer.
+    ///
+    /// Note on memory lifetime: transient `CFData` allocations returned by `SecItemCopyMatching`
+    /// inside Apple's CoreFoundation heap are released by the OS framework (`CFRelease`); the
+    /// Rust-owned `Vec<u8>` is wrapped immediately in [`Zeroizing`] so it is zeroized on drop.
     fn get_generic_password(
         &self,
         service: &str,
@@ -934,13 +965,21 @@ impl OsNativeKeychainBackend {
                 MacOsKeychainItemPolicy::local_only(),
             ) {
                 Ok(Some(bytes)) => {
-                    let raw_str =
-                        core::str::from_utf8(&bytes).map_err(|_| KeychainError::BackendFailure)?;
-                    let trimmed = raw_str.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        Ok(OsLookupOutcome::ConfirmedAbsent)
-                    } else {
-                        RedactedSessionSecret::new(trimmed).map(OsLookupOutcome::Found)
+                    // Reserve `ConfirmedAbsent` strictly for `errSecItemNotFound` (`Ok(None)`).
+                    // Empty, non-UTF-8, newline-framed, or malformed native payloads fail closed
+                    // as `BackendFailure` so the metadata index is preserved rather than deleted.
+                    if bytes.is_empty() {
+                        return Ok(OsLookupOutcome::Unavailable(KeychainError::BackendFailure));
+                    }
+                    let Ok(raw_str) = core::str::from_utf8(&bytes) else {
+                        return Ok(OsLookupOutcome::Unavailable(KeychainError::BackendFailure));
+                    };
+                    if raw_str.trim() != raw_str {
+                        return Ok(OsLookupOutcome::Unavailable(KeychainError::BackendFailure));
+                    }
+                    match RedactedSessionSecret::new(raw_str) {
+                        Ok(secret) => Ok(OsLookupOutcome::Found(secret)),
+                        Err(_) => Ok(OsLookupOutcome::Unavailable(KeychainError::BackendFailure)),
                     }
                 }
                 Ok(None) => Ok(OsLookupOutcome::ConfirmedAbsent),

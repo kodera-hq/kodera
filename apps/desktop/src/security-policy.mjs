@@ -222,8 +222,10 @@ export function validateClientDeepLinkUri(
  * Validates a canonical lowercase public DNS hostname for a Self-Host Wizard deployment,
  * matching Rust `kodera_rs::validate_docs_host`.
  *
- * Rejects wildcards, IP literals, loopback, `.localhost`/`.local`/`.internal`, schemes,
- * ports, paths, userinfo, uppercase letters, whitespace, and control characters.
+ * Validation is strictly lexical (canonical lowercase public DNS syntax; does not perform DNS
+ * resolution). Rejects `kodera.io` and `*.kodera.io`, wildcards, IP literals, loopback,
+ * `.localhost`/`.local`/`.internal`, schemes, ports, paths, userinfo, uppercase letters,
+ * whitespace, and control characters.
  *
  * @param {string} raw
  * @returns {string}
@@ -243,6 +245,8 @@ export function validateSelfHostDomain(raw) {
     || raw.endsWith('.localhost')
     || raw.endsWith('.local')
     || raw.endsWith('.internal')
+    || raw === 'kodera.io'
+    || raw.endsWith('.kodera.io')
   ) {
     throw new Error('invalid_self_host_domain');
   }
@@ -270,7 +274,8 @@ export function validateSelfHostDomain(raw) {
 
 /**
  * Validates an optional external OIDC provider origin (`https://<valid-host>`) and returns
- * its canonical hostname.
+ * its canonical hostname. Validation is strictly lexical (does not perform DNS resolution)
+ * and rejects `kodera.io` / `*.kodera.io` (already covered by the baseline policy).
  *
  * @param {string} raw
  * @returns {string}
