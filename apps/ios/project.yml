@@ -10,6 +10,8 @@ packages:
     path: packages/KoderaClient
   KoderaAuth:
     path: packages/KoderaAuth
+  KoderaMedia:
+    path: packages/KoderaMedia
   # Test-only: linked by KoderaAppTests alone, never by the Kodera app target.
   # Approved test dependency; version, licence and resolved graph are recorded
   # in docs/DEVELOPMENT.md.
@@ -21,6 +23,11 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     ENABLE_USER_SCRIPT_SANDBOXING: "YES"
+  configs:
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -Osize
+      GCC_OPTIMIZATION_LEVEL: z
+      DEAD_CODE_STRIPPING: "YES"
 targets:
   Kodera:
     type: application
@@ -67,9 +74,12 @@ targets:
       configs:
         Release:
           APS_ENVIRONMENT: production
+          LD_EXPORT_SYMBOLS: "NO"
+          OTHER_LDFLAGS: "$(inherited) -Wl,-dead_strip_dylibs"
     dependencies:
       - package: KoderaDomain
       - package: KoderaClient
+      - package: KoderaMedia
       - package: KoderaAuth
   KoderaAppTests:
     type: bundle.unit-test
@@ -92,6 +102,7 @@ targets:
       - package: KoderaDomain
       - package: KoderaClient
       - package: KoderaAuth
+      - package: KoderaMedia
       - package: SnapshotTesting
         product: SnapshotTesting
 schemes:

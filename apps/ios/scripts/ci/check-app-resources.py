@@ -69,8 +69,11 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import unicodedata
 import zlib
 from pathlib import Path
@@ -157,6 +160,16 @@ MACHO_MAGICS = {
     b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
     b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
 }
+
+# D-G3 combined incremental binary size budget (20,000,000 bytes after arm64 thinning & stripping,
+# excluding .dSYM). Recorded arm64 libkodera_rs_ffi.a baseline comes from
+# packages/kodera-rs-ffi/docs/g03-size-provenance.md; pre-LiveKit Release (origin/main post-G-10)
+# arm64 Kodera executable baseline (`strip -x`) is 7,364,592 bytes (6,383,416 bytes with global
+# SWIFT_OPTIMIZATION_LEVEL=-Osize across SwiftPM packages).
+DG3_COMBINED_BUDGET_BYTES = 20_000_000
+DG3_RUST_FFI_BASELINE_BYTES = 1_411_528
+DG3_APP_BINARY_BASELINE_BYTES = 7_364_592
+CPU_TYPE_ARM64 = 0x0100000C
 
 # Deployment values written into app code. Each is matched on the whole file,
 # so a call split over several lines is still read.
@@ -776,6 +789,8 @@ def rel10_release_findings(path):
                 r"KoderaCrypto|kodera_rs_ffi", entry.name, re.IGNORECASE):
             errors.append(f"REL-10 release {relative} embeds a forbidden crypto framework/library")
         if entry.is_symlink():
+            if "frameworks" in {part.casefold() for part in relative.parts}:
+                raise Unreadable(f"D-G3 {entry} must not be a symlink")
             errors.append(f"REL-10 release {relative} must not be a symlink; its content cannot be qualified")
         elif entry.name == ".env" or entry.name.startswith(".env."):
             errors.append(f"REL-10 release {relative} is a private environment file; content was not read")
@@ -799,6 +814,174 @@ def rel10_release_findings(path):
     if not executable_checked:
         raise Unreadable("REL-10 release CFBundleExecutable was not checked as a required binary")
     return errors
+
+
+def _validate_arm64_macho_header(slice_bytes, path):
+    """Validate that `slice_bytes` begins with a 64-bit Mach-O header whose cputype is CPU_TYPE_ARM64."""
+    if len(slice_bytes) < 8:
+        raise Unreadable(f"D-G3 {path} is truncated and cannot be inspected as an arm64 Mach-O")
+    if slice_bytes[:4] == b"\xcf\xfa\xed\xfe":  # 64-bit little-endian Mach-O
+        cputype = struct.unpack("<I", slice_bytes[4:8])[0]
+    elif slice_bytes[:4] == b"\xfe\xed\xfa\xcf":  # 64-bit big-endian Mach-O
+        cputype = struct.unpack(">I", slice_bytes[4:8])[0]
+    else:
+        raise Unreadable(f"D-G3 {path} is not a 64-bit arm64 Mach-O binary")
+    if cputype != CPU_TYPE_ARM64:
+        raise Unreadable(f"D-G3 {path} Mach-O architecture (0x{cputype:x}) is not arm64")
+
+
+def _extract_arm64_macho_slice(path):
+    """Return (slice_bytes, slice_size) for a 64-bit arm64 Mach-O or the arm64 slice of a fat Mach-O.
+
+    Fails closed (raises Unreadable) if a fat Mach-O lacks an arm64 slice, if an extracted slice's
+    embedded Mach-O header disagrees with CPU_TYPE_ARM64, or if a thin Mach-O carries cputype 0 or
+    any non-arm64 CPU type.
+    """
+    raw = read_bytes(path)
+    if len(raw) < 8:
+        raise Unreadable(f"D-G3 {path} is truncated and cannot be inspected as an arm64 Mach-O")
+    magic = struct.unpack(">I", raw[:4])[0]
+    if magic == 0xCAFEBABE:  # 32-bit fat Mach-O (big-endian)
+        nfat = struct.unpack(">I", raw[4:8])[0]
+        for idx in range(nfat):
+            off = 8 + idx * 20
+            if off + 20 > len(raw):
+                break
+            cputype, _sub, slice_off, slice_size, _align = struct.unpack(">IIIII", raw[off : off + 20])
+            if cputype == CPU_TYPE_ARM64 and slice_off + slice_size <= len(raw) and slice_size > 0:
+                slice_bytes = raw[slice_off : slice_off + slice_size]
+                _validate_arm64_macho_header(slice_bytes, path)
+                return slice_bytes, slice_size
+        raise Unreadable(f"D-G3 {path} fat Mach-O contains no arm64 slice")
+    if magic == 0xCAFEBABF:  # 64-bit fat Mach-O (big-endian)
+        nfat = struct.unpack(">I", raw[4:8])[0]
+        for idx in range(nfat):
+            off = 8 + idx * 32
+            if off + 32 > len(raw):
+                break
+            cputype, _sub, slice_off, slice_size, _align, _res = struct.unpack(">IIQQII", raw[off : off + 32])
+            if cputype == CPU_TYPE_ARM64 and slice_off + slice_size <= len(raw) and slice_size > 0:
+                slice_bytes = raw[slice_off : slice_off + slice_size]
+                _validate_arm64_macho_header(slice_bytes, path)
+                return slice_bytes, slice_size
+        raise Unreadable(f"D-G3 {path} fat Mach-O contains no arm64 slice")
+    _validate_arm64_macho_header(raw, path)
+    return raw, len(raw)
+
+
+def _stripped_arm64_binary_bytes(path):
+    """Measure the stripped arm64 Mach-O size without mutating the supplied release bundle."""
+    slice_bytes, slice_size = _extract_arm64_macho_slice(path)
+    strip_bin = shutil.which("strip")
+    if not strip_bin or slice_size < 4096:
+        return slice_size
+    try:
+        with tempfile.TemporaryDirectory(prefix="kodera-dg3-") as tmpdir:
+            candidate = Path(tmpdir) / "binary"
+            candidate.write_bytes(slice_bytes)
+            result = subprocess.run(
+                [strip_bin, "-x", str(candidate)],
+                capture_output=True,
+                check=False,
+            )
+            if result.returncode == 0 and candidate.is_file():
+                stripped_size = candidate.stat().st_size
+                if 0 < stripped_size <= slice_size:
+                    return stripped_size
+    except OSError:
+        pass
+    return slice_size
+
+
+def dg3_size_budget_findings(path):
+    """Measure D-G3 combined incremental binary size on a Release .app bundle (< 20,000,000 B).
+
+    Sums thinned/stripped arm64 embedded media frameworks (LiveKitWebRTC + RustLiveKitFFI + any
+    other Frameworks binaries, excluding .dSYM), the stripped arm64 app binary delta over the
+    measured pre-LiveKit Release baseline, and the recorded arm64 libkodera_rs_ffi.a baseline.
+    Fails closed (raises Unreadable) if a .app bundle has missing/invalid Info.plist, executable,
+    symlinked Frameworks, or non-arm64 Mach-O slices. Returns (errors, summary_line_or_none).
+    """
+    app_path = Path(path)
+    if app_path.is_file() and not app_path.is_symlink():
+        # Standalone Mach-O artifacts are verified by REL-10; D-G3 measures full .app bundles.
+        return [], None
+    if app_path.is_symlink() or not (app_path.is_dir() and app_path.suffix.lower() == ".app"):
+        raise Unreadable(f"D-G3 release artifact {path} is not a regular .app bundle")
+    plist_path = app_path / "Info.plist"
+    if plist_path.is_symlink() or not plist_path.is_file():
+        raise Unreadable(f"D-G3 {plist_path} must be a regular, nonsymlink file")
+    try:
+        info = plistlib.loads(read_bytes(plist_path))
+    except (Unreadable, plistlib.InvalidFileException, ValueError, ExpatError) as exc:
+        raise Unreadable(f"D-G3 {plist_path} is unreadable: {exc}") from exc
+    exec_name = info.get("CFBundleExecutable") if isinstance(info, dict) else None
+    if not isinstance(exec_name, str) or not exec_name or "/" in exec_name or "\\" in exec_name:
+        raise Unreadable(f"D-G3 {plist_path} must name a valid bundle-local CFBundleExecutable")
+    executable = app_path / exec_name
+    if executable.is_symlink() or not executable.is_file():
+        raise Unreadable(f"D-G3 executable {executable} must exist as a regular, nonsymlink file")
+
+    stripped_app_bytes = _stripped_arm64_binary_bytes(executable)
+    app_binary_delta = max(0, stripped_app_bytes - DG3_APP_BINARY_BASELINE_BYTES)
+
+    livekit_webrtc_bytes = 0
+    rust_livekit_ffi_bytes = 0
+    other_frameworks_bytes = 0
+
+    frameworks_dir = app_path / "Frameworks"
+    if frameworks_dir.is_symlink():
+        raise Unreadable(f"D-G3 {frameworks_dir} must not be a symlink")
+    if frameworks_dir.is_dir():
+        for entry in sorted(frameworks_dir.iterdir()):
+            if entry.is_symlink():
+                raise Unreadable(f"D-G3 {entry} must not be a symlink")
+            if entry.name.endswith(".dSYM"):
+                continue
+            if entry.is_dir() and entry.suffix == ".framework":
+                fw_name = entry.stem
+                fw_binary = entry / fw_name
+                if fw_binary.is_symlink():
+                    raise Unreadable(f"D-G3 {fw_binary} must not be a symlink")
+                if fw_binary.is_file():
+                    fw_size = _stripped_arm64_binary_bytes(fw_binary)
+                else:
+                    fw_size = 0
+                    for child in entry.rglob("*"):
+                        if child.is_symlink():
+                            raise Unreadable(f"D-G3 {child} must not be a symlink")
+                        if child.is_file() and not any(part.endswith(".dSYM") for part in child.parts):
+                            fw_size += child.stat().st_size
+                if fw_name == "LiveKitWebRTC":
+                    livekit_webrtc_bytes += fw_size
+                elif fw_name == "RustLiveKitFFI":
+                    rust_livekit_ffi_bytes += fw_size
+                else:
+                    other_frameworks_bytes += fw_size
+            elif entry.is_file() and entry.suffix == ".dylib":
+                other_frameworks_bytes += _stripped_arm64_binary_bytes(entry)
+
+    combined_bytes = (
+        livekit_webrtc_bytes
+        + rust_livekit_ffi_bytes
+        + other_frameworks_bytes
+        + app_binary_delta
+        + DG3_RUST_FFI_BASELINE_BYTES
+    )
+    breakdown = (
+        f"LiveKitWebRTC={livekit_webrtc_bytes:,} B, "
+        f"RustLiveKitFFI={rust_livekit_ffi_bytes:,} B, "
+        f"other_frameworks={other_frameworks_bytes:,} B, "
+        f"app_binary_delta={app_binary_delta:,} B (stripped_arm64={stripped_app_bytes:,} B), "
+        f"kodera_rs_ffi_baseline={DG3_RUST_FFI_BASELINE_BYTES:,} B"
+    )
+    summary = f"D-G3 size budget: {combined_bytes:,} B / {DG3_COMBINED_BUDGET_BYTES:,} B ({breakdown})"
+    if combined_bytes >= DG3_COMBINED_BUDGET_BYTES:
+        return [
+            f"D-G3 combined release binary size ({combined_bytes:,} B) reaches or exceeds the "
+            f"{DG3_COMBINED_BUDGET_BYTES:,} B budget ({breakdown})"
+        ], summary
+    return [], summary
 
 
 def _paeth(a, b, c):
@@ -1538,16 +1721,24 @@ def main(argv):
         if args.release_app is not None and (not args.release_app.strip() or "\x00" in args.release_app):
             raise Unreadable("REL-10 release artifact path must be nonempty and contain no NUL bytes")
         errors = findings(root)
+        dg3_summary = None
         if args.release_app is not None:
             errors += rel10_release_findings(args.release_app)
+            if not errors:
+                dg3_errors, dg3_summary = dg3_size_budget_findings(args.release_app)
+                errors += dg3_errors
     except Unreadable as exc:
         print(f"::error::{exc}. Nothing was checked.")
         return 2
     for error in errors:
         print(f"::error::{error}")
     if errors:
+        if dg3_summary:
+            print(dg3_summary)
         print(f"{len(errors)} app resource finding(s)")
         return 1
+    if dg3_summary:
+        print(dg3_summary)
     print("app resources are complete and match their pins")
     return 0
 

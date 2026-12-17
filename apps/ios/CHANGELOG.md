@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Join ordinary voice channels directly from the channel list with a persistent call bar that stays connected while you browse channels, switch tabs, or background the app, with mute, audio output selection (speakerphone by default unless a headset or Bluetooth device is connected), automatic phone-call hold, and fail-closed protection keeping confidential voice channels blocked with guidance.
 - Message actions now offer Report message / Signaler ce message for verified workspace members, keeping reporting hidden for your own, redacted, or unverified senders.
 - View mentions, invitations, safety updates, and document notifications from You, and mark them as read individually or together.
 - Around me uses a plain-language open-channel label in English and French and proportional text for nearby handles, badges, counts, and duration choices.
