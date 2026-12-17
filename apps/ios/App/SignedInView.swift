@@ -16,10 +16,12 @@ struct SignedInView: View {
 #endif
     @ObservedObject var session: AppSessionModel
     @ObservedObject private var router: AppRouter
+    @ObservedObject private var voiceCallSession: VoiceCallSession
 
     init(session: AppSessionModel) {
         self.session = session
         self.router = session.router
+        self.voiceCallSession = session.voiceCallSession
     }
 
     private var palette: KoderaTokens.Palette {
@@ -45,10 +47,33 @@ struct SignedInView: View {
                             actionLabel: Text("kit.sheet.close"), announcesOnAppear: true,
                             onAction: router.dismissDeepLinkNotice)
                 }
+                if !session.isPresentingVoiceCallSheet,
+                   let failure = voiceCallSession.errorBanner {
+                    KBanner(
+                        Text(LocalizedStringKey(VoiceCallSheet.errorKey(for: failure))),
+                        tone: .warn,
+                        actionLabel: Text("kit.sheet.close"),
+                        announcesOnAppear: true,
+                        onAction: voiceCallSession.dismissError
+                    )
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if voiceCallSession.isActive {
+                VoiceCallBar(
+                    callSession: voiceCallSession,
+                    onExpand: session.openActiveVoiceSheet,
+                    onOpenRoutePicker: session.openActiveVoiceSheet
+                )
             }
         }
         // The shell stays mounted across channel pushes and tab switches.
         .onDisappear { session.leaveProximitySession() }
+        .sheet(isPresented: $session.isPresentingVoiceCallSheet) {
+            VoiceCallSheet(callSession: voiceCallSession)
+                .kSheetChrome(detents: [.medium, .large])
+        }
         .sheet(item: $session.confidentialUnsupportedPrompt) { prompt in
             ConfidentialUnsupportedSheet(reason: prompt.reason, channelName: prompt.channelName)
                 .kSheetChrome()
@@ -148,6 +173,8 @@ struct SignedInView: View {
             onOpenProximity: { router.tab = .aroundMe },
             onSignOutWorkspace: session.signOutWorkspace,
             onOpenChannel: router.openChannel,
+            onEnterVoiceChannel: session.enterVoiceChannel,
+            activeVoiceChannelId: voiceCallSession.isActive ? voiceCallSession.target?.channelId : nil,
             confidentialChannelIds: snapshot.map(session.confidentialOrQuarantinedChannelIds(in:)) ?? []
         )
         .id(snapshot?.organisationId)

@@ -165,27 +165,27 @@ final class ProfileLayoutTests: XCTestCase {
             openedOrganisation = organisationId
         }
         let organisationId = try XCTUnwrap(screen.snapshot?.organisationId)
-        let showVoiceSoon: (String) -> Void = { voiceSheetNames.append($0) }
+        let selectVoice: (WorkspaceChannel) -> Void = { voiceSheetNames.append($0.name) }
 
-        try XCTUnwrap(screen.channelAction(for: voice, organisationId: organisationId, onShowVoiceSoon: showVoiceSoon))()
+        try XCTUnwrap(screen.channelAction(for: voice, organisationId: organisationId, onSelectVoice: selectVoice))()
         XCTAssertEqual(voiceSheetNames, [voice.name])
         XCTAssertTrue(openedChannels.isEmpty)
 
-        try XCTUnwrap(screen.channelAction(for: text, organisationId: organisationId, onShowVoiceSoon: showVoiceSoon))()
+        try XCTUnwrap(screen.channelAction(for: text, organisationId: organisationId, onSelectVoice: selectVoice))()
         XCTAssertEqual(voiceSheetNames, [voice.name])
         XCTAssertEqual(openedChannels, [text])
         XCTAssertEqual(openedOrganisation, organisationId)
 
         for kind in [WorkspaceChannelKind.audio, .text] {
             let archived = listChannel("Archives", kind: kind, lifecycle: .archived)
-            XCTAssertNil(screen.channelAction(for: archived, organisationId: organisationId, onShowVoiceSoon: showVoiceSoon))
+            XCTAssertNil(screen.channelAction(for: archived, organisationId: organisationId, onSelectVoice: selectVoice))
         }
         for unavailableScreen in [
             makeChannelList(channels: [text], isRefreshing: true),
             makeChannelList(channels: [text], isWorkspaceLoaded: false),
             makeChannelList(channels: [text], failureKey: "workspace.connection_unavailable"),
         ] {
-            XCTAssertNil(unavailableScreen.channelAction(for: text, organisationId: organisationId, onShowVoiceSoon: showVoiceSoon))
+            XCTAssertNil(unavailableScreen.channelAction(for: text, organisationId: organisationId, onSelectVoice: selectVoice))
         }
     }
 
@@ -322,21 +322,31 @@ final class ProfileLayoutTests: XCTestCase {
         }
     }
 
-    func testVoiceSoonSheetReflowsAtAX3And320Points() async throws {
-        let sheet = VoiceSoonSheet(channelName: "Rendez-vous des équipes de conception et d’accompagnement des nouveaux membres")
+    func testVoiceCallSheetReflowsAtAX3And320Points() async throws {
+        let session = VoiceCallSession(
+            engine: ProfileLayoutTestVoiceEngine(),
+            systemBridge: NoOpVoiceCallSystemBridge(),
+            grantProvider: { (_: VoiceCallTarget) async throws(RoomAccessProblem) -> RoomGrant in
+                throw .unavailable
+            }
+        )
+        let sheet = VoiceCallSheet(
+            callSession: session,
+            channelName: "Rendez-vous des équipes de conception et d’accompagnement des nouveaux membres"
+        )
         let standard = try await scrollHeight(of: sheet, viewportHeight: 380, typeSize: .large)
         let expanded = try await scrollHeight(of: sheet, viewportHeight: 380, typeSize: .accessibility3)
         XCTAssertGreaterThan(expanded, standard)
     }
 
-    func testPresentedVoiceSoonSheetTracksThemePreferenceInHostedWindow() async throws {
+    func testPresentedVoiceCallSheetTracksThemePreferenceInHostedWindow() async throws {
         let preferences: [(ThemePreference, UIUserInterfaceStyle)] = [
             (.dark, .dark), (.light, .light), (.system, .unspecified), (.black, .dark), (.system, .unspecified),
         ]
         for systemStyle in [UIUserInterfaceStyle.light, .dark] {
             let (defaults, suite) = try isolatedDefaults()
             defer { defaults.removePersistentDomain(forName: suite) }
-            let view = VoiceSoonSheetPresenter().defaultAppStorage(defaults)
+            let view = VoiceCallSheetPresenter().defaultAppStorage(defaults)
 
             try await withPhase1HostedView(view) { host in
                 let window = try XCTUnwrap(host.view.window)
@@ -566,13 +576,29 @@ private struct AppearanceSelectionProbe: View {
     }
 }
 
-private struct VoiceSoonSheetPresenter: View {
+@MainActor
+private final class ProfileLayoutTestVoiceEngine: VoiceMediaEngine {
+    var onEvent: (@MainActor (VoiceMediaEngineEvent) -> Void)?
+    func connect(url: URL, token: String, listenOnly: Bool, startMuted: Bool, startHeld: Bool) async throws -> UUID { UUID() }
+    func setMicrophoneEnabled(_ enabled: Bool) async throws {}
+    func setAudioPaused(_ paused: Bool) async throws {}
+    func disconnect(handle: UUID?) async {}
+}
+
+private struct VoiceCallSheetPresenter: View {
     @State private var showsSheet = false
+    @StateObject private var callSession = VoiceCallSession(
+        engine: ProfileLayoutTestVoiceEngine(),
+        systemBridge: NoOpVoiceCallSystemBridge(),
+        grantProvider: { (_: VoiceCallTarget) async throws(RoomAccessProblem) -> RoomGrant in
+            throw .unavailable
+        }
+    )
 
     var body: some View {
         Color.clear
             .sheet(isPresented: $showsSheet) {
-                VoiceSoonSheet(channelName: "General")
+                VoiceCallSheet(callSession: callSession, channelName: "General")
                     .kSheetChrome()
             }
             .onAppear { showsSheet = true }

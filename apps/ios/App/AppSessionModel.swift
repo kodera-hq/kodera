@@ -3,6 +3,7 @@ import UIKit
 import KoderaAuth
 import KoderaClient
 import KoderaDomain
+import KoderaMedia
 import CryptoKit
 import os
 
@@ -64,6 +65,11 @@ final class AppSessionModel: ObservableObject {
     private let fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)?
     private let requesterFactory: RequesterFactory
     let proximityRadioSession: VoluntaryProximityRadioSession
+    /// App-owned LiveKit voice call session: survives channel switches, tab switches, and backgrounding.
+    let voiceCallSession: VoiceCallSession
+    @Published var isPresentingVoiceCallSheet = false
+    private let voiceGrantRouter: VoiceGrantRouter
+    private var voiceCallTask: Task<Void, Never>?
     @Published private(set) var isPreparingProximity = false
     @Published private(set) var proximityPreparationErrorKey: String?
     private var proximityTask: Task<UInt64?, Never>?
@@ -206,6 +212,7 @@ final class AppSessionModel: ObservableObject {
                 loadedWorkspaceKey = nil
                 proximityRadioSession.statusNote = ""
                 resetProximity()
+                disconnectVoiceCallForAccountBoundary()
                 closeChannel()
                 confidentialBoundaryTracker.clear()
             }
@@ -266,9 +273,21 @@ final class AppSessionModel: ObservableObject {
          matrixPusher: MatrixPusherRegistration? = nil,
          confidentialFeatureGate: ConfidentialRelayFeatureGate = .current,
          confidentialConversationControllerFactory: ConfidentialConversationControllerFactory? = nil,
-         confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory? = nil) {
+         confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory? = nil,
+         voiceMediaEngine: (any VoiceMediaEngine)? = nil,
+         voiceCallSystemBridge: (any VoiceCallSystemBridge)? = nil,
+         voiceGrantProvider: VoiceCallSession.GrantProvider? = nil) {
         self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
             gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
+        )
+        let grantRouter = VoiceGrantRouter()
+        self.voiceGrantRouter = grantRouter
+        self.voiceCallSession = VoiceCallSession(
+            engine: voiceMediaEngine ?? LiveKitMediaEngine(),
+            systemBridge: voiceCallSystemBridge ?? VoiceCallKitSystemBridge(),
+            grantProvider: { (target: VoiceCallTarget) async throws(RoomAccessProblem) -> RoomGrant in
+                try await grantRouter.requestGrant(for: target)
+            }
         )
         self.configuration = configuration
         self.service = service
@@ -297,6 +316,14 @@ final class AppSessionModel: ObservableObject {
         self.proximityRadioSession.onAuthenticatedRebootstrapRequired = { [weak self] deadline in
             self?.prepareProximity(renewUntil: deadline)
         }
+        if let voiceGrantProvider {
+            grantRouter.handler = voiceGrantProvider
+        } else {
+            grantRouter.handler = { [weak self] (target: VoiceCallTarget) async throws(RoomAccessProblem) -> RoomGrant in
+                guard let self else { throw .unauthenticated }
+                return try await self.requestProductionVoiceGrant(for: target)
+            }
+        }
         channels.onChange = { [weak self] state in
             defer { self?.router.consumePendingDeepLink() }
             self?.readAttemptID = state.readAttemptID
@@ -307,7 +334,12 @@ final class AppSessionModel: ObservableObject {
             self?.workspace = state.workspace
             if let self, case let .loaded(snapshot) = state.workspace {
                 self.observeWorkspaceConfidentialBoundaries(snapshot)
+                if let activeVoiceOrg = self.voiceCallSession.target?.organisationId,
+                   activeVoiceOrg != snapshot.organisationId {
+                    self.disconnectVoiceCallForAccountBoundary()
+                }
                 if let previousOrg = self.activeVaultOrganisationId, previousOrg != snapshot.organisationId {
+                    self.disconnectVoiceCallForAccountBoundary()
                     self.rotateSessionFence(preservingPendingDeepLink: true)
                     self.closeChannel()
                     self.activeMatrixSession = nil
@@ -411,6 +443,7 @@ final class AppSessionModel: ObservableObject {
             // Exhaustive synchronous mapping: ownership and monotonicity were decided by the coordinator.
             switch effect {
             case let .ended(explicit):
+                self.disconnectVoiceCallForAccountBoundary()
                 self.rotateSignInFence()
                 let retiringFence = self.rotateSessionFence()
                 self.activeVaultOrganisationId = nil
@@ -423,6 +456,7 @@ final class AppSessionModel: ObservableObject {
                 self.phase = .signedOut
                 self.noticeKey = wiped ? (explicit ? nil : "session.ended") : "session.not_wiped"
             case .requireWipe:
+                self.disconnectVoiceCallForAccountBoundary()
                 self.workspaceSignOutNotice = nil
                 self.rotateSignInFence()
                 let retiringFence = self.rotateSessionFence()
@@ -434,6 +468,7 @@ final class AppSessionModel: ObservableObject {
                 self.sessionNotWiped()
             case .clearNotice: noticeKey = nil
             case .authenticationStopped:
+                self.disconnectVoiceCallForAccountBoundary()
                 self.rotateSignInFence()
                 _ = self.rotateSessionFence()
                 self.closeChannel()
@@ -472,6 +507,10 @@ final class AppSessionModel: ObservableObject {
     /// Cancels and drains all session, workspace, channel and foreground maintenance tasks for test teardown.
     func stopForTeardown() async {
         let resolutionTasks = Array(reportSenderResolution.tasks.values)
+        voiceCallTask?.cancel()
+        voiceCallTask = nil
+        await voiceCallSession.disconnectForAccountBoundary()
+        isPresentingVoiceCallSheet = false
         closeChannel()
         handleScenePhase(.background)
         let startTask = workspaceMatrixStart?.task
@@ -508,6 +547,7 @@ final class AppSessionModel: ObservableObject {
     private func signInServiceEndedSession(epoch ended: UInt64) {
         guard sessionEpoch.current == ended, case .signedIn = phase else { return }
         workspaceSignOutNotice = nil
+        disconnectVoiceCallForAccountBoundary()
         rotateSessionFence()
         closeChannel()
     }
@@ -827,6 +867,11 @@ final class AppSessionModel: ObservableObject {
         workspaceSignOutNotice = nil
         proximityRadioSession.statusNote = ""
         resetProximity()
+        let selectedOrgId = id ?? channels.loadedMemberProfile?.organisations.first(where: { $0.slug == slug })?.id
+        if let activeVoiceOrg = voiceCallSession.target?.organisationId,
+           selectedOrgId == nil || activeVoiceOrg != selectedOrgId {
+            disconnectVoiceCallForAccountBoundary()
+        }
         pendingOrganisationSelection = (id, slug)
         channels.selectOrganisation(id: id, slug: slug)
     }
@@ -1519,6 +1564,7 @@ final class AppSessionModel: ObservableObject {
         }
         // A terminal or busy coordinator must not leave the UI signed in after tokens were cleared.
         if case .signedIn = phase {
+            disconnectVoiceCallForAccountBoundary()
             channels.closeReads()
             rotateSignInFence()
             let retiringFence = rotateSessionFence()
@@ -1537,6 +1583,7 @@ final class AppSessionModel: ObservableObject {
         signingOut = true
         workspaceSignOutNotice = nil
         resetProximity()
+        disconnectVoiceCallForAccountBoundary()
         let departure = proximityDepartureTask
         let pushDeviceId = registeredPushDeviceId ?? defaults.string(forKey: Self.pushDeviceIdDefaultsKey)
         let legacy = retirementLegacyBinding()
@@ -1829,6 +1876,7 @@ final class AppSessionModel: ObservableObject {
                   channels.loadedOrganisation?.id == organisation.id else { return }
             let retired = rotateSessionFence()
             maintenanceByWorkspace.removeValue(forKey: organisation.id)?.invalidate()
+            disconnectVoiceCallForAccountBoundary()
             closeChannel()
             do {
                 try sessionVault.retireSessions(issuer: binding.issuer, workspace: binding, legacy: binding) {
@@ -1897,14 +1945,44 @@ final class AppSessionModel: ObservableObject {
         return ids
     }
 
+    private func cutOffVoiceCallForConfidentialChannel(
+        organisationId: String,
+        channelId: String,
+        roomId: String? = nil
+    ) {
+        let matchesChannel = voiceCallSession.target?.organisationId == organisationId
+            && voiceCallSession.target?.channelId == channelId
+        let matchesRoom = roomId != nil
+            && voiceCallSession.target?.roomId != nil
+            && voiceCallSession.target?.roomId == roomId
+        if matchesChannel || matchesRoom {
+            voiceCallTask?.cancel()
+            voiceCallTask = nil
+        }
+        Task { @MainActor [weak self] in
+            await self?.voiceCallSession.handleChannelSecurityChanged(
+                organisationId: organisationId,
+                channelId: channelId,
+                roomId: roomId,
+                isConfidential: true
+            )
+        }
+    }
+
     private func observeWorkspaceConfidentialBoundaries(_ snapshot: WorkspaceSnapshot) {
         let allChannels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
         for channel in allChannels {
-            _ = confidentialBoundaryTracker.observeChannel(
+            let boundary = confidentialBoundaryTracker.observeChannel(
                 organisationId: snapshot.organisationId,
                 channelId: channel.id,
                 isConfidential: channel.isConfidential
             )
+            if !boundary.permitsPlaintext {
+                cutOffVoiceCallForConfidentialChannel(
+                    organisationId: snapshot.organisationId,
+                    channelId: channel.id
+                )
+            }
         }
     }
 
@@ -1923,6 +2001,7 @@ final class AppSessionModel: ObservableObject {
             algorithm: algorithm,
             encrypted: true
         )
+        cutOffVoiceCallForConfidentialChannel(organisationId: organisationId, channelId: channelId)
         let unsupported = confidentialBoundaryTracker.unsupportedReason(
             organisationId: organisationId,
             channelId: channelId
@@ -1956,12 +2035,19 @@ final class AppSessionModel: ObservableObject {
         return true
     }
 
-    /// Clean D-G5 production refusal for voice/video calls on confidential or quarantined channels.
+    /// Clean D-G5 production refusal for voice/video calls on confidential, quarantined, or unclassified channels.
+    /// Requires explicit `isConfidential == false` (fail-closed on `.unknown`/`nil`).
     /// Returns `false` and presents `ConfidentialUnsupportedSheet(.confidentialCalls)` when refused.
     @discardableResult
     func requestCall(for channel: WorkspaceChannel, organisationId: String) -> Bool {
-        if channel.isConfidential == true
-            || isChannelConfidentialOrQuarantined(organisationId: organisationId, channelId: channel.id) {
+        let boundary = confidentialBoundaryTracker.observeChannel(
+            organisationId: organisationId,
+            channelId: channel.id,
+            isConfidential: channel.isConfidential
+        )
+        let isExplicitlyOrdinary = channel.isConfidential == false && boundary.permitsPlaintext
+            && !isChannelConfidentialOrQuarantined(organisationId: organisationId, channelId: channel.id)
+        if !isExplicitlyOrdinary {
             confidentialUnsupportedPrompt = ConfidentialUnsupportedPrompt(
                 reason: .confidentialCalls,
                 channelName: channel.name
@@ -1974,6 +2060,127 @@ final class AppSessionModel: ObservableObject {
             return false
         }
         return true
+    }
+
+    /// Joins an ordinary voice channel (or opens the active voice sheet if already joined).
+    /// Fails closed on confidential or unclassified channels (`D-G5`/`R2`). Survives channel & tab switches.
+    func enterVoiceChannel(_ channel: WorkspaceChannel, organisationId: String) {
+        guard channel.kind == .audio, channel.lifecycle == .active else { return }
+        guard case .signedIn = phase, !workspaceIsSignedOut(organisationId) else { return }
+        // Resolve the authoritative channel from the current loaded workspace when present so a
+        // stale row cannot bypass updated confidentiality metadata.
+        let authoritativeChannel: WorkspaceChannel
+        if case let .loaded(snapshot) = workspace,
+           snapshot.organisationId == organisationId,
+           let matched = (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
+            .first(where: { $0.id == channel.id }) {
+            authoritativeChannel = matched
+        } else {
+            authoritativeChannel = channel
+        }
+        guard requestCall(for: authoritativeChannel, organisationId: organisationId) else { return }
+
+        if voiceCallSession.isActive,
+           voiceCallSession.target?.organisationId == organisationId,
+           voiceCallSession.target?.channelId == channel.id {
+            isPresentingVoiceCallSheet = true
+            return
+        }
+
+        let target = VoiceCallTarget(
+            organisationId: organisationId,
+            channelId: channel.id,
+            channelName: channel.name,
+            roomId: nil,
+            isConfidential: false
+        )
+        isPresentingVoiceCallSheet = true
+        voiceCallTask?.cancel()
+        voiceCallTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            await self.voiceCallSession.join(target)
+            guard !Task.isCancelled else { return }
+            if self.voiceCallSession.errorBanner == .confidentialVoiceUnavailable {
+                self.isPresentingVoiceCallSheet = false
+                self.confidentialUnsupportedPrompt = ConfidentialUnsupportedPrompt(
+                    reason: .confidentialCalls,
+                    channelName: channel.name
+                )
+            }
+        }
+    }
+
+    func openActiveVoiceSheet() {
+        guard voiceCallSession.isActive || voiceCallSession.target != nil else { return }
+        isPresentingVoiceCallSheet = true
+    }
+
+    func disconnectVoiceCallForAccountBoundary() {
+        voiceCallTask?.cancel()
+        voiceCallTask = nil
+        isPresentingVoiceCallSheet = false
+        guard voiceCallSession.isActive || voiceCallSession.target != nil else { return }
+        Task { @MainActor [weak self] in
+            await self?.voiceCallSession.disconnectForAccountBoundary()
+        }
+    }
+
+    private func requestProductionVoiceGrant(for target: VoiceCallTarget) async throws(RoomAccessProblem) -> RoomGrant {
+        guard !target.isConfidential,
+              !isChannelConfidentialOrQuarantined(organisationId: target.organisationId, channelId: target.channelId) else {
+            throw .confidentialVoiceUnavailable
+        }
+        // Fail-closed: require explicit ordinary (`isConfidential == false`) classification in the
+        // loaded workspace snapshot before issuing any media token request.
+        guard case let .loaded(snapshot) = workspace,
+              snapshot.organisationId == target.organisationId,
+              let currentChannel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
+                .first(where: { $0.id == target.channelId }),
+              currentChannel.isConfidential == false,
+              confidentialBoundaryTracker.observeChannel(
+                  organisationId: target.organisationId,
+                  channelId: target.channelId,
+                  isConfidential: currentChannel.isConfidential
+              ).permitsPlaintext else {
+            throw .confidentialVoiceUnavailable
+        }
+        guard case .signedIn = phase, !signingOut, !requestingAccountDeletion,
+              !workspaceIsSignedOut(target.organisationId) else {
+            throw .unauthenticated
+        }
+
+        let transport: MatrixChannelConversationTransport?
+        if let existing = workspaceMatrixTransport, channels.loadedOrganisation?.id == target.organisationId {
+            transport = existing
+        } else {
+            let fence = activeSessionFence
+            let homeserver: HomeserverSource
+            if matrixSessionExchange.isEnabled {
+                let organisationId = target.organisationId
+                homeserver = .tenant({ [weak self] () async throws(MatrixClientFailure) -> String in
+                    guard let self else { throw .signedOut }
+                    return try await self.workspaceTenantSlug(organisationId: organisationId, fence: fence)
+                })
+            } else {
+                homeserver = .organisation
+            }
+            transport = makeMatrixTransport(
+                organisationId: target.organisationId,
+                fence: fence,
+                accountFence: signInFence,
+                homeserver: homeserver
+            )
+        }
+
+        guard let transport else {
+            throw .unavailable
+        }
+        return try await transport.requestVoiceRoomGrant(
+            organisationId: target.organisationId,
+            channelId: target.channelId,
+            knownRoomId: target.roomId,
+            allowsInteractiveFallback: true
+        )
     }
 
     private func revokeAndClearPlaintextConversation() {
@@ -2042,6 +2249,11 @@ final class AppSessionModel: ObservableObject {
             isConfidential: scope.isConfidential,
             algorithm: algorithm,
             encrypted: true
+        )
+        cutOffVoiceCallForConfidentialChannel(
+            organisationId: scope.organisationId,
+            channelId: scope.channelId,
+            roomId: roomId
         )
         let unsupported = confidentialBoundaryTracker.unsupportedReason(
             organisationId: scope.organisationId,
@@ -2126,6 +2338,10 @@ final class AppSessionModel: ObservableObject {
             onSecurityBoundaryChanged: { [weak self] in
                 guard !conversationFence.isInvalidated else { return }
                 self?.nativeCalls?.coordinator.revoke()
+                self?.cutOffVoiceCallForConfidentialChannel(
+                    organisationId: scope.organisationId,
+                    channelId: scope.channelId
+                )
                 if let current = self?.activeConversation,
                    current.scope == scope,
                    current.isConfidential == true {
@@ -3079,5 +3295,17 @@ private final class ResumeOnce: @unchecked Sendable {
             return continuation
         }
         target?.resume(returning: value)
+    }
+}
+
+/// Late-bound main-actor router allowing `AppSessionModel.voiceCallSession` to be initialized as a
+/// non-optional `let` property while delegating production token grants to `[weak self]`.
+@MainActor
+private final class VoiceGrantRouter {
+    var handler: (@MainActor (VoiceCallTarget) async throws(RoomAccessProblem) -> RoomGrant)?
+
+    func requestGrant(for target: VoiceCallTarget) async throws(RoomAccessProblem) -> RoomGrant {
+        guard let handler else { throw .unavailable }
+        return try await handler(target)
     }
 }

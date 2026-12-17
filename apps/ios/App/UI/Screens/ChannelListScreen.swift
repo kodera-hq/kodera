@@ -22,12 +22,13 @@ struct ChannelListScreen: View {
     let onOpenProximity: () -> Void
     let onSignOutWorkspace: () -> Void
     let onOpenChannel: (WorkspaceChannel, String) -> Void
+    var onEnterVoiceChannel: (WorkspaceChannel, String) -> Void = { _, _ in }
+    var activeVoiceChannelId: String? = nil
     var confidentialChannelIds: Set<String> = []
     var collapseStore = ChannelSectionCollapseStore()
 
     private enum Sheet: Hashable, Identifiable {
         case workspaceMenu
-        case voiceSoon(channelName: String)
         case confidentialCallsRefused(channelName: String)
 
         var id: Self { self }
@@ -112,8 +113,6 @@ struct ChannelListScreen: View {
                         onOpenProximity: onOpenProximity,
                         onSignOutWorkspace: onSignOutWorkspace
                     )
-                case let .voiceSoon(channelName):
-                    VoiceSoonSheet(channelName: channelName)
                 case let .confidentialCallsRefused(channelName):
                     ConfidentialUnsupportedSheet(reason: .confidentialCalls, channelName: channelName)
                 }
@@ -244,20 +243,20 @@ struct ChannelListScreen: View {
         let archived = channel.lifecycle == .archived
         let isVoice = channel.kind == .audio
         let confidential = isConfidentialChannel(channel)
-        let voiceSoon = isVoice && !archived && !confidential
-        let action = channelAction(for: channel, organisationId: organisationId) { name in
+        let isConnectedVoice = isVoice && !archived && !confidential && activeVoiceChannelId == channel.id
+        let action = channelAction(for: channel, organisationId: organisationId) { selected in
             if confidential {
-                presentedSheet = .confidentialCallsRefused(channelName: name)
+                presentedSheet = .confidentialCallsRefused(channelName: selected.name)
             } else {
-                presentedSheet = .voiceSoon(channelName: name)
+                onEnterVoiceChannel(selected, organisationId)
             }
         }
         let rowKind: KChannelKind = isVoice ? .voice : (confidential ? .confidential : .text)
         let badgeText: String?
         if confidential && !archived {
             badgeText = NSLocalizedString("confidential.badge_short", comment: "")
-        } else if voiceSoon {
-            badgeText = NSLocalizedString("channel.voice_soon_badge", comment: "")
+        } else if isConnectedVoice {
+            badgeText = NSLocalizedString("voice.badge_connected", comment: "")
         } else {
             badgeText = nil
         }
@@ -266,8 +265,9 @@ struct ChannelListScreen: View {
             subtitle: channelSubtitle(for: channel),
             kind: rowKind,
             isConfidential: confidential,
+            isSelected: isConnectedVoice,
             isArchived: archived,
-            isVoiceSoon: voiceSoon,
+            isVoiceSoon: false,
             trailingBadgeText: badgeText,
             action: action
         )
@@ -292,12 +292,12 @@ struct ChannelListScreen: View {
     func channelAction(
         for channel: WorkspaceChannel,
         organisationId: String,
-        onShowVoiceSoon: @escaping (String) -> Void
+        onSelectVoice: @escaping (WorkspaceChannel) -> Void
     ) -> (() -> Void)? {
         guard channel.lifecycle == .active else { return nil }
         switch channel.kind {
         case .audio:
-            return { onShowVoiceSoon(channel.name) }
+            return { onSelectVoice(channel) }
         case .text:
             guard isWorkspaceLoaded, !isRefreshing, failureKey == nil, snapshot?.setup.state == .ready else {
                 return nil

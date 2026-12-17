@@ -1656,7 +1656,7 @@ app.mkdir()
     "CFBundleExecutable": "ReleaseFixture", "ITSAppUsesNonExemptEncryption": False,
 }, fmt=plistlib.FMT_BINARY))
 with (app / "ReleaseFixture").open("wb") as binary:
-    binary.write(b"\xcf\xfa\xed\xfe")  # Synthetic Mach-O fixture, never executed.
+    binary.write(b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01")  # Synthetic arm64 Mach-O fixture, never executed.
     for _ in range(4):
         binary.write(b"\0" * 65536)
     binary.seek(offset)
@@ -1862,7 +1862,7 @@ def expect(path, status, message=None):
 with tempfile.TemporaryDirectory(prefix="rel10-limits-") as temporary:
     root = pathlib.Path(temporary)
     binary = root / "Fixture"
-    data = b"\xcf\xfa\xed\xfe" + b"\0" * 12
+    data = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + b"\0" * 8
     binary.write_bytes(data)
     state["REL10_MAX_FILE_BYTES"] = len(data)
     expect(binary, 0)
@@ -1974,7 +1974,105 @@ expect_unreadable "REL-10 invalid UTF-8 link input"
 fresh
 expect_clean "the copy passes again once restored"
 
+# ── D-G3 combined binary size budget gate (< 20,000,000 B) ───────────────────
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework" "$release_app/Frameworks/RustLiveKitFFI.framework"
+python3 - "$release_app" <<'PY'
+import pathlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+arm64_hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C)
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(arm64_hdr + b"\0" * 12_000_000)
+(app / "Frameworks/RustLiveKitFFI.framework/RustLiveKitFFI").write_bytes(arm64_hdr + b"\0" * 1_900_000)
+PY
+expect_clean "D-G3 release bundle under 20,000,000 B combined budget" --release-app "$release_app"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework"
+python3 - "$release_app" <<'PY'
+import pathlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+arm64_hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C)
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(arm64_hdr + b"\0" * 19_000_000)
+PY
+expect_refusal "D-G3 release bundle over 20,000,000 B combined budget" 1 \
+  "D-G3 combined release binary size" --release-app "$release_app"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework"
+python3 - "$release_app" <<'PY'
+import pathlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+# 32-bit fat Mach-O containing only an x86_64 slice (0x01000007), no arm64 slice.
+slice_data = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x01000007) + b"\0" * 4096
+header = struct.pack(">II", 0xCAFEBABE, 1) + struct.pack(">IIIII", 0x01000007, 3, 4096, len(slice_data), 12)
+payload = header.ljust(4096, b"\0") + slice_data
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(payload)
+PY
+expect_unreadable "D-G3 fat Mach-O without arm64 slice" --release-app "$release_app"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework"
+python3 - "$release_app" <<'PY'
+import pathlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+# Single-arch thin x86_64 Mach-O (0x01000007), not arm64.
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(
+    b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x01000007) + b"\0" * 4096
+)
+PY
+expect_unreadable "D-G3 thin x86_64 Mach-O" --release-app "$release_app"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework"
+python3 - "$release_app" <<'PY'
+import pathlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+# Thin Mach-O with cputype == 0 must fail closed.
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(
+    b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0) + b"\0" * 4096
+)
+PY
+expect_unreadable "D-G3 thin Mach-O with zero cputype" --release-app "$release_app"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework"
+python3 - "$release_app" <<'PY'
+import pathlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+# Fat header advertises arm64 (0x0100000C), but embedded Mach-O slice header is x86_64 (0x01000007).
+slice_data = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x01000007) + b"\0" * 4096
+header = struct.pack(">II", 0xCAFEBABE, 1) + struct.pack(">IIIII", 0x0100000C, 0, 4096, len(slice_data), 12)
+payload = header.ljust(4096, b"\0") + slice_data
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(payload)
+PY
+expect_unreadable "D-G3 fat arm64 header with embedded x86_64 slice mismatch" --release-app "$release_app"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks" "$work/outside.framework"
+ln -s "$work/outside.framework" "$release_app/Frameworks/Sneaky.framework"
+expect_unreadable "D-G3 symlinked framework entry under Frameworks" --release-app "$release_app"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks"
+printf '\317\372\355\376\014\000\000\001' > "$work/outside.dylib"
+ln -s "$work/outside.dylib" "$release_app/Frameworks/Sneaky.dylib"
+expect_unreadable "D-G3 file symlink under Frameworks" --release-app "$release_app"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks"
+ln -s "$work/nonexistent-target.framework" "$release_app/Frameworks/Dangling.framework"
+expect_unreadable "D-G3 dangling symlink under Frameworks" --release-app "$release_app"
+
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=296
+expected_cases=305
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

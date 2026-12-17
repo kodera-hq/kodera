@@ -1694,6 +1694,10 @@ public actor MatrixRoomClient {
         }
     }
 
+    func isRoomEncryptionBlocked(origin: String, roomId: String) -> Bool {
+        security[securityKey(origin, roomId)]?.blocked == true
+    }
+
     private func requireUploadAllowed(organisationId: String, channelId: String) throws(MatrixClientFailure) {
         try fence.checkActive()
         guard let key = channelRooms[organisationId + ":" + channelId], let state = security[key],
@@ -1736,6 +1740,10 @@ public actor MatrixRoomClient {
         "authorization", "cookie", "set-cookie", "host", "origin", "referer",
         "content-length", "transfer-encoding", "connection",
     ]
+
+    nonisolated func makeRoomAccessClient() -> RoomAccessClient {
+        RoomAccessClient(loopback: loopback, timeout: timeout, protocolClass: protocolClass, fence: fence)
+    }
 
     private let coreRequester: CoreRequester
     private let loopback: LoopbackPolicy
@@ -3197,6 +3205,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     private let authStrategy: AuthStrategy
     private var cachedHomeserverOrigin: String?
     private var cachedSession: PersistedMatrixSession?
+    private var voiceRefreshTask: Task<RoomAccessRenewalOutcome, Never>?
     /// The account generation `cachedSession` was stored or restored under (`nil` without an account gate): a
     /// cached session is reused only while the account is still at it and was not ended since.
     private var cachedSessionGeneration: UInt64?
@@ -4234,6 +4243,225 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             channelId: channelId,
             payload: payload
         )
+    }
+
+    /// Resolves and joins the voice channel's Matrix room, then trades the authenticated Matrix
+    /// access token for a short-lived LiveKit grant via `RoomAccessClient`.
+    ///
+    /// Enforces D-G5 / R2 fail-closed refusal if `e2ee_required == true` or Matrix encryption is
+    /// observed on the room, and retries `/_kodera/rooms/token` at most once after a voice-scoped
+    /// Matrix token refresh (never triggering session sign-out/wipe or interactive SSO on a room-access 401).
+    public func requestVoiceRoomGrant(
+        organisationId: String,
+        channelId: String,
+        knownRoomId: String? = nil,
+        allowsInteractiveFallback: Bool = true
+    ) async throws(RoomAccessProblem) -> RoomGrant {
+        guard TrustPolicy.canonicalNonNilUUID(organisationId),
+              TrustPolicy.canonicalNonNilUUID(channelId) else {
+            throw .malformed
+        }
+
+        let context: (origin: String, token: String, roomId: String, admission: MatrixAccountAdmission?, expectedEpoch: UInt64?)
+        do {
+            context = try await withAuthenticatedRetry(allowsInteractiveFallback: allowsInteractiveFallback) { origin, token, admission, expectedEpoch in
+                try ensureAuthorityHolds(expectedEpoch)
+                try ensureAdmissionHolds(admission)
+                let resolvedRoomId: String
+                if let knownRoomId, (try? MatrixRoomId(knownRoomId)) != nil {
+                    resolvedRoomId = knownRoomId
+                } else {
+                    let roomId = try await roomClient.resolveChannelRoomId(
+                        homeserverOrigin: origin,
+                        matrixAccessToken: token,
+                        channelId: channelId,
+                        serverName: matrixServerName
+                    )
+                    resolvedRoomId = roomId.rawValue
+                }
+                if await roomClient.isRoomEncryptionBlocked(origin: origin, roomId: resolvedRoomId) {
+                    throw MatrixClientFailure.plaintextForbidden
+                }
+                try ensureAuthorityHolds(expectedEpoch)
+                try ensureAdmissionHolds(admission)
+                try await roomClient.joinRoom(homeserverOrigin: origin, matrixAccessToken: token, roomId: resolvedRoomId)
+                try ensureAuthorityHolds(expectedEpoch)
+                try ensureAdmissionHolds(admission)
+                return (origin, token, resolvedRoomId, admission, expectedEpoch)
+            }
+        } catch let failure {
+            switch failure {
+            case .unauthorized, .deviceDeleted, .signedOut, .signedOutNotWiped, .interactionRequired, .identityUnavailable:
+                throw .unauthenticated
+            case .forbidden, .accessEnded, .notFound:
+                throw .forbidden
+            case .plaintextForbidden:
+                throw .confidentialVoiceUnavailable
+            case .rateLimited:
+                throw .rateLimited(retryAfterSeconds: nil)
+            case .invalidInput, .protocolViolation, .payloadTooLarge:
+                throw .malformed
+            case .transport:
+                throw .network
+            case .serviceUnavailable:
+                throw .unavailable
+            }
+        }
+
+        if await roomClient.isRoomEncryptionBlocked(origin: context.origin, roomId: context.roomId) {
+            throw .confidentialVoiceUnavailable
+        }
+
+        let accessClient = roomClient.makeRoomAccessClient()
+        let initialToken = context.token
+        let admission = context.admission
+        let expectedEpoch = context.expectedEpoch
+        return try await accessClient.fetchRoomGrant(
+            homeserverOrigin: context.origin,
+            roomId: context.roomId,
+            serverName: matrixServerName,
+            currentToken: { initialToken },
+            renewToken: { [self] failedToken in
+                await self.refreshAccessTokenForVoice(
+                    afterUnauthorized: failedToken,
+                    admission: admission,
+                    expectedEpoch: expectedEpoch
+                )
+            }
+        )
+    }
+
+    /// Performs at most one non-destructive Matrix token refresh for a room-access 401, serialized
+    /// across concurrent voice token requests. Never triggers interactive SSO, session replacement,
+    /// `discard()`, `/logout`, vault wipe, or account sign-out.
+    private func refreshAccessTokenForVoice(
+        afterUnauthorized failedToken: String,
+        admission: MatrixAccountAdmission?,
+        expectedEpoch: UInt64?
+    ) async -> RoomAccessRenewalOutcome {
+        guard !Task.isCancelled,
+              authorityHolds(expectedEpoch),
+              admissionHolds(admission) else {
+            return .unauthenticated
+        }
+        if let cached = cachedSession, cached.accessToken != failedToken {
+            return .renewed(cached.accessToken)
+        }
+        if let inFlight = voiceRefreshTask {
+            let outcome = await withTaskCancellationHandler {
+                await inFlight.value
+            } onCancel: {
+                inFlight.cancel()
+            }
+            guard authorityHolds(expectedEpoch), admissionHolds(admission) else {
+                return .unauthenticated
+            }
+            return outcome
+        }
+        let task = Task<RoomAccessRenewalOutcome, Never> { [self] in
+            await self.performNonDestructiveVoiceRefresh(
+                afterUnauthorized: failedToken,
+                admission: admission,
+                expectedEpoch: expectedEpoch
+            )
+        }
+        voiceRefreshTask = task
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if voiceRefreshTask == task {
+            voiceRefreshTask = nil
+        }
+        guard authorityHolds(expectedEpoch), admissionHolds(admission) else {
+            return .unauthenticated
+        }
+        return outcome
+    }
+
+    private func performNonDestructiveVoiceRefresh(
+        afterUnauthorized failedToken: String,
+        admission: MatrixAccountAdmission?,
+        expectedEpoch: UInt64?
+    ) async -> RoomAccessRenewalOutcome {
+        guard !Task.isCancelled,
+              authorityHolds(expectedEpoch),
+              admissionHolds(admission) else {
+            return .unauthenticated
+        }
+        if let cached = cachedSession, cached.accessToken != failedToken {
+            return .renewed(cached.accessToken)
+        }
+        guard case let .ssoVault(
+            organisationId,
+            vaultDeviceId,
+            _,
+            _,
+            _,
+            saveVault,
+            onSessionEstablished
+        ) = authStrategy,
+              let current = cachedSession,
+              let refreshToken = current.refreshToken else {
+            return .unauthenticated
+        }
+        let epoch = expectedEpoch
+        do {
+            guard !Task.isCancelled,
+                  authorityHolds(epoch),
+                  admissionHolds(admission) else {
+                return .unauthenticated
+            }
+            let refreshed = try await roomClient.refreshSession(
+                homeserverOrigin: current.homeserverOrigin,
+                refreshToken: refreshToken
+            )
+            let recovered = try PersistedMatrixSession(
+                homeserverOrigin: current.homeserverOrigin,
+                serverName: current.serverName,
+                userId: current.userId,
+                deviceId: current.deviceId,
+                accessToken: refreshed.accessToken,
+                refreshToken: refreshed.refreshToken ?? refreshToken
+            )
+            guard authorityHolds(epoch),
+                  admissionHolds(admission),
+                  !Task.isCancelled,
+                  sessionFence?.isInvalidated != true else {
+                // Non-destructive refusal: never call discard() or /logout on a voice refresh.
+                return .unauthenticated
+            }
+            let gate = admissionCurrent
+            let deviceGate = canStoreOnDevice
+            let epochCheck = authorityEpoch
+            let encoded = try recovered.encodeVaultData()
+            guard authorityHolds(epoch), !Task.isCancelled else {
+                return .unauthenticated
+            }
+            let saved = try saveVault(organisationId, vaultDeviceId, encoded, {
+                if let epoch, let epochCheck, epochCheck() != epoch { return false }
+                if let deviceGate, let admission, !deviceGate(admission, recovered.deviceId) { return false }
+                guard let admission, let gate else { return true }
+                return gate(admission)
+            }, {})
+            guard saved, admissionHolds(admission) else {
+                // Non-destructive refusal: never call discard() or /logout if vault declined the write.
+                return .unauthenticated
+            }
+            cache(recovered, admission: admission)
+            onSessionEstablished?(recovered)
+            return .renewed(recovered.accessToken)
+        } catch let failure {
+            switch failure {
+            case .transport:
+                return .network
+            case .serviceUnavailable:
+                return .unavailable
+            default:
+                return .unauthenticated
+            }
+        }
     }
 }
 
