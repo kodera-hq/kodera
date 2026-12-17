@@ -2,6 +2,11 @@ import Foundation
 
 // Covers 500 channels with 1,024 four-byte UTF-8 topic scalars and bounded metadata.
 let coreResponseByteLimit = 4 * 1024 * 1024
+// FFI-ADR-0002 bounded pre-parse response cap for confidential relay endpoints (512 KiB).
+let confidentialResponseByteLimit = 524_288
+// Largest confidential POST body (`read-operation` wrapping `commit-epoch` of 786,432 B).
+let confidentialRequestByteLimit = 787_456
+let confidentialMaxSafeInteger: UInt64 = 9_007_199_254_740_991
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -57,6 +62,68 @@ public protocol AccessTokenProvider: Sendable {
     /// nothing, since revocation would end the member's sessions on their other devices too. Nothing
     /// happens when that session has already ended. The error is `signOut()`'s.
     func endSessionLocally(servedBy session: UInt64) async throws(SessionNotWiped)
+}
+
+/// Closed set of HTTP methods admitted on confidential relay routes.
+enum ConfidentialHTTPMethod: String, Sendable {
+    case get = "GET"
+    case post = "POST"
+    case delete = "DELETE"
+}
+
+/// Preserved response headers for confidential relay endpoints.
+struct CoreConfidentialHeaders: Equatable, Sendable {
+    let contentType: String?
+    let retryAfter: String?
+    let requestId: String?
+    let nextVerificationRevision: String?
+    let nextBackupEpoch: String?
+    let idempotencyReplayed: String?
+
+    init(
+        contentType: String? = nil,
+        retryAfter: String? = nil,
+        requestId: String? = nil,
+        nextVerificationRevision: String? = nil,
+        nextBackupEpoch: String? = nil,
+        idempotencyReplayed: String? = nil
+    ) {
+        self.contentType = contentType
+        self.retryAfter = retryAfter
+        self.requestId = requestId
+        self.nextVerificationRevision = nextVerificationRevision
+        self.nextBackupEpoch = nextBackupEpoch
+        self.idempotencyReplayed = idempotencyReplayed
+    }
+
+    init(from response: HTTPURLResponse) {
+        contentType = response.value(forHTTPHeaderField: "Content-Type")
+        retryAfter = response.value(forHTTPHeaderField: "Retry-After")
+        requestId = response.value(forHTTPHeaderField: "X-Request-Id")
+        nextVerificationRevision = response.value(forHTTPHeaderField: "X-Kodera-Next-Verification-Revision")
+        nextBackupEpoch = response.value(forHTTPHeaderField: "X-Kodera-Next-Backup-Epoch")
+        idempotencyReplayed = response.value(forHTTPHeaderField: "Idempotency-Replayed")
+    }
+}
+
+/// What one authorised confidential relay request came to, preserving problem bodies and relay headers.
+enum CoreConfidentialReply: Equatable, Sendable {
+    /// Core answered with any status other than 401 (including 403/409/410/429/503) within `confidentialResponseByteLimit`.
+    case answered(status: Int, body: Data, headers: CoreConfidentialHeaders)
+    /// Request or response exceeded confidential byte limits.
+    case tooLarge
+    /// Path, query, or idempotency key was refused before any token was asked for.
+    case pathRefused
+    /// The session ended: Core refused a freshly refreshed token, or the refresh itself was refused.
+    case signedOut
+    /// The session ended, as for `signedOut`, but its stored copy could not be deleted from this device.
+    case signedOutNotWiped
+    /// The identity provider could not be reached for a token; nothing was sent to Core.
+    case identityUnavailable
+    /// Core answered with a redirect, which is never followed.
+    case redirected
+    /// The request did not complete, or (`.other`) the call was cancelled or the requester was invalidated.
+    case transport(TransportFailure)
 }
 
 /// What one authorised Core request came to, before its caller reads the body.
@@ -165,6 +232,50 @@ public actor CoreRequester {
         await send(method: "DELETE", path: path, query: [], jsonBody: nil, idempotencyKey: nil)
     }
 
+    /// Authorised confidential relay request with explicit per-endpoint body cap (up to `787_456` B),
+    /// strict pre-parse response cap (`524_288` B), and preserved relay headers + problem bodies.
+    func sendConfidential(
+        method: ConfidentialHTTPMethod,
+        path: String,
+        query: [(String, String)] = [],
+        jsonBody: Data? = nil,
+        maxRequestBytes: Int = confidentialRequestByteLimit,
+        idempotencyKey: String? = nil
+    ) async -> CoreConfidentialReply {
+        guard maxRequestBytes >= 0, maxRequestBytes <= confidentialRequestByteLimit else { return .pathRefused }
+        if let jsonBody, jsonBody.count > maxRequestBytes { return .tooLarge }
+        guard Self.staysOnOrigin(path),
+              Self.isConfidentialPath(path),
+              let encodedQuery = Self.encodeAdmittedQuery(query, path: path),
+              Self.admitsIdempotencyKey(idempotencyKey),
+              let url = URL(string: origin + path + encodedQuery) else { return .pathRefused }
+        guard !closed.isClosed else { return .transport(.other) }
+        let first: AccessToken
+        do { first = try await tokens.accessToken(forceRefresh: false) }
+        catch { return Self.confidentialReply(error) }
+        switch await attemptConfidential(
+            url, method: method.rawValue, token: first.value, jsonBody: jsonBody, idempotencyKey: idempotencyKey
+        ) {
+        case let .done(reply): return reply
+        case .unauthorized: break
+        }
+        guard !closed.isClosed else { return .transport(.other) }
+        let second: AccessToken
+        do { second = try await tokens.accessToken(forceRefresh: true) }
+        catch { return Self.confidentialReply(error) }
+        switch await attemptConfidential(
+            url, method: method.rawValue, token: second.value, jsonBody: jsonBody, idempotencyKey: idempotencyKey
+        ) {
+        case let .done(reply): return reply
+        case .unauthorized:
+            switch await endSession(servedBy: second.session) {
+            case .signedOut: return .signedOut
+            case .signedOutNotWiped: return .signedOutNotWiped
+            default: return .transport(.other)
+            }
+        }
+    }
+
     private func send(
         method: String,
         path: String,
@@ -235,7 +346,20 @@ public actor CoreRequester {
 
     static func encodeAdmittedQuery(_ query: [(String, String)], path: String? = nil) -> String? {
         guard !query.isEmpty else { return "" }
+        let isConfidential = path.map(isConfidentialPath) == true
+        let isEnvelopes = isConfidentialEnvelopesPath(path)
+        let isDiscovery = isConfidentialDiscoveryPath(path)
         if path == "/api/v1/proximity/nearby", query.contains(where: { !["workspace_id", "event_scope"].contains($0.0) }) { return nil }
+        if isConfidential {
+            if isEnvelopes {
+                guard query.allSatisfy({ ["deviceId", "after"].contains($0.0) }) else { return nil }
+            } else if isDiscovery {
+                guard query.allSatisfy({ $0.0 == "deviceId" }) else { return nil }
+            } else {
+                // No other confidential route admits query parameters.
+                return nil
+            }
+        }
         var seen: Set<String> = []
         var parts: [String] = []
         parts.reserveCapacity(query.count)
@@ -250,7 +374,14 @@ public actor CoreRequester {
                       value.utf8.first.map({ (97...122).contains($0) || (48...57).contains($0) }) == true,
                       value.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45 }) else { return nil }
                 parts.append(name + "=" + value)
+            case "deviceId":
+                guard isEnvelopes || isDiscovery, TrustPolicy.canonicalNonNilUUID(value) else { return nil }
+                parts.append("deviceId=" + value)
+            case "after":
+                guard isEnvelopes, isPlainSafeDecimal(value) else { return nil }
+                parts.append("after=" + value)
             case "cursor":
+                guard !isConfidential else { return nil }
                 let bytes = Array(value.utf8)
                 guard (1...512).contains(bytes.count) else { return nil }
                 var encoded = ""
@@ -266,6 +397,7 @@ public actor CoreRequester {
                 }
                 parts.append("cursor=" + encoded)
             case "limit":
+                guard !isConfidential else { return nil }
                 let bytes = Array(value.utf8)
                 guard !bytes.isEmpty,
                       bytes.first != UInt8(ascii: "0"),
@@ -282,6 +414,60 @@ public actor CoreRequester {
         return "?" + parts.joined(separator: "&")
     }
 
+    static func isConfidentialPath(_ path: String) -> Bool {
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard segments.count >= 7,
+              segments[0].isEmpty,
+              segments[1] == "api",
+              segments[2] == "v1",
+              segments[3] == "organisations",
+              TrustPolicy.canonicalNonNilUUID(String(segments[4])),
+              segments[5] == "confidential",
+              !segments[6].isEmpty else { return false }
+        return true
+    }
+
+    static func isConfidentialEnvelopesPath(_ path: String?) -> Bool {
+        guard let path else { return false }
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        return segments.count == 9
+            && segments[0].isEmpty
+            && segments[1] == "api"
+            && segments[2] == "v1"
+            && segments[3] == "organisations"
+            && TrustPolicy.canonicalNonNilUUID(String(segments[4]))
+            && segments[5] == "confidential"
+            && segments[6] == "rooms"
+            && TrustPolicy.canonicalNonNilUUID(String(segments[7]))
+            && segments[8] == "envelopes"
+    }
+
+    static func isConfidentialDiscoveryPath(_ path: String?) -> Bool {
+        guard let path else { return false }
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        return segments.count == 9
+            && segments[0].isEmpty
+            && segments[1] == "api"
+            && segments[2] == "v1"
+            && segments[3] == "organisations"
+            && TrustPolicy.canonicalNonNilUUID(String(segments[4]))
+            && segments[5] == "confidential"
+            && segments[6] == "rooms"
+            && TrustPolicy.canonicalNonNilUUID(String(segments[7]))
+            && segments[8] == "discovery"
+    }
+
+    static func isPlainSafeDecimal(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard !bytes.isEmpty else { return false }
+        if bytes.count == 1 { return bytes[0] >= UInt8(ascii: "0") && bytes[0] <= UInt8(ascii: "9") }
+        guard bytes[0] >= UInt8(ascii: "1") && bytes[0] <= UInt8(ascii: "9"),
+              bytes.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+              let parsed = UInt64(value),
+              parsed <= confidentialMaxSafeInteger else { return false }
+        return true
+    }
+
     static func admitsIdempotencyKey(_ idempotencyKey: String?) -> Bool {
         guard let idempotencyKey else { return true }
         return TrustPolicy.canonicalNonNilUUID(idempotencyKey)
@@ -295,17 +481,24 @@ public actor CoreRequester {
         }
     }
 
-    private enum Attempt { case done(CoreReply), unauthorized }
+    private static func confidentialReply(_ failure: AccessTokenFailure) -> CoreConfidentialReply {
+        switch failure {
+        case .signedOut: .signedOut
+        case .signedOutNotWiped: .signedOutNotWiped
+        case .unavailable: .identityUnavailable
+        }
+    }
 
-    private func attempt(
+    private enum Attempt { case done(CoreReply), unauthorized }
+    private enum ConfidentialAttempt { case done(CoreConfidentialReply), unauthorized }
+
+    private func buildRequest(
         _ url: URL,
         method: String,
         token: String,
         jsonBody: Data?,
         idempotencyKey: String?
-    ) async -> Attempt {
-        // Checked again here: the requester may have been invalidated while the token was fetched.
-        guard !Task.isCancelled, !closed.isClosed else { return .done(.transport(.other)) }
+    ) -> URLRequest {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = method
         if let jsonBody {
@@ -319,17 +512,54 @@ public actor CoreRequester {
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json, application/problem+json", forHTTPHeaderField: "Accept")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        let result = await BearerTransport(protocolClass: protocolClass, timeout: timeout, observeBody: observeBody).perform(request)
+        return request
+    }
+
+    private func attempt(
+        _ url: URL,
+        method: String,
+        token: String,
+        jsonBody: Data?,
+        idempotencyKey: String?
+    ) async -> Attempt {
+        // Checked again here: the requester may have been invalidated while the token was fetched.
+        guard !Task.isCancelled, !closed.isClosed else { return .done(.transport(.other)) }
+        let request = buildRequest(url, method: method, token: token, jsonBody: jsonBody, idempotencyKey: idempotencyKey)
+        let result = await BearerTransport(
+            protocolClass: protocolClass, timeout: timeout, byteLimit: coreResponseByteLimit, observeBody: observeBody
+        ).perform(request)
         switch result {
         case let .failure(reason): return .done(.transport(reason))
         case .redirected: return .done(.redirected)
         case .tooLarge: return .done(.tooLarge)
-        case let .response(status, body):
+        case let .response(status, body, _):
             switch status {
             case 401: return .unauthorized
             case 403: return .done(.forbidden)
             default: return .done(.answered(status: status, body: body))
             }
+        }
+    }
+
+    private func attemptConfidential(
+        _ url: URL,
+        method: String,
+        token: String,
+        jsonBody: Data?,
+        idempotencyKey: String?
+    ) async -> ConfidentialAttempt {
+        guard !Task.isCancelled, !closed.isClosed else { return .done(.transport(.other)) }
+        let request = buildRequest(url, method: method, token: token, jsonBody: jsonBody, idempotencyKey: idempotencyKey)
+        let result = await BearerTransport(
+            protocolClass: protocolClass, timeout: timeout, byteLimit: confidentialResponseByteLimit, observeBody: observeBody
+        ).perform(request)
+        switch result {
+        case let .failure(reason): return .done(.transport(reason))
+        case .redirected: return .done(.redirected)
+        case .tooLarge: return .done(.tooLarge)
+        case let .response(status, body, headers):
+            if status == 401 { return .unauthorized }
+            return .done(.answered(status: status, body: body, headers: headers))
         }
     }
 }
@@ -338,7 +568,7 @@ public actor CoreRequester {
 /// ever followed, so a bearer token cannot be forwarded to another origin.
 private final class BearerTransport: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     enum Result: Sendable {
-        case response(status: Int, body: Data)
+        case response(status: Int, body: Data, headers: CoreConfidentialHeaders)
         case redirected
         case tooLarge
         case failure(TransportFailure)
@@ -354,12 +584,14 @@ private final class BearerTransport: NSObject, URLSessionDataDelegate, @unchecke
     }
     private let protocolClass: URLProtocol.Type?
     private let timeout: TimeInterval
+    private let byteLimit: Int
     private let lock = NSLock()
     private var observeBody: Sink?
     private let attempt = UUID()
     private var sequence = 0
     private var body = Data()
     private var status: Int?
+    private var headers = CoreConfidentialHeaders()
     private var expectedURL: URL?
     private var task: URLSessionDataTask?
     private var session: URLSession?
@@ -368,9 +600,11 @@ private final class BearerTransport: NSObject, URLSessionDataDelegate, @unchecke
     private var cancelled = false
 
     init(protocolClass: URLProtocol.Type?, timeout: TimeInterval,
+         byteLimit: Int = coreResponseByteLimit,
          observeBody: (@Sendable (CoreBodyObservation) -> Void)?) {
         self.protocolClass = protocolClass
         self.timeout = timeout
+        self.byteLimit = byteLimit
         self.observeBody = observeBody
     }
 
@@ -435,11 +669,12 @@ private final class BearerTransport: NSObject, URLSessionDataDelegate, @unchecke
                   response.url?.absoluteString == expectedURL?.absoluteString else {
                 return (nil, selectLocked(.redirected), false)
             }
-            guard response.expectedContentLength <= Int64(coreResponseByteLimit) else {
+            guard response.expectedContentLength <= Int64(byteLimit) else {
                 let observation = eventLocked(.headerRejected)
                 return (observation, selectLocked(.tooLarge), false)
             }
             status = response.statusCode
+            headers = CoreConfidentialHeaders(from: response)
             return (eventLocked(.headerAccepted), nil, true)
         }
         emit(action.0)
@@ -450,7 +685,7 @@ private final class BearerTransport: NSObject, URLSessionDataDelegate, @unchecke
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let action: (Delivery?, Finish?) = lock.withLock {
             guard !selected else { return (nil, nil) }
-            guard data.count <= coreResponseByteLimit - body.count else {
+            guard data.count <= byteLimit - body.count else {
                 let observation = eventLocked(.overflow, incoming: data.count)
                 return (observation, selectLocked(.tooLarge))
             }
@@ -465,7 +700,7 @@ private final class BearerTransport: NSObject, URLSessionDataDelegate, @unchecke
         let value = lock.withLock {
             if let error { return selectLocked(.failure(Self.reason(error))) }
             guard let status else { return selectLocked(.redirected) }
-            return selectLocked(.response(status: status, body: body))
+            return selectLocked(.response(status: status, body: body, headers: headers))
         }
         finish(value)
     }
