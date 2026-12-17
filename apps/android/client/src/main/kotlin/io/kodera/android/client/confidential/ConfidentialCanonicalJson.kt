@@ -203,9 +203,9 @@ enum class ConfidentialRelayOperation(val wireName: String) {
     REVOKE_DEVICE("revoke-device"),
 }
 
+/** Android mobile strictly supports MLS (`io.kodera.mls.v1`) per FFI-ADR-0002. */
 enum class ConfidentialRelayAlgorithm(val wireName: String) {
     OPEN_MLS("io.kodera.mls.v1"),
-    MEGOLM("m.megolm.v1.aes-sha2"),
 }
 
 data class ConfidentialRelayScope(
@@ -340,8 +340,14 @@ class Ed25519ConfidentialRelaySigner(
 
     override val signingPublicKey: ByteArray get() = publicKeyBytes.copyOf()
 
-    override fun signRelayPreimage(preimage: ByteArray): ByteArray =
-        ed25519.sign(privateSeed.copyOf(), preimage)
+    override fun signRelayPreimage(preimage: ByteArray): ByteArray {
+        val seedCopy = privateSeed.copyOf()
+        return try {
+            ed25519.sign(seedCopy, preimage)
+        } finally {
+            seedCopy.fill(0)
+        }
+    }
 }
 
 data class PreparedVerificationBundle(
@@ -647,8 +653,17 @@ object ConfidentialRelayRequestSigner {
         val deviceStmt = buildVerificationStatement(
             scope, deviceId, revision, masterPk, selfSigningPk, signingKey, "device-verification"
         )
-        val crossSig = ed25519.sign(masterSeed.copyOf(), crossStmt)
-        val deviceSig = ed25519.sign(selfSigningSeed.copyOf(), deviceStmt)
+        val masterCopy = masterSeed.copyOf()
+        val selfCopy = selfSigningSeed.copyOf()
+        val crossSig: ByteArray
+        val deviceSig: ByteArray
+        try {
+            crossSig = ed25519.sign(masterCopy, crossStmt)
+            deviceSig = ed25519.sign(selfCopy, deviceStmt)
+        } finally {
+            masterCopy.fill(0)
+            selfCopy.fill(0)
+        }
         val request = sign(
             scope = scope,
             statement = ConfidentialRelayStatement.PublishVerificationBundle(

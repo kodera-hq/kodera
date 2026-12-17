@@ -3,6 +3,7 @@ package io.kodera.android.client.confidential
 import io.kodera.android.client.DiscoveryDecodingException
 import io.kodera.android.client.JsonValue
 import io.kodera.android.client.StrictJson
+import io.kodera.android.client.TransportFailure
 import io.kodera.android.client.objectValue
 import io.kodera.android.domain.TrustPolicy
 import java.util.UUID
@@ -77,7 +78,9 @@ data class ConfidentialClaimTarget(
 }
 
 /**
- * Durable claim slot store keyed by `(roomId, targetDeviceId, epoch)`.
+ * Durable claim slot store keyed by `(roomId, targetDeviceId, epoch)` plus durable
+ * `operationId -> List<ConfidentialClaimTarget>` bindings so Rust-format parked commits
+ * (which carry no host-side claim keys) can still settle only their exact bound keys.
  *
  * `settle` requires a non-optional canonical UUID `expectedKey` and never deletes unconditionally.
  * `pruneEpochsBelow` reclaims old slots so bounded stores (512-slot cap) never exhaust permanently.
@@ -92,6 +95,9 @@ interface ConfidentialClaimKeyStore {
     ): ConfidentialRetainedClaim
     fun settle(roomId: String, targetDeviceId: String, epoch: Long, expectedKey: String): Boolean
     fun pruneEpochsBelow(roomId: String, minEpoch: Long): Int
+    fun bindOperationClaims(roomId: String, operationId: String, targets: List<ConfidentialClaimTarget>)
+    fun loadOperationClaims(roomId: String, operationId: String): List<ConfidentialClaimTarget>
+    fun clearOperationClaims(roomId: String, operationId: String)
 }
 
 /** Raised when the host authority token has been invalidated (distinct from transient storage errors). */
@@ -105,8 +111,10 @@ class InMemoryConfidentialClaimKeyStore(
     private val maxSlots: Int = 512,
 ) : ConfidentialClaimKeyStore {
     private data class SlotKey(val roomId: String, val targetDeviceId: String, val epoch: Long)
+    private data class OpKey(val roomId: String, val operationId: String)
     private val lock = ReentrantLock()
     private val slots = LinkedHashMap<SlotKey, ConfidentialRetainedClaim>()
+    private val opClaims = LinkedHashMap<OpKey, List<ConfidentialClaimTarget>>()
 
     override fun load(roomId: String, targetDeviceId: String, epoch: Long): ConfidentialRetainedClaim? = lock.withLock {
         validateKey(roomId, targetDeviceId, epoch)
@@ -153,6 +161,31 @@ class InMemoryConfidentialClaimKeyStore(
         removed
     }
 
+    override fun bindOperationClaims(roomId: String, operationId: String, targets: List<ConfidentialClaimTarget>) {
+        lock.withLock {
+            require(TrustPolicy.canonicalNonNilUUID(roomId)) { "Invalid roomId" }
+            require(TrustPolicy.canonicalNonNilUUID(operationId)) { "Invalid operationId" }
+            val key = OpKey(roomId, operationId)
+            val merged = ((opClaims[key] ?: emptyList()) + targets).distinct()
+            if (merged.isEmpty()) return
+            if (!opClaims.containsKey(key) && opClaims.size >= maxSlots) throw ConfidentialClaimStorageException()
+            opClaims[key] = merged
+        }
+    }
+
+    override fun loadOperationClaims(roomId: String, operationId: String): List<ConfidentialClaimTarget> = lock.withLock {
+        require(TrustPolicy.canonicalNonNilUUID(roomId)) { "Invalid roomId" }
+        require(TrustPolicy.canonicalNonNilUUID(operationId)) { "Invalid operationId" }
+        opClaims[OpKey(roomId, operationId)]?.toList() ?: emptyList()
+    }
+
+    override fun clearOperationClaims(roomId: String, operationId: String) = lock.withLock {
+        require(TrustPolicy.canonicalNonNilUUID(roomId)) { "Invalid roomId" }
+        require(TrustPolicy.canonicalNonNilUUID(operationId)) { "Invalid operationId" }
+        opClaims.remove(OpKey(roomId, operationId))
+        Unit
+    }
+
     fun size(): Int = lock.withLock { slots.size }
 
     private fun validateKey(roomId: String, targetDeviceId: String, epoch: Long) {
@@ -165,7 +198,7 @@ class InMemoryConfidentialClaimKeyStore(
 /** Explicit persistence acknowledgement separating durable commits from verified replays and failures. */
 sealed interface ConfidentialPersistenceAck {
     data class Committed(val epoch: Long, val cursor: Long) : ConfidentialPersistenceAck
-    data object VerifiedReplay : ConfidentialPersistenceAck
+    data class VerifiedReplay(val epoch: Long, val persistedCursor: Long) : ConfidentialPersistenceAck
     data object Unavailable : ConfidentialPersistenceAck
 }
 
@@ -181,9 +214,33 @@ sealed interface ConfidentialHaltReadResult {
 /** Persistence and halt-obligation bridge implemented by `:app`'s G-05 vault bridge. */
 interface ConfidentialRoomPersistence {
     fun didAdvanceState(roomId: String, epoch: Long, cursor: Long): ConfidentialPersistenceAck
+    fun didDeliverVisibleHistory(roomId: String, visibleCursor: Long): Boolean = true
     fun readHaltObligation(roomId: String): ConfidentialHaltReadResult
     fun writeHaltObligation(roomId: String, stop: ConfidentialRoomStop): Boolean
     fun clearHaltObligation(roomId: String)
+}
+
+/** Redacted visible message handoff delivered after durable room/history persistence. */
+class ConfidentialDeliveredMessage(
+    val roomId: String,
+    val sequence: Long,
+    val senderDeviceId: String,
+    plaintextPayload: ByteArray,
+) {
+    private val rawPayload: ByteArray = plaintextPayload.copyOf()
+    val plaintextPayload: ByteArray get() = rawPayload.copyOf()
+
+    override fun equals(other: Any?): Boolean =
+        other is ConfidentialDeliveredMessage &&
+            roomId == other.roomId &&
+            sequence == other.sequence &&
+            senderDeviceId == other.senderDeviceId &&
+            rawPayload.contentEquals(other.rawPayload)
+
+    override fun hashCode(): Int =
+        31 * (31 * (31 * roomId.hashCode() + sequence.hashCode()) + senderDeviceId.hashCode()) + rawPayload.contentHashCode()
+
+    override fun toString(): String = "ConfidentialDeliveredMessage(seq=$sequence)"
 }
 
 /** In-memory persistence for unit tests. */
@@ -320,6 +377,7 @@ interface ConfidentialRoomEngine {
     fun abortPendingCommit(roomId: String, pendingCommitId: String, roster: List<ConfidentialRosterEntry>): Long
     fun prepareApplicationMessage(roomId: String, plaintext: ByteArray): ByteArray
     fun signClaimKeyPackage(roomId: String, targetDeviceId: String, epoch: Long): ByteArray
+    fun acknowledgeDelivery(roomId: String, sequence: Long): Boolean = true
     fun halt(roomId: String, stop: ConfidentialRoomStop): Boolean
     fun readStop(roomId: String): ConfidentialRoomStop?
 }
@@ -477,6 +535,7 @@ class ConfidentialRelayCoordinator(
     initialCursor: Long = 0L,
     private val pageBudget: Int = DEFAULT_PAGE_BUDGET,
     private val uuidGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val onMessageDelivered: ((ConfidentialDeliveredMessage) -> Boolean)? = null,
     onWaiterEnqueued: (() -> Unit)? = null,
 ) {
     init {
@@ -542,15 +601,15 @@ class ConfidentialRelayCoordinator(
                 updateState(phase = ConfidentialRoomPhase.OPENING)
             }
             snapshot()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Throwable) {
+            rethrowIfCancelled(error)
             failClosed(mapFailure(error))
         }
     }
 
     /**
-     * Publish an already-staged commit with strict channel binding and never-abort-on-unknown settlement.
+     * Publish an already-staged commit with strict channel binding, fresh authoritative engine restore,
+     * and never-abort-on-unknown settlement.
      */
     fun publishPendingCommit(pending: ConfidentialPendingCommit): CommitSettlement = gate.withGate {
         if (!featureGate.isEnabled) {
@@ -568,7 +627,58 @@ class ConfidentialRelayCoordinator(
         try {
             honourObligation()
             bindChannel()
-            val settlement = publishCommitInternal(pending)
+            // Refresh head roster and validate pending commit against authoritative engine restore.
+            val headPage = when (val result = relay.listEnvelopes(organisationId, roomId, deviceId, cursor)) {
+                is ConfidentialRelayResult.Success -> result.value
+                is ConfidentialRelayResult.Failure -> throw CoordinatorStop(mapRelayError(result.error))
+            }
+            if (headPage.roomId != roomId) {
+                latchChannelMismatch()
+                throw CoordinatorStop(ConfidentialRoomFailure.CHANNEL_MISMATCH)
+            }
+            headEpoch = headPage.epoch
+            maxHead = maxOf(maxHead, headPage.epoch)
+            updateState(rekeyRequired = headPage.rekeyRequired, roster = headPage.devices)
+
+            val settlement = when (val restored = engine.restore(roomId, roster)) {
+                is ConfidentialRestoreResult.State -> {
+                    val sealedStop = restored.stop ?: engine.readStop(roomId)
+                    if (sealedStop != null) stopTerminal(sealedStop)
+                    stopOnReadmission(headPage, restored.epoch, cursor)
+                    mustReach = maxOf(mustReach, restored.confirmedSequence)
+                    updateState(epoch = restored.epoch)
+                    val authoritative = restored.pendingCommit
+                    if (authoritative == null ||
+                        authoritative.id != pending.id ||
+                        !authoritative.commitRequestBody.contentEquals(pending.commitRequestBody)) {
+                        throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
+                    }
+                    val merged = authoritative.withClaimTargets(
+                        pending.claimTargets + claimStore.loadOperationClaims(roomId, pending.id)
+                    )
+                    publishCommitInternal(merged)
+                }
+                is ConfidentialRestoreResult.Withheld -> {
+                    stopOnReadmission(headPage, restored.epoch, cursor)
+                    val parked = restored.parked
+                    if (parked == null ||
+                        parked.id != pending.id ||
+                        !parked.commitRequestBody.contentEquals(pending.commitRequestBody)) {
+                        throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
+                    }
+                    settleWithheldForSettlement(parked, pending.claimTargets)
+                }
+                ConfidentialRestoreResult.Absent -> throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
+                is ConfidentialRestoreResult.Refused -> {
+                    if (restored.code == ConfidentialEngineRefusal.RE_ADMISSION_REQUIRED) {
+                        stopTerminal(ConfidentialRoomStop.RE_ADMISSION_REQUIRED)
+                    }
+                    if (restored.code == ConfidentialEngineRefusal.CATCH_UP_REQUIRED) {
+                        stopTerminal(ConfidentialRoomStop.CATCH_UP_REQUIRED)
+                    }
+                    throw CoordinatorStop(mapEngineRefusal(restored.code))
+                }
+            }
             if (settlement is CommitSettlement.RetainedUndecided) {
                 failClosed(settlement.failure)
             } else if (settlement is CommitSettlement.Aborted) {
@@ -580,9 +690,8 @@ class ConfidentialRelayCoordinator(
                 failClosed(mapped)
             }
             settlement
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Throwable) {
+            rethrowIfCancelled(error)
             val mapped = mapFailure(error)
             failClosed(mapped)
             CommitSettlement.RetainedUndecided(mapped)
@@ -622,7 +731,7 @@ class ConfidentialRelayCoordinator(
                 bindChannel()
                 val reachedHead = drain()
                 if (!reachedHead) throw CoordinatorStop(ConfidentialRoomFailure.NOT_READY)
-                requireReady()
+                requireReadyForSend()
                 val currentEpoch = epoch ?: throw CoordinatorStop(ConfidentialRoomFailure.NOT_READY)
                 if (currentEpoch != headEpoch) throw CoordinatorStop(ConfidentialRoomFailure.NOT_READY)
                 if (roster.any { it.deviceId == targetDeviceId }) {
@@ -657,8 +766,12 @@ class ConfidentialRelayCoordinator(
                 throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
             }
             val addedEntry = ConfidentialRosterEntry(claim.deviceId, claim.signingKey, claim.publicKey)
+            val claimTarget = ConfidentialClaimTarget(targetDeviceId, claimedEpoch, claimedResult.idempotencyKey)
             val staged = engine.stageAdd(roomId, claim, roster + addedEntry)
-                .withClaimTargets(listOf(ConfidentialClaimTarget(targetDeviceId, claimedEpoch, claimedResult.idempotencyKey)))
+                .withClaimTargets(listOf(claimTarget))
+            // Persist authoritative operationId -> claimTargets binding before publishing so restarts
+            // from Rust-format RoomParkedCommit records can settle only their exact bound expectedKey.
+            claimStore.bindOperationClaims(roomId, staged.id, listOf(claimTarget))
             when (val settlement = publishCommitInternal(staged)) {
                 is CommitSettlement.Confirmed -> {
                     val updatedRoster = roster + addedEntry
@@ -683,15 +796,14 @@ class ConfidentialRelayCoordinator(
                     false
                 }
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Throwable) {
+            rethrowIfCancelled(error)
             failClosed(mapFailure(error))
             false
         }
     }
 
-    /** Publish a self-update rotation commit over the current roster. */
+    /** Publish a self-update rotation commit over the current roster (permitted when `rekeyRequired`). */
     fun rotate(): Boolean = gate.withGate {
         if (!featureGate.isEnabled) {
             failClosed(ConfidentialRoomFailure.FEATURE_DISABLED)
@@ -710,16 +822,15 @@ class ConfidentialRelayCoordinator(
             bindChannel()
             val reachedHead = drain()
             if (!reachedHead) throw CoordinatorStop(ConfidentialRoomFailure.NOT_READY)
-            requireReady()
+            requireReadyForEpochMutation()
             rotateInternal()
             val postDrainReached = drain()
             if (!postDrainReached && phase == ConfidentialRoomPhase.READY) {
                 updateState(phase = ConfidentialRoomPhase.OPENING)
             }
             true
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Throwable) {
+            rethrowIfCancelled(error)
             failClosed(mapFailure(error))
             false
         }
@@ -727,7 +838,8 @@ class ConfidentialRelayCoordinator(
 
     /**
      * Encrypt and deliver an application message with 1 retained Idempotency-Key UUID across up to 3 attempts.
-     * Stops immediately on 4xx, 503, ProtocolViolation, or PayloadTooLarge.
+     * Retries only explicit transient network/5xx (!= 503) errors; stops immediately on TLS,
+     * auth challenge, 4xx, 503, ProtocolViolation, or PayloadTooLarge.
      */
     fun sendApplication(plaintext: ByteArray): ConfidentialEnvelopeAccepted? = gate.withGate {
         if (!featureGate.isEnabled) {
@@ -745,7 +857,7 @@ class ConfidentialRelayCoordinator(
         try {
             honourObligation()
             bindChannel()
-            requireReady()
+            requireReadyForSend()
             val signedBody = engine.prepareApplicationMessage(roomId, plaintext)
             val idempotencyKey = uuidGenerator()
             var lastError: ConfidentialRelayError? = null
@@ -759,29 +871,35 @@ class ConfidentialRelayCoordinator(
                     }
                     is ConfidentialRelayResult.Failure -> {
                         lastError = result.error
-                        if (shouldStopSendRetry(result.error)) break
+                        if (!isRetryableSendError(result.error)) break
                     }
                 }
             }
             throw CoordinatorStop(mapRelayError(lastError ?: ConfidentialRelayError.ProtocolViolation))
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Throwable) {
+            rethrowIfCancelled(error)
             failClosed(mapFailure(error))
             null
         }
     }
 
-    private fun shouldStopSendRetry(error: ConfidentialRelayError): Boolean = when (error) {
-        is ConfidentialRelayError.Problem -> error.problem.status == 503 || error.problem.status in 400..499
-        is ConfidentialRelayError.HttpStatus -> error.status == 503 || error.status in 400..499
+    /** Explicit transient-error allowlist for application send retries. */
+    private fun isRetryableSendError(error: ConfidentialRelayError): Boolean = when (error) {
+        is ConfidentialRelayError.Transport -> when (error.reason) {
+            TransportFailure.TIMEOUT,
+            TransportFailure.OFFLINE,
+            TransportFailure.OTHER -> true
+            TransportFailure.TLS,
+            TransportFailure.AUTHENTICATION_CHALLENGE -> false
+        }
+        is ConfidentialRelayError.HttpStatus -> error.status in 500..599 && error.status != 503
+        is ConfidentialRelayError.Problem -> error.problem.status in 500..599 && error.problem.status != 503
         ConfidentialRelayError.ProtocolViolation,
         ConfidentialRelayError.PayloadTooLarge,
         ConfidentialRelayError.ResponseTooLarge,
         ConfidentialRelayError.SignedOut,
         ConfidentialRelayError.InvalidInput,
-        ConfidentialRelayError.FeatureDisabled -> true
-        is ConfidentialRelayError.Transport,
+        ConfidentialRelayError.FeatureDisabled,
         ConfidentialRelayError.IdentityUnavailable -> false
     }
 
@@ -968,24 +1086,21 @@ class ConfidentialRelayCoordinator(
         val joinRoster = welcome.roster ?: roster
         val joinedEpoch = try {
             engine.join(roomId, welcome, joinRoster)
-        } catch (cancelled: CancellationException) {
-            // Always propagate cancellation BEFORE interpreting join errors as catchUpRequired!
-            throw cancelled
-        } catch (auth: ConfidentialAuthorityInvalidatedException) {
-            throw auth
-        } catch (engineError: ConfidentialEngineException) {
-            if (engineError.code == ConfidentialEngineRefusal.RE_ADMISSION_REQUIRED) {
-                halt(ConfidentialRoomStop.RE_ADMISSION_REQUIRED)
+        } catch (error: Throwable) {
+            // Always propagate cancellation/interruption & authority invalidation BEFORE interpreting join errors!
+            rethrowIfCancelled(error)
+            if (error is ConfidentialAuthorityInvalidatedException) throw error
+            if (error is ConfidentialEngineException) {
+                if (error.code == ConfidentialEngineRefusal.RE_ADMISSION_REQUIRED) {
+                    halt(ConfidentialRoomStop.RE_ADMISSION_REQUIRED)
+                }
+                if (error.code == ConfidentialEngineRefusal.CATCH_UP_REQUIRED ||
+                    (welcome.roster == null && welcome.epoch < page.epoch && error.code in CRYPTO_OR_MEMBERSHIP_REFUSALS)) {
+                    halt(ConfidentialRoomStop.CATCH_UP_REQUIRED)
+                }
+                throw CoordinatorStop(mapEngineRefusal(error.code))
             }
-            if (engineError.code == ConfidentialEngineRefusal.CATCH_UP_REQUIRED ||
-                (welcome.roster == null && welcome.epoch < page.epoch)) {
-                halt(ConfidentialRoomStop.CATCH_UP_REQUIRED)
-            }
-            throw CoordinatorStop(mapEngineRefusal(engineError.code))
-        } catch (_: Throwable) {
-            if (welcome.roster == null && welcome.epoch < page.epoch) {
-                halt(ConfidentialRoomStop.CATCH_UP_REQUIRED)
-            }
+            // Never permanently halt into CATCH_UP_REQUIRED on transient/unknown host exceptions.
             throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
         }
 
@@ -1043,8 +1158,46 @@ class ConfidentialRelayCoordinator(
                 claimStore.pruneEpochsBelow(roomId, reply.epoch)
                 return false
             }
-            is ConfidentialIngestResult.MessageDelivered,
-            ConfidentialIngestResult.Skipped,
+            is ConfidentialIngestResult.MessageDelivered -> {
+                val activeEpoch = epoch ?: envelope.epoch
+                val previousDurable = durableCursor
+                persistProgress(activeEpoch, envelope.sequence)
+                try {
+                    val delivered = onMessageDelivered?.invoke(
+                        ConfidentialDeliveredMessage(
+                            roomId = roomId,
+                            sequence = reply.sequence,
+                            senderDeviceId = reply.senderDeviceId,
+                            plaintextPayload = reply.plaintextPayload,
+                        )
+                    ) ?: true
+                    if (!delivered) throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                    if (!persistence.didDeliverVisibleHistory(roomId, envelope.sequence)) {
+                        throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                    }
+                    if (!engine.acknowledgeDelivery(roomId, envelope.sequence)) {
+                        throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                    }
+                } catch (error: Throwable) {
+                    // Roll back coordinator durableCursor until visible handoff + pin retirement + ack complete.
+                    synchronized(stateLock) {
+                        durableCursor = previousDurable
+                        cursor = previousDurable
+                    }
+                    throw error
+                }
+                return false
+            }
+            ConfidentialIngestResult.Skipped -> {
+                val activeEpoch = epoch ?: envelope.epoch
+                persistProgress(activeEpoch, envelope.sequence)
+                if (envelope.kind == ConfidentialEnvelopeKind.APPLICATION && envelope.senderDeviceId != deviceId) {
+                    if (!engine.acknowledgeDelivery(roomId, envelope.sequence)) {
+                        throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                    }
+                }
+                return false
+            }
             ConfidentialIngestResult.Replay -> {
                 val activeEpoch = epoch ?: envelope.epoch
                 persistProgress(activeEpoch, envelope.sequence)
@@ -1058,18 +1211,14 @@ class ConfidentialRelayCoordinator(
                     stopTerminal(ConfidentialRoomStop.CATCH_UP_REQUIRED)
                 }
                 if (envelope.kind == ConfidentialEnvelopeKind.APPLICATION &&
-                    reply.code in setOf(
-                        ConfidentialEngineRefusal.UNAUTHORISED,
-                        ConfidentialEngineRefusal.CRYPTO,
-                        ConfidentialEngineRefusal.INVALID_INPUT,
-                    )) {
+                    reply.code in CRYPTO_OR_MEMBERSHIP_REFUSALS) {
                     val activeEpoch = epoch ?: envelope.epoch
                     persistProgress(activeEpoch, envelope.sequence)
                     return false
                 }
                 if (envelope.kind != ConfidentialEnvelopeKind.APPLICATION &&
                     envelope.roster == null &&
-                    reply.code != ConfidentialEngineRefusal.CONFLICT &&
+                    reply.code in CRYPTO_OR_MEMBERSHIP_REFUSALS &&
                     envelope.epoch < headEpoch) {
                     halt(ConfidentialRoomStop.CATCH_UP_REQUIRED)
                 }
@@ -1113,7 +1262,7 @@ class ConfidentialRelayCoordinator(
                 val abortedEpoch = engine.abortPendingCommit(roomId, pending.id, roster)
                 persistProgress(abortedEpoch, cursor)
                 updateState(epoch = abortedEpoch)
-                settleClaimTargets(pending.claimTargets)
+                settleOperationClaimTargets(pending.id, pending.claimTargets)
                 CommitSettlement.Aborted(
                     if (decision.status == 403) ConfidentialCommitAbortReason.Forbidden
                     else ConfidentialCommitAbortReason.Refused(decision.status)
@@ -1123,7 +1272,7 @@ class ConfidentialRelayCoordinator(
                 val abortedEpoch = engine.abortPendingCommit(roomId, pending.id, roster)
                 persistProgress(abortedEpoch, cursor)
                 updateState(epoch = abortedEpoch)
-                settleClaimTargets(pending.claimTargets)
+                settleOperationClaimTargets(pending.id, pending.claimTargets)
                 CommitSettlement.Aborted(ConfidentialCommitAbortReason.Superseded)
             }
             CommitDecision.Undecided -> {
@@ -1142,18 +1291,37 @@ class ConfidentialRelayCoordinator(
         mustReach = maxOf(mustReach, commitSequence)
         confirmedInDrain = true
         updateState(epoch = confirmedEpoch)
-        settleClaimTargets(pending.claimTargets)
+        settleOperationClaimTargets(pending.id, pending.claimTargets)
         claimStore.pruneEpochsBelow(roomId, confirmedEpoch)
         return CommitSettlement.Confirmed(commitSequence, confirmedEpoch)
     }
 
     private fun settleWithheld(parked: ConfidentialParkedCommit?) {
+        when (val settlement = settleWithheldForSettlement(parked, emptyList())) {
+            is CommitSettlement.Confirmed -> Unit
+            is CommitSettlement.Aborted -> {
+                val mapped = when (settlement.reason) {
+                    ConfidentialCommitAbortReason.Forbidden -> ConfidentialRoomFailure.FORBIDDEN
+                    is ConfidentialCommitAbortReason.Refused,
+                    ConfidentialCommitAbortReason.Superseded -> ConfidentialRoomFailure.CONFLICT
+                }
+                throw CoordinatorStop(mapped)
+            }
+            is CommitSettlement.RetainedUndecided -> throw CoordinatorStop(settlement.failure)
+        }
+    }
+
+    private fun settleWithheldForSettlement(
+        parked: ConfidentialParkedCommit?,
+        extraClaimTargets: List<ConfidentialClaimTarget>,
+    ): CommitSettlement {
         honourObligation()
         if (parked == null) throw CoordinatorStop(ConfidentialRoomFailure.UNAUTHORISED)
         val staged = parseCommitIdentity(parked.commitRequestBody)
             ?: throw CoordinatorStop(ConfidentialRoomFailure.UNAUTHORISED)
+        val combinedTargets = (parked.claimTargets + extraClaimTargets).distinct()
 
-        when (val decision = decideCommit(parked.id, parked.commitRequestBody, staged)) {
+        return when (val decision = decideCommit(parked.id, parked.commitRequestBody, staged)) {
             is CommitDecision.Accepted -> {
                 val recordedRoster = fetchRecordedRoster(decision.commitSequence, staged.epoch + 1L)
                     ?: throw CoordinatorStop(ConfidentialRoomFailure.NOT_READY)
@@ -1166,25 +1334,25 @@ class ConfidentialRelayCoordinator(
                     throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
                 }
                 // Confirm directly at Core's sequence with 0 commitEpoch publish attempts!
-                val mergedPending = pending.withClaimTargets(parked.claimTargets)
+                val mergedPending = pending.withClaimTargets(combinedTargets)
                 finalizeConfirmedCommit(mergedPending, decision.commitSequence)
             }
             is CommitDecision.Refused -> {
                 val abortedEpoch = engine.abortPendingCommit(roomId, parked.id, roster)
                 persistProgress(abortedEpoch, cursor)
                 updateState(epoch = abortedEpoch)
-                settleClaimTargets(parked.claimTargets)
-                throw CoordinatorStop(
-                    if (decision.status == 403) ConfidentialRoomFailure.FORBIDDEN
-                    else ConfidentialRoomFailure.CONFLICT
+                settleOperationClaimTargets(parked.id, combinedTargets)
+                CommitSettlement.Aborted(
+                    if (decision.status == 403) ConfidentialCommitAbortReason.Forbidden
+                    else ConfidentialCommitAbortReason.Refused(decision.status)
                 )
             }
             CommitDecision.Superseded -> {
                 val abortedEpoch = engine.abortPendingCommit(roomId, parked.id, roster)
                 persistProgress(abortedEpoch, cursor)
                 updateState(epoch = abortedEpoch)
-                settleClaimTargets(parked.claimTargets)
-                throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
+                settleOperationClaimTargets(parked.id, combinedTargets)
+                CommitSettlement.Aborted(ConfidentialCommitAbortReason.Superseded)
             }
             CommitDecision.Undecided -> {
                 val admitted = verifyAdmittedParkedTargets(parked, staged.epoch)
@@ -1197,19 +1365,8 @@ class ConfidentialRelayCoordinator(
                 if (pending == null || pending.id != parked.id) {
                     throw CoordinatorStop(ConfidentialRoomFailure.CONFLICT)
                 }
-                val mergedPending = pending.withClaimTargets(parked.claimTargets)
-                when (val settlement = publishCommitInternal(mergedPending)) {
-                    is CommitSettlement.Confirmed -> Unit
-                    is CommitSettlement.Aborted -> {
-                        val mapped = when (settlement.reason) {
-                            ConfidentialCommitAbortReason.Forbidden -> ConfidentialRoomFailure.FORBIDDEN
-                            is ConfidentialCommitAbortReason.Refused,
-                            ConfidentialCommitAbortReason.Superseded -> ConfidentialRoomFailure.CONFLICT
-                        }
-                        throw CoordinatorStop(mapped)
-                    }
-                    is CommitSettlement.RetainedUndecided -> throw CoordinatorStop(settlement.failure)
-                }
+                val mergedPending = pending.withClaimTargets(combinedTargets)
+                publishCommitInternal(mergedPending)
             }
         }
     }
@@ -1348,15 +1505,29 @@ class ConfidentialRelayCoordinator(
         }
     }
 
-    private fun settleClaimTargets(targets: List<ConfidentialClaimTarget>) {
-        for (target in targets) {
+    private fun settleOperationClaimTargets(operationId: String, inlineTargets: List<ConfidentialClaimTarget>) {
+        val persistedTargets = try {
+            claimStore.loadOperationClaims(roomId, operationId)
+        } catch (error: Throwable) {
+            rethrowIfCancelled(error)
+            if (error is ConfidentialAuthorityInvalidatedException) throw error
+            emptyList()
+        }
+        val allTargets = (inlineTargets + persistedTargets).distinct()
+        for (target in allTargets) {
             try {
                 claimStore.settle(roomId, target.targetDeviceId, target.epoch, target.expectedKey)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
+            } catch (error: Throwable) {
+                rethrowIfCancelled(error)
+                if (error is ConfidentialAuthorityInvalidatedException) throw error
                 // Settlement is best-effort cleanup after commit outcome is durable; never mask commit result.
             }
+        }
+        try {
+            claimStore.clearOperationClaims(roomId, operationId)
+        } catch (error: Throwable) {
+            rethrowIfCancelled(error)
+            if (error is ConfidentialAuthorityInvalidatedException) throw error
         }
     }
 
@@ -1410,17 +1581,21 @@ class ConfidentialRelayCoordinator(
         val ack = persistence.didAdvanceState(roomId, newEpoch, newCursor)
         when (ack) {
             is ConfidentialPersistenceAck.Committed -> {
-                val effective = maxOf(durableCursor, ack.cursor)
+                if (ack.epoch != newEpoch || ack.cursor < newCursor || ack.cursor < durableCursor) {
+                    throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                }
                 synchronized(stateLock) {
-                    durableCursor = effective
-                    cursor = effective
+                    durableCursor = ack.cursor
+                    cursor = ack.cursor
                 }
             }
-            ConfidentialPersistenceAck.VerifiedReplay -> {
-                val effective = maxOf(durableCursor, newCursor)
+            is ConfidentialPersistenceAck.VerifiedReplay -> {
+                if (ack.epoch != newEpoch || ack.persistedCursor < durableCursor) {
+                    throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                }
                 synchronized(stateLock) {
-                    durableCursor = effective
-                    cursor = effective
+                    durableCursor = ack.persistedCursor
+                    cursor = maxOf(cursor, ack.persistedCursor)
                 }
             }
             ConfidentialPersistenceAck.Unavailable -> {
@@ -1442,25 +1617,26 @@ class ConfidentialRelayCoordinator(
         owedStop = stop
         val kept = try {
             persistence.writeHaltObligation(roomId, stop)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (auth: ConfidentialAuthorityInvalidatedException) {
-            throw auth
-        } catch (_: Throwable) {
+        } catch (error: Throwable) {
+            rethrowIfCancelled(error)
+            if (error is ConfidentialAuthorityInvalidatedException) throw error
             false
         }
         val sealed = try {
             engine.halt(roomId, stop)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (auth: ConfidentialAuthorityInvalidatedException) {
-            throw auth
-        } catch (_: Throwable) {
+        } catch (error: Throwable) {
+            rethrowIfCancelled(error)
+            if (error is ConfidentialAuthorityInvalidatedException) throw error
             false
         }
         if (sealed) {
             owedStop = null
-            try { persistence.clearHaltObligation(roomId) } catch (_: Throwable) { }
+            try {
+                persistence.clearHaltObligation(roomId)
+            } catch (error: Throwable) {
+                rethrowIfCancelled(error)
+                if (error is ConfidentialAuthorityInvalidatedException) throw error
+            }
             stopTerminal(stop)
         }
         if (!kept) {
@@ -1471,13 +1647,20 @@ class ConfidentialRelayCoordinator(
 
     private fun honourObligation() {
         terminalStop?.let { stopTerminal(it) }
+        // Check durable vault seal FIRST so an already-sealed KRS1 stop terminates immediately
+        // instead of looping STORAGE if an earlier engine.halt returned false.
+        val persisted = persistence.readHaltObligation(roomId)
+        if (persisted is ConfidentialHaltReadResult.Sealed) {
+            owedStop = null
+            stopTerminal(persisted.stop)
+        }
         val inMemory = owedStop
         if (inMemory != null) halt(inMemory)
-        when (val read = persistence.readHaltObligation(roomId)) {
+        when (persisted) {
             ConfidentialHaltReadResult.None -> Unit
             ConfidentialHaltReadResult.Unreadable -> throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-            is ConfidentialHaltReadResult.Sealed -> stopTerminal(read.stop)
-            is ConfidentialHaltReadResult.Halted -> halt(read.stop)
+            is ConfidentialHaltReadResult.Sealed -> stopTerminal(persisted.stop)
+            is ConfidentialHaltReadResult.Halted -> halt(persisted.stop)
         }
     }
 
@@ -1491,12 +1674,16 @@ class ConfidentialRelayCoordinator(
         throw CoordinatorStop(stop.toFailure())
     }
 
-    private fun requireReady() {
+    private fun requireReadyForEpochMutation() {
         terminalStop?.let { throw CoordinatorStop(it.toFailure()) }
         if (channelMismatch) throw CoordinatorStop(ConfidentialRoomFailure.CHANNEL_MISMATCH)
         if (!opened || phase != ConfidentialRoomPhase.READY || !channelBound) {
             throw CoordinatorStop(ConfidentialRoomFailure.NOT_READY)
         }
+    }
+
+    private fun requireReadyForSend() {
+        requireReadyForEpochMutation()
         if (rekeyRequired) throw CoordinatorStop(ConfidentialRoomFailure.REKEY_REQUIRED)
     }
 
@@ -1537,6 +1724,20 @@ class ConfidentialRelayCoordinator(
 
     private fun checkNotCancelled() {
         if (Thread.currentThread().isInterrupted) throw CancellationException("Operation cancelled")
+    }
+
+    private fun rethrowIfCancelled(error: Throwable) {
+        if (error is CancellationException) throw error
+        if (error is InterruptedException ||
+            error is java.io.InterruptedIOException ||
+            error is java.nio.channels.ClosedByInterruptException ||
+            error is java.nio.channels.FileLockInterruptionException) {
+            Thread.currentThread().interrupt()
+            throw CancellationException("Operation interrupted").apply { initCause(error) }
+        }
+        if (Thread.currentThread().isInterrupted) {
+            throw CancellationException("Operation cancelled").apply { initCause(error) }
+        }
     }
 
     private class CoordinatorStop(val failure: ConfidentialRoomFailure) : RuntimeException(failure.name)
@@ -1612,5 +1813,10 @@ class ConfidentialRelayCoordinator(
         const val MAX_PAGE_BUDGET = 10_000
         const val MAX_SEND_ATTEMPTS = 3
         const val MAX_ADD_CLAIMS = 2
+        private val CRYPTO_OR_MEMBERSHIP_REFUSALS = setOf(
+            ConfidentialEngineRefusal.UNAUTHORISED,
+            ConfidentialEngineRefusal.CRYPTO,
+            ConfidentialEngineRefusal.INVALID_INPUT,
+        )
     }
 }

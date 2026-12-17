@@ -43,10 +43,22 @@ class ConfidentialRelayClientTests {
         WireReply(status, body.toByteArray(Charsets.UTF_8), jsonHeaders + extraHeaders)
 
     @Test fun allThirteenEndpointsRoundTripAndSendExactHeadersAndVerbatimBodies() {
+        val scope = ConfidentialRelayScope(orgId, memberId)
+        val signer = Ed25519ConfidentialRelaySigner(ByteArray(32) { (it + 1).toByte() })
         val capsule = Kvkb1.sealKvkb1WithRecoveryKey("backup".toByteArray(), Kvkb1Context(orgId, accountId, 1L), ByteArray(32) { 0x77 })
         val capsuleB64 = Base64.getEncoder().encodeToString(capsule)
         val capsuleSha = ConfidentialRelayClient.sha256Hex(capsule)
-        val signedSample = """{"deviceId":"$deviceId","epoch":2,"signature":"$b64Sig64"}""".toByteArray(Charsets.US_ASCII)
+
+        val regBody = ConfidentialRelayRequestSigner.sign(scope, ConfidentialRelayStatement.RegisterDevice, signer).body
+        val revokeBody = ConfidentialRelayRequestSigner.sign(scope, ConfidentialRelayStatement.RevokeDevice(deviceId, targetId), signer).body
+        val pkgBody = ConfidentialRelayRequestSigner.sign(scope, ConfidentialRelayStatement.PublishKeyPackage(deviceId, ByteArray(32) { 5 }), signer).body
+        val roomBody = ConfidentialRelayRequestSigner.sign(scope, ConfidentialRelayStatement.CreateRoom(deviceId, channelId), signer).body
+        val claimBody = ConfidentialRelayRequestSigner.sign(scope, ConfidentialRelayStatement.ClaimKeyPackage(deviceId, roomId, targetId, 0L), signer).body
+        val commitBody = ConfidentialRelayRequestSigner.sign(scope, ConfidentialRelayStatement.CommitEpoch(deviceId, roomId, 2L, listOf(deviceId), ByteArray(16) { 7 }), signer).body
+        val retireBody = ConfidentialRelayRequestSigner.sign(scope, ConfidentialRelayStatement.RetireRoomDevice(deviceId, roomId, targetId, 1L), signer).body
+        val appBody = ConfidentialRelayRequestSigner.sign(scope, ConfidentialRelayStatement.SendApplication(deviceId, roomId, 1L, ByteArray(16) { 9 }), signer).body
+        val bundleBody = ConfidentialRelayRequestSigner.prepareVerificationBundle(scope, deviceId, 1L, ByteArray(32) { 0x11 }, ByteArray(32) { 0x22 }, signer).request.body
+        val backupBody = ConfidentialRelayRequestSigner.sign(scope, ConfidentialRelayStatement.PublishKeyBackup(deviceId, 1L, capsule), signer).body
 
         WireFixture(maxRequestBytes = 800_000, reply = { req ->
             when {
@@ -101,31 +113,31 @@ class ConfidentialRelayClientTests {
             CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
                 val client = ConfidentialRelayClient(requester, enabledGate)
 
-                assertTrue(client.registerDevice(orgId, signedSample, idemKey) is ConfidentialRelayResult.Success)
-                assertTrue(client.revokeDevice(orgId, signedSample, idemKey) is ConfidentialRelayResult.Success)
-                assertTrue(client.publishKeyPackage(orgId, signedSample, idemKey) is ConfidentialRelayResult.Success)
-                assertTrue(client.createRoom(orgId, signedSample, idemKey) is ConfidentialRelayResult.Success)
-                assertTrue(client.claimKeyPackage(orgId, roomId, signedSample, idemKey) is ConfidentialRelayResult.Success)
-                assertTrue(client.commitEpoch(orgId, roomId, signedSample, idemKey) is ConfidentialRelayResult.Success)
-                assertTrue(client.retireRoomDevice(orgId, roomId, signedSample, idemKey) is ConfidentialRelayResult.Success)
-                assertTrue(client.sendEnvelope(orgId, roomId, signedSample, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.registerDevice(orgId, regBody, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.revokeDevice(orgId, revokeBody, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.publishKeyPackage(orgId, pkgBody, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.createRoom(orgId, roomBody, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.claimKeyPackage(orgId, roomId, claimBody, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.commitEpoch(orgId, roomId, commitBody, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.retireRoomDevice(orgId, roomId, retireBody, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.sendEnvelope(orgId, roomId, appBody, idemKey) is ConfidentialRelayResult.Success)
                 assertTrue(client.listEnvelopes(orgId, roomId, deviceId, 1L) is ConfidentialRelayResult.Success)
 
-                val opRes = client.readOperation(orgId, roomId, opId, ConfidentialRecordedOperation.COMMIT_EPOCH, signedSample)
+                val opRes = client.readOperation(orgId, roomId, opId, ConfidentialRecordedOperation.COMMIT_EPOCH, commitBody)
                 assertTrue(opRes is ConfidentialRelayResult.Success)
                 val opReq = wire.requests.last()
                 assertNull("read-operation MUST omit Idempotency-Key", opReq.headers["idempotency-key"])
                 assertEquals(
-                    """{"operation":"commit-epoch","request":${String(signedSample, Charsets.US_ASCII)}}""",
+                    """{"operation":"commit-epoch","request":${String(commitBody, Charsets.US_ASCII)}}""",
                     String(opReq.body, Charsets.US_ASCII),
                 )
 
                 assertTrue(client.discoverRoom(orgId, roomId, deviceId) is ConfidentialRelayResult.Success)
-                assertTrue(client.publishVerificationBundle(orgId, signedSample, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.publishVerificationBundle(orgId, bundleBody, idemKey) is ConfidentialRelayResult.Success)
                 val backupRes = client.getKeyBackup(orgId)
                 assertTrue(backupRes is ConfidentialRelayResult.Success)
                 assertArrayEquals(capsule, (backupRes as ConfidentialRelayResult.Success).value.capsule)
-                assertTrue(client.publishKeyBackup(orgId, signedSample, idemKey) is ConfidentialRelayResult.Success)
+                assertTrue(client.publishKeyBackup(orgId, backupBody, idemKey) is ConfidentialRelayResult.Success)
                 val discRes = client.discardKeyBackup(orgId)
                 assertEquals(ConfidentialRelayResult.Success(ConfidentialKeyBackupDiscarded(2L)), discRes)
 
@@ -179,6 +191,9 @@ class ConfidentialRelayClientTests {
                         idempotencyKey = idemKey,
                     ),
                 )
+                // Generic CoreRequester.get/post refuses confidential paths even without query params!
+                assertEquals(CoreReply.PathRefused, requester.get(backup) { it.code })
+                assertEquals(CoreReply.PathRefused, requester.post(commits, "{}".toByteArray()) { it.code })
                 assertEquals(0, tokens.requested.get())
                 assertTrue(wire.requests.isEmpty())
             }

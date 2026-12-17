@@ -4,6 +4,7 @@ import io.kodera.android.client.confidential.CONFIDENTIAL_MAX_SAFE_INTEGER
 import io.kodera.android.client.confidential.ConfidentialAuthorityInvalidatedException
 import io.kodera.android.client.confidential.ConfidentialClaimKeyStore
 import io.kodera.android.client.confidential.ConfidentialClaimStorageException
+import io.kodera.android.client.confidential.ConfidentialClaimTarget
 import io.kodera.android.client.confidential.ConfidentialRetainedClaim
 import io.kodera.android.domain.TrustPolicy
 import org.json.JSONArray
@@ -12,12 +13,13 @@ import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
-import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.Base64
@@ -29,16 +31,26 @@ import kotlin.concurrent.withLock
 /**
  * Atomic, crash-safe file-backed claim key store stored at `<vaultDir>/claim-slots/slots.json`.
  *
- * Enforces `0700` directory / `0600` file permissions on POSIX filesystems, symlink refusal,
- * `FileChannel.force(true)` + atomic move + directory fsync, [ConfidentialAuthorityToken] liveness,
- * non-optional `expectedKey` matching on settle, and a bounded 512-slot cap.
+ * Enforces `0700` directory / `0600` file creation attributes and permissions on POSIX filesystems,
+ * symlink refusal, `FileChannel.force(true)` + atomic move + honest directory fsync,
+ * [ConfidentialAuthorityToken] liveness before AND after commit, non-optional `expectedKey` matching
+ * on settle, authoritative `operationId -> claimTargets` bindings, and a bounded 512-slot cap.
  */
-class FileConfidentialClaimKeyStore(
+class FileConfidentialClaimKeyStore internal constructor(
     vaultDir: File,
     private val authority: ConfidentialAuthorityToken,
-    private val maxSlots: Int = MAX_SLOTS,
-    private val checkNotMainThread: () -> Unit = VaultDisk::checkNotMainThread,
+    private val maxSlots: Int,
+    private val checkNotMainThread: () -> Unit,
+    private val afterMoveObserver: (() -> Unit)?,
+    private val directorySync: (File) -> Unit,
 ) : ConfidentialClaimKeyStore {
+
+    constructor(
+        vaultDir: File,
+        authority: ConfidentialAuthorityToken,
+        maxSlots: Int = MAX_SLOTS,
+        checkNotMainThread: () -> Unit = VaultDisk::checkNotMainThread,
+    ) : this(vaultDir, authority, maxSlots, checkNotMainThread, null, ::syncDirectoryStrict)
 
     private val slotsDir: File
     private val slotsFile: File
@@ -57,8 +69,8 @@ class FileConfidentialClaimKeyStore(
     override fun load(roomId: String, targetDeviceId: String, epoch: Long): ConfidentialRetainedClaim? {
         validateSlotKey(roomId, targetDeviceId, epoch)
         return exclusive {
-            val map = readSlotsLocked()
-            map[SlotKey(roomId, targetDeviceId, epoch)]
+            val state = readStateLocked()
+            state.slots[SlotKey(roomId, targetDeviceId, epoch)]
         }
     }
 
@@ -70,14 +82,14 @@ class FileConfidentialClaimKeyStore(
     ): ConfidentialRetainedClaim {
         validateSlotKey(roomId, targetDeviceId, epoch)
         return exclusive {
-            val map = readSlotsLocked()
+            val state = readStateLocked()
             val key = SlotKey(roomId, targetDeviceId, epoch)
-            map[key]?.let { return@exclusive it }
-            if (map.size >= maxSlots) throw ConfidentialClaimStorageException()
+            state.slots[key]?.let { return@exclusive it }
+            if (state.slots.size >= maxSlots) throw ConfidentialClaimStorageException()
             val created = create()
             requireAuthority()
-            map[key] = created
-            writeSlotsLocked(map)
+            state.slots[key] = created
+            writeStateLocked(state)
             created
         }
     }
@@ -86,12 +98,12 @@ class FileConfidentialClaimKeyStore(
         validateSlotKey(roomId, targetDeviceId, epoch)
         if (!TrustPolicy.canonicalNonNilUUID(expectedKey)) throw IllegalArgumentException("Invalid expectedKey")
         return exclusive {
-            val map = readSlotsLocked()
+            val state = readStateLocked()
             val key = SlotKey(roomId, targetDeviceId, epoch)
-            val existing = map[key] ?: return@exclusive false
+            val existing = state.slots[key] ?: return@exclusive false
             if (existing.idempotencyKey != expectedKey) return@exclusive false
-            map.remove(key)
-            writeSlotsLocked(map)
+            state.slots.remove(key)
+            writeStateLocked(state)
             true
         }
     }
@@ -100,9 +112,9 @@ class FileConfidentialClaimKeyStore(
         if (!TrustPolicy.canonicalNonNilUUID(roomId)) throw IllegalArgumentException("Invalid roomId")
         if (minEpoch !in 0L..CONFIDENTIAL_MAX_SAFE_INTEGER) throw IllegalArgumentException("Invalid minEpoch")
         return exclusive {
-            val map = readSlotsLocked()
+            val state = readStateLocked()
             var removed = 0
-            val iter = map.entries.iterator()
+            val iter = state.slots.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
                 if (entry.key.roomId == roomId && entry.key.epoch < minEpoch) {
@@ -110,12 +122,52 @@ class FileConfidentialClaimKeyStore(
                     removed++
                 }
             }
-            if (removed > 0) writeSlotsLocked(map)
+            if (removed > 0) writeStateLocked(state)
             removed
         }
     }
 
+    override fun bindOperationClaims(roomId: String, operationId: String, targets: List<ConfidentialClaimTarget>) {
+        if (!TrustPolicy.canonicalNonNilUUID(roomId)) throw IllegalArgumentException("Invalid roomId")
+        if (!TrustPolicy.canonicalNonNilUUID(operationId)) throw IllegalArgumentException("Invalid operationId")
+        exclusive {
+            val state = readStateLocked()
+            val key = OpKey(roomId, operationId)
+            val merged = ((state.operationClaims[key] ?: emptyList()) + targets).distinct()
+            if (merged.isEmpty()) return@exclusive
+            if (!state.operationClaims.containsKey(key) && state.operationClaims.size >= maxSlots) {
+                throw ConfidentialClaimStorageException()
+            }
+            state.operationClaims[key] = merged
+            writeStateLocked(state)
+        }
+    }
+
+    override fun loadOperationClaims(roomId: String, operationId: String): List<ConfidentialClaimTarget> {
+        if (!TrustPolicy.canonicalNonNilUUID(roomId)) throw IllegalArgumentException("Invalid roomId")
+        if (!TrustPolicy.canonicalNonNilUUID(operationId)) throw IllegalArgumentException("Invalid operationId")
+        return exclusive {
+            val state = readStateLocked()
+            state.operationClaims[OpKey(roomId, operationId)]?.toList() ?: emptyList()
+        }
+    }
+
+    override fun clearOperationClaims(roomId: String, operationId: String) {
+        if (!TrustPolicy.canonicalNonNilUUID(roomId)) throw IllegalArgumentException("Invalid roomId")
+        if (!TrustPolicy.canonicalNonNilUUID(operationId)) throw IllegalArgumentException("Invalid operationId")
+        exclusive {
+            val state = readStateLocked()
+            val removed = state.operationClaims.remove(OpKey(roomId, operationId))
+            if (removed != null) writeStateLocked(state)
+        }
+    }
+
     private data class SlotKey(val roomId: String, val targetDeviceId: String, val epoch: Long)
+    private data class OpKey(val roomId: String, val operationId: String)
+    private class PersistedState(
+        val slots: LinkedHashMap<SlotKey, ConfidentialRetainedClaim> = LinkedHashMap(),
+        val operationClaims: LinkedHashMap<OpKey, List<ConfidentialClaimTarget>> = LinkedHashMap(),
+    )
 
     private fun requireAuthority() {
         if (!authority.isCurrent()) throw ConfidentialAuthorityInvalidatedException()
@@ -136,8 +188,7 @@ class FileConfidentialClaimKeyStore(
             requireAuthority()
             try {
                 ensureSecureDirectory()
-                VaultDisk.rejectLink(lockFile)
-                FileChannel.open(lockFile.toPath(), CREATE, WRITE, NOFOLLOW_LINKS).use { channel ->
+                openLockChannel().use { channel ->
                     channel.lock().use {
                         requireAuthority()
                         block()
@@ -160,26 +211,66 @@ class FileConfidentialClaimKeyStore(
     }
 
     private fun ensureSecureDirectory() {
-        VaultDisk.safeDirectory(slotsDir)
-        applyPosixPermissions(slotsDir, "rwx------")
+        var parent: File? = slotsDir.absoluteFile
+        while (parent != null) {
+            VaultDisk.rejectLink(parent)
+            parent = parent.parentFile
+        }
+        val existed = slotsDir.exists()
+        if (!existed) {
+            VaultDisk.safeDirectory(slotsDir.parentFile!!)
+            try {
+                Files.createDirectory(slotsDir.toPath(), DIR_MODE_0700)
+            } catch (_: UnsupportedOperationException) {
+                if (!slotsDir.mkdir() && !slotsDir.isDirectory) throw ConfidentialClaimStorageException()
+            } catch (_: FileAlreadyExistsException) {
+                if (!slotsDir.isDirectory) throw ConfidentialClaimStorageException()
+            }
+            slotsDir.parentFile?.let(directorySync)
+        }
+        enforcePosixPermissions(slotsDir, "rwx------")
     }
 
-    private fun readSlotsLocked(): LinkedHashMap<SlotKey, ConfidentialRetainedClaim> {
+    private fun openLockChannel(): FileChannel {
+        VaultDisk.rejectLink(lockFile)
+        val path = lockFile.toPath()
+        if (!Files.exists(path, NOFOLLOW_LINKS)) {
+            try {
+                FileChannel.open(path, setOf(CREATE_NEW, WRITE, NOFOLLOW_LINKS), FILE_MODE_0600).close()
+            } catch (_: UnsupportedOperationException) {
+                try {
+                    FileChannel.open(path, CREATE_NEW, WRITE, NOFOLLOW_LINKS).close()
+                } catch (_: FileAlreadyExistsException) {
+                    // Created concurrently.
+                }
+            } catch (_: FileAlreadyExistsException) {
+                // Created concurrently.
+            }
+        }
+        VaultDisk.rejectLink(lockFile)
+        enforcePosixPermissions(lockFile, "rw-------")
+        return FileChannel.open(path, WRITE, NOFOLLOW_LINKS)
+    }
+
+    private fun readStateLocked(): PersistedState {
         requireAuthority()
         VaultDisk.rejectLink(slotsFile)
-        if (!slotsFile.exists()) return LinkedHashMap()
+        if (!slotsFile.exists()) return PersistedState()
         val raw = VaultDisk.read(slotsFile, MAX_FILE_BYTES)
         val json = try {
             VaultDisk.json(raw)
         } catch (_: ConfidentialVaultException) {
             throw ConfidentialClaimStorageException()
         }
-        if (json.keys().asSequence().toSet() != setOf("version", "slots") || json.optInt("version", -1) != 1) {
+        val keys = json.keys().asSequence().toSet()
+        if (keys != setOf("version", "slots", "operationClaims") && keys != setOf("version", "slots")) {
             throw ConfidentialClaimStorageException()
         }
+        if (json.optInt("version", -1) != 1) throw ConfidentialClaimStorageException()
+
+        val state = PersistedState()
         val array = json.optJSONArray("slots") ?: throw ConfidentialClaimStorageException()
         if (array.length() > maxSlots) throw ConfidentialClaimStorageException()
-        val result = LinkedHashMap<SlotKey, ConfidentialRetainedClaim>(array.length())
         for (i in 0 until array.length()) {
             val item = array.optJSONObject(i) ?: throw ConfidentialClaimStorageException()
             if (item.keys().asSequence().toSet() != setOf("roomId", "targetDeviceId", "epoch", "idempotencyKey", "signedRequestBodyBase64")) {
@@ -208,18 +299,59 @@ class FileConfidentialClaimKeyStore(
                 throw ConfidentialClaimStorageException()
             }
             val key = SlotKey(roomId, targetDeviceId, epoch)
-            if (result.containsKey(key)) throw ConfidentialClaimStorageException()
-            result[key] = ConfidentialRetainedClaim(idempotencyKey, bodyBytes)
+            if (state.slots.containsKey(key)) throw ConfidentialClaimStorageException()
+            state.slots[key] = ConfidentialRetainedClaim(idempotencyKey, bodyBytes)
         }
-        return result
+
+        val opArray = json.optJSONArray("operationClaims")
+        if (opArray != null) {
+            if (opArray.length() > maxSlots) throw ConfidentialClaimStorageException()
+            for (i in 0 until opArray.length()) {
+                val entry = opArray.optJSONObject(i) ?: throw ConfidentialClaimStorageException()
+                if (entry.keys().asSequence().toSet() != setOf("roomId", "operationId", "targets")) {
+                    throw ConfidentialClaimStorageException()
+                }
+                val roomId = entry.optString("roomId", "")
+                val operationId = entry.optString("operationId", "")
+                if (!TrustPolicy.canonicalNonNilUUID(roomId) || !TrustPolicy.canonicalNonNilUUID(operationId)) {
+                    throw ConfidentialClaimStorageException()
+                }
+                val targetsJson = entry.optJSONArray("targets") ?: throw ConfidentialClaimStorageException()
+                if (targetsJson.length() !in 1..128) throw ConfidentialClaimStorageException()
+                val targets = ArrayList<ConfidentialClaimTarget>(targetsJson.length())
+                for (j in 0 until targetsJson.length()) {
+                    val t = targetsJson.optJSONObject(j) ?: throw ConfidentialClaimStorageException()
+                    if (t.keys().asSequence().toSet() != setOf("targetDeviceId", "epoch", "expectedKey")) {
+                        throw ConfidentialClaimStorageException()
+                    }
+                    val targetDeviceId = t.optString("targetDeviceId", "")
+                    val epochText = t.optString("epoch", "")
+                    val expectedKey = t.optString("expectedKey", "")
+                    if (!TrustPolicy.canonicalNonNilUUID(targetDeviceId) ||
+                        !TrustPolicy.canonicalNonNilUUID(expectedKey) ||
+                        !PLAIN_DECIMAL.matches(epochText)) {
+                        throw ConfidentialClaimStorageException()
+                    }
+                    val epoch = epochText.toLongOrNull()?.takeIf { it in 0L..CONFIDENTIAL_MAX_SAFE_INTEGER }
+                        ?: throw ConfidentialClaimStorageException()
+                    targets.add(ConfidentialClaimTarget(targetDeviceId, epoch, expectedKey))
+                }
+                val opKey = OpKey(roomId, operationId)
+                if (state.operationClaims.containsKey(opKey)) throw ConfidentialClaimStorageException()
+                state.operationClaims[opKey] = targets
+            }
+        }
+        return state
     }
 
-    private fun writeSlotsLocked(map: Map<SlotKey, ConfidentialRetainedClaim>) {
+    private fun writeStateLocked(state: PersistedState) {
         requireAuthority()
-        if (map.size > maxSlots) throw ConfidentialClaimStorageException()
-        val array = JSONArray()
-        for ((key, claim) in map) {
-            array.put(
+        if (state.slots.size > maxSlots || state.operationClaims.size > maxSlots) {
+            throw ConfidentialClaimStorageException()
+        }
+        val slotsArray = JSONArray()
+        for ((key, claim) in state.slots) {
+            slotsArray.put(
                 JSONObject()
                     .put("roomId", key.roomId)
                     .put("targetDeviceId", key.targetDeviceId)
@@ -228,38 +360,66 @@ class FileConfidentialClaimKeyStore(
                     .put("signedRequestBodyBase64", Base64.getEncoder().encodeToString(claim.signedRequestBody))
             )
         }
-        val root = JSONObject().put("version", 1).put("slots", array)
+        val opArray = JSONArray()
+        for ((opKey, targets) in state.operationClaims) {
+            val tArr = JSONArray()
+            for (target in targets) {
+                tArr.put(
+                    JSONObject()
+                        .put("targetDeviceId", target.targetDeviceId)
+                        .put("epoch", target.epoch.toString())
+                        .put("expectedKey", target.expectedKey)
+                )
+            }
+            opArray.put(
+                JSONObject()
+                    .put("roomId", opKey.roomId)
+                    .put("operationId", opKey.operationId)
+                    .put("targets", tArr)
+            )
+        }
+        val root = JSONObject()
+            .put("version", 1)
+            .put("slots", slotsArray)
+            .put("operationClaims", opArray)
         val encoded = root.toString().toByteArray(Charsets.UTF_8)
         if (encoded.size > MAX_FILE_BYTES) throw ConfidentialClaimStorageException()
 
         VaultDisk.rejectLink(slotsFile)
         val temp = File(slotsDir, "$FILE_NAME.tmp.${UUID.randomUUID()}")
         try {
-            FileChannel.open(temp.toPath(), CREATE_NEW, WRITE, NOFOLLOW_LINKS).use { channel ->
+            val tempChannel = try {
+                FileChannel.open(temp.toPath(), setOf(CREATE_NEW, WRITE, NOFOLLOW_LINKS), FILE_MODE_0600)
+            } catch (_: UnsupportedOperationException) {
+                FileChannel.open(temp.toPath(), CREATE_NEW, WRITE, NOFOLLOW_LINKS)
+            }
+            tempChannel.use { channel ->
                 val buffer = ByteBuffer.wrap(encoded)
                 while (buffer.hasRemaining()) channel.write(buffer)
                 channel.force(true)
             }
-            applyPosixPermissions(temp, "rw-------")
+            enforcePosixPermissions(temp, "rw-------")
             requireAuthority()
             VaultDisk.rejectLink(temp)
             VaultDisk.rejectLink(slotsFile)
             Files.move(temp.toPath(), slotsFile.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
-            applyPosixPermissions(slotsFile, "rw-------")
-            VaultDisk.syncDirectory(slotsDir)
+            enforcePosixPermissions(slotsFile, "rw-------")
+            directorySync(slotsDir)
+            afterMoveObserver?.invoke()
+            // Final post-publish authority liveness fence.
+            requireAuthority()
         } finally {
             Files.deleteIfExists(temp.toPath())
         }
     }
 
-    private fun applyPosixPermissions(file: File, mode: String) {
+    private fun enforcePosixPermissions(file: File, mode: String) {
         try {
             Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString(mode))
         } catch (_: UnsupportedOperationException) {
             // Non-POSIX filesystem.
-        } catch (_: IOException) {
-            // Best-effort on filesystems without POSIX ACL support.
         }
+        // Genuine IOException / SecurityException is intentionally NOT swallowed.
     }
 
     companion object {
@@ -270,6 +430,18 @@ class FileConfidentialClaimKeyStore(
         private const val MAX_FILE_BYTES = 2 * 1024 * 1024
         private const val MAX_SIGNED_CLAIM_BYTES = 8_192
         private val PLAIN_DECIMAL = Regex("^(?:0|[1-9][0-9]{0,15})$")
+        private val DIR_MODE_0700 = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+        private val FILE_MODE_0600 = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
         private val locks = ConcurrentHashMap<String, ReentrantLock>()
+
+        /** Honest directory fsync: ignores only UnsupportedOperationException on non-POSIX FS, never IOException. */
+        internal fun syncDirectoryStrict(directory: File) {
+            VaultDisk.rejectLink(directory)
+            try {
+                FileChannel.open(directory.toPath(), READ, NOFOLLOW_LINKS).use { it.force(true) }
+            } catch (_: UnsupportedOperationException) {
+                // Directory channels / force are unsupported on this filesystem provider.
+            }
+        }
     }
 }

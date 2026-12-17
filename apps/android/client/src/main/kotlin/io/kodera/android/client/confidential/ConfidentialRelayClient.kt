@@ -408,9 +408,9 @@ class ConfidentialRelayClient(
         private fun violate(): Nothing = throw ProtocolViolationException()
 
         internal fun wrapReadOperation(operation: ConfidentialRecordedOperation, signedBody: ByteArray): ByteArray {
-            val prefix = """{"operation":"${operation.wireStatement}","request":}"""
-            val out = ByteArrayOutputStream(prefix.length + signedBody.size)
-            out.write("""{"operation":"${operation.wireStatement}","request":""".toByteArray(Charsets.US_ASCII))
+            val header = """{"operation":"${operation.wireStatement}","request":""".toByteArray(Charsets.US_ASCII)
+            val out = ByteArrayOutputStream(header.size + signedBody.size + 1)
+            out.write(header)
             out.write(signedBody)
             out.write('}'.code)
             return out.toByteArray()

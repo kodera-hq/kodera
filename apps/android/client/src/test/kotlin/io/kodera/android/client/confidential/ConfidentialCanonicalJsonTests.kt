@@ -304,6 +304,11 @@ class ConfidentialCanonicalJsonTests {
         assertFalse(req.body.isEmpty())
     }
 
+    @Test fun androidAlgorithmSurfaceIsStrictlyMlsOnly() {
+        assertEquals(listOf(ConfidentialRelayAlgorithm.OPEN_MLS), ConfidentialRelayAlgorithm.entries)
+        assertEquals("io.kodera.mls.v1", ConfidentialRelayAlgorithm.OPEN_MLS.wireName)
+    }
+
     private fun toConfidentialJson(v: io.kodera.android.client.JsonValue): ConfidentialJsonValue = when (v) {
         is io.kodera.android.client.JsonValue.NullValue -> ConfidentialJsonValue.Null
         is io.kodera.android.client.JsonValue.BooleanValue -> ConfidentialJsonValue.Bool(v.value)

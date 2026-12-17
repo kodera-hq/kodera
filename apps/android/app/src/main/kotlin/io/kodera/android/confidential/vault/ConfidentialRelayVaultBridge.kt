@@ -66,20 +66,36 @@ interface ConfidentialEngineTransactionProvider {
 }
 
 /**
- * Bridges [ConfidentialRelayCoordinator] persistence and halt obligations to G-05's
- * [AtomicConfidentialVaultStore], [FileConfidentialClaimKeyStore], and [ConfidentialRelayAppFeatureGate].
+ * Bridges [ConfidentialRelayCoordinator] persistence, two-phase history pin handoff, and halt
+ * obligations to G-05's [AtomicConfidentialVaultStore], [FileConfidentialClaimKeyStore], and
+ * [ConfidentialRelayAppFeatureGate].
+ *
+ * Production construction unconditionally binds [featureGate] to [BuildConfig.DEBUG].
  */
-class ConfidentialRelayVaultBridge(
+class ConfidentialRelayVaultBridge internal constructor(
     val store: AtomicConfidentialVaultStore,
     val claimStore: FileConfidentialClaimKeyStore,
     private val authority: ConfidentialAuthorityToken,
     private val transactions: ConfidentialEngineTransactionProvider,
-    val featureGate: ConfidentialRelayFeatureGate = ConfidentialRelayAppFeatureGate.create(),
+    val featureGate: ConfidentialRelayFeatureGate,
 ) : ConfidentialRoomPersistence {
+
+    /** Production constructor: feature gate is unconditionally bound to [BuildConfig.DEBUG]. */
+    constructor(
+        store: AtomicConfidentialVaultStore,
+        claimStore: FileConfidentialClaimKeyStore,
+        authority: ConfidentialAuthorityToken,
+        transactions: ConfidentialEngineTransactionProvider,
+        flagValue: String? = null,
+    ) : this(store, claimStore, authority, transactions, ConfidentialRelayAppFeatureGate.create(flagValue))
+
+    private data class VerifiedPin(val pin: ConfidentialHistoryPin, val ack: ConfidentialCasAck)
+    private val pinLock = Any()
+    private val pendingPins = LinkedHashMap<String, MutableList<VerifiedPin>>()
 
     /**
      * Reads the persisted cursor for [roomId] to seed coordinator `initialCursor` after restart.
-     * Returns `0L` when the room is not yet persisted.
+     * Returns `0L` strictly when the room is absent; propagates vault read failures instead of masking them.
      */
     fun initialCursor(roomId: String): Long {
         requireAuthority()
@@ -87,7 +103,7 @@ class ConfidentialRelayVaultBridge(
             store.loadSnapshot()
         } catch (error: ConfidentialVaultException) {
             rethrowIfAuthorityInvalidated(error)
-            return 0L
+            throw error
         }
         val room = snapshot.rooms.firstOrNull { it.scope.roomId == roomId } ?: return 0L
         return room.cursor.coerceAtMost(CONFIDENTIAL_MAX_SAFE_INTEGER.toULong()).toLong()
@@ -116,9 +132,13 @@ class ConfidentialRelayVaultBridge(
             return ConfidentialPersistenceAck.Unavailable
         }
 
-        // Same-epoch post-restart replay: cursor behind already-durable cursor is a clean no-op.
+        // Same-epoch post-restart replay: cursor behind already-durable cursor is a clean no-op
+        // carrying the exact persisted epoch and cursor floor.
         if (targetEpoch == current.epoch && targetCursor < current.cursor) {
-            return ConfidentialPersistenceAck.VerifiedReplay
+            return ConfidentialPersistenceAck.VerifiedReplay(
+                epoch = current.epoch.toLong(),
+                persistedCursor = current.cursor.toLong(),
+            )
         }
 
         // Preserve monotonic cursor when epoch advances (E -> E+1) after restart.
@@ -131,7 +151,10 @@ class ConfidentialRelayVaultBridge(
         val tx = transactions.nextRoomTransaction(roomId, current, targetEpoch, effectiveCursor)
         if (tx == null) {
             return if (targetEpoch == current.epoch && effectiveCursor == current.cursor) {
-                ConfidentialPersistenceAck.VerifiedReplay
+                ConfidentialPersistenceAck.VerifiedReplay(
+                    epoch = current.epoch.toLong(),
+                    persistedCursor = current.cursor.toLong(),
+                )
             } else {
                 ConfidentialPersistenceAck.Unavailable
             }
@@ -159,12 +182,53 @@ class ConfidentialRelayVaultBridge(
             historyPin = tx.historyPin,
         )
         return try {
-            store.compareAndSwapRoom(request, authority)
+            val pin = tx.historyPin
+            if (pin != null) {
+                store.pinHistory(pin, authority)
+            }
+            val outcome = store.compareAndSwapRoom(request, authority) as ConfidentialCasOutcome.Committed
+            if (pin != null) {
+                val verified = store.verifyHistoryPin(pin, outcome.acknowledgement, authority)
+                if (!verified) return ConfidentialPersistenceAck.Unavailable
+                synchronized(pinLock) {
+                    pendingPins.getOrPut(roomId) { ArrayList() }.add(VerifiedPin(pin, outcome.acknowledgement))
+                }
+            }
             ConfidentialPersistenceAck.Committed(tx.epoch.toLong(), tx.cursor.toLong())
         } catch (error: ConfidentialVaultException) {
             rethrowIfAuthorityInvalidated(error)
             ConfidentialPersistenceAck.Unavailable
         }
+    }
+
+    /**
+     * Retires verified two-phase G-05 history pins up to [visibleCursor] once visible delivery succeeds.
+     */
+    override fun didDeliverVisibleHistory(roomId: String, visibleCursor: Long): Boolean {
+        requireAuthority()
+        if (visibleCursor !in 0L..CONFIDENTIAL_MAX_SAFE_INTEGER) return false
+        val due = synchronized(pinLock) {
+            val list = pendingPins[roomId] ?: return true
+            list.filter { it.pin.cursor <= visibleCursor.toULong() }
+        }
+        for (entry in due) {
+            try {
+                store.retireHistoryPin(
+                    pin = entry.pin,
+                    ack = entry.ack,
+                    visibleCursor = visibleCursor.toULong(),
+                    visibleReceipts = entry.pin.receipts,
+                    authority = authority,
+                )
+            } catch (error: ConfidentialVaultException) {
+                rethrowIfAuthorityInvalidated(error)
+                return false
+            }
+            synchronized(pinLock) {
+                pendingPins[roomId]?.remove(entry)
+            }
+        }
+        return true
     }
 
     /**

@@ -220,15 +220,15 @@ class ConfidentialRelayCoordinatorTests {
         val op2Queued = CountDownLatch(1)
         val op3Queued = CountDownLatch(1)
         val enqueuedCount = AtomicInteger()
-        val executionOrder = Collections.synchronizedList(mutableListOf<Int>())
+        val executionOrder = Collections.synchronizedList(mutableListOf<String>())
+        val currentCaller = ThreadLocal<String>()
 
         val relay = FakeRelay().apply {
             discoverHandler = { discoveryOk() }
-            val callIndex = AtomicInteger()
             listHandler = { after ->
-                val idx = callIndex.incrementAndGet()
-                executionOrder.add(idx)
-                if (idx == 1) {
+                val caller = currentCaller.get() ?: "unknown"
+                executionOrder.add(caller)
+                if (caller == "op1") {
                     op1Entered.countDown()
                     assertTrue(releaseOp1.await(5, TimeUnit.SECONDS))
                 }
@@ -259,20 +259,29 @@ class ConfidentialRelayCoordinatorTests {
 
         val pool = Executors.newFixedThreadPool(3)
         try {
-            val f1 = pool.submit<ConfidentialCoordinatorSnapshot> { coordinator.sync() }
+            val f1 = pool.submit<ConfidentialCoordinatorSnapshot> {
+                currentCaller.set("op1")
+                coordinator.sync()
+            }
             assertTrue(op1Entered.await(5, TimeUnit.SECONDS))
 
-            val f2 = pool.submit<ConfidentialCoordinatorSnapshot> { coordinator.sync() }
+            val f2 = pool.submit<ConfidentialCoordinatorSnapshot> {
+                currentCaller.set("op2")
+                coordinator.sync()
+            }
             assertTrue(op2Queued.await(5, TimeUnit.SECONDS))
 
-            val f3 = pool.submit<ConfidentialCoordinatorSnapshot> { coordinator.sync() }
+            val f3 = pool.submit<ConfidentialCoordinatorSnapshot> {
+                currentCaller.set("op3")
+                coordinator.sync()
+            }
             assertTrue(op3Queued.await(5, TimeUnit.SECONDS))
 
             releaseOp1.countDown()
             assertEquals(ConfidentialRoomPhase.READY, f1.get(5, TimeUnit.SECONDS).phase)
             assertEquals(ConfidentialRoomPhase.READY, f2.get(5, TimeUnit.SECONDS).phase)
             assertEquals(ConfidentialRoomPhase.READY, f3.get(5, TimeUnit.SECONDS).phase)
-            assertEquals(listOf(1, 2, 3), executionOrder)
+            assertEquals(listOf("op1", "op2", "op3"), executionOrder)
         } finally {
             releaseOp1.countDown()
             pool.shutdownNow()
@@ -348,12 +357,15 @@ class ConfidentialRelayCoordinatorTests {
         for (postErr in undecidedErrors) {
             val relay = FakeRelay().apply {
                 discoverHandler = { discoveryOk(epoch = 2L) }
+                listHandler = { after -> emptyPage(epoch = 2L, after = after) }
                 commitHandler = { _, _ -> ConfidentialRelayResult.Failure(postErr) }
                 readOpHandler = { _, op, _ ->
                     ConfidentialRelayResult.Success(ConfidentialOperationOutcome.Unknown(op, 2L))
                 }
             }
-            val engine = FakeEngine()
+            val engine = FakeEngine().apply {
+                restoreHandler = { ConfidentialRestoreResult.State(2L, pendingCommit = pending) }
+            }
             val coordinator = ConfidentialRelayCoordinator(
                 orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
                 claimStore, InMemoryConfidentialRoomPersistence(), enabledGate,
@@ -368,6 +380,7 @@ class ConfidentialRelayCoordinatorTests {
         // Now verify recorded 403 refusal DOES abort and settle the claim slot with exact expectedKey.
         val relayRefused = FakeRelay().apply {
             discoverHandler = { discoveryOk(epoch = 2L) }
+            listHandler = { after -> emptyPage(epoch = 2L, after = after) }
             commitHandler = { _, _ ->
                 ConfidentialRelayResult.Failure(ConfidentialRelayError.Problem(ConfidentialProblem(ConfidentialProblemTypes.FORBIDDEN, 403)))
             }
@@ -377,7 +390,10 @@ class ConfidentialRelayCoordinatorTests {
                 )
             }
         }
-        val engineRefused = FakeEngine().apply { abortHandler = { _, _ -> 2L } }
+        val engineRefused = FakeEngine().apply {
+            restoreHandler = { ConfidentialRestoreResult.State(2L, pendingCommit = pending) }
+            abortHandler = { _, _ -> 2L }
+        }
         val coordinatorRefused = ConfidentialRelayCoordinator(
             orgId, roomId, channelId, deviceId, ownSigningKey, relayRefused, engineRefused,
             claimStore, InMemoryConfidentialRoomPersistence(), enabledGate,
@@ -664,8 +680,33 @@ class ConfidentialRelayCoordinatorTests {
         assertNull("Cancellation must NOT latch catchUpRequired terminal stop", coordinator.snapshot().terminalStop)
         assertTrue("Engine halt must NOT be called on cancellation", engine.haltedStops.isEmpty())
 
-        // Non-cancellation error from join on older welcome without roster DOES halt into catchUpRequired!
-        engine.joinHandler = { _, _ -> throw IllegalStateException("missing epoch roster") }
+        // InterruptedException inside engine.join() ALSO propagates as CancellationException without halting!
+        engine.joinHandler = { _, _ -> throw InterruptedException("interrupted mid-join") }
+        try {
+            coordinator.sync()
+            fail("Expected CancellationException")
+        } catch (_: CancellationException) {
+            // Clear thread interrupt flag for subsequent assertions.
+            Thread.interrupted()
+        }
+        assertNull(coordinator.snapshot().terminalStop)
+        assertTrue(engine.haltedStops.isEmpty())
+
+        // Transient STORAGE / unknown RuntimeException from join does NOT permanently halt into catchUpRequired!
+        engine.joinHandler = { _, _ -> throw ConfidentialEngineException(ConfidentialEngineRefusal.STORAGE) }
+        val storageSnap = coordinator.sync()
+        assertEquals(ConfidentialRoomFailure.STORAGE, storageSnap.failure)
+        assertNull(storageSnap.terminalStop)
+        assertTrue(engine.haltedStops.isEmpty())
+
+        engine.joinHandler = { _, _ -> throw IllegalStateException("transient host fault") }
+        val transientSnap = coordinator.sync()
+        assertEquals(ConfidentialRoomFailure.STORAGE, transientSnap.failure)
+        assertNull(transientSnap.terminalStop)
+        assertTrue(engine.haltedStops.isEmpty())
+
+        // Definite membership/crypto refusal from join on older welcome without roster DOES halt into catchUpRequired!
+        engine.joinHandler = { _, _ -> throw ConfidentialEngineException(ConfidentialEngineRefusal.UNAUTHORISED) }
         val haltedSnap = coordinator.sync()
         assertEquals(ConfidentialRoomStop.CATCH_UP_REQUIRED, haltedSnap.terminalStop)
         assertEquals(ConfidentialRoomFailure.CATCH_UP_REQUIRED, haltedSnap.failure)
@@ -845,8 +886,10 @@ class ConfidentialRelayCoordinatorTests {
             assertEquals(1, relay.sendKeys.toSet().size)
         }
 
-        // Immediate stop (1 attempt only) on 403, 503, ProtocolViolation, PayloadTooLarge.
+        // Immediate stop (1 attempt only) on TLS, auth challenge, 403, 503, ProtocolViolation, PayloadTooLarge.
         val stopErrors = listOf(
+            ConfidentialRelayError.Transport(TransportFailure.TLS),
+            ConfidentialRelayError.Transport(TransportFailure.AUTHENTICATION_CHALLENGE),
             ConfidentialRelayError.Problem(ConfidentialProblem(ConfidentialProblemTypes.FORBIDDEN, 403)),
             ConfidentialRelayError.Problem(ConfidentialProblem(ConfidentialProblemTypes.SERVICE_UNAVAILABLE, 503)),
             ConfidentialRelayError.ProtocolViolation,
@@ -867,5 +910,247 @@ class ConfidentialRelayCoordinatorTests {
             assertNull(coordinator.sendApplication("hello".toByteArray()))
             assertEquals("Must stop immediately on $err", 1, relay.sendCalls.get())
         }
+    }
+
+    @Test fun persistProgressRejectsMismatchedEpochAndUndersizedCursor() {
+        val env = ConfidentialRelayEnvelope(envId1, ConfidentialEnvelopeKind.APPLICATION, 1L, 5L, targetId, ByteArray(16) { 3 })
+        val badAcks = listOf(
+            ConfidentialPersistenceAck.Committed(epoch = 99L, cursor = 5L),
+            ConfidentialPersistenceAck.Committed(epoch = 1L, cursor = 4L),
+            ConfidentialPersistenceAck.VerifiedReplay(epoch = 99L, persistedCursor = 5L),
+            ConfidentialPersistenceAck.VerifiedReplay(epoch = 1L, persistedCursor = 1L),
+        )
+        for (badAck in badAcks) {
+            val persistence = object : ConfidentialRoomPersistence {
+                override fun didAdvanceState(roomId: String, epoch: Long, cursor: Long) = badAck
+                override fun readHaltObligation(roomId: String) = ConfidentialHaltReadResult.None
+                override fun writeHaltObligation(roomId: String, stop: ConfidentialRoomStop) = true
+                override fun clearHaltObligation(roomId: String) = Unit
+            }
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 1L) }
+                listHandler = {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEnvelopePage(roomId, "io.kodera.mls.v1", 1L, false, false, 5L, listOf(ownRosterEntry), listOf(env))
+                    )
+                }
+            }
+            val engine = FakeEngine().apply { restoreHandler = { ConfidentialRestoreResult.State(1L) } }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), persistence, enabledGate,
+                initialCursor = 2L,
+            )
+            val snap = coordinator.sync()
+            assertEquals("Expected STORAGE for $badAck", ConfidentialRoomFailure.STORAGE, snap.failure)
+            assertEquals("durableCursor must not advance on bad ack $badAck", 2L, snap.durableCursor)
+        }
+    }
+
+    @Test fun publishPendingCommitRejectsStaleOrUnbackedCommitViaFreshAuthoritativeRestore() {
+        val (commitBody, _) = signedCommitBody(epoch = 2L)
+        val (otherBody, _) = signedCommitBody(epoch = 2L, ciphertextBytes = ByteArray(16) { 0x99.toByte() })
+        val pending = ConfidentialPendingCommit(commitOpId, commitBody)
+
+        val relay = FakeRelay().apply {
+            discoverHandler = { discoveryOk(epoch = 2L) }
+            listHandler = { after -> emptyPage(epoch = 2L, after = after) }
+        }
+        // Restored engine has NO pending commit -> refuses to publish.
+        val engineNoPending = FakeEngine().apply { restoreHandler = { ConfidentialRestoreResult.State(2L, pendingCommit = null) } }
+        val c1 = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engineNoPending,
+            InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+        )
+        assertEquals(CommitSettlement.RetainedUndecided(ConfidentialRoomFailure.CONFLICT), c1.publishPendingCommit(pending))
+        assertEquals(0, relay.commitCalls.get())
+
+        // Restored engine has DIFFERENT commit body for same id -> refuses to publish.
+        val engineMismatch = FakeEngine().apply {
+            restoreHandler = { ConfidentialRestoreResult.State(2L, pendingCommit = ConfidentialPendingCommit(commitOpId, otherBody)) }
+        }
+        val c2 = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engineMismatch,
+            InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+        )
+        assertEquals(CommitSettlement.RetainedUndecided(ConfidentialRoomFailure.CONFLICT), c2.publishPendingCommit(pending))
+        assertEquals(0, relay.commitCalls.get())
+    }
+
+    @Test fun messageDeliveredEnforcesDurableTwoPhaseHandoffAndAcknowledgement() {
+        val env = ConfidentialRelayEnvelope(envId1, ConfidentialEnvelopeKind.APPLICATION, 1L, 3L, targetId, ByteArray(16) { 9 })
+        val deliveredMessages = mutableListOf<ConfidentialDeliveredMessage>()
+        val ackedSequences = mutableListOf<Long>()
+        val retiredCursors = mutableListOf<Long>()
+        var acceptDelivery = false
+
+        val persistence = object : ConfidentialRoomPersistence {
+            override fun didAdvanceState(roomId: String, epoch: Long, cursor: Long) = ConfidentialPersistenceAck.Committed(epoch, cursor)
+            override fun didDeliverVisibleHistory(roomId: String, visibleCursor: Long): Boolean {
+                retiredCursors.add(visibleCursor)
+                return true
+            }
+            override fun readHaltObligation(roomId: String) = ConfidentialHaltReadResult.None
+            override fun writeHaltObligation(roomId: String, stop: ConfidentialRoomStop) = true
+            override fun clearHaltObligation(roomId: String) = Unit
+        }
+        val relay = FakeRelay().apply {
+            discoverHandler = { discoveryOk(epoch = 1L) }
+            listHandler = { after ->
+                if (after < 3L) {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEnvelopePage(roomId, "io.kodera.mls.v1", 1L, false, false, 3L, listOf(ownRosterEntry), listOf(env))
+                    )
+                } else emptyPage(1L, after)
+            }
+        }
+        val engine = object : FakeEngine() {
+            init {
+                restoreHandler = { ConfidentialRestoreResult.State(1L) }
+                ingestHandler = { _, _ -> ConfidentialIngestResult.MessageDelivered(3L, targetId, "secret-msg".toByteArray()) }
+            }
+            override fun acknowledgeDelivery(roomId: String, sequence: Long): Boolean {
+                ackedSequences.add(sequence)
+                return true
+            }
+        }
+        val coordinator = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            InMemoryConfidentialClaimKeyStore(), persistence, enabledGate,
+            onMessageDelivered = { msg ->
+                deliveredMessages.add(msg)
+                acceptDelivery
+            },
+        )
+
+        // When onMessageDelivered refuses, coordinator fails closed WITHOUT retiring pin or acknowledging!
+        val failed = coordinator.sync()
+        assertEquals(ConfidentialRoomFailure.STORAGE, failed.failure)
+        assertTrue(retiredCursors.isEmpty())
+        assertTrue(ackedSequences.isEmpty())
+
+        // Once delivery succeeds, visible history retires and engine acknowledges sequence 3!
+        acceptDelivery = true
+        val ok = coordinator.sync()
+        assertEquals(ConfidentialRoomPhase.READY, ok.phase)
+        assertEquals(listOf(3L), retiredCursors)
+        assertEquals(listOf(3L), ackedSequences)
+        assertArrayEquals("secret-msg".toByteArray(), deliveredMessages.last().plaintextPayload)
+    }
+
+    @Test fun rotateSucceedsWhenRekeyRequiredWhileSendApplicationIsBlocked() {
+        val (rotateBody, rotateSha) = signedCommitBody(epoch = 1L)
+        var currentEpoch = 1L
+        var rekey = true
+        val relay = FakeRelay().apply {
+            discoverHandler = { discoveryOk(epoch = currentEpoch) }
+            listHandler = { after ->
+                if (currentEpoch == 2L && after < 1L) {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEnvelopePage(
+                            roomId, "io.kodera.mls.v1", 2L, false, false, 1L, listOf(ownRosterEntry),
+                            listOf(ConfidentialRelayEnvelope(envId1, ConfidentialEnvelopeKind.COMMIT, 2L, 1L, deviceId, ByteArray(16) { 2 }, listOf(ownRosterEntry))),
+                        )
+                    )
+                } else {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEnvelopePage(roomId, "io.kodera.mls.v1", currentEpoch, rekey, false, after, listOf(ownRosterEntry), emptyList())
+                    )
+                }
+            }
+            commitHandler = { _, _ ->
+                currentEpoch = 2L
+                rekey = false
+                ConfidentialRelayResult.Success(ConfidentialEpochCommitted(2L, envId1, 1L, 1L, listOf(deviceId), rotateSha))
+            }
+        }
+        val engine = FakeEngine().apply {
+            restoreHandler = { ConfidentialRestoreResult.State(currentEpoch) }
+            stageRotateHandler = { ConfidentialPendingCommit(commitOpId, rotateBody) }
+            confirmHandler = { _, _ -> 2L }
+            ingestHandler = { _, _ -> ConfidentialIngestResult.EpochAdvanced(2L) }
+        }
+        val coordinator = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+        )
+
+        val synced = coordinator.sync()
+        assertEquals(ConfidentialRoomPhase.READY, synced.phase)
+        assertTrue(synced.rekeyRequired)
+
+        // sendApplication MUST be blocked while rekeyRequired == true!
+        assertNull(coordinator.sendApplication("blocked".toByteArray()))
+        assertEquals(ConfidentialRoomFailure.REKEY_REQUIRED, coordinator.snapshot().failure)
+
+        // rotate() MUST succeed while rekeyRequired == true and clear rekeyRequired!
+        assertTrue(coordinator.rotate())
+        assertFalse(coordinator.snapshot().rekeyRequired)
+        assertEquals(2L, coordinator.snapshot().epoch)
+    }
+
+    @Test fun authorityInvalidationInSettlementNeverSwallowedAndSealedVaultStopBreaksHaltLoop() {
+        // 1) Authority invalidation during settleOperationClaimTargets propagates as AUTHORITY_INVALIDATED!
+        val (commitBody, commitSha) = signedCommitBody(epoch = 1L)
+        val pending = ConfidentialPendingCommit(commitOpId, commitBody)
+        val invalidatingStore = object : ConfidentialClaimKeyStore {
+            override fun load(roomId: String, targetDeviceId: String, epoch: Long) = null
+            override fun retainOrLoad(roomId: String, targetDeviceId: String, epoch: Long, create: () -> ConfidentialRetainedClaim) = throw ConfidentialAuthorityInvalidatedException()
+            override fun settle(roomId: String, targetDeviceId: String, epoch: Long, expectedKey: String) = throw ConfidentialAuthorityInvalidatedException()
+            override fun pruneEpochsBelow(roomId: String, minEpoch: Long) = throw ConfidentialAuthorityInvalidatedException()
+            override fun bindOperationClaims(roomId: String, operationId: String, targets: List<ConfidentialClaimTarget>) = Unit
+            override fun loadOperationClaims(roomId: String, operationId: String): List<ConfidentialClaimTarget> = throw ConfidentialAuthorityInvalidatedException()
+            override fun clearOperationClaims(roomId: String, operationId: String) = Unit
+        }
+        val relay = FakeRelay().apply {
+            discoverHandler = { discoveryOk(epoch = 1L) }
+            listHandler = { after -> emptyPage(1L, after) }
+            commitHandler = { _, _ -> ConfidentialRelayResult.Success(ConfidentialEpochCommitted(2L, envId1, 1L, 1L, listOf(deviceId), commitSha)) }
+        }
+        val engine = FakeEngine().apply {
+            restoreHandler = { ConfidentialRestoreResult.State(1L, pendingCommit = pending) }
+            confirmHandler = { _, _ -> 2L }
+        }
+        val coordinator = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            invalidatingStore, InMemoryConfidentialRoomPersistence(), enabledGate,
+        )
+        assertEquals(ConfidentialRoomFailure.AUTHORITY_INVALIDATED, coordinator.sync().failure)
+
+        // 2) If persistence already holds a Sealed stop after an earlier engine.halt() == false,
+        //    next sync terminates immediately with the stop instead of looping STORAGE!
+        var sealedInVault: ConfidentialRoomStop? = null
+        val vaultPersistence = object : ConfidentialRoomPersistence {
+            override fun didAdvanceState(roomId: String, epoch: Long, cursor: Long) = ConfidentialPersistenceAck.Committed(epoch, cursor)
+            override fun readHaltObligation(roomId: String) = sealedInVault?.let { ConfidentialHaltReadResult.Sealed(it) } ?: ConfidentialHaltReadResult.None
+            override fun writeHaltObligation(roomId: String, stop: ConfidentialRoomStop): Boolean {
+                sealedInVault = stop
+                return true
+            }
+            override fun clearHaltObligation(roomId: String) = Unit
+        }
+        val newerWelcome = ConfidentialRelayEnvelope(envId2, ConfidentialEnvelopeKind.WELCOME, 4L, 5L, targetId, ByteArray(16) { 8 }, roster = listOf(ownRosterEntry))
+        val relay2 = FakeRelay().apply {
+            discoverHandler = { discoveryOk(epoch = 4L) }
+            listHandler = {
+                ConfidentialRelayResult.Success(
+                    ConfidentialEnvelopePage(roomId, "io.kodera.mls.v1", 4L, false, false, 5L, listOf(ownRosterEntry), listOf(newerWelcome))
+                )
+            }
+        }
+        val engine2 = FakeEngine().apply {
+            restoreHandler = { ConfidentialRestoreResult.State(2L) }
+            haltHandler = { false } // engine.halt fails, but vault sealed it!
+        }
+        val c2 = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay2, engine2,
+            InMemoryConfidentialClaimKeyStore(), vaultPersistence, enabledGate,
+        )
+        // First sync: vault seals KRS1, engine.halt returns false -> STORAGE.
+        assertEquals(ConfidentialRoomFailure.STORAGE, c2.sync().failure)
+        // Second sync: honourObligation sees Sealed stop from vault -> terminates immediately!
+        val second = c2.sync()
+        assertEquals(ConfidentialRoomStop.RE_ADMISSION_REQUIRED, second.terminalStop)
+        assertEquals(ConfidentialRoomFailure.RE_ADMISSION_REQUIRED, second.failure)
     }
 }

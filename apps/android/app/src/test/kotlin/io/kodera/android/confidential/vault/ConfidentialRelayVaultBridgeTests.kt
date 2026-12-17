@@ -2,6 +2,7 @@ package io.kodera.android.confidential.vault
 
 import io.kodera.android.client.confidential.CommitSettlement
 import io.kodera.android.client.confidential.ConfidentialAuthorityInvalidatedException
+import io.kodera.android.client.confidential.ConfidentialClaimStorageException
 import io.kodera.android.client.confidential.ConfidentialClaimTarget
 import io.kodera.android.client.confidential.ConfidentialEnvelopeKind
 import io.kodera.android.client.confidential.ConfidentialEnvelopePage
@@ -11,6 +12,8 @@ import io.kodera.android.client.confidential.ConfidentialIngestResult
 import io.kodera.android.client.confidential.ConfidentialKeyPackageClaim
 import io.kodera.android.client.confidential.ConfidentialKrs1
 import io.kodera.android.client.confidential.ConfidentialOperationOutcome
+import io.kodera.android.client.confidential.ConfidentialParkedCommit
+import io.kodera.android.client.confidential.ConfidentialParkedTarget
 import io.kodera.android.client.confidential.ConfidentialPendingCommit
 import io.kodera.android.client.confidential.ConfidentialPersistenceAck
 import io.kodera.android.client.confidential.ConfidentialRecordedOperation
@@ -42,6 +45,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
@@ -291,8 +295,8 @@ class ConfidentialRelayVaultBridgeTests {
         }
         val bridge = ConfidentialRelayVaultBridge(store, claimStore, authority, provider, enabledGate)
 
-        // Same-epoch post-restart replay (cursor 3 < durable cursor 5) -> clean VerifiedReplay no-op.
-        assertEquals(ConfidentialPersistenceAck.VerifiedReplay, bridge.didAdvanceState(roomId, epoch = 2L, cursor = 3L))
+        // Same-epoch post-restart replay (cursor 3 < durable cursor 5) -> clean VerifiedReplay no-op carrying (2, 5).
+        assertEquals(ConfidentialPersistenceAck.VerifiedReplay(2L, 5L), bridge.didAdvanceState(roomId, epoch = 2L, cursor = 3L))
         assertEquals(1uL, store.loadSnapshot().rooms.single().generation)
 
         // Epoch advance (2 -> 3) with lower cursor (0) still uses effectiveCursor = max(0, 5) = 5!
@@ -443,5 +447,200 @@ class ConfidentialRelayVaultBridgeTests {
         // Prune old epochs below 3 reclaims slot at epoch 2.
         assertEquals(1, claimStore.pruneEpochsBelow(roomId, 3L))
         assertNull(claimStore.load(roomId, targetId, 2L))
+    }
+
+    @Test fun rustFormatParkedCommitRestartSettlesExactBoundKeyWithoutTouchingReplacementClaim() {
+        val authority = ConfidentialAuthorityToken()
+        val store1 = openStore()
+        seedInitialRoom(store1, authority, epoch = 2uL, cursor = 5uL)
+        val claimStore1 = FileConfidentialClaimKeyStore(store1.vaultDir, authority, checkNotMainThread = {})
+        val claimBody = """{"deviceId":"$deviceId","epoch":2,"targetDeviceId":"$targetId"}""".toByteArray(Charsets.US_ASCII)
+
+        // Bind parked commit opId -> targetId@epoch2 with claimKey1 on disk before restart.
+        claimStore1.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(claimKey1, claimBody) }
+        claimStore1.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, claimKey1)))
+
+        // Case A: Restart with Rust-compatible parked commit (empty in-memory claimTargets) -> refused settles claimKey1!
+        val ct = ByteArray(16) { 0x33 }
+        val commitBody = """{"ciphertext":"${Base64.getEncoder().encodeToString(ct)}","deviceId":"$deviceId","deviceIds":["$deviceId"],"epoch":2,"signature":"${Base64.getEncoder().encodeToString(ByteArray(64) { 1 })}"}""".toByteArray(Charsets.US_ASCII)
+        val rustParked = ConfidentialParkedCommit(
+            id = commitOpId,
+            commitRequestBody = commitBody,
+            targets = listOf(ConfidentialParkedTarget(targetId, ByteArray(32) { 0x55 })),
+            claimTargets = emptyList(), // Rust RoomParkedCommit carries NO host expectedKey!
+        )
+
+        val store2 = openStore()
+        val claimStore2 = FileConfidentialClaimKeyStore(store2.vaultDir, authority, checkNotMainThread = {})
+        val provider = object : ConfidentialEngineTransactionProvider {
+            override fun nextRoomTransaction(roomId: String, current: ConfidentialRoomRecord, epoch: ULong, effectiveCursor: ULong) =
+                ConfidentialEngineRoomTransaction(current.generation, current.marksGeneration, epoch, effectiveCursor, checkpoint(false, "abort"), ConfidentialBytes("m".toByteArray()))
+            override fun terminalStopTransaction(roomId: String, current: ConfidentialRoomRecord, stop: ConfidentialRoomStop) = null
+        }
+        val bridge2 = ConfidentialRelayVaultBridge(store2, claimStore2, authority, provider, enabledGate)
+        val relaySuperseded = object : ConfidentialRelayApi {
+            override fun discoverRoom(organisationId: String, roomId: String, deviceId: String) =
+                ConfidentialRelayResult.Success(ConfidentialRoomDiscovery(roomId, channelId, 3L, "io.kodera.mls.v1", false, listOf(deviceId), 5L, "a".repeat(64), "2026-12-17T00:00:00Z", emptyList()))
+            override fun listEnvelopes(organisationId: String, roomId: String, deviceId: String, after: Long) =
+                ConfidentialRelayResult.Success(ConfidentialEnvelopePage(roomId, "io.kodera.mls.v1", 3L, false, false, after, listOf(ownRosterEntry), emptyList()))
+            override fun readOperation(organisationId: String, roomId: String, operationId: String, operation: ConfidentialRecordedOperation, signedBody: ByteArray) =
+                ConfidentialRelayResult.Success(ConfidentialOperationOutcome.Superseded(operationId, 3L, 2L, ConfidentialRecordedOperation.COMMIT_EPOCH))
+            override fun commitEpoch(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun registerDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun revokeDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun publishKeyPackage(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun createRoom(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun claimKeyPackage(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun retireRoomDevice(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun sendEnvelope(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun publishVerificationBundle(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun getKeyBackup(organisationId: String) = throw UnsupportedOperationException()
+            override fun publishKeyBackup(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun discardKeyBackup(organisationId: String) = throw UnsupportedOperationException()
+        }
+        val engine = object : ConfidentialRoomEngine {
+            override fun restore(roomId: String, roster: List<ConfidentialRosterEntry>) = ConfidentialRestoreResult.Withheld(2L, rustParked)
+            override fun create(roomId: String) = 0L
+            override fun join(roomId: String, welcome: ConfidentialRelayEnvelope, roster: List<ConfidentialRosterEntry>) = 0L
+            override fun ingest(roomId: String, envelope: ConfidentialRelayEnvelope, roster: List<ConfidentialRosterEntry>) = ConfidentialIngestResult.Skipped
+            override fun stageAdd(roomId: String, target: ConfidentialKeyPackageClaim, roster: List<ConfidentialRosterEntry>) = throw UnsupportedOperationException()
+            override fun stageRotate(roomId: String, roster: List<ConfidentialRosterEntry>) = throw UnsupportedOperationException()
+            override fun confirmPendingCommit(roomId: String, pendingCommitId: String, sequence: Long) = 3L
+            override fun abortPendingCommit(roomId: String, pendingCommitId: String, roster: List<ConfidentialRosterEntry>) = 2L
+            override fun prepareApplicationMessage(roomId: String, plaintext: ByteArray) = throw UnsupportedOperationException()
+            override fun signClaimKeyPackage(roomId: String, targetDeviceId: String, epoch: Long) = throw UnsupportedOperationException()
+            override fun halt(roomId: String, stop: ConfidentialRoomStop) = true
+            override fun readStop(roomId: String): ConfidentialRoomStop? = null
+        }
+
+        val c2 = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relaySuperseded, engine,
+            claimStore2, bridge2, enabledGate, initialCursor = 5L,
+        )
+        assertEquals(ConfidentialRoomFailure.CONFLICT, c2.sync().failure)
+        assertNull("Bound claimKey1 MUST be settled on disk from Rust parked commit", claimStore2.load(roomId, targetId, 2L))
+        assertTrue(claimStore2.loadOperationClaims(roomId, commitOpId).isEmpty())
+
+        // Case B: If the slot now holds a REPLACEMENT claim (claimKey2), settling opId bound to claimKey1 MUST NOT delete claimKey2!
+        claimStore2.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(claimKey2, claimBody) }
+        claimStore2.bindOperationClaims(roomId, commitOpId, listOf(ConfidentialClaimTarget(targetId, 2L, claimKey1)))
+        val c3 = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relaySuperseded, engine,
+            claimStore2, bridge2, enabledGate, initialCursor = 5L,
+        )
+        assertEquals(ConfidentialRoomFailure.CONFLICT, c3.sync().failure)
+        assertEquals("Replacement claimKey2 MUST remain untouched!", claimKey2, claimStore2.load(roomId, targetId, 2L)?.idempotencyKey)
+    }
+
+    @Test fun vaultBridgePinsVerifiesAndRetiresTwoPhaseHistoryPinOnVisibleDelivery() {
+        val authority = ConfidentialAuthorityToken()
+        val store = openStore()
+        seedInitialRoom(store, authority, epoch = 1uL, cursor = 1uL)
+        val claimStore = FileConfidentialClaimKeyStore(store.vaultDir, authority, checkNotMainThread = {})
+
+        val provider = object : ConfidentialEngineTransactionProvider {
+            override fun nextRoomTransaction(
+                roomId: String,
+                current: ConfidentialRoomRecord,
+                epoch: ULong,
+                effectiveCursor: ULong,
+            ): ConfidentialEngineRoomTransaction {
+                val nextCp = checkpoint(false, "msg-$effectiveCursor")
+                val digest = "56".repeat(32)
+                val pin = ConfidentialHistoryPin(
+                    scope = current.scope,
+                    expectedGeneration = current.generation,
+                    generation = current.generation + 1uL,
+                    checkpointSha256 = nextCp.digest(),
+                    cursor = effectiveCursor,
+                    receipts = ConfidentialList(listOf(ConfidentialHistoryReceipt(effectiveCursor, "mls:$effectiveCursor:$digest", digest))),
+                    sealedHistory = ConfidentialBytes("KRY1-msg".toByteArray()),
+                )
+                return ConfidentialEngineRoomTransaction(
+                    expectedRoomGeneration = current.generation,
+                    expectedMarksGeneration = current.marksGeneration,
+                    epoch = epoch,
+                    cursor = effectiveCursor,
+                    checkpoint = nextCp,
+                    marks = ConfidentialBytes("marks-msg".toByteArray()),
+                    historyPin = pin,
+                )
+            }
+            override fun terminalStopTransaction(roomId: String, current: ConfidentialRoomRecord, stop: ConfidentialRoomStop) = null
+        }
+        val bridge = ConfidentialRelayVaultBridge(store, claimStore, authority, provider, enabledGate)
+
+        assertEquals(ConfidentialPersistenceAck.Committed(1L, 2L), bridge.didAdvanceState(roomId, 1L, 2L))
+        assertEquals("Pin must remain pending until visible delivery completes", 1, store.pendingHistoryPins().size)
+        assertTrue(bridge.didDeliverVisibleHistory(roomId, 2L))
+        assertTrue("Pin must be retired after visible delivery", store.pendingHistoryPins().isEmpty())
+    }
+
+    @Test fun claimStoreEnforcesStrictPosixHonestFsyncPostMoveAuthorityAndInitialCursorPropagatesCorruption() {
+        val authority = ConfidentialAuthorityToken()
+        val store = openStore()
+
+        // Absent room -> initialCursor returns 0L.
+        val noopProvider = object : ConfidentialEngineTransactionProvider {
+            override fun nextRoomTransaction(roomId: String, current: ConfidentialRoomRecord, epoch: ULong, effectiveCursor: ULong) = null
+            override fun terminalStopTransaction(roomId: String, current: ConfidentialRoomRecord, stop: ConfidentialRoomStop) = null
+        }
+        val claimStore = FileConfidentialClaimKeyStore(store.vaultDir, authority, checkNotMainThread = {})
+        val bridge = ConfidentialRelayVaultBridge(store, claimStore, authority, noopProvider, enabledGate)
+        assertEquals(0L, bridge.initialCursor(roomId))
+
+        val body = """{"deviceId":"$deviceId","epoch":1}""".toByteArray(Charsets.US_ASCII)
+        claimStore.retainOrLoad(roomId, targetId, 1L) { ConfidentialRetainedClaim(claimKey1, body) }
+
+        // Verify .slots.lock and slots.json carry 0600 permissions on POSIX filesystems.
+        val lockFile = File(File(store.vaultDir, FileConfidentialClaimKeyStore.DIRECTORY_NAME), ".slots.lock")
+        assertTrue(lockFile.exists())
+        try {
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(lockFile.toPath())))
+        } catch (_: UnsupportedOperationException) {
+            // Non-POSIX filesystem.
+        }
+
+        // Honest fsync: IOException in directory sync MUST propagate as ConfidentialClaimStorageException!
+        val failingSyncStore = FileConfidentialClaimKeyStore(
+            vaultDir = store.vaultDir,
+            authority = authority,
+            maxSlots = 16,
+            checkNotMainThread = {},
+            afterMoveObserver = null,
+            directorySync = { throw IOException("simulated fsync EIO") },
+        )
+        try {
+            failingSyncStore.retainOrLoad(roomId, targetId, 99L) { ConfidentialRetainedClaim(claimKey2, body) }
+            fail("Expected ConfidentialClaimStorageException on fsync IOException")
+        } catch (_: ConfidentialClaimStorageException) {
+            // Expected.
+        }
+
+        // Post-move authority invalidation check MUST throw ConfidentialAuthorityInvalidatedException!
+        val postMoveAuthority = ConfidentialAuthorityToken()
+        val postMoveStore = FileConfidentialClaimKeyStore(
+            vaultDir = store.vaultDir,
+            authority = postMoveAuthority,
+            maxSlots = 16,
+            checkNotMainThread = {},
+            afterMoveObserver = { postMoveAuthority.invalidate() },
+            directorySync = FileConfidentialClaimKeyStore::syncDirectoryStrict,
+        )
+        try {
+            postMoveStore.retainOrLoad(roomId, targetId, 2L) { ConfidentialRetainedClaim(claimKey2, body) }
+            fail("Expected ConfidentialAuthorityInvalidatedException after post-move invalidation")
+        } catch (_: ConfidentialAuthorityInvalidatedException) {
+            // Expected.
+        }
+
+        // Corrupted vault manifest -> initialCursor MUST propagate ConfidentialVaultException instead of returning 0L!
+        File(store.vaultDir, "manifest.json").writeText("{corrupt")
+        try {
+            bridge.initialCursor(roomId)
+            fail("Expected ConfidentialVaultException on corrupted vault manifest")
+        } catch (error: ConfidentialVaultException) {
+            assertEquals(ConfidentialVaultError.RestoreRequired, error.error)
+        }
     }
 }

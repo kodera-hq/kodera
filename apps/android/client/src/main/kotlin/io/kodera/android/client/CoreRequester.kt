@@ -369,7 +369,7 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         read: (Response) -> T,
         timeoutMillis: Long? = null,
     ): CoreReply<T> {
-        if (!staysOnOrigin(path)) return CoreReply.PathRefused
+        if (!staysOnOrigin(path) || isConfidentialPath(path)) return CoreReply.PathRefused
         val encodedQuery = encodeAdmittedQuery(query, path) ?: return CoreReply.PathRefused
         if (idempotencyKey != null && !TrustPolicy.canonicalNonNilUUID(idempotencyKey)) return CoreReply.PathRefused
         if (closed || Thread.currentThread().isInterrupted) return CoreReply.Transport(TransportFailure.OTHER)
