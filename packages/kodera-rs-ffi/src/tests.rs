@@ -1969,3 +1969,717 @@ fn revocation_at_the_pre_pin_fence_writes_no_history() {
     );
     assert!(host.0.lock().unwrap().events.is_empty());
 }
+
+mod ed25519_test_verify {
+    type Gf = [i64; 16];
+
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
+    ];
+
+    fn sha512(parts: &[&[u8]]) -> [u8; 64] {
+        let mut msg = Vec::new();
+        for part in parts {
+            msg.extend_from_slice(part);
+        }
+        let bit_len = (msg.len() as u128) * 8;
+        msg.push(0x80);
+        while (msg.len() % 128) != 112 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        let mut h: [u64; 8] = [
+            0x6a09e667f3bcc908,
+            0xbb67ae8584caa73b,
+            0x3c6ef372fe94f82b,
+            0xa54ff53a5f1d36f1,
+            0x510e527fade682d1,
+            0x9b05688c2b3e6c1f,
+            0x1f83d9abfb41bd6b,
+            0x5be0cd19137e2179,
+        ];
+        for block in msg.as_chunks::<128>().0 {
+            let mut w = [0u64; 80];
+            for i in 0..16 {
+                w[i] = u64::from_be_bytes(block[8 * i..8 * (i + 1)].try_into().unwrap());
+            }
+            for i in 16..80 {
+                let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+                let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..80 {
+                let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(delta);
+            }
+        }
+        let mut out = [0u8; 64];
+        for (i, word) in h.iter().enumerate() {
+            out[8 * i..8 * (i + 1)].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    const D: Gf = [
+        0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079,
+        0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+    ];
+    const D2: Gf = [
+        0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0, 0xd130, 0xeef3, 0x80f2,
+        0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406,
+    ];
+    const I: Gf = [
+        0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099,
+        0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+    ];
+    const GF0: Gf = [0; 16];
+    const GF1: Gf = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const L: [i64; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ];
+
+    fn car(o: &mut Gf) {
+        for i in 0..16 {
+            o[i] += 1 << 16;
+            let c = o[i] >> 16;
+            let next = if i < 15 { i + 1 } else { 0 };
+            o[next] += (c - 1) * if i == 15 { 38 } else { 1 };
+            o[i] -= c << 16;
+        }
+    }
+
+    fn add(a: &Gf, b: &Gf) -> Gf {
+        let mut o = [0i64; 16];
+        for i in 0..16 {
+            o[i] = a[i] + b[i];
+        }
+        o
+    }
+
+    fn sub(a: &Gf, b: &Gf) -> Gf {
+        let mut o = [0i64; 16];
+        for i in 0..16 {
+            o[i] = a[i] - b[i];
+        }
+        o
+    }
+
+    fn mul(a: &Gf, b: &Gf) -> Gf {
+        let mut t = [0i64; 31];
+        for i in 0..16 {
+            for j in 0..16 {
+                t[i + j] += a[i] * b[j];
+            }
+        }
+        for i in 0..15 {
+            t[i] += 38 * t[i + 16];
+        }
+        let mut o = [0i64; 16];
+        o.copy_from_slice(&t[..16]);
+        car(&mut o);
+        car(&mut o);
+        o
+    }
+
+    fn sq(a: &Gf) -> Gf {
+        mul(a, a)
+    }
+
+    fn pow2523(i: &Gf) -> Gf {
+        let mut c = *i;
+        for a in (0..=250).rev() {
+            c = sq(&c);
+            if a != 1 {
+                c = mul(&c, i);
+            }
+        }
+        c
+    }
+
+    fn pack(n: &Gf) -> [u8; 32] {
+        let mut t = *n;
+        car(&mut t);
+        car(&mut t);
+        car(&mut t);
+        for _ in 0..2 {
+            let mut m = [0i64; 16];
+            m[0] = t[0] - 0xffed;
+            for i in 1..15 {
+                m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+                m[i - 1] &= 0xffff;
+            }
+            m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+            let b = (m[15] >> 16) & 1;
+            m[14] &= 0xffff;
+            if b == 0 {
+                t = m;
+            }
+        }
+        let mut out = [0u8; 32];
+        for i in 0..16 {
+            out[2 * i] = (t[i] & 0xff) as u8;
+            out[2 * i + 1] = ((t[i] >> 8) & 0xff) as u8;
+        }
+        out
+    }
+
+    fn unpack(bytes: &[u8; 32]) -> Option<Gf> {
+        let mut o = [0i64; 16];
+        for i in 0..16 {
+            o[i] = i64::from(bytes[2 * i]) + (i64::from(bytes[2 * i + 1]) << 8);
+        }
+        o[15] &= 0x7fff;
+        let canonical = pack(&o);
+        let mut masked = *bytes;
+        masked[31] &= 0x7f;
+        if canonical != masked {
+            return None;
+        }
+        Some(o)
+    }
+
+    fn decompress(bytes: &[u8; 32]) -> Option<[Gf; 4]> {
+        let y = unpack(bytes)?;
+        let y2 = sq(&y);
+        let u = sub(&y2, &GF1);
+        let v = add(&mul(&y2, &D), &GF1);
+        let v3 = mul(&sq(&v), &v);
+        let v7 = mul(&sq(&v3), &v);
+        let mut x = mul(&mul(&u, &v3), &pow2523(&mul(&u, &v7)));
+        let vx2 = mul(&v, &sq(&x));
+        if pack(&vx2) != pack(&u) {
+            if pack(&vx2) != pack(&sub(&GF0, &u)) {
+                return None;
+            }
+            x = mul(&x, &I);
+        }
+        let sign = bytes[31] >> 7;
+        let x_packed = pack(&x);
+        if x_packed == [0u8; 32] && sign == 1 {
+            return None;
+        }
+        if (x_packed[0] & 1) != sign {
+            x = sub(&GF0, &x);
+        }
+        let t = mul(&x, &y);
+        Some([x, y, GF1, t])
+    }
+
+    fn point_add(p: &[Gf; 4], q: &[Gf; 4]) -> [Gf; 4] {
+        let a = mul(&sub(&p[1], &p[0]), &sub(&q[1], &q[0]));
+        let b = mul(&add(&p[1], &p[0]), &add(&q[1], &q[0]));
+        let c = mul(&mul(&p[3], &q[3]), &D2);
+        let d = mul(&add(&p[2], &p[2]), &q[2]);
+        let e = sub(&b, &a);
+        let f = sub(&d, &c);
+        let g = add(&d, &c);
+        let h = add(&b, &a);
+        [mul(&e, &f), mul(&g, &h), mul(&f, &g), mul(&e, &h)]
+    }
+
+    fn scalar_mul(p: &[Gf; 4], s: &[u8; 32]) -> [Gf; 4] {
+        let mut q = [GF0, GF1, GF1, GF0];
+        let mut base = *p;
+        for byte in s {
+            for bit in 0..8 {
+                if ((byte >> bit) & 1) != 0 {
+                    q = point_add(&q, &base);
+                }
+                base = point_add(&base, &base);
+            }
+        }
+        q
+    }
+
+    fn points_eq(p: &[Gf; 4], q: &[Gf; 4]) -> bool {
+        pack(&mul(&p[0], &q[2])) == pack(&mul(&q[0], &p[2]))
+            && pack(&mul(&p[1], &q[2])) == pack(&mul(&q[1], &p[2]))
+    }
+
+    fn scalar_is_canonical(s: &[u8; 32]) -> bool {
+        for i in (0..32).rev() {
+            let lhs = i64::from(s[i]);
+            if lhs < L[i] {
+                return true;
+            }
+            if lhs > L[i] {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn reduce_mod_l(h: &[u8; 64]) -> [u8; 32] {
+        let mut x = [0i64; 64];
+        for i in 0..64 {
+            x[i] = i64::from(h[i]);
+        }
+        for i in (32..64).rev() {
+            let mut carry = 0i64;
+            for j in (i - 32)..(i - 12) {
+                x[j] += carry - 16 * x[i] * L[j - (i - 32)];
+                carry = (x[j] + 128) >> 8;
+                x[j] -= carry << 8;
+            }
+            x[i - 12] += carry;
+            x[i] = 0;
+        }
+        let mut carry = 0i64;
+        for j in 0..32 {
+            x[j] += carry - (x[31] >> 4) * L[j];
+            carry = x[j] >> 8;
+            x[j] &= 0xff;
+        }
+        for j in 0..32 {
+            x[j] -= carry * L[j];
+        }
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            x[i + 1] += x[i] >> 8;
+            out[i] = (x[i] & 0xff) as u8;
+        }
+        out
+    }
+
+    pub(super) fn verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+        let r_bytes: [u8; 32] = sig[..32].try_into().unwrap();
+        let s_bytes: [u8; 32] = sig[32..].try_into().unwrap();
+        if !scalar_is_canonical(&s_bytes) {
+            return false;
+        }
+        let Some(a_point) = decompress(pk) else {
+            return false;
+        };
+        let Some(r_point) = decompress(&r_bytes) else {
+            return false;
+        };
+        let mut b_enc = [0x66u8; 32];
+        b_enc[0] = 0x58;
+        let b_point = decompress(&b_enc).unwrap();
+        let k = reduce_mod_l(&sha512(&[&r_bytes, pk, msg]));
+        let lhs = scalar_mul(&b_point, &s_bytes);
+        let rhs = point_add(&r_point, &scalar_mul(&a_point, &k));
+        points_eq(&lhs, &rhs)
+    }
+
+    pub(super) fn decode_base64_64(encoded: &str) -> [u8; 64] {
+        assert_eq!(encoded.len(), 88);
+        assert!(encoded.ends_with("=="));
+        let val = |b: u8| -> u8 {
+            match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => panic!("non-base64 byte: {b}"),
+            }
+        };
+        let mut out = Vec::with_capacity(64);
+        for chunk in encoded.as_bytes().as_chunks::<4>().0 {
+            let a = u32::from(val(chunk[0]));
+            let b = u32::from(val(chunk[1]));
+            let c = if chunk[2] == b'=' {
+                0
+            } else {
+                u32::from(val(chunk[2]))
+            };
+            let d = if chunk[3] == b'=' {
+                0
+            } else {
+                u32::from(val(chunk[3]))
+            };
+            let triple = (a << 18) | (b << 12) | (c << 6) | d;
+            out.push(((triple >> 16) & 0xff) as u8);
+            if chunk[2] != b'=' {
+                out.push(((triple >> 8) & 0xff) as u8);
+            }
+            if chunk[3] != b'=' {
+                out.push((triple & 0xff) as u8);
+            }
+        }
+        out.try_into().unwrap()
+    }
+}
+
+#[test]
+fn sign_revoke_device_and_retire_room_device_match_core_and_verify_ed25519() {
+    // Sanity-check RFC 8032 §7.1 Test Vector 1 (empty message) against the verifier.
+    let rfc_pk: [u8; 32] =
+        kodera_rs::decode_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let rfc_sig: [u8; 64] = kodera_rs::decode_hex(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+         5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    assert!(ed25519_test_verify::verify(&rfc_pk, b"", &rfc_sig));
+    assert!(!ed25519_test_verify::verify(&rfc_pk, b"x", &rfc_sig));
+
+    let alice = identity(3);
+    let bob = identity(4);
+    let device = &alice.created.device;
+    let own_pk: [u8; 32] = device.device_public_key().unwrap().try_into().unwrap();
+    let other_pk: [u8; 32] = bob
+        .created
+        .device
+        .device_public_key()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let own_id = alice.target.device_id.clone();
+    let peer_id = bob.target.device_id.clone();
+    let room_id = uuid(99);
+    let generation_before = device.generation().unwrap();
+
+    // 1. sign_revoke_device (both peer revocation and self revocation).
+    for target_id in [&peer_id, &own_id] {
+        let ffi_body = device.sign_revoke_device(target_id.clone()).unwrap();
+        let core_body = {
+            let guard = device.state.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            let target = kodera_rs::RelayId::parse(target_id).unwrap();
+            s.device
+                .sign_relay_request(kodera_rs::RelayStatement::RevokeDevice { target: &target })
+                .unwrap()
+                .body()
+                .to_vec()
+        };
+        assert_eq!(ffi_body, core_body);
+
+        let body_str = std::str::from_utf8(&ffi_body).unwrap();
+        let prefix = format!("{{\"deviceId\":\"{own_id}\",\"signature\":\"");
+        let suffix = format!("\",\"targetDeviceId\":\"{target_id}\"}}");
+        let sig_b64 = body_str
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(&suffix))
+            .expect("canonical revoke-device JSON layout");
+        let sig = ed25519_test_verify::decode_base64_64(sig_b64);
+
+        let transcript = format!(
+            "kodera-e2ee-relay-v1\0[\"revoke-device\",\"{}\",\"{}\",null,{{\"deviceId\":\"{own_id}\",\"targetDeviceId\":\"{target_id}\"}}]",
+            alice.scope.org_id, alice.scope.membership_id
+        );
+        assert!(ed25519_test_verify::verify(
+            &own_pk,
+            transcript.as_bytes(),
+            &sig
+        ));
+        assert!(!ed25519_test_verify::verify(
+            &other_pk,
+            transcript.as_bytes(),
+            &sig
+        ));
+        let mut tampered_sig = sig;
+        tampered_sig[0] ^= 1;
+        assert!(!ed25519_test_verify::verify(
+            &own_pk,
+            transcript.as_bytes(),
+            &tampered_sig
+        ));
+    }
+
+    // 2. sign_retire_room_device (peer and self, across boundary epochs).
+    let mut epoch_bodies = Vec::new();
+    for epoch in [0u64, 7, MAX_SAFE_INTEGER] {
+        for target_id in [&peer_id, &own_id] {
+            let ffi_body = device
+                .sign_retire_room_device(room_id.clone(), target_id.clone(), epoch)
+                .unwrap();
+            let core_body = {
+                let guard = device.state.lock().unwrap();
+                let s = guard.as_ref().unwrap();
+                let room_uuid = kodera_rs::mobile_ffi::parse_uuid_v7_str(&room_id).unwrap();
+                let room = kodera_rs::NativeRoomScope::new(
+                    s.device.scope().organisation().clone(),
+                    room_uuid,
+                );
+                let target = kodera_rs::RelayId::parse(target_id).unwrap();
+                s.device
+                    .sign_relay_request(kodera_rs::RelayStatement::RetireRoomDevice {
+                        room: &room,
+                        target: &target,
+                        epoch,
+                    })
+                    .unwrap()
+                    .body()
+                    .to_vec()
+            };
+            assert_eq!(ffi_body, core_body);
+
+            let body_str = std::str::from_utf8(&ffi_body).unwrap();
+            let prefix = format!("{{\"deviceId\":\"{own_id}\",\"epoch\":{epoch},\"signature\":\"");
+            let suffix = format!("\",\"targetDeviceId\":\"{target_id}\"}}");
+            let sig_b64 = body_str
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix(&suffix))
+                .expect("canonical retire-room-device JSON layout");
+            let sig = ed25519_test_verify::decode_base64_64(sig_b64);
+
+            let transcript = format!(
+                "kodera-e2ee-relay-v1\0[\"retire-room-device\",\"{}\",\"{}\",\"{room_id}\",{{\"deviceId\":\"{own_id}\",\"epoch\":{epoch},\"targetDeviceId\":\"{target_id}\"}}]",
+                alice.scope.org_id, alice.scope.membership_id
+            );
+            assert!(ed25519_test_verify::verify(
+                &own_pk,
+                transcript.as_bytes(),
+                &sig
+            ));
+            assert!(!ed25519_test_verify::verify(
+                &other_pk,
+                transcript.as_bytes(),
+                &sig
+            ));
+            let wrong_epoch_transcript = format!(
+                "kodera-e2ee-relay-v1\0[\"retire-room-device\",\"{}\",\"{}\",\"{room_id}\",{{\"deviceId\":\"{own_id}\",\"epoch\":{},\"targetDeviceId\":\"{target_id}\"}}]",
+                alice.scope.org_id,
+                alice.scope.membership_id,
+                epoch.saturating_add(1)
+            );
+            assert!(!ed25519_test_verify::verify(
+                &own_pk,
+                wrong_epoch_transcript.as_bytes(),
+                &sig
+            ));
+            if target_id == &peer_id {
+                epoch_bodies.push(ffi_body);
+            }
+        }
+    }
+    assert_ne!(epoch_bodies[0], epoch_bodies[1]);
+    assert_ne!(epoch_bodies[1], epoch_bodies[2]);
+    assert_eq!(device.generation().unwrap(), generation_before);
+}
+
+#[test]
+fn sign_revoke_device_and_retire_room_device_fail_closed_on_bad_inputs_and_handles() {
+    let alice = identity(3);
+    let device = &alice.created.device;
+    let valid_room = uuid(99);
+    let valid_target = uuid(24);
+    let uuid_v4 = "00000000-0000-4000-8000-000000000099".to_owned();
+
+    // Invalid, empty, and non-canonical UUIDs fail closed with InvalidInput.
+    let bad_ids = [
+        "",
+        " ",
+        "not-a-uuid",
+        "00000000-0000-0000-0000-000000000000", // nil UUID
+        "00000000-0000-7000-8000-00000000000A", // uppercase hex
+        "00000000000070008000000000000001",     // missing hyphens
+        "00000000-0000-7000-8000-00000000000g", // non-hex
+    ];
+    for bad in bad_ids {
+        assert_eq!(
+            device.sign_revoke_device(bad.to_owned()),
+            Err(ConfidentialFfiError::InvalidInput),
+            "revoke should reject {bad:?}"
+        );
+        assert_eq!(
+            device.sign_retire_room_device(bad.to_owned(), valid_target.clone(), 1),
+            Err(ConfidentialFfiError::InvalidInput),
+            "retire should reject room_id {bad:?}"
+        );
+        assert_eq!(
+            device.sign_retire_room_device(valid_room.clone(), bad.to_owned(), 1),
+            Err(ConfidentialFfiError::InvalidInput),
+            "retire should reject target_device_id {bad:?}"
+        );
+    }
+
+    // Over-length identifiers hit the bounded Capacity cap before parsing.
+    let oversized = "0".repeat(37);
+    assert_eq!(
+        device.sign_revoke_device(oversized.clone()),
+        Err(ConfidentialFfiError::Capacity)
+    );
+    assert_eq!(
+        device.sign_retire_room_device(oversized.clone(), valid_target.clone(), 1),
+        Err(ConfidentialFfiError::Capacity)
+    );
+    assert_eq!(
+        device.sign_retire_room_device(valid_room.clone(), oversized, 1),
+        Err(ConfidentialFfiError::Capacity)
+    );
+
+    // Non-v7 UUID is rejected for room_id (rooms require canonical UUIDv7).
+    assert_eq!(
+        device.sign_retire_room_device(uuid_v4, valid_target.clone(), 1),
+        Err(ConfidentialFfiError::InvalidInput)
+    );
+
+    // Out-of-range epochs fail closed.
+    for bad_epoch in [MAX_SAFE_INTEGER + 1, u64::MAX] {
+        assert_eq!(
+            device.sign_retire_room_device(valid_room.clone(), valid_target.clone(), bad_epoch),
+            Err(ConfidentialFfiError::InvalidInput)
+        );
+    }
+
+    // Unadmitted device handle fails closed with UnauthorisedDevice.
+    let unadmitted = make(9);
+    assert_eq!(
+        unadmitted.device.sign_revoke_device(valid_target.clone()),
+        Err(ConfidentialFfiError::UnauthorisedDevice)
+    );
+    assert_eq!(
+        unadmitted
+            .device
+            .sign_retire_room_device(valid_room.clone(), valid_target.clone(), 1),
+        Err(ConfidentialFfiError::UnauthorisedDevice)
+    );
+
+    // Locked / busy device handle fails closed with Busy.
+    {
+        let _held = device.state.lock().unwrap();
+        assert_eq!(
+            device.sign_revoke_device(valid_target.clone()),
+            Err(ConfidentialFfiError::Busy)
+        );
+        assert_eq!(
+            device.sign_retire_room_device(valid_room.clone(), valid_target.clone(), 1),
+            Err(ConfidentialFfiError::Busy)
+        );
+    }
+
+    // Quarantined / retired device handle fails closed with Quarantined.
+    let quarantined = identity(5);
+    quarantined
+        .created
+        .device
+        .quarantined
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        quarantined
+            .created
+            .device
+            .sign_revoke_device(valid_target.clone()),
+        Err(ConfidentialFfiError::Quarantined)
+    );
+    assert_eq!(
+        quarantined.created.device.sign_retire_room_device(
+            valid_room.clone(),
+            valid_target.clone(),
+            1
+        ),
+        Err(ConfidentialFfiError::Quarantined)
+    );
+
+    // Closed device handle fails closed with Closed.
+    device.close();
+    assert_eq!(
+        device.sign_revoke_device(valid_target.clone()),
+        Err(ConfidentialFfiError::Closed)
+    );
+    assert_eq!(
+        device.sign_retire_room_device(valid_room, valid_target, 1),
+        Err(ConfidentialFfiError::Closed)
+    );
+}
