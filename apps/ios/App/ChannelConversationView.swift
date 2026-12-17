@@ -454,6 +454,7 @@ final class ChannelConversationModel: ObservableObject {
                 reducer = MatrixTimelineReducer(ownUserId: transport.ownUserId)
             }
             onAuthenticatedSync(bootstrapped.roomId, bootstrapped.initialBatch)
+            guard !fence.isInvalidated else { return false }
             roomId = bootstrapped.roomId
             plaintextAllowed = isConfidential == false && bootstrapped.initialBatch.plaintextAllowedRooms.contains(bootstrapped.roomId)
             sinceToken = bootstrapped.initialBatch.nextBatch
@@ -508,6 +509,7 @@ final class ChannelConversationModel: ObservableObject {
             )
             guard !fence.isInvalidated, !Task.isCancelled else { return false }
             onAuthenticatedSync(currentRoomId, batch)
+            guard !fence.isInvalidated else { return false }
             plaintextAllowed = isConfidential == false && batch.plaintextAllowedRooms.contains(currentRoomId)
             requiresFullSync = false
             sinceToken = batch.nextBatch
@@ -534,6 +536,18 @@ final class ChannelConversationModel: ObservableObject {
                     guard !fence.isInvalidated, !Task.isCancelled else { return false }
                 }
                 if delta.limited || !delta.events.isEmpty {
+                    if backfilled.contains(where: {
+                        $0.type == "m.room.encrypted" || $0.type == "m.room.encryption"
+                            || $0.type == "io.kodera.room.confidential" || $0.type == "io.kodera.room.security"
+                    }) {
+                        var encryptedBatch = MatrixSyncBatch(nextBatch: batch.nextBatch, roomEvents: [currentRoomId: backfilled])
+                        encryptedBatch.encryptedRooms = [currentRoomId]
+                        if let algo = backfilled.compactMap(\.encryptionAlgorithm).first {
+                            encryptedBatch.roomEncryptionAlgorithms[currentRoomId] = algo
+                        }
+                        onAuthenticatedSync(currentRoomId, encryptedBatch)
+                        guard !fence.isInvalidated else { return false }
+                    }
                     let events = Self.keepingOwnTransactionIds(delta.events, ownUserId: reducer.ownUserId)
                     let backfill = Self.keepingOwnTransactionIds(backfilled, ownUserId: reducer.ownUserId)
                     applyFromServer(backfill + events) {
@@ -1036,9 +1050,13 @@ struct ChannelConversationView: View {
         return VStack(spacing: 0) {
             conversationHeader
             palette.borderSoft.frame(height: kodera.metrics.hairline(displayScale: displayScale))
-            timelineSection
-            palette.borderSoft.frame(height: kodera.metrics.hairline(displayScale: displayScale))
-            composerSection
+            if model.isConfidential != false {
+                ConfidentialUnavailableFallbackView()
+            } else {
+                timelineSection
+                palette.borderSoft.frame(height: kodera.metrics.hairline(displayScale: displayScale))
+                composerSection
+            }
         }
         .font(NativeTypography.body)
         .foregroundStyle(palette.ink)
@@ -1065,7 +1083,11 @@ struct ChannelConversationView: View {
                 )
             }
         }
-        .onAppear { model.startSyncLoop() }
+        .onAppear {
+            if model.isConfidential == false {
+                model.startSyncLoop()
+            }
+        }
         .onDisappear {
             model.stopSyncLoop()
         }
@@ -1133,7 +1155,7 @@ struct ChannelConversationView: View {
 
     private var channelHeading: some View {
         HStack(alignment: .top, spacing: KoderaTokens.Space.s2) {
-            KIcon(model.scope.kind == .audio ? .voice : .hash, size: .sm)
+            KIcon(model.isConfidential == true ? .lock : (model.scope.kind == .audio ? .voice : .hash), size: .sm)
                 .foregroundStyle(palette.ink3)
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
                 Text(verbatim: model.scope.channelName)
@@ -1545,26 +1567,27 @@ struct ChannelConversationView: View {
                 .accessibilityLabel(Text("conversation.attach_action"))
 
                 let fieldShape = RoundedRectangle(cornerRadius: KoderaTokens.Radius.xl)
+                let fieldInteractive = model.canCompose
                 TextField(text: $model.composerText,
                           prompt: Text("conversation.composer_placeholder")
-                            .foregroundColor(model.isComposerAvailable ? palette.placeholder : palette.onDisabled),
+                            .foregroundColor(fieldInteractive ? palette.placeholder : palette.onDisabled),
                           axis: .vertical) { EmptyView() }
                     .focused($composerFocused)
-                    .foregroundStyle(model.isComposerAvailable ? palette.ink : palette.onDisabled)
+                    .foregroundStyle(fieldInteractive ? palette.ink : palette.onDisabled)
                     .koderaTextStyle(.body)
                     .lineLimit(1...KoderaTokens.Mobile.Composer.maxLines)
                     .padding(.horizontal, KoderaTokens.Space.s3)
                     .padding(.vertical, KoderaTokens.Space.s2)
                     .frame(minHeight: KoderaTokens.Mobile.Composer.minHeight)
-                    .background(model.isComposerAvailable ? palette.sunken : palette.disabled, in: fieldShape)
+                    .background(fieldInteractive ? palette.sunken : palette.disabled, in: fieldShape)
                     .overlay {
-                        fieldShape.strokeBorder(model.isComposerAvailable ? palette.borderInput : palette.borderSoft,
+                        fieldShape.strokeBorder(fieldInteractive ? palette.borderInput : palette.borderSoft,
                                                 lineWidth: kodera.metrics.hairline(displayScale: displayScale))
                     }
                     .frame(minHeight: KoderaTokens.Mobile.HitTarget.minimum)
                     .contentShape(Rectangle())
-                    .simultaneousGesture(TapGesture().onEnded { composerFocused = true })
-                    .disabled(!model.isComposerAvailable)
+                    .simultaneousGesture(TapGesture().onEnded { if fieldInteractive { composerFocused = true } })
+                    .disabled(!fieldInteractive)
                     .accessibilityLabel(Text("conversation.composer_label"))
 
                 Button {

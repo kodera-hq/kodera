@@ -22,11 +22,13 @@ struct ChannelListScreen: View {
     let onOpenProximity: () -> Void
     let onSignOutWorkspace: () -> Void
     let onOpenChannel: (WorkspaceChannel, String) -> Void
+    var confidentialChannelIds: Set<String> = []
     var collapseStore = ChannelSectionCollapseStore()
 
     private enum Sheet: Hashable, Identifiable {
         case workspaceMenu
         case voiceSoon(channelName: String)
+        case confidentialCallsRefused(channelName: String)
 
         var id: Self { self }
     }
@@ -112,6 +114,8 @@ struct ChannelListScreen: View {
                     )
                 case let .voiceSoon(channelName):
                     VoiceSoonSheet(channelName: channelName)
+                case let .confidentialCallsRefused(channelName):
+                    ConfidentialUnsupportedSheet(reason: .confidentialCalls, channelName: channelName)
                 }
             }
             .kSheetChrome()
@@ -232,20 +236,39 @@ struct ChannelListScreen: View {
         }
     }
 
+    func isConfidentialChannel(_ channel: WorkspaceChannel) -> Bool {
+        channel.isConfidential == true || confidentialChannelIds.contains(channel.id)
+    }
+
     func channelRow(_ channel: WorkspaceChannel, organisationId: String) -> KChannelRow {
         let archived = channel.lifecycle == .archived
         let isVoice = channel.kind == .audio
-        let voiceSoon = isVoice && !archived
+        let confidential = isConfidentialChannel(channel)
+        let voiceSoon = isVoice && !archived && !confidential
         let action = channelAction(for: channel, organisationId: organisationId) { name in
-            presentedSheet = .voiceSoon(channelName: name)
+            if confidential {
+                presentedSheet = .confidentialCallsRefused(channelName: name)
+            } else {
+                presentedSheet = .voiceSoon(channelName: name)
+            }
+        }
+        let rowKind: KChannelKind = isVoice ? .voice : (confidential ? .confidential : .text)
+        let badgeText: String?
+        if confidential && !archived {
+            badgeText = NSLocalizedString("confidential.badge_short", comment: "")
+        } else if voiceSoon {
+            badgeText = NSLocalizedString("channel.voice_soon_badge", comment: "")
+        } else {
+            badgeText = nil
         }
         return KChannelRow(
             title: channel.name,
             subtitle: channelSubtitle(for: channel),
-            kind: isVoice ? .voice : .text,
+            kind: rowKind,
+            isConfidential: confidential,
             isArchived: archived,
             isVoiceSoon: voiceSoon,
-            trailingBadgeText: voiceSoon ? NSLocalizedString("channel.voice_soon_badge", comment: "") : nil,
+            trailingBadgeText: badgeText,
             action: action
         )
     }
@@ -253,6 +276,10 @@ struct ChannelListScreen: View {
     private func channelSubtitle(for channel: WorkspaceChannel) -> String? {
         if channel.lifecycle == .archived {
             return NSLocalizedString("workspace.channel_archived", comment: "")
+        }
+        // Never display plaintext excerpts or room-state previews on confidential/quarantined rows.
+        if isConfidentialChannel(channel) {
+            return nil
         }
         guard channel.kind == .text else { return nil }
         return switch channel.roomState {

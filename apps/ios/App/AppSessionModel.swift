@@ -99,7 +99,24 @@ final class AppSessionModel: ObservableObject {
     @Published private(set) var isCancelledSignInReturning = false
     private(set) var signInCancelTask: Task<Void, Never>?
     private(set) var signOutTask: Task<Void, Never>?
+    struct ConfidentialUnsupportedPrompt: Equatable, Identifiable {
+        let reason: ConfidentialUnsupportedReason
+        let channelName: String
+        var id: String { "\(reason):\(channelName)" }
+    }
+
     @Published private(set) var activeConversation: ChannelConversationModel?
+    @Published private(set) var activeConfidentialConversation: ConfidentialConversationModel?
+    @Published var confidentialUnsupportedPrompt: ConfidentialUnsupportedPrompt?
+    var activeChannelScope: ChannelConversationScope? {
+        activeConfidentialConversation?.scope ?? activeConversation?.scope
+    }
+    private(set) var confidentialBoundaryTracker = ConfidentialBoundaryTracker()
+    private let confidentialFeatureGate: ConfidentialRelayFeatureGate
+    typealias ConfidentialConversationControllerFactory = @MainActor (ChannelConversationScope, SessionFence) -> (any ConfidentialConversationController)?
+    typealias ConfidentialAttachmentSealerFactory = @MainActor (ChannelConversationScope) -> any ConfidentialAttachmentSealer
+    private let confidentialConversationControllerFactory: ConfidentialConversationControllerFactory?
+    private let confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory?
     typealias ConversationTransportFactory = @MainActor (ChannelConversationScope, CoreRequester?) -> (any ChannelConversationTransport)?
     private let conversationTransportFactory: ConversationTransportFactory?
     private let matrixSsoAuthorizerFactory: (@MainActor (SessionFence) -> MatrixSsoAuthorizer)?
@@ -181,6 +198,7 @@ final class AppSessionModel: ObservableObject {
                 proximityRadioSession.statusNote = ""
                 resetProximity()
                 closeChannel()
+                confidentialBoundaryTracker.clear()
             }
         }
     }
@@ -236,7 +254,10 @@ final class AppSessionModel: ObservableObject {
          proximityRadioSession: VoluntaryProximityRadioSession? = nil,
          matrixSessionExchange: MatrixSessionExchangeWiring = .production,
          matrixAccessEndedStore: (any MatrixAccessEndedStore)? = nil,
-         matrixPusher: MatrixPusherRegistration? = nil) {
+         matrixPusher: MatrixPusherRegistration? = nil,
+         confidentialFeatureGate: ConfidentialRelayFeatureGate = .current,
+         confidentialConversationControllerFactory: ConfidentialConversationControllerFactory? = nil,
+         confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory? = nil) {
         self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
             gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
         )
@@ -249,6 +270,9 @@ final class AppSessionModel: ObservableObject {
         self.fetchWorkspace = fetchWorkspace
         self.sessionVault = sessionVault
         self.conversationTransportFactory = conversationTransportFactory
+        self.confidentialFeatureGate = confidentialFeatureGate
+        self.confidentialConversationControllerFactory = confidentialConversationControllerFactory
+        self.confidentialAttachmentSealerFactory = confidentialAttachmentSealerFactory
         self.matrixSsoAuthorizerFactory = matrixSsoAuthorizerFactory
         self.matrixProtocolClass = matrixProtocolClass
         self.matrixSessionExchange = matrixSessionExchange
@@ -273,6 +297,7 @@ final class AppSessionModel: ObservableObject {
             self?.member = state.member
             self?.workspace = state.workspace
             if let self, case let .loaded(snapshot) = state.workspace {
+                self.observeWorkspaceConfidentialBoundaries(snapshot)
                 if let previousOrg = self.activeVaultOrganisationId, previousOrg != snapshot.organisationId {
                     self.rotateSessionFence(preservingPendingDeepLink: true)
                     self.closeChannel()
@@ -297,13 +322,46 @@ final class AppSessionModel: ObservableObject {
                     }
                 }
             }
+            if let self, let confidential = self.activeConfidentialConversation {
+                if Self.conversationAuthorityLost(scope: confidential.scope, state: state) {
+                    self.closeChannel()
+                } else if case let .loaded(snapshot) = state.workspace {
+                    let channels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
+                    if let channel = channels.first(where: { $0.id == confidential.scope.channelId }) {
+                        let boundary = self.confidentialBoundaryTracker.observeChannel(
+                            organisationId: snapshot.organisationId,
+                            channelId: channel.id,
+                            isConfidential: channel.isConfidential
+                        )
+                        if case let .quarantined(reason) = boundary {
+                            confidential.applyQuarantine(reason)
+                        }
+                    }
+                }
+            }
             if let self, let conversation = self.activeConversation {
                 if Self.conversationAuthorityLost(scope: conversation.scope, state: state) {
                     self.closeChannel()
                 } else if case let .loaded(snapshot) = state.workspace {
                     let channels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
                     if let channel = channels.first(where: { $0.id == conversation.scope.channelId }) {
-                        conversation.updateChannelSecurity(isConfidential: channel.isConfidential)
+                        let boundary = self.confidentialBoundaryTracker.observeChannel(
+                            organisationId: snapshot.organisationId,
+                            channelId: channel.id,
+                            isConfidential: channel.isConfidential
+                        )
+                        if !boundary.permitsPlaintext {
+                            // P0: Always revoke plaintext and tear down activeConversation BEFORE
+                            // attempting confidential replacement so an early return in openChannel
+                            // (e.g. setup not ready) never leaves a plaintext composer/transport live.
+                            self.revokeAndClearPlaintextConversation()
+                            self.openChannel(channel, organisationId: snapshot.organisationId)
+                            if self.activeConfidentialConversation == nil {
+                                self.router.conversationClosed()
+                            }
+                        } else {
+                            conversation.updateChannelSecurity(isConfidential: channel.isConfidential)
+                        }
                     }
                 }
             }
@@ -349,6 +407,7 @@ final class AppSessionModel: ObservableObject {
                 self.activeVaultOrganisationId = nil
                 self.activeMatrixSession = nil
                 self.closeChannel()
+                self.confidentialBoundaryTracker.clear()
                 let wiped = self.signingOut
                     ? !self.vaultUnwiped
                     : self.wipeSessionVaultAndDeviceIds(invalidating: retiringFence)
@@ -361,6 +420,7 @@ final class AppSessionModel: ObservableObject {
                 self.activeVaultOrganisationId = nil
                 self.activeMatrixSession = nil
                 self.closeChannel()
+                self.confidentialBoundaryTracker.clear()
                 _ = self.wipeSessionVaultAndDeviceIds(invalidating: retiringFence)
                 self.sessionNotWiped()
             case .clearNotice: noticeKey = nil
@@ -368,6 +428,7 @@ final class AppSessionModel: ObservableObject {
                 self.rotateSignInFence()
                 _ = self.rotateSessionFence()
                 self.closeChannel()
+                self.confidentialBoundaryTracker.clear()
                 self.phase = .signedOut
             }
         }
@@ -800,6 +861,7 @@ final class AppSessionModel: ObservableObject {
             if let id = channels.loadedOrganisation?.id { startWorkspaceMessages(organisationId: id) }
         }
         activeConversation?.setForeground(visible)
+        activeConfidentialConversation?.setForeground(visible)
         proximityRadioSession.handleSceneForegroundChange(isActive: interactive)
         if !interactive { resetProximity() }
         channels.setForeground(visible)
@@ -1811,6 +1873,177 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
+    func isChannelConfidentialOrQuarantined(organisationId: String, channelId: String) -> Bool {
+        confidentialBoundaryTracker.isProtected(organisationId: organisationId, channelId: channelId)
+            || confidentialBoundaryTracker.quarantineReason(organisationId: organisationId, channelId: channelId) != nil
+    }
+
+    func confidentialOrQuarantinedChannelIds(in snapshot: WorkspaceSnapshot) -> Set<String> {
+        let allChannels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
+        var ids = Set<String>()
+        for channel in allChannels where channel.isConfidential == true
+            || isChannelConfidentialOrQuarantined(organisationId: snapshot.organisationId, channelId: channel.id) {
+            ids.insert(channel.id)
+        }
+        return ids
+    }
+
+    private func observeWorkspaceConfidentialBoundaries(_ snapshot: WorkspaceSnapshot) {
+        let allChannels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
+        for channel in allChannels {
+            _ = confidentialBoundaryTracker.observeChannel(
+                organisationId: snapshot.organisationId,
+                channelId: channel.id,
+                isConfidential: channel.isConfidential
+            )
+        }
+    }
+
+    /// Records an observed room encryption algorithm (e.g. `m.megolm.v1.aes-sha2` from Matrix sync
+    /// or discovery metadata) into the sticky per-session boundary tracker.
+    func observeConfidentialAlgorithm(
+        _ algorithm: String,
+        organisationId: String,
+        channelId: String,
+        isConfidential: Bool? = true
+    ) {
+        let boundary = confidentialBoundaryTracker.observeChannel(
+            organisationId: organisationId,
+            channelId: channelId,
+            isConfidential: isConfidential,
+            algorithm: algorithm,
+            encrypted: true
+        )
+        let unsupported = confidentialBoundaryTracker.unsupportedReason(
+            organisationId: organisationId,
+            channelId: channelId
+        ) ?? ConfidentialBoundaryTracker.unsupportedReason(forAlgorithm: algorithm)
+        if let active = activeConversation,
+           active.scope.organisationId == organisationId,
+           active.scope.channelId == channelId {
+            let scope = active.scope
+            revokeAndClearPlaintextConversation()
+            activateConfidentialConversation(scope: scope, boundary: boundary, unsupportedReason: unsupported)
+        }
+    }
+
+    /// Clean D-G5 production refusal for Pages/Docs on confidential or quarantined channels.
+    /// Returns `false` and presents `ConfidentialUnsupportedSheet(.confidentialPages)` when refused.
+    @discardableResult
+    func requestPages(for channel: WorkspaceChannel, organisationId: String) -> Bool {
+        if channel.isConfidential == true
+            || isChannelConfidentialOrQuarantined(organisationId: organisationId, channelId: channel.id) {
+            confidentialUnsupportedPrompt = ConfidentialUnsupportedPrompt(
+                reason: .confidentialPages,
+                channelName: channel.name
+            )
+            if let confidential = activeConfidentialConversation,
+               confidential.scope.organisationId == organisationId,
+               confidential.scope.channelId == channel.id {
+                confidential.requestPages()
+            }
+            return false
+        }
+        return true
+    }
+
+    /// Clean D-G5 production refusal for voice/video calls on confidential or quarantined channels.
+    /// Returns `false` and presents `ConfidentialUnsupportedSheet(.confidentialCalls)` when refused.
+    @discardableResult
+    func requestCall(for channel: WorkspaceChannel, organisationId: String) -> Bool {
+        if channel.isConfidential == true
+            || isChannelConfidentialOrQuarantined(organisationId: organisationId, channelId: channel.id) {
+            confidentialUnsupportedPrompt = ConfidentialUnsupportedPrompt(
+                reason: .confidentialCalls,
+                channelName: channel.name
+            )
+            if let confidential = activeConfidentialConversation,
+               confidential.scope.organisationId == organisationId,
+               confidential.scope.channelId == channel.id {
+                confidential.requestVoiceOrVideoCall()
+            }
+            return false
+        }
+        return true
+    }
+
+    private func revokeAndClearPlaintextConversation() {
+        nativeCalls?.coordinator.revoke()
+        nativeCalls?.stop()
+        nativeCalls = nil
+        resetReportSenderResolution()
+        activeConversation?.clear()
+        activeConversation = nil
+        activeMatrixTransport = nil
+        releaseConversationParent()
+    }
+
+    private func activateConfidentialConversation(
+        scope: ChannelConversationScope,
+        boundary: ConfidentialBoundaryState,
+        unsupportedReason: ConfidentialUnsupportedReason?
+    ) {
+        activeConfidentialConversation?.wipeAndClose()
+        activeConfidentialConversation = nil
+        releaseConversationParent()
+
+        let conversationFence = SessionFence()
+        let controller = (confidentialFeatureGate.isEnabled && unsupportedReason == nil)
+            ? confidentialConversationControllerFactory?(scope, conversationFence)
+            : nil
+        let sealer = confidentialAttachmentSealerFactory?(scope) ?? FailClosedConfidentialAttachmentSealer()
+        let confidentialModel = ConfidentialConversationModel(
+            scope: scope,
+            fence: conversationFence,
+            featureGate: confidentialFeatureGate,
+            initialBoundary: boundary,
+            unsupportedReason: unsupportedReason,
+            controller: controller,
+            attachmentSealer: sealer,
+            initialForeground: isSceneVisible
+        )
+        let parentFenceToken = activeSessionFence.registerCancellation { [weak confidentialModel] in
+            conversationFence.invalidate()
+            Task { @MainActor in
+                confidentialModel?.wipeAndClose()
+            }
+        }
+        conversationParentRegistration = (activeSessionFence, parentFenceToken)
+        activeConfidentialConversation = confidentialModel
+        router.conversationOpened(ChannelRef(organisationId: scope.organisationId, channelId: scope.channelId))
+    }
+
+    private func consumeMatrixEncryptionEvidence(
+        scope: ChannelConversationScope,
+        roomId: String,
+        batch: MatrixSyncBatch
+    ) {
+        let timelineEvents = batch.roomDeltas[roomId]?.events ?? batch.roomEvents[roomId] ?? []
+        let hasEncryptedTimelineEvent = timelineEvents.contains { event in
+            event.type == "m.room.encrypted" || event.type == "m.room.encryption"
+                || event.type == "io.kodera.room.confidential" || event.type == "io.kodera.room.security"
+        }
+        let algorithm = batch.roomEncryptionAlgorithms[roomId]
+        let observedEncrypted = batch.encryptedRooms.contains(roomId) || algorithm != nil || hasEncryptedTimelineEvent
+        guard observedEncrypted else { return }
+
+        let boundary = confidentialBoundaryTracker.observeChannel(
+            organisationId: scope.organisationId,
+            channelId: scope.channelId,
+            isConfidential: scope.isConfidential,
+            algorithm: algorithm,
+            encrypted: true
+        )
+        let unsupported = confidentialBoundaryTracker.unsupportedReason(
+            organisationId: scope.organisationId,
+            channelId: scope.channelId
+        ) ?? ConfidentialBoundaryTracker.unsupportedReason(forAlgorithm: algorithm)
+        if activeConversation?.scope == scope {
+            revokeAndClearPlaintextConversation()
+            activateConfidentialConversation(scope: scope, boundary: boundary, unsupportedReason: unsupported)
+        }
+    }
+
     func openChannel(_ channel: WorkspaceChannel, organisationId: String) {
         guard case .signedIn = phase, !workspaceIsSignedOut(organisationId),
               case .loaded = member,
@@ -1823,10 +2056,28 @@ final class AppSessionModel: ObservableObject {
               let scope = ChannelConversationScope(organisationId: organisationId, channel: currentChannel) else {
             return
         }
-        nativeCalls?.stop(); nativeCalls = nil
-        resetReportSenderResolution()
-        activeConversation?.clear()
-        releaseConversationParent()
+        let boundary = confidentialBoundaryTracker.observeChannel(
+            organisationId: organisationId,
+            channelId: currentChannel.id,
+            isConfidential: currentChannel.isConfidential
+        )
+        let stickyUnsupported = confidentialBoundaryTracker.unsupportedReason(
+            organisationId: organisationId,
+            channelId: currentChannel.id
+        )
+        revokeAndClearPlaintextConversation()
+        activeConfidentialConversation?.wipeAndClose()
+        activeConfidentialConversation = nil
+
+        if !boundary.permitsPlaintext || stickyUnsupported != nil {
+            activateConfidentialConversation(
+                scope: scope,
+                boundary: boundary,
+                unsupportedReason: stickyUnsupported
+            )
+            return
+        }
+
         let conversationFence = SessionFence()
         let parentFenceToken = activeSessionFence.registerCancellation {
             conversationFence.invalidate()
@@ -1853,15 +2104,38 @@ final class AppSessionModel: ObservableObject {
             onAuthenticatedSync: { [weak self] roomId, batch in
                 guard !conversationFence.isInvalidated else { return }
                 self?.nativeCalls?.coordinator.consumeAuthenticatedSync(batch, roomId: roomId)
+                self?.consumeMatrixEncryptionEvidence(scope: scope, roomId: roomId, batch: batch)
             },
             onTransportFailure: { [weak self] failure in
                 guard !conversationFence.isInvalidated else { return }
-                if failure == .accessEnded { self?.resetReportSenderResolution() }
+                if failure == .accessEnded {
+                    self?.resetReportSenderResolution()
+                    self?.activeConfidentialConversation?.handleAccessEnded()
+                }
                 self?.nativeCalls?.coordinator.consumeTransportFailure(failure)
             },
             onSecurityBoundaryChanged: { [weak self] in
                 guard !conversationFence.isInvalidated else { return }
                 self?.nativeCalls?.coordinator.revoke()
+                if let current = self?.activeConversation,
+                   current.scope == scope,
+                   current.isConfidential == true {
+                    let nextBoundary = self?.confidentialBoundaryTracker.observeChannel(
+                        organisationId: scope.organisationId,
+                        channelId: scope.channelId,
+                        isConfidential: true
+                    ) ?? .confidentialUnavailable
+                    let reason = self?.confidentialBoundaryTracker.unsupportedReason(
+                        organisationId: scope.organisationId,
+                        channelId: scope.channelId
+                    )
+                    self?.revokeAndClearPlaintextConversation()
+                    self?.activateConfidentialConversation(
+                        scope: scope,
+                        boundary: nextBoundary,
+                        unsupportedReason: reason
+                    )
+                }
             },
             onMessagesChanged: { [weak self] in
                 guard !conversationFence.isInvalidated else { return }
@@ -1887,7 +2161,9 @@ final class AppSessionModel: ObservableObject {
     func provisionNativeCalls(localPartyId: String, resolver: any NativeCallResolving,
                               media: any LiveKitWebRTCSession, tokens: any VoIPTokenRegistering) throws {
         guard case .signedIn = phase, case .loaded = member,
+              activeConfidentialConversation == nil,
               let scope = activeConversation?.scope, scope.kind == .audio, activeConversation?.isConfidential == false,
+              !isChannelConfidentialOrQuarantined(organisationId: scope.organisationId, channelId: scope.channelId),
               let transport = activeMatrixTransport else { throw KoderaMobileFfiError.authenticationFailed }
         nativeCalls?.stop()
         let coordinator = try NativeCallCoordinator(organisationId: scope.organisationId, localPartyId: localPartyId,
@@ -1901,6 +2177,8 @@ final class AppSessionModel: ObservableObject {
         resetReportSenderResolution()
         activeConversation?.clear()
         activeConversation = nil
+        activeConfidentialConversation?.wipeAndClose()
+        activeConfidentialConversation = nil
         activeMatrixTransport = nil
         releaseConversationParent()
         router.conversationClosed()
@@ -2310,10 +2588,20 @@ final class AppSessionModel: ObservableObject {
     func matrixAccessEnded(fence: SessionFence, account: VaultAccount, accountKey: String,
                            endedGeneration: UInt64) async {
         guard !fence.isInvalidated else { return }
-        if activeMatrixSession?.serverName == account.serverName, activeMatrixSession?.userId == account.userId,
-           matrixAccessEndedAccounts.generation(accountKey) <= endedGeneration {
+        let generationCurrent = matrixAccessEndedAccounts.generation(accountKey) <= endedGeneration
+        let matchesActiveMatrix = activeMatrixSession?.serverName == account.serverName
+            && activeMatrixSession?.userId == account.userId
+        let matchesActiveWorkspace = vaultBinding().map { $0.account == account } ?? true
+        if matchesActiveMatrix, generationCurrent {
             activeMatrixSession = nil
             resetReportSenderResolution()
+        }
+        if generationCurrent, (matchesActiveMatrix || matchesActiveWorkspace),
+           let confidential = activeConfidentialConversation {
+            confidential.handleAccessEnded()
+            activeConfidentialConversation = nil
+            releaseConversationParent()
+            router.conversationClosed()
         }
         await workspaceMatrixTransport?.forgetCachedSession(matchingServerName: account.serverName,
                                                             userId: account.userId, generationAtMost: endedGeneration)

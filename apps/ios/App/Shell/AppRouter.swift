@@ -52,10 +52,10 @@ final class AppRouter: ObservableObject {
         guard let session else { return }
         let ref = ChannelRef(organisationId: organisationId, channelId: channel.id)
         let route = AppRoute.channel(ref)
-        if channelsPath.last != route || session.activeConversation == nil {
+        if channelsPath.last != route || session.activeChannelScope == nil {
             session.openChannel(channel, organisationId: organisationId)
-            guard session.activeConversation?.scope.organisationId == ref.organisationId,
-                  session.activeConversation?.scope.channelId == ref.channelId else { return }
+            guard session.activeChannelScope?.organisationId == ref.organisationId,
+                  session.activeChannelScope?.channelId == ref.channelId else { return }
             if channelsPath != [route] { channelsPath = [route] }
         }
         tab = .channels
@@ -76,7 +76,7 @@ final class AppRouter: ObservableObject {
     private func reconcileChannel() {
         guard let session else { return }
         guard case let .channel(ref)? = channelsPath.last else {
-            if session.activeConversation != nil { session.closeChannel() }
+            if session.activeChannelScope != nil { session.closeChannel() }
             return
         }
         guard case let .loaded(snapshot) = session.workspace, snapshot.organisationId == ref.organisationId,
@@ -85,11 +85,11 @@ final class AppRouter: ObservableObject {
             channelsPath = []
             return
         }
-        if session.activeConversation?.scope.organisationId == ref.organisationId,
-           session.activeConversation?.scope.channelId == ref.channelId { return }
+        if session.activeChannelScope?.organisationId == ref.organisationId,
+           session.activeChannelScope?.channelId == ref.channelId { return }
         session.openChannel(channel, organisationId: ref.organisationId)
-        if session.activeConversation?.scope.organisationId != ref.organisationId ||
-            session.activeConversation?.scope.channelId != ref.channelId { channelsPath = [] }
+        if session.activeChannelScope?.organisationId != ref.organisationId ||
+            session.activeChannelScope?.channelId != ref.channelId { channelsPath = [] }
     }
 
     func handleIncomingURL(_ url: URL, allowedHosts: Set<String>? = nil) {

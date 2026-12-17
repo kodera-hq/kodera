@@ -4,6 +4,7 @@ import SwiftUI
 enum KChannelKind: String, CaseIterable, Identifiable, Sendable {
     case text
     case privateText
+    case confidential
     case readOnly
     case voice
     case aroundMe
@@ -13,7 +14,7 @@ enum KChannelKind: String, CaseIterable, Identifiable, Sendable {
     var icon: KIconName {
         switch self {
         case .text: .hash
-        case .privateText, .readOnly: .lock
+        case .privateText, .confidential, .readOnly: .lock
         case .voice: .speaker
         case .aroundMe: .aroundMe
         }
@@ -23,6 +24,7 @@ enum KChannelKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text, .aroundMe: nil
         case .privateText: "kit.channel.private"
+        case .confidential: "kit.channel.confidential"
         case .readOnly: "kit.channel.read_only"
         case .voice: "kit.channel.voice"
         }
@@ -223,6 +225,7 @@ struct KChannelRow: View {
     let title: String
     let subtitle: String?
     let kind: KChannelKind
+    let isConfidential: Bool
     let isUnread: Bool
     let mentionCount: Int
     let isSelected: Bool
@@ -236,6 +239,7 @@ struct KChannelRow: View {
         title: String,
         subtitle: String? = nil,
         kind: KChannelKind = .text,
+        isConfidential: Bool = false,
         isUnread: Bool = false,
         mentionCount: Int = 0,
         isSelected: Bool = false,
@@ -248,6 +252,7 @@ struct KChannelRow: View {
         self.title = title
         self.subtitle = subtitle
         self.kind = kind
+        self.isConfidential = isConfidential
         self.isUnread = isUnread
         self.mentionCount = mentionCount
         self.isSelected = isSelected
@@ -256,6 +261,22 @@ struct KChannelRow: View {
         self.isVoiceSoon = isVoiceSoon
         self.trailingBadgeText = trailingBadgeText
         self.action = action
+    }
+
+    /// Plaintext excerpts are strictly suppressed on confidential or quarantined channel rows.
+    static func effectiveSubtitle(
+        subtitle: String?,
+        isConfidential: Bool,
+        kind: KChannelKind,
+        isArchived: Bool
+    ) -> String? {
+        if (isConfidential || kind == .confidential) && !isArchived {
+            return nil
+        }
+        guard let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return subtitle
     }
 
     var body: some View {
@@ -276,11 +297,21 @@ struct KChannelRow: View {
             .map { $0.localizedString() }
             .joined(separator: ", ")
 
+        let displayedSubtitle = Self.effectiveSubtitle(
+            subtitle: subtitle,
+            isConfidential: isConfidential,
+            kind: kind,
+            isArchived: isArchived
+        )
+        let leadingIconColor: Color = (kind == .confidential || isConfidential) && !isArchived && !isMuted && !isSelected
+            ? palette.accentInk
+            : colors.icon
+
         Button(action: { action?() }) {
             layout {
                 HStack(alignment: alignment, spacing: spacing) {
                     KIcon(kind.icon, size: .md)
-                        .foregroundStyle(colors.icon)
+                        .foregroundStyle(leadingIconColor)
                         .padding(.top, dynamicTypeSize.isAccessibilitySize ? KoderaTokens.Space.s1 : 0)
 
                     VStack(alignment: .leading, spacing: KoderaTokens.Space.s1 / 2) {
@@ -291,8 +322,8 @@ struct KChannelRow: View {
                             .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
                             .multilineTextAlignment(.leading)
 
-                        if let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text(verbatim: subtitle)
+                        if let displayedSubtitle {
+                            Text(verbatim: displayedSubtitle)
                                 .koderaTextStyle(.footnote)
                                 .foregroundStyle(colors.subtitle)
                                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)

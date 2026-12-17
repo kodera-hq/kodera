@@ -23,6 +23,7 @@ struct DeveloperDiagnosticsView: View {
     let voiceScope: VoiceCallScope?
     let passkeyOrganisationId: String?
     let docsScope: DocsWorkspaceScope?
+    var confidentialDocsChannelName: String? = nil
     let soundScope: SoundPreferencesScope?
     let pollScope: ChannelPollScope?
     let preferencesScope: WorkspacePreferencesScope?
@@ -88,7 +89,7 @@ struct DeveloperDiagnosticsView: View {
         switch card {
         case .voiceCallDock: VoiceCallDockCard(scope: voiceScope)
         case .passkeyDeviceBinding: PasskeyDeviceBindingCard(organisationId: passkeyOrganisationId)
-        case .docsWorkspace: DocsWorkspaceCard(scope: docsScope)
+        case .docsWorkspace: DocsWorkspaceCard(scope: docsScope, confidentialChannelName: confidentialDocsChannelName)
         case .soundPreferences: SoundPreferencesCard(scope: soundScope)
         case .channelPoll: ChannelPollCard(scope: pollScope)
         case .workspacePreferences: WorkspacePreferencesCard(scope: preferencesScope)

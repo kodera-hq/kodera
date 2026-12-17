@@ -6,9 +6,11 @@ import KoderaDomain
 /// Read-only local metadata. This composition neither provisions Docs nor opens document URLs.
 struct DocsWorkspaceCard: View {
     let scope: DocsWorkspaceScope?
+    var confidentialChannelName: String? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.kodera) private var kodera
     @State private var coordinator = DocsWorkspaceCoordinator()
+    @State private var showingConfidentialRefusal = false
 
     private var palette: KoderaTokens.Palette {
         kodera.resolvedPalette(for: colorScheme)
@@ -26,7 +28,24 @@ struct DocsWorkspaceCard: View {
             Text("docs.disclosure").font(NativeTypography.body)
                 .fixedSize(horizontal: false, vertical: true)
             if scope == nil {
-                Text("docs.channel_unavailable").font(NativeTypography.caption).foregroundStyle(palette.ink2)
+                if let confidentialChannelName {
+                    KBanner(
+                        Text("confidential.unsupported_pages_message"),
+                        tone: .warn,
+                        actionLabel: Text("confidential.unsupported_pages_title")
+                    ) {
+                        showingConfidentialRefusal = true
+                    }
+                    .sheet(isPresented: $showingConfidentialRefusal) {
+                        ConfidentialUnsupportedSheet(
+                            reason: .confidentialPages,
+                            channelName: confidentialChannelName
+                        )
+                        .kSheetChrome()
+                    }
+                } else {
+                    Text("docs.channel_unavailable").font(NativeTypography.caption).foregroundStyle(palette.ink2)
+                }
             }
             if preview {
                 Text("docs.preview_pads").font(NativeTypography.caption).foregroundStyle(palette.ink2)

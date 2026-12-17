@@ -1,0 +1,1616 @@
+import Foundation
+import SwiftUI
+import XCTest
+@testable import KoderaAuth
+import KoderaDomain
+@testable import Kodera
+@testable import KoderaClient
+
+@MainActor
+final class ConfidentialConversationAppTests: XCTestCase {
+    private let orgId = "11111111-1111-4111-8111-111111111111"
+    private let secondOrgId = "11111111-1111-4111-8111-111111111112"
+    private let channelId = "22222222-2222-4222-8222-222222222222"
+    private let secondChannelId = "22222222-2222-4222-8222-222222222223"
+    private let audioChannelId = "22222222-2222-4222-8222-222222222224"
+    private let roomId = "33333333-3333-4333-8333-333333333333"
+    private let ownDeviceId = "44444444-4444-4444-8444-444444444444"
+    private let peerDeviceId = "55555555-5555-4555-8555-555555555555"
+
+    private var enabledDebugGate: ConfidentialRelayFeatureGate {
+        ConfidentialRelayFeatureGate(
+            buildChannel: .debug,
+            environment: { $0 == ConfidentialRelayFeatureGate.environmentVariable ? "true" : nil }
+        )
+    }
+
+    private func confidentialScope(
+        channelId: String? = nil,
+        kind: WorkspaceChannelKind = .text,
+        isConfidential: Bool? = true
+    ) throws -> ChannelConversationScope {
+        let channel = WorkspaceChannel(
+            id: channelId ?? self.channelId,
+            kind: kind,
+            name: kind == .audio ? "secret-voice" : "secret-ops",
+            templateKey: nil,
+            topic: "Top secret topic",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: isConfidential
+        )
+        return try XCTUnwrap(ChannelConversationScope(organisationId: orgId, channel: channel))
+    }
+
+    // MARK: - Release & Feature Gate Fail-Closed
+
+    func testReleaseDisabledGateFailsClosedWithZeroPlaintextFallback() async throws {
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [
+                    ConfidentialTimelineItem(
+                        id: "m1",
+                        sequence: 1,
+                        senderDeviceId: peerDeviceId,
+                        isOwn: false,
+                        state: .delivered,
+                        text: "Should never load in Release"
+                    )
+                ]
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: .disabled,
+            controller: controller
+        )
+
+        XCTAssertEqual(model.surfaceState, .releaseDisabled)
+        XCTAssertFalse(model.permitsPlaintext)
+        XCTAssertFalse(model.surfaceState.isComposerVisible)
+        XCTAssertFalse(model.surfaceState.isComposerEnabled)
+        XCTAssertFalse(model.surfaceState.showsRetryAction)
+        XCTAssertFalse(model.canSend)
+
+        await model.load()
+        await model.retry()
+        model.composerText = "Attempt in release"
+        let sent = await model.sendEncryptedMessage()
+
+        XCTAssertFalse(sent)
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertEqual(model.surfaceState, .releaseDisabled)
+        let loadCalls = await controller.loadCalls
+        let sendCalls = await controller.sendCalls
+        XCTAssertEqual(loadCalls, 0, "Controller must never be invoked when feature gate is disabled")
+        XCTAssertEqual(sendCalls, 0)
+    }
+
+    func testFeatureDisabledInDebugFailsClosed() throws {
+        let debugOffGate = ConfidentialRelayFeatureGate(
+            buildChannel: .debug,
+            environment: { _ in nil }
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: debugOffGate
+        )
+        XCTAssertEqual(model.surfaceState, .featureDisabled)
+        XCTAssertFalse(model.permitsPlaintext)
+        XCTAssertFalse(model.canSend)
+    }
+
+    // MARK: - Device Lock, Awaiting Keys, Verified/Unverified, Rekey
+
+    func testDeviceLockedUnlocksIntoReadyVerifiedAndUnverifiedStates() async throws {
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(surfaceState: .deviceLocked),
+            onUnlock: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .unverified, rekeyRequired: false),
+                epoch: 1,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+
+        await model.load()
+        XCTAssertEqual(model.surfaceState, .deviceLocked)
+        XCTAssertFalse(model.surfaceState.isComposerVisible)
+
+        await model.unlockDevice()
+        XCTAssertEqual(model.surfaceState, .ready(verification: .unverified, rekeyRequired: false))
+        XCTAssertEqual(model.boundaryState, .confidentialUnverified)
+        XCTAssertEqual(model.boundaryBadgeKey, "confidential.boundary_unverified")
+        XCTAssertTrue(model.surfaceState.isComposerEnabled)
+    }
+
+    func testAwaitingKeysHidesCreateWhenRoomExistsAndCreatesWhenAbsent() async throws {
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .awaitingKeys(ownDeviceId: ownDeviceId, roomExists: false),
+                ownDeviceId: ownDeviceId
+            ),
+            onRetry: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 1,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId
+            ),
+            onCreate: ConfidentialConversationSnapshot(
+                surfaceState: .awaitingKeys(ownDeviceId: ownDeviceId, roomExists: true),
+                ownDeviceId: ownDeviceId
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+
+        await model.load()
+        XCTAssertEqual(model.surfaceState, .awaitingKeys(ownDeviceId: ownDeviceId, roomExists: false))
+        XCTAssertTrue(model.surfaceState.showsCreateRoomAction)
+        XCTAssertFalse(model.surfaceState.showsRetryAction)
+
+        await model.createRoom()
+        XCTAssertEqual(model.surfaceState, .awaitingKeys(ownDeviceId: ownDeviceId, roomExists: true))
+        XCTAssertFalse(model.surfaceState.showsCreateRoomAction, "Create must be hidden when roomExists == true")
+        XCTAssertTrue(model.surfaceState.showsRetryAction)
+
+        await model.retry()
+        XCTAssertEqual(model.surfaceState, .ready(verification: .verified, rekeyRequired: false))
+        XCTAssertEqual(model.boundaryState, .confidentialVerified)
+        XCTAssertEqual(model.boundaryBadgeKey, "confidential.boundary_verified")
+    }
+
+    func testRekeyRequiredDisablesComposerAndBlocksSending() async throws {
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: true),
+                epoch: 4,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+
+        await model.load()
+        XCTAssertEqual(model.surfaceState, .ready(verification: .verified, rekeyRequired: true))
+        XCTAssertEqual(model.boundaryState, .confidentialUnverified)
+        XCTAssertTrue(model.surfaceState.isComposerVisible)
+        XCTAssertFalse(model.surfaceState.isComposerEnabled)
+
+        model.composerText = "Must not send during rekey"
+        XCTAssertFalse(model.canSend)
+        let sent = await model.sendEncryptedMessage()
+        XCTAssertFalse(sent)
+        let sendCalls = await controller.sendCalls
+        XCTAssertEqual(sendCalls, 0)
+    }
+
+    // MARK: - Terminal Stops & Transient Failure
+
+    func testTerminalStopsHideComposerOfferNoRetryAndPreserveReadOnlyHistory() async throws {
+        for stop in [ConfidentialRoomTerminalStop.reAdmissionRequired, .catchUpRequired] {
+            let existingItem = ConfidentialTimelineItem(
+                id: "hist-1",
+                sequence: 7,
+                senderDeviceId: peerDeviceId,
+                isOwn: false,
+                state: .delivered,
+                text: "Read-only archived secret"
+            )
+            let controller = MockConfidentialConversationController(
+                initial: ConfidentialConversationSnapshot(
+                    surfaceState: .terminalStop(stop),
+                    epoch: 5,
+                    roomId: roomId,
+                    ownDeviceId: ownDeviceId,
+                    items: [existingItem]
+                )
+            )
+            let model = ConfidentialConversationModel(
+                scope: try confidentialScope(),
+                featureGate: enabledDebugGate,
+                controller: controller
+            )
+
+            await model.load()
+            XCTAssertEqual(model.surfaceState, .terminalStop(stop))
+            XCTAssertFalse(model.surfaceState.showsRetryAction)
+            XCTAssertFalse(model.surfaceState.isComposerVisible)
+            XCTAssertFalse(model.surfaceState.isComposerEnabled)
+            XCTAssertEqual(model.items, [existingItem])
+
+            // Retry and send must be strict no-ops on terminal stop.
+            await model.retry()
+            model.composerText = "Cannot send"
+            let sent = await model.sendEncryptedMessage()
+            XCTAssertFalse(sent)
+            let retryCalls = await controller.retryCalls
+            let sendCalls = await controller.sendCalls
+            XCTAssertEqual(retryCalls, 0)
+            XCTAssertEqual(sendCalls, 0)
+        }
+    }
+
+    func testTransientFailureOffersRetryAndPreservesReadOnlyHistory() async throws {
+        let existingItem = ConfidentialTimelineItem(
+            id: "hist-2",
+            sequence: 2,
+            senderDeviceId: peerDeviceId,
+            isOwn: false,
+            state: .delivered,
+            text: "Kept across transient network error"
+        )
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .transientFailure(.network),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [existingItem]
+            ),
+            onRetry: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [existingItem]
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+
+        await model.load()
+        XCTAssertEqual(model.surfaceState, .transientFailure(.network))
+        XCTAssertTrue(model.surfaceState.showsRetryAction)
+        XCTAssertEqual(model.items, [existingItem])
+
+        await model.retry()
+        XCTAssertEqual(model.surfaceState, .ready(verification: .verified, rekeyRequired: false))
+        XCTAssertEqual(model.items, [existingItem])
+    }
+
+    // MARK: - Encrypted Composer Bounds & Sealed Attachments
+
+    func testEncryptedComposerEnforcesPlaintextBoundsAndSendsEncrypted() async throws {
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 1,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+
+        // Over 4,000 UTF-16 code units must fail before hitting controller.
+        model.composerText = String(repeating: "x", count: 4_001)
+        let rejectedLong = await model.sendEncryptedMessage()
+        XCTAssertFalse(rejectedLong)
+        XCTAssertEqual(model.validationErrorKey, "confidential.validation_too_long")
+        let sendsAfterLong = await controller.sendCalls
+        XCTAssertEqual(sendsAfterLong, 0)
+
+        // Valid encrypted send succeeds and clears composer.
+        model.composerText = "Hello confidential team"
+        let sent = await model.sendEncryptedMessage()
+        XCTAssertTrue(sent)
+        XCTAssertNil(model.validationErrorKey)
+        XCTAssertEqual(model.composerText, "")
+        XCTAssertEqual(model.items.last?.text, "Hello confidential team")
+        XCTAssertEqual(model.items.last?.state, .delivered)
+    }
+
+    func testSealedAttachmentsEnforceCapAndNeverFallBackToPlaintextUpload() async throws {
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 1,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId
+            )
+        )
+
+        // Fail-closed default sealer refuses attachment send and never falls back to plaintext.
+        let failClosedModel = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller,
+            attachmentSealer: FailClosedConfidentialAttachmentSealer()
+        )
+        await failClosedModel.load()
+
+        // Over 25 MiB - 16 B is rejected at staging time.
+        let oversized = Data(count: ConfidentialMessageBounds.maxAttachmentPlaintextBytes + 1)
+        XCTAssertFalse(
+            failClosedModel.stageAttachment(
+                filename: "huge.bin",
+                mimeType: "application/octet-stream",
+                plaintext: oversized
+            )
+        )
+        XCTAssertEqual(failClosedModel.validationErrorKey, "confidential.validation_attachment_too_large")
+
+        // Stage 4 valid files, 5th is rejected.
+        for idx in 1...4 {
+            XCTAssertTrue(
+                failClosedModel.stageAttachment(
+                    filename: "doc-\(idx).txt",
+                    mimeType: "text/plain",
+                    plaintext: Data("part \(idx)".utf8)
+                )
+            )
+        }
+        XCTAssertFalse(
+            failClosedModel.stageAttachment(
+                filename: "doc-5.txt",
+                mimeType: "text/plain",
+                plaintext: Data("part 5".utf8)
+            )
+        )
+        XCTAssertEqual(failClosedModel.validationErrorKey, "confidential.validation_attachment_limit")
+
+        // Attempt to send with fail-closed sealer fails cleanly without calling controller.
+        let failClosedSent = await failClosedModel.sendEncryptedMessage()
+        XCTAssertFalse(failClosedSent)
+        XCTAssertEqual(failClosedModel.validationErrorKey, "confidential.validation_attachment_unavailable")
+        let sendsAfterFailClosed = await controller.sendCalls
+        XCTAssertEqual(sendsAfterFailClosed, 0)
+
+        // With a working sealed attachment boundary, opaque application/octet-stream descriptor is used.
+        let sealer = RecordingConfidentialAttachmentSealer()
+        let sealedModel = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller,
+            attachmentSealer: sealer
+        )
+        await sealedModel.load()
+        XCTAssertTrue(
+            sealedModel.stageAttachment(
+                filename: "plan.pdf",
+                mimeType: "application/pdf",
+                plaintext: Data("sealed-bytes".utf8)
+            )
+        )
+        sealedModel.composerText = "See sealed file"
+        let sentSealed = await sealedModel.sendEncryptedMessage()
+        XCTAssertTrue(sentSealed)
+        let lastSentAttachments = await controller.lastSentAttachments
+        XCTAssertEqual(lastSentAttachments.count, 1)
+        XCTAssertEqual(lastSentAttachments.first?.storage.contentType, "application/octet-stream")
+        XCTAssertEqual(lastSentAttachments.first?.secret.originalFilename, "plan.pdf")
+        XCTAssertTrue(sealedModel.stagedAttachments.isEmpty)
+    }
+
+    // MARK: - Unsupported Features (D-G5) & Channel List Lock / Redaction
+
+    func testUnsupportedFeaturesRefuseLegacyMegolmCallsAndPagesCleanly() throws {
+        let megolmModel = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            unsupportedReason: .legacyEncryption
+        )
+        XCTAssertEqual(megolmModel.surfaceState, .unsupportedFeature(.legacyEncryption))
+        XCTAssertFalse(megolmModel.permitsPlaintext)
+        XCTAssertFalse(megolmModel.surfaceState.isComposerVisible)
+
+        let audioModel = ConfidentialConversationModel(
+            scope: try confidentialScope(channelId: audioChannelId, kind: .audio),
+            featureGate: enabledDebugGate
+        )
+        XCTAssertEqual(audioModel.surfaceState, .unsupportedFeature(.confidentialCalls))
+        XCTAssertFalse(audioModel.permitsPlaintext)
+
+        let textModel = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate
+        )
+        textModel.requestVoiceOrVideoCall()
+        XCTAssertEqual(textModel.unsupportedActionReason, .confidentialCalls)
+        textModel.dismissUnsupportedAction()
+        XCTAssertNil(textModel.unsupportedActionReason)
+        textModel.requestPages()
+        XCTAssertEqual(textModel.unsupportedActionReason, .confidentialPages)
+    }
+
+    func testChannelListDisplaysDistinctLockBadgeAndRedactsPlaintextExcerpts() {
+        let ordinary = WorkspaceChannel(
+            id: channelId,
+            kind: .text,
+            name: "general",
+            templateKey: nil,
+            topic: "Public topic",
+            lifecycle: .active,
+            roomState: .pending,
+            isConfidential: false
+        )
+        let confidential = WorkspaceChannel(
+            id: secondChannelId,
+            kind: .text,
+            name: "board-private",
+            templateKey: nil,
+            topic: "Confidential excerpt that must never show",
+            lifecycle: .active,
+            roomState: .pending,
+            isConfidential: true
+        )
+        let confidentialVoice = WorkspaceChannel(
+            id: audioChannelId,
+            kind: .audio,
+            name: "war-room",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: true
+        )
+        let radio = ConfidentialTestRadioDriver()
+        let screen = ChannelListScreen(
+            organisationName: "Samourai",
+            snapshot: WorkspaceSnapshot(
+                organisationId: orgId,
+                state: .initialised,
+                setup: WorkspaceSetup(state: .ready, reason: nil),
+                canInitialise: false,
+                id: nil,
+                categories: [],
+                uncategorisedChannels: [ordinary, confidential, confidentialVoice]
+            ),
+            isWorkspaceLoaded: true,
+            isRefreshing: false,
+            failureKey: nil,
+            workspaceSignOutNotice: nil,
+            canRetryChannels: true,
+            proximityRadioSession: VoluntaryProximityRadioSession(gattDriver: radio, bonjourDriver: radio),
+            onRefresh: {},
+            onOpenProximity: {},
+            onSignOutWorkspace: {},
+            onOpenChannel: { _, _ in },
+            confidentialChannelIds: [secondChannelId, audioChannelId]
+        )
+
+        let ordinaryRow = screen.channelRow(ordinary, organisationId: orgId)
+        XCTAssertEqual(ordinaryRow.kind, .text)
+        XCTAssertEqual(ordinaryRow.kind.icon, .hash, "Ordinary channel must never show a padlock")
+        XCTAssertFalse(ordinaryRow.isConfidential)
+        XCTAssertNil(ordinaryRow.trailingBadgeText)
+
+        let confidentialRow = screen.channelRow(confidential, organisationId: orgId)
+        XCTAssertEqual(confidentialRow.kind, .confidential)
+        XCTAssertEqual(confidentialRow.kind.icon, .lock)
+        XCTAssertTrue(confidentialRow.isConfidential)
+        XCTAssertNil(confidentialRow.subtitle, "Confidential row must redact/suppress plaintext excerpts")
+        XCTAssertNotNil(confidentialRow.trailingBadgeText)
+
+        let voiceRow = screen.channelRow(confidentialVoice, organisationId: orgId)
+        XCTAssertTrue(voiceRow.isConfidential)
+        XCTAssertFalse(voiceRow.isVoiceSoon)
+        XCTAssertNotNil(voiceRow.trailingBadgeText)
+
+        // Defense-in-depth excerpt redaction directly on KChannelRow.
+        XCTAssertNil(
+            KChannelRow.effectiveSubtitle(
+                subtitle: "Sensitive message excerpt",
+                isConfidential: true,
+                kind: .confidential,
+                isArchived: false
+            )
+        )
+        XCTAssertEqual(
+            KChannelRow.effectiveSubtitle(
+                subtitle: "Ordinary preview",
+                isConfidential: false,
+                kind: .text,
+                isArchived: false
+            ),
+            "Ordinary preview"
+        )
+    }
+
+    // MARK: - Memory Wipe & Session Fencing on Switch, Quarantine, AccessEnded, SignOut
+
+    func testWipeAndCloseAndQuarantineImmediatelyClearDecryptedMessagesAndFenceStaleReplies() async throws {
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 3,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [
+                    ConfidentialTimelineItem(
+                        id: "secret-1",
+                        sequence: 1,
+                        senderDeviceId: peerDeviceId,
+                        isOwn: false,
+                        state: .delivered,
+                        text: "Decrypted secret payload"
+                    )
+                ]
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+        XCTAssertEqual(model.items.count, 1)
+        model.composerText = "Draft secret"
+
+        // Quarantine wipes immediately and refuses further loads.
+        model.applyQuarantine(.markerRemoved)
+        XCTAssertEqual(model.surfaceState, .quarantined(reason: .markerRemoved))
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertEqual(model.composerText, "")
+        XCTAssertTrue(model.stagedAttachments.isEmpty)
+        await model.load()
+        XCTAssertTrue(model.items.isEmpty)
+
+        // Fresh model wiped by handleAccessEnded / wipeAndClose.
+        let model2 = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model2.load()
+        XCTAssertEqual(model2.items.count, 1)
+        model2.composerText = "Another draft"
+        model2.handleAccessEnded()
+        XCTAssertTrue(model2.fence.isInvalidated)
+        XCTAssertTrue(model2.items.isEmpty)
+        XCTAssertEqual(model2.composerText, "")
+        XCTAssertNil(model2.epoch)
+        XCTAssertNil(model2.roomId)
+    }
+
+    func testAppSessionModelRoutesConfidentialChannelsWipesOnSwitchOrgAndSignOutAndQuarantinesDowngrade() async throws {
+        let secretChannel = WorkspaceChannel(
+            id: channelId,
+            kind: .text,
+            name: "secret-board",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: true
+        )
+        let ordinaryChannel = WorkspaceChannel(
+            id: secondChannelId,
+            kind: .text,
+            name: "general",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: false
+        )
+        let snapshot1 = WorkspaceSnapshot(
+            organisationId: orgId,
+            state: .initialised,
+            setup: WorkspaceSetup(state: .ready, reason: nil),
+            canInitialise: false,
+            id: "ws-1",
+            categories: [],
+            uncategorisedChannels: [secretChannel, ordinaryChannel]
+        )
+        let downgradedChannel = WorkspaceChannel(
+            id: channelId,
+            kind: .text,
+            name: "secret-board",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: false
+        )
+        let downgradedSnapshot = WorkspaceSnapshot(
+            organisationId: orgId,
+            state: .initialised,
+            setup: WorkspaceSetup(state: .ready, reason: nil),
+            canInitialise: false,
+            id: "ws-1",
+            categories: [],
+            uncategorisedChannels: [downgradedChannel, ordinaryChannel]
+        )
+
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [
+                    ConfidentialTimelineItem(
+                        id: "msg-1",
+                        sequence: 1,
+                        senderDeviceId: peerDeviceId,
+                        isOwn: false,
+                        state: .delivered,
+                        text: "Top secret message"
+                    )
+                ]
+            )
+        )
+
+        let defaultsSuite = "io.kodera.tests.confidential.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))
+        defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+        defaults.set(true, forKey: "io.kodera.app.session.vault_installed")
+
+        let workspaceBox = ConfidentialWorkspaceBox(snapshot: snapshot1)
+        let memberJSON = """
+        {
+          "id": "11111111-2222-4333-8444-555555555555",
+          "email": "alice@example.org",
+          "display_name": "Alice",
+          "organisations": [
+            { "organisation": { "id": "\(orgId)", "slug": "org-1", "name": "Org 1", "realm": "community" }, "role": "org_owner", "state": "active" },
+            { "organisation": { "id": "\(secondOrgId)", "slug": "org-2", "name": "Org 2", "realm": "community" }, "role": "member", "state": "active" }
+          ]
+        }
+        """
+        ConfidentialMeURLProtocol.setMemberBody(Data(memberJSON.utf8))
+        defer { ConfidentialMeURLProtocol.setMemberBody(nil) }
+
+        let service = ConfidentialStubSignInService(
+            session: Session(issuer: "https://auth.kodera.io/realms/community", realm: "community")
+        )
+        let config = AppConfiguration.read(
+            { key in
+                switch key {
+                case "KoderaCoreOrigin": "https://core.kodera.test"
+                case "KoderaIssuerOrigins": "https://auth.kodera.io"
+                case "KoderaClientID": "kodera-ios"
+                default: ""
+                }
+            },
+            loopback: .refuse,
+            admitsDevelopmentIssuer: false
+        )
+        let targetSecondOrgId = self.secondOrgId
+        let session = AppSessionModel(
+            configuration: config,
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokenService in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: tokenService,
+                    protocolClass: ConfidentialMeURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            fetchWorkspace: { requestedOrg in
+                if requestedOrg == targetSecondOrgId {
+                    return .loaded(
+                        WorkspaceSnapshot(
+                            organisationId: targetSecondOrgId,
+                            state: .initialised,
+                            setup: WorkspaceSetup(state: .ready, reason: nil),
+                            canInitialise: false,
+                            id: "ws-2",
+                            categories: [],
+                            uncategorisedChannels: []
+                        )
+                    )
+                }
+                return .loaded(await workspaceBox.current())
+            },
+            confidentialFeatureGate: enabledDebugGate,
+            confidentialConversationControllerFactory: { _, _ in controller }
+        )
+        session.setForeground(true)
+        await session.start()
+        try await waitUntil {
+            if case .loaded = session.workspace { return true }
+            return false
+        }
+
+        // Open confidential channel -> activeConfidentialConversation created, activeConversation stays nil!
+        session.openChannel(secretChannel, organisationId: orgId)
+        let confidential = try XCTUnwrap(session.activeConfidentialConversation)
+        XCTAssertNil(session.activeConversation)
+        await confidential.load()
+        XCTAssertEqual(confidential.items.count, 1)
+
+        // Switch to ordinary channel -> previous confidential conversation is wiped immediately!
+        session.openChannel(ordinaryChannel, organisationId: orgId)
+        XCTAssertNil(session.activeConfidentialConversation)
+        XCTAssertNotNil(session.activeConversation)
+        XCTAssertTrue(confidential.fence.isInvalidated)
+        XCTAssertTrue(confidential.items.isEmpty)
+
+        // Reopen confidential channel, then simulate server removing confidential marker -> sticky QUARANTINE!
+        session.openChannel(secretChannel, organisationId: orgId)
+        let confidential2 = try XCTUnwrap(session.activeConfidentialConversation)
+        await confidential2.load()
+        XCTAssertEqual(confidential2.items.count, 1)
+
+        await workspaceBox.set(downgradedSnapshot)
+        session.retryChannels()
+        try await waitUntil {
+            confidential2.surfaceState == .quarantined(reason: .markerRemoved)
+        }
+        XCTAssertTrue(confidential2.items.isEmpty, "Quarantine must immediately wipe decrypted messages")
+
+        // Attempting to reopen the downgraded channel MUST stay quarantined and NEVER open plaintext!
+        session.openChannel(downgradedChannel, organisationId: orgId)
+        XCTAssertNil(session.activeConversation)
+        XCTAssertEqual(
+            session.activeConfidentialConversation?.surfaceState,
+            .quarantined(reason: .markerRemoved)
+        )
+
+        // Switching organisation wipes and closes active confidential conversation!
+        let activeBeforeOrgSwitch = try XCTUnwrap(session.activeConfidentialConversation)
+        session.selectOrganisation(id: secondOrgId)
+        try await waitUntil {
+            session.activeConfidentialConversation == nil
+        }
+        XCTAssertTrue(activeBeforeOrgSwitch.fence.isInvalidated)
+
+        // Sign-out clears the session's boundary tracker as well.
+        session.signOut()
+        try await waitUntil {
+            session.phase == .signedOut
+        }
+        XCTAssertFalse(session.isChannelConfidentialOrQuarantined(organisationId: orgId, channelId: channelId))
+
+        await session.stopForTeardown()
+    }
+
+    // MARK: - r2 Review Regression Tests (P0 + P1 + D-G5 Production Wiring)
+
+    func testOrdinaryToConfidentialTransitionRevokesPlaintextEvenWhenReopenReturnsEarly() async throws {
+        let ordinaryChannel = WorkspaceChannel(
+            id: channelId,
+            kind: .text,
+            name: "ops",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: false
+        )
+        let upgradedWhileSetupPending = WorkspaceChannel(
+            id: channelId,
+            kind: .text,
+            name: "ops",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: true
+        )
+        let initialSnapshot = WorkspaceSnapshot(
+            organisationId: orgId,
+            state: .initialised,
+            setup: WorkspaceSetup(state: .ready, reason: nil),
+            canInitialise: false,
+            id: "ws-1",
+            categories: [],
+            uncategorisedChannels: [ordinaryChannel]
+        )
+        let pendingSetupSnapshot = WorkspaceSnapshot(
+            organisationId: orgId,
+            state: .initialised,
+            setup: WorkspaceSetup(state: .pending, reason: nil),
+            canInitialise: false,
+            id: "ws-1",
+            categories: [],
+            uncategorisedChannels: [upgradedWhileSetupPending]
+        )
+
+        let workspaceBox = ConfidentialWorkspaceBox(snapshot: initialSnapshot)
+        let (session, cleanup) = try await makeLoadedSession(workspaceBox: workspaceBox)
+        defer { cleanup() }
+
+        session.openChannel(ordinaryChannel, organisationId: orgId)
+        let plaintextConversation = try XCTUnwrap(session.activeConversation)
+        XCTAssertFalse(plaintextConversation.fence.isInvalidated)
+
+        // Channel becomes confidential while workspace setup is .pending (openChannel returns early).
+        await workspaceBox.set(pendingSetupSnapshot)
+        session.retryChannels()
+        try await waitUntil {
+            session.activeConversation == nil
+        }
+
+        XCTAssertTrue(
+            plaintextConversation.fence.isInvalidated,
+            "Plaintext conversation fence must be invalidated synchronously even if confidential reopen returns early"
+        )
+        XCTAssertNil(session.activeConversation)
+        XCTAssertNil(session.activeConfidentialConversation)
+        XCTAssertTrue(session.router.channelsPath.isEmpty)
+
+        await session.stopForTeardown()
+    }
+
+    func testMatrixEncryptionObservationStaysStickyAcrossCloseAndReopenAndUnknownStaysFailClosed() async throws {
+        let unknownChannel = WorkspaceChannel(
+            id: secondChannelId,
+            kind: .text,
+            name: "unknown-meta",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: nil
+        )
+        let ordinaryChannel = WorkspaceChannel(
+            id: channelId,
+            kind: .text,
+            name: "general",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: false
+        )
+        let snapshot = WorkspaceSnapshot(
+            organisationId: orgId,
+            state: .initialised,
+            setup: WorkspaceSetup(state: .ready, reason: nil),
+            canInitialise: false,
+            id: "ws-1",
+            categories: [],
+            uncategorisedChannels: [ordinaryChannel, unknownChannel]
+        )
+        let matrixRoomId = "!enc-test:kodera.test"
+        var encryptedBatch = MatrixSyncBatch(nextBatch: "s2", roomEvents: [:])
+        encryptedBatch.encryptedRooms = [matrixRoomId]
+        let mockTransport = StubEncryptedMatrixTransport(
+            roomId: matrixRoomId,
+            syncBatch: encryptedBatch
+        )
+
+        let workspaceBox = ConfidentialWorkspaceBox(snapshot: snapshot)
+        let (session, cleanup) = try await makeLoadedSession(
+            workspaceBox: workspaceBox,
+            conversationTransportFactory: { _, _ in mockTransport }
+        )
+        defer { cleanup() }
+
+        // Unknown confidentiality (nil) MUST NOT enter the ordinary plaintext timeline or start sync.
+        session.openChannel(unknownChannel, organisationId: orgId)
+        XCTAssertNil(session.activeConversation)
+        let unknownConfidential = try XCTUnwrap(session.activeConfidentialConversation)
+        XCTAssertFalse(unknownConfidential.permitsPlaintext)
+        XCTAssertFalse(unknownConfidential.surfaceState.isComposerVisible)
+
+        // Ordinary channel observes Matrix encryption during sync -> immediate teardown + sticky quarantine.
+        session.openChannel(ordinaryChannel, organisationId: orgId)
+        let ordinaryConversation = try XCTUnwrap(session.activeConversation)
+        await ordinaryConversation.bootstrap()
+        await ordinaryConversation.refreshSync()
+
+        XCTAssertNil(session.activeConversation)
+        XCTAssertTrue(ordinaryConversation.fence.isInvalidated)
+        XCTAssertEqual(
+            session.activeConfidentialConversation?.surfaceState,
+            .quarantined(reason: .markerRemoved)
+        )
+
+        // Close and reopen -> sticky boundary survives across close/reopen and NEVER returns to plaintext!
+        session.closeChannel()
+        session.openChannel(ordinaryChannel, organisationId: orgId)
+        XCTAssertNil(session.activeConversation)
+        XCTAssertEqual(
+            session.activeConfidentialConversation?.surfaceState,
+            .quarantined(reason: .markerRemoved)
+        )
+
+        await session.stopForTeardown()
+    }
+
+    func testMatrixAccessEndedWipesConfidentialConversationAndQuarantineClosesController() async throws {
+        let secretChannel = WorkspaceChannel(
+            id: channelId,
+            kind: .text,
+            name: "secret-board",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: true
+        )
+        let snapshot = WorkspaceSnapshot(
+            organisationId: orgId,
+            state: .initialised,
+            setup: WorkspaceSetup(state: .ready, reason: nil),
+            canInitialise: false,
+            id: "ws-1",
+            categories: [],
+            uncategorisedChannels: [secretChannel]
+        )
+        let controller = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [
+                    ConfidentialTimelineItem(
+                        id: "secret-1",
+                        sequence: 1,
+                        senderDeviceId: peerDeviceId,
+                        isOwn: false,
+                        state: .delivered,
+                        text: "Access-ended secret"
+                    )
+                ]
+            )
+        )
+
+        // 1. Quarantine invalidates fence, wipes decrypted items, and cleanly closes the controller.
+        let standalone = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await standalone.load()
+        XCTAssertEqual(standalone.items.count, 1)
+        standalone.applyQuarantine(.markerRemoved)
+        XCTAssertTrue(standalone.fence.isInvalidated)
+        XCTAssertTrue(standalone.items.isEmpty)
+        try await waitUntil {
+            await controller.closeCalls >= 1
+        }
+
+        // 2. matrixAccessEnded wipes the active confidential conversation and closes its controller.
+        let controller2 = MockConfidentialConversationController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [
+                    ConfidentialTimelineItem(
+                        id: "secret-2",
+                        sequence: 1,
+                        senderDeviceId: peerDeviceId,
+                        isOwn: false,
+                        state: .delivered,
+                        text: "Wiped on 403 access ended"
+                    )
+                ]
+            )
+        )
+        let workspaceBox = ConfidentialWorkspaceBox(snapshot: snapshot)
+        let (session, cleanup) = try await makeLoadedSession(
+            workspaceBox: workspaceBox,
+            controller: controller2
+        )
+        defer { cleanup() }
+
+        session.openChannel(secretChannel, organisationId: orgId)
+        let active = try XCTUnwrap(session.activeConfidentialConversation)
+        await active.load()
+        XCTAssertEqual(active.items.count, 1)
+
+        let account = try VaultAccount(serverName: "matrix.kodera.test", userId: "@alice:matrix.kodera.test")
+        await session.matrixAccessEnded(
+            fence: SessionFence(),
+            account: account,
+            accountKey: "issuer|matrix.kodera.test|@alice:matrix.kodera.test",
+            endedGeneration: 1
+        )
+
+        XCTAssertNil(session.activeConfidentialConversation)
+        XCTAssertTrue(active.fence.isInvalidated)
+        XCTAssertTrue(active.items.isEmpty)
+        try await waitUntil {
+            await controller2.closeCalls >= 1
+        }
+
+        await session.stopForTeardown()
+    }
+
+    func testLateReadyReplyAfterTerminalStopIsIgnoredAndComposerStaysHidden() async throws {
+        let historyItem = ConfidentialTimelineItem(
+            id: "ro-1",
+            sequence: 5,
+            senderDeviceId: peerDeviceId,
+            isOwn: false,
+            state: .delivered,
+            text: "Preserved read-only message"
+        )
+        let gatedController = GatedOverlappingConfidentialController(
+            slowLoadSnapshot: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 9,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [historyItem]
+            ),
+            retrySnapshot: ConfidentialConversationSnapshot(
+                surfaceState: .terminalStop(.reAdmissionRequired),
+                epoch: 8,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [historyItem]
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: gatedController
+        )
+
+        // Start a transient failure so Retry is enabled, then start an overlapping slow load.
+        let firstLoad = Task { @MainActor in
+            await model.load()
+        }
+        await gatedController.waitForLoadEntered()
+
+        // While the slow load is in flight (will return .ready), deliver terminalStop via a newer load.
+        await gatedController.setNextLoadImmediate(
+            ConfidentialConversationSnapshot(
+                surfaceState: .terminalStop(.reAdmissionRequired),
+                epoch: 8,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [historyItem]
+            )
+        )
+        await model.load()
+        XCTAssertEqual(model.surfaceState, .terminalStop(.reAdmissionRequired))
+        XCTAssertFalse(model.surfaceState.isComposerVisible)
+        XCTAssertEqual(model.items, [historyItem])
+
+        // Now release the earlier slow load returning .ready -> MUST be ignored!
+        await gatedController.releaseSlowLoad()
+        await firstLoad.value
+
+        XCTAssertEqual(model.surfaceState, .terminalStop(.reAdmissionRequired))
+        XCTAssertFalse(model.surfaceState.isComposerVisible)
+        XCTAssertFalse(model.surfaceState.isComposerEnabled)
+        XCTAssertFalse(model.surfaceState.showsRetryAction)
+        XCTAssertEqual(model.items, [historyItem])
+    }
+
+    func testMegolmRoomDiscoverySurfacesLegacyEncryptionAndConfidentialPagesRefusalPrompt() async throws {
+        let megolmChannel = WorkspaceChannel(
+            id: channelId,
+            kind: .text,
+            name: "legacy-vault",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: false
+        )
+        let secretChannel = WorkspaceChannel(
+            id: secondChannelId,
+            kind: .text,
+            name: "board-secret",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: true
+        )
+        let ordinaryChannel = WorkspaceChannel(
+            id: audioChannelId,
+            kind: .text,
+            name: "general",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: false
+        )
+        let snapshot = WorkspaceSnapshot(
+            organisationId: orgId,
+            state: .initialised,
+            setup: WorkspaceSetup(state: .ready, reason: nil),
+            canInitialise: false,
+            id: "ws-1",
+            categories: [],
+            uncategorisedChannels: [megolmChannel, secretChannel, ordinaryChannel]
+        )
+
+        let megolmRoomId = "!legacy-megolm:kodera.test"
+        var megolmBatch = MatrixSyncBatch(nextBatch: "m2", roomEvents: [:])
+        megolmBatch.encryptedRooms = [megolmRoomId]
+        megolmBatch.roomEncryptionAlgorithms = [megolmRoomId: ConfidentialBoundaryTracker.legacyMegolmAlgorithm]
+        let transport = StubEncryptedMatrixTransport(roomId: megolmRoomId, syncBatch: megolmBatch)
+
+        let workspaceBox = ConfidentialWorkspaceBox(snapshot: snapshot)
+        let (session, cleanup) = try await makeLoadedSession(
+            workspaceBox: workspaceBox,
+            conversationTransportFactory: { _, _ in transport }
+        )
+        defer { cleanup() }
+
+        // Matrix sync observes m.megolm.v1.aes-sha2 -> surfaces .unsupportedFeature(.legacyEncryption)!
+        session.openChannel(megolmChannel, organisationId: orgId)
+        let initialConv = try XCTUnwrap(session.activeConversation)
+        await initialConv.bootstrap()
+        await initialConv.refreshSync()
+
+        XCTAssertNil(session.activeConversation)
+        XCTAssertEqual(
+            session.activeConfidentialConversation?.surfaceState,
+            .unsupportedFeature(.legacyEncryption)
+        )
+
+        // Reopening stays on .unsupportedFeature(.legacyEncryption).
+        session.closeChannel()
+        session.openChannel(megolmChannel, organisationId: orgId)
+        XCTAssertNil(session.activeConversation)
+        XCTAssertEqual(
+            session.activeConfidentialConversation?.surfaceState,
+            .unsupportedFeature(.legacyEncryption)
+        )
+
+        // D-G5 production refusal for confidential Pages and Calls via AppSessionModel -> SignedInView sheet.
+        XCTAssertFalse(session.requestPages(for: secretChannel, organisationId: orgId))
+        XCTAssertEqual(
+            session.confidentialUnsupportedPrompt,
+            AppSessionModel.ConfidentialUnsupportedPrompt(
+                reason: .confidentialPages,
+                channelName: secretChannel.name
+            )
+        )
+        session.confidentialUnsupportedPrompt = nil
+
+        XCTAssertFalse(session.requestCall(for: secretChannel, organisationId: orgId))
+        XCTAssertEqual(
+            session.confidentialUnsupportedPrompt,
+            AppSessionModel.ConfidentialUnsupportedPrompt(
+                reason: .confidentialCalls,
+                channelName: secretChannel.name
+            )
+        )
+        session.confidentialUnsupportedPrompt = nil
+
+        // Ordinary non-confidential channel is NOT refused.
+        XCTAssertTrue(session.requestPages(for: ordinaryChannel, organisationId: orgId))
+        XCTAssertNil(session.confidentialUnsupportedPrompt)
+
+        await session.stopForTeardown()
+    }
+
+    private func makeLoadedSession(
+        workspaceBox: ConfidentialWorkspaceBox,
+        controller: (any ConfidentialConversationController)? = nil,
+        conversationTransportFactory: AppSessionModel.ConversationTransportFactory? = nil
+    ) async throws -> (AppSessionModel, () -> Void) {
+        let defaultsSuite = "io.kodera.tests.confidential.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+        defaults.set(true, forKey: "io.kodera.app.session.vault_installed")
+
+        let memberJSON = """
+        {
+          "id": "11111111-2222-4333-8444-555555555555",
+          "email": "alice@example.org",
+          "display_name": "Alice",
+          "organisations": [
+            { "organisation": { "id": "\(orgId)", "slug": "org-1", "name": "Org 1", "realm": "community" }, "role": "org_owner", "state": "active" },
+            { "organisation": { "id": "\(secondOrgId)", "slug": "org-2", "name": "Org 2", "realm": "community" }, "role": "member", "state": "active" }
+          ]
+        }
+        """
+        ConfidentialMeURLProtocol.setMemberBody(Data(memberJSON.utf8))
+
+        let service = ConfidentialStubSignInService(
+            session: Session(issuer: "https://auth.kodera.io/realms/community", realm: "community")
+        )
+        let config = AppConfiguration.read(
+            { key in
+                switch key {
+                case "KoderaCoreOrigin": "https://core.kodera.test"
+                case "KoderaIssuerOrigins": "https://auth.kodera.io"
+                case "KoderaClientID": "kodera-ios"
+                default: ""
+                }
+            },
+            loopback: .refuse,
+            admitsDevelopmentIssuer: false
+        )
+        let targetSecondOrgId = self.secondOrgId
+        let controllerFactory: AppSessionModel.ConfidentialConversationControllerFactory? = controller.map { fixed in
+            { @MainActor _, _ in fixed }
+        }
+        let session = AppSessionModel(
+            configuration: config,
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokenService in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: tokenService,
+                    protocolClass: ConfidentialMeURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            conversationTransportFactory: conversationTransportFactory,
+            fetchWorkspace: { requestedOrg in
+                if requestedOrg == targetSecondOrgId {
+                    return .loaded(
+                        WorkspaceSnapshot(
+                            organisationId: targetSecondOrgId,
+                            state: .initialised,
+                            setup: WorkspaceSetup(state: .ready, reason: nil),
+                            canInitialise: false,
+                            id: "ws-2",
+                            categories: [],
+                            uncategorisedChannels: []
+                        )
+                    )
+                }
+                return .loaded(await workspaceBox.current())
+            },
+            confidentialFeatureGate: enabledDebugGate,
+            confidentialConversationControllerFactory: controllerFactory
+        )
+        session.setForeground(true)
+        await session.start()
+        try await waitUntil {
+            if case .loaded = session.workspace { return true }
+            return false
+        }
+        return (session, {
+            ConfidentialMeURLProtocol.setMemberBody(nil)
+            defaults.removePersistentDomain(forName: defaultsSuite)
+        })
+    }
+
+    private func waitUntil(
+        timeoutSeconds: TimeInterval = 2.0,
+        condition: @MainActor () async -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !(await condition()) {
+            if Date() > deadline {
+                XCTFail("Timed out waiting for condition")
+                return
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+}
+
+// MARK: - Test Doubles
+
+private actor MockConfidentialConversationController: ConfidentialConversationController {
+    private let initial: ConfidentialConversationSnapshot
+    private let onRetry: ConfidentialConversationSnapshot?
+    private let onUnlock: ConfidentialConversationSnapshot?
+    private let onCreate: ConfidentialConversationSnapshot?
+
+    private(set) var loadCalls = 0
+    private(set) var retryCalls = 0
+    private(set) var unlockCalls = 0
+    private(set) var createCalls = 0
+    private(set) var sendCalls = 0
+    private(set) var closeCalls = 0
+    private(set) var lastSentAttachments: [ConfidentialSealedAttachment] = []
+    private var currentItems: [ConfidentialTimelineItem]
+
+    init(
+        initial: ConfidentialConversationSnapshot,
+        onRetry: ConfidentialConversationSnapshot? = nil,
+        onUnlock: ConfidentialConversationSnapshot? = nil,
+        onCreate: ConfidentialConversationSnapshot? = nil
+    ) {
+        self.initial = initial
+        self.onRetry = onRetry
+        self.onUnlock = onUnlock
+        self.onCreate = onCreate
+        self.currentItems = initial.items
+    }
+
+    func loadInitialState() async -> ConfidentialConversationSnapshot {
+        loadCalls += 1
+        return initial
+    }
+
+    func retry() async -> ConfidentialConversationSnapshot {
+        retryCalls += 1
+        return onRetry ?? initial
+    }
+
+    func unlockDevice() async -> ConfidentialConversationSnapshot {
+        unlockCalls += 1
+        return onUnlock ?? initial
+    }
+
+    func createRoom() async -> ConfidentialConversationSnapshot {
+        createCalls += 1
+        return onCreate ?? initial
+    }
+
+    func sendMessage(
+        text: String,
+        attachments: [ConfidentialSealedAttachment]
+    ) async -> ConfidentialConversationSnapshot {
+        sendCalls += 1
+        lastSentAttachments = attachments
+        let item = ConfidentialTimelineItem(
+            id: "sent-\(sendCalls)",
+            sequence: UInt64(currentItems.count + 1),
+            senderDeviceId: initial.ownDeviceId ?? "44444444-4444-4444-8444-444444444444",
+            isOwn: true,
+            state: .delivered,
+            text: text,
+            attachments: attachments.map(\.summary)
+        )
+        currentItems.append(item)
+        return ConfidentialConversationSnapshot(
+            surfaceState: .ready(verification: .verified, rekeyRequired: false),
+            epoch: initial.epoch ?? 1,
+            roomId: initial.roomId,
+            ownDeviceId: initial.ownDeviceId,
+            items: currentItems
+        )
+    }
+
+    func close() async {
+        closeCalls += 1
+    }
+}
+
+private struct RecordingConfidentialAttachmentSealer: ConfidentialAttachmentSealer {
+    func sealAndUpload(
+        organisationId: String,
+        channelId: String,
+        roomId: String?,
+        attachment: ConfidentialStagedAttachment
+    ) async throws(ConfidentialAttachmentSealingError) -> ConfidentialSealedAttachment {
+        _ = (organisationId, channelId, roomId)
+        let storage = try ConfidentialSealedAttachmentStorageDescriptor(
+            version: 1,
+            algorithm: "AES-256-GCM",
+            ciphertextSha256: String(repeating: "f", count: 64),
+            ciphertextBytes: attachment.plaintext.count + 16
+        )
+        let secret = try ConfidentialSealedAttachmentSecretDescriptor(
+            attachmentId: "66666666-6666-4666-8666-666666666666",
+            attachmentRef: "sealed-ref-1",
+            keyBase64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ivBase64: "AAAAAAAAAAAAAAAA",
+            originalFilename: attachment.filename,
+            originalMimeType: attachment.mimeType,
+            plaintextBytes: attachment.plaintext.count
+        )
+        return try ConfidentialSealedAttachment(storage: storage, secret: secret)
+    }
+}
+
+private actor GatedOverlappingConfidentialController: ConfidentialConversationController {
+    private let slowLoadSnapshot: ConfidentialConversationSnapshot
+    private let retrySnapshot: ConfidentialConversationSnapshot
+    private var nextImmediateLoad: ConfidentialConversationSnapshot?
+    private var loadEnteredContinuation: CheckedContinuation<Void, Never>?
+    private var loadEntered = false
+    private var slowLoadGateContinuation: CheckedContinuation<Void, Never>?
+    private var slowLoadReleased = false
+
+    init(
+        slowLoadSnapshot: ConfidentialConversationSnapshot,
+        retrySnapshot: ConfidentialConversationSnapshot
+    ) {
+        self.slowLoadSnapshot = slowLoadSnapshot
+        self.retrySnapshot = retrySnapshot
+    }
+
+    func waitForLoadEntered() async {
+        if loadEntered { return }
+        await withCheckedContinuation { continuation in
+            loadEnteredContinuation = continuation
+        }
+    }
+
+    func setNextLoadImmediate(_ snapshot: ConfidentialConversationSnapshot) {
+        nextImmediateLoad = snapshot
+    }
+
+    func releaseSlowLoad() {
+        slowLoadReleased = true
+        slowLoadGateContinuation?.resume()
+        slowLoadGateContinuation = nil
+    }
+
+    func loadInitialState() async -> ConfidentialConversationSnapshot {
+        if let immediate = nextImmediateLoad {
+            nextImmediateLoad = nil
+            return immediate
+        }
+        loadEntered = true
+        loadEnteredContinuation?.resume()
+        loadEnteredContinuation = nil
+        if !slowLoadReleased {
+            await withCheckedContinuation { continuation in
+                slowLoadGateContinuation = continuation
+            }
+        }
+        return slowLoadSnapshot
+    }
+
+    func retry() async -> ConfidentialConversationSnapshot { retrySnapshot }
+    func unlockDevice() async -> ConfidentialConversationSnapshot { slowLoadSnapshot }
+    func createRoom() async -> ConfidentialConversationSnapshot { slowLoadSnapshot }
+    func sendMessage(text: String, attachments: [ConfidentialSealedAttachment]) async -> ConfidentialConversationSnapshot {
+        slowLoadSnapshot
+    }
+    func close() async {}
+}
+
+private actor StubEncryptedMatrixTransport: ChannelConversationTransport {
+    nonisolated let ownUserId: String = "@alice:kodera.test"
+    private let roomId: String
+    private let syncBatch: MatrixSyncBatch
+
+    init(roomId: String, syncBatch: MatrixSyncBatch) {
+        self.roomId = roomId
+        self.syncBatch = syncBatch
+    }
+
+    func bootstrapRoom(
+        organisationId: String,
+        channelId: String
+    ) async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch) {
+        var initial = MatrixSyncBatch(nextBatch: "s1", roomEvents: [:])
+        initial.plaintextAllowedRooms = [roomId]
+        return (roomId: roomId, initialBatch: initial)
+    }
+
+    func syncRoom(roomId: String, since: String?) async throws(MatrixClientFailure) -> MatrixSyncBatch {
+        syncBatch
+    }
+
+    func backfillRoomMessages(
+        roomId: String,
+        fromToken: String,
+        limit: Int
+    ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] { [] }
+
+    func sendMessage(
+        roomId: String,
+        transactionId: String,
+        body: String,
+        replyToEventId: String?,
+        attachments: [AttachmentMetadataRef]
+    ) async throws(MatrixClientFailure) -> String { "$evt" }
+
+    func sendReaction(
+        roomId: String,
+        transactionId: String,
+        targetEventId: String,
+        emojiKey: String
+    ) async throws(MatrixClientFailure) -> String { "$react" }
+
+    func redactEvent(
+        roomId: String,
+        transactionId: String,
+        targetEventId: String
+    ) async throws(MatrixClientFailure) -> String { "$redact" }
+
+    func editMessage(
+        roomId: String,
+        transactionId: String,
+        targetEventId: String,
+        newBody: String
+    ) async throws(MatrixClientFailure) -> String { "$edit" }
+
+    func uploadAttachment(
+        organisationId: String,
+        channelId: String,
+        payload: AttachmentUploadPayload
+    ) async throws(MatrixClientFailure) -> AttachmentMetadataRef {
+        throw .plaintextForbidden
+    }
+}
+
+private actor ConfidentialWorkspaceBox {
+    private var snapshot: WorkspaceSnapshot
+    init(snapshot: WorkspaceSnapshot) { self.snapshot = snapshot }
+    func current() -> WorkspaceSnapshot { snapshot }
+    func set(_ next: WorkspaceSnapshot) { snapshot = next }
+}
+
+private actor ConfidentialStubSignInService: SignInService {
+    private let session: Session?
+    init(session: Session?) { self.session = session }
+    func signIn(issuer: String) async throws(SignInFailure) -> Session {
+        try await signIn(issuer: issuer, prompt: nil, attempt: SignInAttempt())
+    }
+    func signIn(issuer: String, prompt: AuthPrompt?) async throws(SignInFailure) -> Session {
+        try await signIn(issuer: issuer, prompt: prompt, attempt: SignInAttempt())
+    }
+    func signIn(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt) async throws(SignInFailure) -> Session {
+        guard let session else { throw .cancelled }
+        return session
+    }
+    func cancelSignIn(_ attempt: SignInAttempt) async -> Bool { true }
+    func restore() async -> Session? { session }
+    func resume() async throws(SessionNotWiped) -> Session? { session }
+    func freshAccessToken() async throws(AccessTokenFailure) -> String { "stub-bearer" }
+    func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken {
+        AccessToken(value: "stub-bearer", session: 1)
+    }
+    func signOut() async throws(SessionNotWiped) {}
+    func endSessionLocally(servedBy session: UInt64) async throws(SessionNotWiped) {}
+    func authenticatedSubject() async -> String? { "sub-1" }
+    func addSessionEndedListener(_ listener: @escaping @Sendable (SessionEnded) -> Void) async {}
+}
+
+@MainActor
+private final class ConfidentialTestRadioDriver: ProximityGattRadioDriver, ProximityBonjourLanDriver {
+    var onPeerTokenObserved: (@MainActor (Data, Int) -> Void)?
+    var onPeerTxtObserved: (@MainActor ([String: String]) -> Void)?
+    var onFailure: (@MainActor (ProximityRadioAdapterError) -> Void)?
+
+    func startAdvertisingAndScanning(ephemeralToken: Data) throws {}
+    func startAdvertisingAndBrowsing(txtRecord: [String: String], quicPort: UInt16) throws {}
+    func stopAll() {}
+}
+
+private final class ConfidentialMeURLProtocol: URLProtocol {
+    private final class Registry: @unchecked Sendable {
+        let lock = NSLock()
+        var memberBody: Data?
+    }
+    private static let registry = Registry()
+
+    static func setMemberBody(_ body: Data?) {
+        registry.lock.withLock { registry.memberBody = body }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let body = Self.registry.lock.withLock { Self.registry.memberBody }
+        guard let url = request.url, let body,
+              let response = HTTPURLResponse(
+                  url: url,
+                  statusCode: 200,
+                  httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
