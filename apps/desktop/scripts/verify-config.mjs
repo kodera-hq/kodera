@@ -385,5 +385,5 @@ if (isDirectExecution(import.meta.url)) {
   );
   verifyBundleIconBinaries();
   verifyCompanionSurface(companionSurface());
-  console.log('OK — @kodera/desktop Tauri v2 configuration, capabilities, and icons verified; no commercial wording or billing destination.');
+  console.log('OK — @kodera/desktop tao/wry Tauri-compatible manifest, capabilities, and icons verified; no commercial wording or billing destination.');
 }

@@ -205,6 +205,214 @@ fn custom_asset_protocol_attaches_verified_csp_and_blocks_traversal() {
 
     let traversal = resolve_asset_response(None, "/../../Cargo.toml", &csp);
     assert_eq!(traversal.status, 400);
+
+    // Self-host runtime asset resolution attaches validated path-scoped connect-src origins.
+    let self_host_index = resolve_asset_response_for_self_host(
+        None,
+        "/",
+        &csp,
+        Some("chat.acme.example"),
+        Some("https://sso.acme.example"),
+    )
+    .unwrap();
+    assert_eq!(self_host_index.status, 200);
+    assert!(self_host_index
+        .csp_header
+        .contains("https://chat.acme.example/api/v1/"));
+    assert!(self_host_index
+        .csp_header
+        .contains("wss://chat.acme.example/documents/collab"));
+    assert!(self_host_index
+        .csp_header
+        .contains("https://sso.acme.example/realms/"));
+
+    // Invalid self-host domain fails closed before serving assets.
+    assert_eq!(
+        resolve_asset_response_for_self_host(None, "/", &csp, Some("*.acme.example"), None),
+        Err(crate::CspPolicyError::InvalidSelfHostDomain)
+    );
+}
+
+#[test]
+fn self_host_navigation_scope_admits_validated_host_and_scoped_oidc_prefix_only() {
+    let policy = DeepLinkAdmissionPolicy::kodera_default();
+    let scope = SelfHostNavigationScope::new("chat.acme.example", Some("https://sso.acme.example"))
+        .unwrap();
+    assert_eq!(scope.host(), "chat.acme.example");
+    assert_eq!(scope.oidc_host(), Some("sso.acme.example"));
+
+    assert_eq!(
+        validate_navigation_url_with_self_host(
+            "https://chat.acme.example/channels/general",
+            &policy,
+            false,
+            Some(&scope),
+        )
+        .unwrap(),
+        NavigationDecision::AllowTrustedWebOrigin {
+            origin: "https://chat.acme.example".to_owned(),
+        }
+    );
+    assert_eq!(
+        validate_navigation_url_with_self_host(
+            "https://sso.acme.example/realms/community/protocol/openid-connect/auth",
+            &policy,
+            false,
+            Some(&scope),
+        )
+        .unwrap(),
+        NavigationDecision::AllowTrustedWebOrigin {
+            origin: "https://sso.acme.example".to_owned(),
+        }
+    );
+    // OIDC host outside `/realms/` and cleartext `http:` still fail closed.
+    assert_eq!(
+        validate_navigation_url_with_self_host(
+            "https://sso.acme.example/admin",
+            &policy,
+            false,
+            Some(&scope),
+        ),
+        Err(NavigationGuardError::UntrustedOrigin)
+    );
+    assert_eq!(
+        validate_navigation_url_with_self_host(
+            "http://chat.acme.example/",
+            &policy,
+            true,
+            Some(&scope),
+        ),
+        Err(NavigationGuardError::UntrustedOrigin)
+    );
+    // Without SelfHostNavigationScope, self-host origin remains blocked.
+    assert_eq!(
+        validate_navigation_url("https://chat.acme.example/", &policy, false),
+        Err(NavigationGuardError::UntrustedOrigin)
+    );
+    // First-party kodera.io hosts (including auth.kodera.io) are rejected as self-host scopes
+    // so they can never widen /realms/ path restrictions.
+    for reserved in ["kodera.io", "auth.kodera.io", "app.kodera.io"] {
+        assert_eq!(
+            SelfHostNavigationScope::new(reserved, None),
+            Err(crate::CspPolicyError::InvalidSelfHostDomain)
+        );
+        assert_eq!(
+            SelfHostNavigationScope::new("chat.acme.example", Some(&format!("https://{reserved}"))),
+            Err(crate::CspPolicyError::InvalidOidcOrigin)
+        );
+    }
+
+    // Release builds ignore ambient KODERA_DESKTOP_SELF_HOST_* env vars completely.
+    let release_opts = DesktopGuiOptions::from_values_with_self_host(
+        None,
+        Some("1"),
+        Some("http://localhost:5173"),
+        Some(std::ffi::OsStr::new("chat.acme.example")),
+        Some(std::ffi::OsStr::new("https://sso.acme.example")),
+        None,
+        false,
+    );
+    assert_eq!(release_opts.self_host_domain, None);
+    assert_eq!(release_opts.self_host_oidc_origin, None);
+    assert!(!release_opts.self_host_env_invalid);
+
+    // Debug builds preserve raw values verbatim (no trimming) so whitespace/CRLF fail closed.
+    let padded_debug = DesktopGuiOptions::from_values_with_self_host(
+        None,
+        Some("0"),
+        None,
+        Some(std::ffi::OsStr::new(" chat.acme.example ")),
+        Some(std::ffi::OsStr::new("https://sso.acme.example\r\n")),
+        None,
+        true,
+    );
+    assert_eq!(
+        padded_debug.self_host_domain.as_deref(),
+        Some(" chat.acme.example ")
+    );
+    assert_eq!(
+        SelfHostNavigationScope::from_optional(
+            padded_debug.self_host_domain.as_deref(),
+            padded_debug.self_host_oidc_origin.as_deref(),
+        ),
+        Err(crate::CspPolicyError::InvalidSelfHostDomain)
+    );
+
+    // Unset env vars stay cleanly absent (`self_host_env_invalid == false`), whereas explicitly
+    // empty env vars (`""`) are rejected as malformed rather than treated as unset.
+    let unset_debug = DesktopGuiOptions::from_values_with_self_host(
+        None,
+        Some("0"),
+        None,
+        None,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(unset_debug.self_host_domain, None);
+    assert_eq!(unset_debug.self_host_oidc_origin, None);
+    assert!(!unset_debug.self_host_env_invalid);
+
+    let empty_domain_env = DesktopGuiOptions::from_values_with_self_host(
+        None,
+        Some("0"),
+        None,
+        Some(std::ffi::OsStr::new("")),
+        None,
+        None,
+        true,
+    );
+    assert!(empty_domain_env.self_host_env_invalid);
+
+    let empty_oidc_env = DesktopGuiOptions::from_values_with_self_host(
+        None,
+        Some("0"),
+        None,
+        Some(std::ffi::OsStr::new("chat.acme.example")),
+        Some(std::ffi::OsStr::new("")),
+        None,
+        true,
+    );
+    assert!(empty_oidc_env.self_host_env_invalid);
+
+    // Programmatic with_self_host preserves empty and whitespace-only values so they fail closed.
+    let empty_prog = DesktopGuiOptions::from_values(None, Some("0"), None, None, false)
+        .with_self_host(Some(String::new()), None);
+    assert_eq!(empty_prog.self_host_domain.as_deref(), Some(""));
+    assert_eq!(
+        SelfHostNavigationScope::from_optional(
+            empty_prog.self_host_domain.as_deref(),
+            empty_prog.self_host_oidc_origin.as_deref(),
+        ),
+        Err(crate::CspPolicyError::InvalidSelfHostDomain)
+    );
+
+    let padded_prog = DesktopGuiOptions::from_values(None, Some("0"), None, None, false)
+        .with_self_host(Some("chat.acme.example".to_owned()), Some("   ".to_owned()));
+    assert_eq!(padded_prog.self_host_oidc_origin.as_deref(), Some("   "));
+    assert_eq!(
+        SelfHostNavigationScope::from_optional(
+            padded_prog.self_host_domain.as_deref(),
+            padded_prog.self_host_oidc_origin.as_deref(),
+        ),
+        Err(crate::CspPolicyError::InvalidOidcOrigin)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad_os = std::ffi::OsStr::from_bytes(b"chat.\xff.example");
+        let invalid_utf8 = DesktopGuiOptions::from_values_with_self_host(
+            None,
+            Some("0"),
+            None,
+            Some(bad_os),
+            None,
+            None,
+            true,
+        );
+        assert!(invalid_utf8.self_host_env_invalid);
+    }
 }
 
 #[test]

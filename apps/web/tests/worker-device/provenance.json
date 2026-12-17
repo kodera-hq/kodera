@@ -4,7 +4,7 @@
   "scope": "SHA-256-pinned release WASM/JS/TS artifacts for BrowserMlsDevice, BrowserMlsHttpDevice, BrowserConfidentialDevice, and BrowserConfidentialRoom built from packages/kodera-rs with rustc 1.100.0 (release opt-level=s, codegen-units=1, path-remapped) and wasm-bindgen 0.2.130; CI dev-profile proof cross-verifies source hashes, generated declarations, inline JS bridges, and normalized WebAssembly.Module imports/exports",
   "rustcVersion": "rustc 1.100.0",
   "wasmBindgenVersion": "0.2.130",
-  "cargoLockSha256": "6171c896716256705a97aa40f25c73eaaa165fabae449f5f5d19420c7a1af549",
+  "cargoLockSha256": "d16c763d1b7c22a52e8a55116f4a11b5452c57962e515433f1b3cbcad2807304",
   "nativeSources": [
     {
       "path": "Cargo.toml",
@@ -12,7 +12,7 @@
     },
     {
       "path": "apps/desktop/src-tauri/Cargo.toml",
-      "sha256": "15e51f2fc34b798fc0843189665561d7e75b635b8c0cba229078df2059ec52f6"
+      "sha256": "6ba3303d9969441ce2643bb8f1b4c63fdfe651d92372c0f6ffd87b0a645699ce"
     },
     {
       "path": "packages/kodera-rs/Cargo.toml",

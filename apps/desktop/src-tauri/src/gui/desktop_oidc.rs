@@ -642,6 +642,9 @@ pub(super) struct NativeOidcServices {
     pub browser: Arc<dyn NativeBrowserLauncher>,
     pub keychain: Arc<Mutex<KeychainCredentialStore>>,
     pub allowlist: OidcIssuerAllowlist,
+    /// Explicitly configured Self-Host Wizard Matrix homeserver host (exact-match only, kept
+    /// strictly separate from the OIDC IdP issuer allowlist).
+    pub self_host_matrix_host: Option<String>,
     pub timeout_ms: u64,
     // Global reset generation; refresh rotation only advances its own slot.
     pub revision: Arc<AtomicU64>,
@@ -657,6 +660,7 @@ impl Default for NativeOidcServices {
             browser: Arc::new(StdBrowserLauncher),
             keychain: Arc::new(Mutex::new(KeychainCredentialStore::new())),
             allowlist: OidcIssuerAllowlist::kodera_default(),
+            self_host_matrix_host: None,
             timeout_ms: INTERACTIVE_TIMEOUT_MS,
             revision: Arc::new(AtomicU64::new(0)),
             epoch: Arc::new(AtomicU64::new(0)),
@@ -1576,10 +1580,13 @@ impl NativeOidcServices {
             .strip_prefix("https://")
             .ok_or_else(|| "matrix_invalid_origin".to_string())?;
         validate_docs_host(host).map_err(|_| "matrix_invalid_origin".to_string())?;
-        let admitted = policy.is_domain_admitted(host)
+        let admitted = self.self_host_matrix_host.as_deref() == Some(host)
+            || policy.is_domain_admitted(host)
             || policy.admitted_domains().iter().any(|root| {
-                host.strip_suffix(root.as_str())
-                    .is_some_and(|prefix| prefix.ends_with('.'))
+                root == "kodera.io"
+                    && host
+                        .strip_suffix(root.as_str())
+                        .is_some_and(|prefix| prefix.ends_with('.'))
             });
         if !admitted || !valid_state(&args.state) {
             return Err("matrix_invalid_args".into());

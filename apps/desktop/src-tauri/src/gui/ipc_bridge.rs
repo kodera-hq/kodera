@@ -312,11 +312,26 @@ pub struct DesktopWebViewBridge {
 
 impl DesktopWebViewBridge {
     pub fn new(allow_dev_origin: bool, initial_deep_link: Option<AdmittedDeepLink>) -> Self {
+        Self::new_with_self_host(allow_dev_origin, initial_deep_link, None)
+            .expect("baseline kodera.io default self-host scope is always valid")
+    }
+
+    /// Constructs a [`DesktopWebViewBridge`] with optional validated Self-Host Wizard scope.
+    ///
+    /// Keeps OIDC IdP issuer permission strictly separate from Matrix/workspace homeserver
+    /// permission: `scope.host()` is admitted for workspace deep-links and Matrix SSO only,
+    /// whereas `scope.oidc_host()` (when explicitly configured) is admitted solely to the
+    /// native OIDC issuer allowlist and never as a Matrix homeserver or deep-link domain.
+    pub fn new_with_self_host(
+        allow_dev_origin: bool,
+        initial_deep_link: Option<AdmittedDeepLink>,
+        self_host: Option<&super::SelfHostNavigationScope>,
+    ) -> Result<Self, crate::CspPolicyError> {
         let mut pending_deep_links = VecDeque::new();
         if let Some(admitted) = initial_deep_link {
             pending_deep_links.push_back(admitted.canonical_uri().to_owned());
         }
-        Self {
+        let mut bridge = Self {
             core_requests: CoreRequests::default(),
             native_oidc: NativeOidcServices::default(),
             host: DesktopShellHost::new(),
@@ -333,7 +348,49 @@ impl DesktopWebViewBridge {
             stack_folder_picker: std::sync::Arc::new(OsNativeStackFolderPicker),
             active_modifiers: BTreeSet::new(),
             window_focused: true,
+        };
+        bridge.apply_self_host_scope(self_host)?;
+        Ok(bridge)
+    }
+
+    /// Rebuilds the bridge's Matrix/workspace deep-link policy and OIDC IdP issuer allowlist
+    /// cleanly from `kodera_default()` plus the optional validated Self-Host Wizard scope.
+    ///
+    /// Never accumulates domains or issuers from prior scopes, keeps IdP issuer permission
+    /// strictly separate from Matrix/workspace homeserver permission, and propagates any
+    /// admission error transactionally without mutating existing policies.
+    pub fn apply_self_host_scope(
+        &mut self,
+        scope: Option<&super::SelfHostNavigationScope>,
+    ) -> Result<(), crate::CspPolicyError> {
+        let mut next_policy = DeepLinkAdmissionPolicy::kodera_default();
+        let mut next_allowlist = crate::OidcIssuerAllowlist::kodera_default();
+        let mut next_matrix_host = None;
+        if let Some(scope) = scope {
+            next_policy
+                .add_domain(scope.host())
+                .map_err(|_| crate::CspPolicyError::InvalidSelfHostDomain)?;
+            next_matrix_host = Some(scope.host().to_owned());
+            if let Some(oidc_host) = scope.oidc_host() {
+                next_allowlist
+                    .add_issuer_origin(&format!("https://{oidc_host}"))
+                    .map_err(|_| crate::CspPolicyError::InvalidOidcOrigin)?;
+            }
         }
+        self.policy = next_policy;
+        self.native_oidc.allowlist = next_allowlist;
+        self.native_oidc.self_host_matrix_host = next_matrix_host;
+        Ok(())
+    }
+
+    /// Read-only view of the bridge's deep-link and workspace domain admission policy.
+    pub fn deep_link_policy(&self) -> &DeepLinkAdmissionPolicy {
+        &self.policy
+    }
+
+    /// Read-only view of the bridge's native OIDC IdP issuer allowlist.
+    pub fn oidc_issuer_allowlist(&self) -> &crate::OidcIssuerAllowlist {
+        &self.native_oidc.allowlist
     }
 
     /// Replaces native authentication services and the issuer policy for embedding or testing.
@@ -348,6 +405,19 @@ impl DesktopWebViewBridge {
         self.native_oidc.browser = browser;
         self.native_oidc.keychain = keychain;
         self.native_oidc.allowlist = allowlist;
+    }
+
+    /// Replaces native authentication transports (HTTP, browser launcher, keychain) while
+    /// preserving the bridge's derived OIDC issuer and Matrix homeserver policies.
+    pub fn configure_native_oidc_transports(
+        &mut self,
+        http: std::sync::Arc<dyn super::NativeOidcHttpClient>,
+        browser: std::sync::Arc<dyn super::NativeBrowserLauncher>,
+        keychain: std::sync::Arc<std::sync::Mutex<crate::KeychainCredentialStore>>,
+    ) {
+        self.native_oidc.http = http;
+        self.native_oidc.browser = browser;
+        self.native_oidc.keychain = keychain;
     }
 
     /// Replaces the native OS folder chooser on this bridge instance (deterministic test seam).

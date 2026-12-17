@@ -12,8 +12,13 @@ export {
   DESKTOP_PRODUCT_NAME,
   REQUIRED_BUNDLE_ICONS,
   TRAY_MENU_ITEM_IDS,
+  buildDesktopCspForSelfHost,
+  buildSelfHostConnectSources,
   validateClientDeepLinkUri,
+  validateSelfHostDomain,
+  validateSelfHostOidcOrigin,
   validateTauriSecurityInvariants,
+  verifyDesktopCspForHost,
 } from './security-policy.mjs';
 
 export {

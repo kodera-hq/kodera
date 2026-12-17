@@ -20,6 +20,7 @@ use crate::{
     DESKTOP_APP_VERSION, DESKTOP_PRODUCT_NAME,
 };
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Native desktop window title when unread count is zero.
@@ -263,7 +264,7 @@ mod picker;
 #[cfg(test)]
 mod tests;
 
-pub use assets::{resolve_asset_response, AssetHttpPayload};
+pub use assets::{resolve_asset_response, resolve_asset_response_for_self_host, AssetHttpPayload};
 pub use desktop_oidc::{
     NativeBrowserLauncher, NativeOidcHttpClient, NativeOidcHttpResponse, StdBrowserLauncher,
     StdOidcHttpClient,
@@ -272,8 +273,9 @@ pub use ipc_bridge::{DesktopWebViewBridge, GuiWindowAction, WebViewIpcError, Web
 #[cfg(feature = "desktop-app")]
 pub use native_runtime::launch_desktop_gui;
 pub use navigation::{
-    validate_navigation_url, validate_navigation_url_for_os, NavigationDecision,
-    NavigationGuardError,
+    validate_navigation_url, validate_navigation_url_for_os,
+    validate_navigation_url_for_os_with_self_host, validate_navigation_url_with_self_host,
+    NavigationDecision, NavigationGuardError, SelfHostNavigationScope,
 };
 pub use picker::{NativeStackFolderPicker, OsNativeStackFolderPicker};
 
@@ -569,6 +571,26 @@ pub struct DesktopGuiOptions {
     pub override_url: Option<String>,
     pub asset_root: Option<PathBuf>,
     pub allow_dev_origin: bool,
+    pub self_host_domain: Option<String>,
+    pub self_host_oidc_origin: Option<String>,
+    /// Set to `true` when an ambient debug `KODERA_DESKTOP_SELF_HOST_*` environment variable
+    /// contained non-Unicode bytes so startup fails closed instead of silently ignoring it.
+    pub self_host_env_invalid: bool,
+}
+
+fn parse_strict_env_os(raw: Option<&OsStr>) -> Result<Option<String>, ()> {
+    let Some(os_val) = raw else {
+        return Ok(None);
+    };
+    let Some(s) = os_val.to_str() else {
+        return Err(());
+    };
+    // Distinguish an unset env var (`None` -> `Ok(None)`) from an explicitly present empty env
+    // var (`Some("")` -> `Err(())`), and preserve non-empty bytes verbatim without `.trim()`.
+    if s.is_empty() {
+        return Err(());
+    }
+    Ok(Some(s.to_owned()))
 }
 
 impl DesktopGuiOptions {
@@ -576,6 +598,26 @@ impl DesktopGuiOptions {
         initial_deep_link: Option<AdmittedDeepLink>,
         dev_env: Option<&str>,
         url_env: Option<&str>,
+        asset_root: Option<PathBuf>,
+        debug_build: bool,
+    ) -> Self {
+        Self::from_values_with_self_host(
+            initial_deep_link,
+            dev_env,
+            url_env,
+            None,
+            None,
+            asset_root,
+            debug_build,
+        )
+    }
+
+    pub fn from_values_with_self_host(
+        initial_deep_link: Option<AdmittedDeepLink>,
+        dev_env: Option<&str>,
+        url_env: Option<&str>,
+        self_host_domain_env: Option<&OsStr>,
+        self_host_oidc_origin_env: Option<&OsStr>,
         asset_root: Option<PathBuf>,
         debug_build: bool,
     ) -> Self {
@@ -593,22 +635,62 @@ impl DesktopGuiOptions {
         } else {
             None
         };
+        // Ambient `KODERA_DESKTOP_SELF_HOST_*` env vars are debug-only (mirroring
+        // `KODERA_DESKTOP_URL`): release builds accept self-host scope exclusively via explicit
+        // programmatic `with_self_host(...)` / Wizard-saved configuration.
+        let (self_host_domain, self_host_oidc_origin, self_host_env_invalid) = if debug_build {
+            match (
+                parse_strict_env_os(self_host_domain_env),
+                parse_strict_env_os(self_host_oidc_origin_env),
+            ) {
+                (Ok(domain), Ok(oidc)) => (domain, oidc, false),
+                _ => (None, None, true),
+            }
+        } else {
+            (None, None, false)
+        };
         Self {
             initial_deep_link,
             override_url,
             asset_root,
             allow_dev_origin,
+            self_host_domain,
+            self_host_oidc_origin,
+            self_host_env_invalid,
         }
+    }
+
+    pub fn with_self_host(
+        mut self,
+        self_host_domain: Option<String>,
+        self_host_oidc_origin: Option<String>,
+    ) -> Self {
+        // Do NOT `.trim()` or drop `Some("")`: empty, whitespace-padded, or CRLF values must
+        // fail closed during validation rather than being silently normalized or treated as unset.
+        self.self_host_domain = self_host_domain;
+        self.self_host_oidc_origin = self_host_oidc_origin;
+        self.self_host_env_invalid = false;
+        self
     }
 
     pub fn from_environment(initial_deep_link: Option<AdmittedDeepLink>) -> Self {
         let dev_env = std::env::var("KODERA_DESKTOP_DEV").ok();
         let url_env = std::env::var("KODERA_DESKTOP_URL").ok();
+        #[cfg(debug_assertions)]
+        let self_host_domain_env = std::env::var_os("KODERA_DESKTOP_SELF_HOST_DOMAIN");
+        #[cfg(not(debug_assertions))]
+        let self_host_domain_env: Option<std::ffi::OsString> = None;
+        #[cfg(debug_assertions)]
+        let self_host_oidc_origin_env = std::env::var_os("KODERA_DESKTOP_SELF_HOST_OIDC_ORIGIN");
+        #[cfg(not(debug_assertions))]
+        let self_host_oidc_origin_env: Option<std::ffi::OsString> = None;
         let asset_root = discover_frontend_dist_dir();
-        Self::from_values(
+        Self::from_values_with_self_host(
             initial_deep_link,
             dev_env.as_deref(),
             url_env.as_deref(),
+            self_host_domain_env.as_deref(),
+            self_host_oidc_origin_env.as_deref(),
             asset_root,
             cfg!(debug_assertions),
         )

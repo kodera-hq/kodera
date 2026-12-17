@@ -1533,6 +1533,216 @@ mod native_auth {
     }
 
     #[test]
+    fn self_host_bridge_separates_matrix_homeserver_and_oidc_issuer_policies() {
+        // 1. Default bridge (no self-host scope) stays strictly locked to kodera.io.
+        let (mut default_bridge, _) = setup(unused_http(), unused_browser());
+        let rejected_matrix = invoke(
+            &mut default_bridge,
+            "desktop_matrix_sso_loopback",
+            json!({"homeserver_origin":"https://chat.acme.example","state":"0123456789abcdef"}),
+        );
+        assert_eq!(
+            payload(&rejected_matrix, false)["error"],
+            "matrix_invalid_args"
+        );
+        let rejected_oidc = invoke(
+            &mut default_bridge,
+            "desktop_oidc_exchange_loopback",
+            json!({
+                "issuer_origin": "https://sso.acme.example",
+                "realm": "community",
+                "client_id": "kodera-desktop",
+            }),
+        );
+        assert_eq!(
+            payload(&rejected_oidc, false)["error"],
+            "oidc_untrusted_issuer"
+        );
+
+        // 2. Self-host bridge with separate workspace/Matrix host and external OIDC host:
+        //    - Matrix SSO & deep-links admit `chat.acme.example` ONLY (not `sso.acme.example` or subdomains)
+        //    - OIDC IdP allowlist admits `https://sso.acme.example` ONLY (not `https://chat.acme.example`)
+        let scope =
+            SelfHostNavigationScope::new("chat.acme.example", Some("https://sso.acme.example"))
+                .unwrap();
+        let matrix_reply = Arc::new(Mutex::new(None));
+        let matrix_capture = matrix_reply.clone();
+        let captured_nonce = Arc::new(Mutex::new(String::new()));
+        let nonce_writer = captured_nonce.clone();
+        let browser = Browser(Arc::new(move |url| {
+            assert!(
+                url.starts_with("https://chat.acme.example/_matrix/client/v3/login/sso/redirect?")
+                    || url.starts_with(
+                        "https://sso.acme.example/realms/community/protocol/openid-connect/auth?"
+                    ),
+                "unexpected browser URL: {url}"
+            );
+            let params = query(url.split_once('?').unwrap().1);
+            if let Some(back) = params.get("redirectUrl") {
+                *matrix_capture.lock().unwrap() = Some(callback(
+                    format!("{back}&loginToken=selfhost_token_01"),
+                    None,
+                ));
+            } else if let Some(redirect) = params.get("redirect_uri") {
+                let state = params.get("state").unwrap();
+                *nonce_writer.lock().unwrap() = params.get("nonce").cloned().unwrap_or_default();
+                let target = format!(
+                    "{redirect}?code=selfhost_auth_code_01&state={state}&iss=https%3A%2F%2Fsso.acme.example%2Frealms%2Fcommunity"
+                );
+                *matrix_capture.lock().unwrap() = Some(callback(target, None));
+            }
+            Ok(())
+        }));
+        let nonce_reader = captured_nonce;
+        let http = Http(Arc::new(move |url, _| {
+            assert_eq!(
+                url,
+                "https://sso.acme.example/realms/community/protocol/openid-connect/token"
+            );
+            Ok(response(
+                200,
+                json!({
+                    "access_token": "selfhost-short-access",
+                    "id_token": jwt(json!({
+                        "iss": "https://sso.acme.example/realms/community",
+                        "sub": "alice",
+                        "aud": "kodera-desktop",
+                        "exp": 4_102_444_800u64,
+                        "nonce": *nonce_reader.lock().unwrap(),
+                    })),
+                    "refresh_token": "selfhost_refresh_token_0123456789",
+                    "expires_in": 300
+                }),
+            ))
+        }));
+        let store = Arc::new(Mutex::new(crate::KeychainCredentialStore::new()));
+        let mut bridge =
+            DesktopWebViewBridge::new_with_self_host(false, None, Some(&scope)).unwrap();
+        bridge.document_capability = Some("c".repeat(64));
+        bridge.native_oidc.timeout_ms = 500;
+        bridge.configure_native_oidc_transports(Arc::new(http), Arc::new(browser), store);
+
+        // Deep-link policy admits workspace host ONLY, never the external OIDC host.
+        assert!(bridge
+            .deep_link_policy()
+            .is_domain_admitted("chat.acme.example"));
+        assert!(!bridge
+            .deep_link_policy()
+            .is_domain_admitted("sso.acme.example"));
+
+        // OIDC allowlist admits external OIDC origin ONLY, never the workspace/Matrix host.
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://sso.acme.example")
+            .is_ok());
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://chat.acme.example")
+            .is_err());
+
+        // Matrix SSO loopback succeeds for `chat.acme.example` and rejects `sso.acme.example` + subdomains.
+        let matrix_ok = invoke(
+            &mut bridge,
+            "desktop_matrix_sso_loopback",
+            json!({"homeserver_origin":"https://chat.acme.example","state":"0123456789abcdef"}),
+        );
+        assert!(payload(&matrix_ok, true)["callback_uri"]
+            .as_str()
+            .unwrap()
+            .contains("loginToken=selfhost_token_01"));
+        let _ = matrix_reply.lock().unwrap().take().unwrap().join().unwrap();
+
+        for rejected_hs in ["https://sso.acme.example", "https://sub.chat.acme.example"] {
+            let err_out = invoke(
+                &mut bridge,
+                "desktop_matrix_sso_loopback",
+                json!({"homeserver_origin": rejected_hs, "state":"0123456789abcdef"}),
+            );
+            assert_eq!(
+                payload(&err_out, false)["error"],
+                "matrix_invalid_args",
+                "Matrix SSO must reject {rejected_hs}"
+            );
+        }
+
+        // OIDC exchange loopback succeeds for `https://sso.acme.example` and rejects `https://chat.acme.example`.
+        let oidc_ok = invoke(
+            &mut bridge,
+            "desktop_oidc_exchange_loopback",
+            json!({
+                "issuer_origin": "https://sso.acme.example",
+                "realm": "community",
+                "client_id": "kodera-desktop",
+            }),
+        );
+        assert_eq!(payload(&oidc_ok, true)["ok"], true);
+        let _ = matrix_reply.lock().unwrap().take().unwrap().join().unwrap();
+
+        let oidc_on_matrix_host = invoke(
+            &mut bridge,
+            "desktop_oidc_exchange_loopback",
+            json!({
+                "issuer_origin": "https://chat.acme.example",
+                "realm": "community",
+                "client_id": "kodera-desktop",
+            }),
+        );
+        assert_eq!(
+            payload(&oidc_on_matrix_host, false)["error"],
+            "oidc_untrusted_issuer"
+        );
+
+        // 3. Replacing self-host scope A with scope B rebuilds policies cleanly and revokes A's
+        //    Matrix host, deep-link domain, and OIDC issuer; clearing (`None`) revokes B as well.
+        let scope_b =
+            SelfHostNavigationScope::new("team.beta.example", Some("https://id.beta.example"))
+                .unwrap();
+        bridge.apply_self_host_scope(Some(&scope_b)).unwrap();
+        assert!(!bridge
+            .deep_link_policy()
+            .is_domain_admitted("chat.acme.example"));
+        assert!(bridge
+            .deep_link_policy()
+            .is_domain_admitted("team.beta.example"));
+        assert!(!bridge
+            .deep_link_policy()
+            .is_domain_admitted("id.beta.example"));
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://sso.acme.example")
+            .is_err());
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://id.beta.example")
+            .is_ok());
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://team.beta.example")
+            .is_err());
+
+        bridge.apply_self_host_scope(None).unwrap();
+        assert!(!bridge
+            .deep_link_policy()
+            .is_domain_admitted("team.beta.example"));
+        assert!(bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://id.beta.example")
+            .is_err());
+
+        // 4. Self-host scope without external OIDC keeps OIDC allowlist locked to default kodera.io.
+        let no_oidc_scope = SelfHostNavigationScope::new("chat.acme.example", None).unwrap();
+        let no_oidc_bridge =
+            DesktopWebViewBridge::new_with_self_host(false, None, Some(&no_oidc_scope)).unwrap();
+        assert!(no_oidc_bridge
+            .deep_link_policy()
+            .is_domain_admitted("chat.acme.example"));
+        assert!(no_oidc_bridge
+            .oidc_issuer_allowlist()
+            .validate_admitted_origin("https://chat.acme.example")
+            .is_err());
+    }
+
+    #[test]
     fn matrix_rejects_host_state_duplicates_and_redirect_parameters() {
         for variant in ["host", "state", "redirect", "duplicate", "control", "path"] {
             let browser = Browser(Arc::new(move |url| {
