@@ -509,13 +509,22 @@ test('tauri.conf.json and capabilities/default.json satisfy security invariants 
   assert.equal(validateClientDeepLinkUri('kodera://user@workspace/acme').ok, false);
 
   // Dynamic self-host CSP builder appends only explicit path-scoped origins and fails closed.
+  const extractConnectSrcTokens = (csp) => {
+    const directive = csp
+      .split(';')
+      .map((part) => part.trim())
+      .find((part) => part.startsWith('connect-src '));
+    assert.ok(directive, 'connect-src directive must be present');
+    return new Set(directive.split(/\s+/u).slice(1));
+  };
   const selfHostCsp = buildDesktopCspForSelfHost(conf.app.security.csp, 'chat.acme.example');
-  assert.ok(selfHostCsp.includes('https://chat.acme.example/api/v1/'));
-  assert.ok(selfHostCsp.includes('https://chat.acme.example/.well-known/matrix/client'));
-  assert.ok(selfHostCsp.includes('https://chat.acme.example/_matrix/'));
-  assert.ok(selfHostCsp.includes('https://chat.acme.example/_kodera/rooms/token'));
-  assert.ok(selfHostCsp.includes('wss://chat.acme.example/rtc'));
-  assert.ok(selfHostCsp.includes('wss://chat.acme.example/documents/collab'));
+  const selfHostTokens = extractConnectSrcTokens(selfHostCsp);
+  assert.equal(selfHostTokens.has('https://chat.acme.example/api/v1/'), true);
+  assert.equal(selfHostTokens.has('https://chat.acme.example/.well-known/matrix/client'), true);
+  assert.equal(selfHostTokens.has('https://chat.acme.example/_matrix/'), true);
+  assert.equal(selfHostTokens.has('https://chat.acme.example/_kodera/rooms/token'), true);
+  assert.equal(selfHostTokens.has('wss://chat.acme.example/rtc'), true);
+  assert.equal(selfHostTokens.has('wss://chat.acme.example/documents/collab'), true);
   verifyDesktopCspForHost(selfHostCsp, 'chat.acme.example');
   // Baseline verifier must still reject the self-host-expanded CSP.
   assert.throws(() => verifyDesktopCspForHost(selfHostCsp), /connect-src must use only approved sources/u);
@@ -525,7 +534,8 @@ test('tauri.conf.json and capabilities/default.json satisfy security invariants 
     'chat.acme.example',
     'https://sso.acme.example',
   );
-  assert.ok(selfHostWithOidc.includes('https://sso.acme.example/realms/'));
+  const selfHostWithOidcTokens = extractConnectSrcTokens(selfHostWithOidc);
+  assert.equal(selfHostWithOidcTokens.has('https://sso.acme.example/realms/'), true);
   verifyDesktopCspForHost(selfHostWithOidc, 'chat.acme.example', 'https://sso.acme.example');
   assert.throws(
     () => verifyDesktopCspForHost(

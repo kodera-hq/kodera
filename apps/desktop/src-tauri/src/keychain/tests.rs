@@ -213,7 +213,7 @@ impl OsKeychainProcessRunner for RecordedOsKeychainRunner {
         let mut vault = self.vault.lock().unwrap();
         match self.platform.expect("platform configured") {
             OsKeychainPlatform::MacOsSecurity => {
-                panic!("macOS keychain operations must use Security.framework, never subprocesses: {program} {args:?}");
+                panic!("macOS keychain operations must use Security.framework, never subprocesses");
             }
             OsKeychainPlatform::LinuxSecretTool => match args.first().map(String::as_str) {
                 Some("store") => {
