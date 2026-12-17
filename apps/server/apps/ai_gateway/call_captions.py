@@ -50,6 +50,11 @@ from apps.workspaces.ai_policy import (
 )
 from apps.workspaces.channel_access import may_view, resolve
 from apps.workspaces.channel_sets import lock_workspace
+from apps.workspaces.matrix_senders import (
+    authoritative_matrix_domains as _resolve_authoritative_matrix_domains,
+    parse_matrix_mxid as _parse_matrix_mxid,
+    subject_to_membership_maps as _subject_to_membership_maps,
+)
 from apps.workspaces.structure import WorkspaceUnavailableError
 from services.identity.access_tokens import VerifiedAccessToken
 
@@ -174,92 +179,11 @@ def _validate_required_generation(raw: Any) -> int:
     return raw
 
 
-def _parse_matrix_mxid(raw_user_id: str) -> tuple[str, str] | None:
-    if (
-        not isinstance(raw_user_id, str)
-        or not 4 <= len(raw_user_id) <= 255
-        or not raw_user_id.startswith("@")
-        or ":" not in raw_user_id
-        or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in raw_user_id)
-    ):
-        return None
-    localpart, _, server = raw_user_id[1:].partition(":")
-    server_clean = server.strip().lower()
-    if not localpart or not server_clean:
-        return None
-    return localpart, server_clean
-
-
-_TENANT_APP_SUBDOMAIN_LABELS = frozenset({"visio", "docs", "drive", "messaging", "grist"})
-
-
 def _authoritative_matrix_domains(organisation_id: UUID) -> frozenset[str]:
-    """Return the exact authoritative Matrix homeserver domains owned by `organisation_id`'s tenant.
-
-    Per ADR-0023, ONLY the tenant slug names a tenant's Matrix homeserver (`{tenant.slug}.*`),
-    never `organisation.slug`. Supports production (`kodera.io`), configured
-    `KODERA_MATRIX_DOMAIN_SUFFIX`, staging `KODERA_TENANT_APP_URLS` templates, and community
-    self-hosted `KODERA_CONSOLE_ORIGINS`.
-    """
-    domains: set[str] = set()
-    configured_server = getattr(settings, "KODERA_SYNAPSE_SERVER_NAME", "")
-    if isinstance(configured_server, str) and configured_server.strip():
-        domains.add(configured_server.strip().lower())
-
-    domain_suffix = getattr(settings, "KODERA_MATRIX_DOMAIN_SUFFIX", "kodera.io")
-    clean_suffix = (
-        domain_suffix.strip().lower().lstrip(".")
-        if isinstance(domain_suffix, str) and domain_suffix.strip()
-        else "kodera.io"
+    """Return the exact authoritative Matrix homeserver domains owned by `organisation_id`'s tenant."""
+    return _resolve_authoritative_matrix_domains(
+        organisation_id, tenant_lookup=newest_tenant_not_deleted
     )
-
-    tenant = newest_tenant_not_deleted(organisation_id)
-    tenant_slug = getattr(tenant, "slug", "") if tenant is not None else ""
-    if not isinstance(tenant_slug, str) or not tenant_slug.strip():
-        return frozenset(domains)
-
-    clean_slug = tenant_slug.strip().lower()
-    candidate_suffixes: set[str] = {clean_suffix}
-
-    app_urls = getattr(settings, "KODERA_TENANT_APP_URLS", None)
-    if isinstance(app_urls, dict):
-        for template in app_urls.values():
-            if not isinstance(template, str) or "{slug}" not in template:
-                continue
-            rendered_host = (
-                (urlsplit(template.replace("{slug}", clean_slug)).hostname or "").strip().lower()
-            )
-            rest = ""
-            if rendered_host.startswith(f"{clean_slug}."):
-                rest = rendered_host.removeprefix(f"{clean_slug}.")
-            elif rendered_host.startswith(f"{clean_slug}-"):
-                _prefix, _, after_first_dot = rendered_host.partition(".")
-                rest = after_first_dot
-            if not rest:
-                continue
-            first_label, _, parent_zone = rest.partition(".")
-            if first_label in _TENANT_APP_SUBDOMAIN_LABELS and "." in parent_zone:
-                candidate_suffixes.add(parent_zone)
-            else:
-                candidate_suffixes.add(rest)
-
-    console_origins = getattr(settings, "KODERA_CONSOLE_ORIGINS", None)
-    if isinstance(console_origins, str) and console_origins.strip():
-        for raw_origin in console_origins.split(","):
-            origin = raw_origin.strip()
-            if not origin:
-                continue
-            origin_host = (urlsplit(origin).hostname or "").strip().lower()
-            if origin_host.startswith(f"{clean_slug}."):
-                rest = origin_host.removeprefix(f"{clean_slug}.")
-                if rest:
-                    candidate_suffixes.add(rest)
-
-    for suffix in candidate_suffixes:
-        domains.add(f"{clean_slug}.{suffix}")
-        domains.add(f"matrix.{clean_slug}.{suffix}")
-
-    return frozenset(domains)
 
 
 def _resolve_call_roster(
@@ -292,18 +216,16 @@ def _resolve_call_roster(
     except (ObjectDoesNotExist, WorkspaceUnavailableError):
         raise AiGatewayRefusalError(403, "ai_channel_policy_disabled") from None
 
-    subject_to_membership: dict[str, UUID] = {}
+    exact_subject_to_membership: dict[str, UUID] = {}
+    lower_subject_to_membership: dict[str, UUID] = {}
     authoritative_domains: frozenset[str] = frozenset()
     if supplied_users:
         authoritative_domains = _authoritative_matrix_domains(organisation_id)
-        user_to_membership = active_membership_ids_by_user(organisation_id=organisation_id)
-        for user_id, subject, usable in realm_subjects(organisation_id=organisation_id):
-            if not usable:
-                continue
-            mem_id = user_to_membership.get(user_id)
-            if mem_id is not None:
-                subject_to_membership[subject] = mem_id
-                subject_to_membership[subject.lower()] = mem_id
+        exact_subject_to_membership, lower_subject_to_membership = _subject_to_membership_maps(
+            organisation_id,
+            memberships_by_user_lookup=active_membership_ids_by_user,
+            realm_subjects_lookup=realm_subjects,
+        )
 
     resolved: set[UUID] = set()
     external_tokens: set[str] = set()
@@ -339,9 +261,9 @@ def _resolve_call_roster(
         if server_domain not in authoritative_domains:
             external_tokens.add(f"{UNRESOLVED_ROSTER_PREFIX}@{localpart.lower()}:{server_domain}")
             continue
-        matched_id = subject_to_membership.get(localpart) or subject_to_membership.get(
-            localpart.lower()
-        )
+        matched_id = exact_subject_to_membership.get(localpart)
+        if matched_id is None:
+            matched_id = lower_subject_to_membership.get(localpart.lower())
         if (
             matched_id is None
             or matched_id not in active_org_members

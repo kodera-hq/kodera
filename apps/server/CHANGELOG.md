@@ -4,6 +4,17 @@ Status: Active
 
 ## Unreleased
 
+- Core API 0.75.0 adds `resolveAbuseReportSenders`
+  (`POST /api/v1/organisations/{organisation_id}/workspace/reports/resolve-senders`), a
+  current-authority read scoped to `workspace_report:create` that maps up to 50 Matrix user IDs in
+  a visible channel to canonical Core membership UUIDs using the shared authoritative tenant domain
+  and channel-visibility resolver (`apps/workspaces/matrix_senders.py`). Foreign-domain, malformed,
+  inactive, and non-visible senders are silently omitted with zero private member facts disclosed,
+  staff and AI/service tokens are refused `403`, and responses carry `Cache-Control: no-store`.
+  Confidential room discovery (`GET .../confidential/rooms/{room_id}/discovery`) now validates its
+  strict `deviceId` query parameter before invoking `services.discover`. No schema migration is
+  required.
+
 - Operators enable, disable and override the stop of a tenant's native session exchange with
   `manage.py matrix_session_exchange enable|disable|override-stop --staff-identity <id> --tenant
   <id>` under `--settings config.settings.job_queue` (SRV-ADR-0027). Each action needs a current

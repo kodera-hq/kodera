@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.74.0
+  version: 0.75.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -15,13 +15,13 @@ info:
       exception: no Idempotency-Key or durable response replay; each request checks current
       membership, checkin counters reject replay, and checkout is naturally repeatable.
       Proximity epoch_expires_at and presence expires_at are bounded integer Unix seconds.
-    - Every other `POST` but `previewInvitation` and `previewWorkspaceImport` requires an `Idempotency-Key` header. Except `discoverRealm`, whose
+    - Every other `POST` but `previewInvitation`, `previewWorkspaceImport` and `resolveAbuseReportSenders` requires an `Idempotency-Key` header. Except `discoverRealm`, whose
       dedicated parameter specifies compatibility-only semantics for a non-mutating lookup,
       the key is stored with the request fingerprint; same key/body replays the first
       response and changed body returns `idempotency-key-reuse`. `discoverRealm` stores
       no key, body fingerprint or response and evaluates every request independently
-      under its quotas. `previewInvitation` and `previewWorkspaceImport` are reads sent as `POST`s so that their token or archive
-      travels in a body rather than a URL: they take no `Idempotency-Key`, ignore one sent
+      under its quotas. `previewInvitation`, `previewWorkspaceImport` and `resolveAbuseReportSenders` are reads sent as `POST`s so that their token, archive or Matrix user IDs
+      travel in a body rather than a URL: they take no `Idempotency-Key`, ignore one sent
       anyway, and store nothing.
     - Every response carries `X-Request-Id`. It is the correlation id in logs and audit
       events, and is echoed in the `request_id` member of every problem document.
@@ -6785,6 +6785,65 @@ paths:
       - owner
       - admin
       - moderator
+  /organisations/{organisation_id}/workspace/reports/resolve-senders:
+    post:
+      operationId: resolveAbuseReportSenders
+      summary: Resolve visible channel Matrix senders to Core membership identifiers
+      description: 'Current-authority read that resolves Matrix user IDs to canonical Core membership
+        UUIDs for active members who can currently view the target channel, verified strictly against
+        the organisation tenant authoritative Matrix homeserver domains. Uses POST with a JSON body
+        so Matrix user IDs never appear in URL query strings or access logs. Unmatched, malformed,
+        foreign-domain, inactive, banned/kicked, or non-visible senders are silently omitted from
+        members to prevent directory enumeration; no private member facts are disclosed. Responses
+        are Cache-Control: no-store. This current-authority read takes no Idempotency-Key and stores
+        no replay record.'
+      tags:
+      - Workspace
+      security:
+      - keycloakTenant: []
+      x-kodera-scope: workspace_report:create
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+        - org_billing
+        - org_member
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AbuseReportResolveSendersRequest'
+      responses:
+        '200':
+          description: Verified sender-to-membership mapping for the visible channel.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AbuseReportResolveSendersResponse'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/WorkspaceBusy'
   /organisations/{organisation_id}/workspace/reports/{report_id}:
     patch:
       operationId: resolveAbuseReport
@@ -18249,6 +18308,47 @@ components:
           type: string
           minLength: 1
           maxLength: 4000
+    AbuseReportResolveSendersRequest:
+      type: object
+      title: AbuseReportResolveSendersRequest
+      additionalProperties: false
+      required:
+      - channelId
+      - matrixUserIds
+      properties:
+        channelId:
+          type: string
+          format: uuid
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        matrixUserIds:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: string
+            maxLength: 255
+    AbuseReportResolveSendersResponse:
+      type: object
+      title: AbuseReportResolveSendersResponse
+      additionalProperties: false
+      required:
+      - channelId
+      - members
+      properties:
+        channelId:
+          type: string
+          format: uuid
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        members:
+          type: object
+          additionalProperties:
+            type: string
+            format: uuid
+            pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      examples:
+      - channelId: 01950000-0000-7000-8000-0000000000c1
+        members:
+          '@member-sub:acme.kodera.io': 01950000-0000-7000-8000-0000000000a2
     AbuseReport:
       type: object
       title: AbuseReport

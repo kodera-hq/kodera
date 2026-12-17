@@ -43,6 +43,16 @@ def _parse_json_object(raw: bytes, *, max_bytes: int) -> dict[str, Any]:
     return body
 
 
+def _canonical_non_nil_uuid(value: str) -> str:
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        raise services.RefusalError(422) from None
+    if str(parsed) != value or parsed.int == 0:
+        raise services.RefusalError(422)
+    return value
+
+
 def _serve(
     request: HttpRequest, organisation_id: UUID, room_id: UUID | None = None
 ) -> HttpResponse:
@@ -65,14 +75,15 @@ def _serve(
         services.enabled()
         services.admit_directory(verified=verified, organisation_id=organisation_id)
         if room_id is not None:
+            if set(request.GET) != {"deviceId"} or len(request.GET.getlist("deviceId")) != 1:
+                raise services.RefusalError(422)
+            device_id = _canonical_non_nil_uuid(request.GET.get("deviceId", ""))
             result = services.discover(
                 verified=verified,
                 organisation_id=organisation_id,
                 room_id=room_id,
-                device_id=request.GET.get("deviceId", ""),
+                device_id=device_id,
             )
-            if set(request.GET) != {"deviceId"} or len(request.GET.getlist("deviceId")) != 1:
-                raise services.RefusalError(422)
             response = HttpResponse(json.dumps(result), content_type="application/json")
         else:
             if request.content_type != "application/json":

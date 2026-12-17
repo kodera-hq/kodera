@@ -977,6 +977,11 @@
       "path": "/organisations/{organisation_id}/workspace/reports/{report_id}"
     },
     {
+      "operation_id": "resolveAbuseReportSenders",
+      "method": "POST",
+      "path": "/organisations/{organisation_id}/workspace/reports/resolve-senders"
+    },
+    {
       "operation_id": "resolveProximityTokens",
       "method": "POST",
       "path": "/proximity/resolve"

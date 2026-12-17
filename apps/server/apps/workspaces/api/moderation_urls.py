@@ -31,6 +31,7 @@ urlpatterns = [
     path(ROOT + "moderation", views.moderation),
     path(ROOT + "moderators/<uuid:membership_id>", views.moderator_detail),
     path(ROOT + "reports", views.reports),
+    path(ROOT + "reports/resolve-senders", views.resolve_report_senders),
     path(ROOT + "reports/<uuid:report_id>", views.report_detail),
     path(ROOT + "invite-links", views.links),
     path(ROOT + "invite-links/<uuid:invite_link_id>", views.link_detail),

@@ -1108,6 +1108,7 @@ def test_every_customer_operation_that_resolves_a_principal_is_listed():
         "registerStaffIssuerSnapshot",
         "remediateWorkspaceSecurityPosture",
         "resolveAbuseReport",
+        "resolveAbuseReportSenders",
         "resolveProximityTokens",
         "retireConfidentialParticipant",
         "revokeConfidentialDevice",

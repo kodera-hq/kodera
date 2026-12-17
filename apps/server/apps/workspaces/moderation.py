@@ -694,6 +694,25 @@ def revoke_link(
         _audit(workspace, caller.identity_id, "workspace.invite_link.revoked", link.id, request_id)
 
 
+def _visible_report_channel(workspace: Workspace, channel_id: UUID, caller: TenantCaller) -> Any:
+    """Resolve a non-deleted channel in `workspace` that `caller` may currently view, or 404."""
+    from .channel_access import resolve
+
+    channel = (
+        Channel.objects.filter(id=channel_id, workspace=workspace)
+        .exclude(lifecycle=Channel.Lifecycle.DELETED)
+        .first()
+    )
+    if channel is None:
+        raise RefusalError(404)
+    channel_access = resolve(channel.id)
+    if not _member_view_allowed(
+        workspace, channel_access, caller.membership_id, caller.authority_revision
+    ):
+        raise RefusalError(404)
+    return channel_access
+
+
 @transaction.atomic
 def report(
     *,
@@ -710,13 +729,7 @@ def report(
     if not isinstance(event_id, str) or len(event_id) > 512 or not _storable_text(event_id):
         raise RefusalError(422)
     if channel_id is not None:
-        from .channel_access import resolve
-
-        channel = Channel.objects.filter(id=channel_id, workspace=workspace).first()
-        if channel is None or not _member_view_allowed(
-            workspace, resolve(channel.id), caller.membership_id, caller.authority_revision
-        ):
-            raise RefusalError(404)
+        _visible_report_channel(workspace, channel_id, caller)
     row = WorkspaceAbuseReport.objects.create(
         workspace=workspace,
         reporter_id=caller.membership_id,
@@ -727,6 +740,51 @@ def report(
     )
     _audit(workspace, caller.identity_id, "workspace.report.created", row.id, request_id)
     return row
+
+
+@transaction.atomic
+def resolve_report_senders(
+    *,
+    verified: VerifiedAccessToken,
+    organisation_id: UUID,
+    parse_payload: Any,
+) -> dict[str, Any]:
+    """Admit an active non-service workspace member, validate input, and resolve visible Matrix senders.
+
+    Authorization runs strictly before `parse_payload()` so unauthenticated, staff, AI/service,
+    unbound-identity, and non-member requests are refused before parsing untrusted input and without
+    duplicating the membership/workspace lookup.
+    """
+    from apps.e2ee.services import is_ai_or_service_actor
+
+    from .matrix_senders import (
+        MAX_MATRIX_USER_ID_LEN,
+        MAX_RESOLVE_SENDERS,
+        resolve_visible_matrix_senders,
+    )
+
+    if is_ai_or_service_actor(verified):
+        raise RefusalError(403)
+    workspace, caller = _context(verified, organisation_id, lock=False)
+    channel_id, matrix_user_ids = parse_payload()
+    channel_access = _visible_report_channel(workspace, channel_id, caller)
+    if (
+        not isinstance(matrix_user_ids, list)
+        or not 1 <= len(matrix_user_ids) <= MAX_RESOLVE_SENDERS
+        or any(
+            not isinstance(item, str) or len(item) > MAX_MATRIX_USER_ID_LEN
+            for item in matrix_user_ids
+        )
+    ):
+        raise RefusalError(422)
+    members = resolve_visible_matrix_senders(
+        workspace_id=workspace.id,
+        organisation_id=workspace.organisation_id,
+        channel_access=channel_access,
+        authority_revision=caller.authority_revision,
+        matrix_user_ids=matrix_user_ids,
+    )
+    return {"channelId": str(channel_access.channel_id), "members": members}
 
 
 @transaction.atomic
