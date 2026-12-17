@@ -254,6 +254,38 @@ describe('requireWorkspace', () => {
     workspace.categories[0]!.channels[0]!.room_state = 'creating' as 'pending'
     expect(() => requireWorkspace(workspace)).toThrow()
   })
+
+  it('preserves optional caller capabilities and rejects non-boolean values fail-closed', () => {
+    for (const value of [false, true]) {
+      const workspace = readyWorkspace()
+      workspace.can_invite = value
+      workspace.can_create_channel = value
+      workspace.can_manage_workspace = value
+      workspace.categories[0]!.channels[0]!.can_invite = value
+      const parsed = requireWorkspace(workspace)
+      expect(parsed.can_invite).toBe(value)
+      expect(parsed.can_create_channel).toBe(value)
+      expect(parsed.can_manage_workspace).toBe(value)
+      expect(parsed.categories[0]!.channels[0]!.can_invite).toBe(value)
+    }
+    const omitted = readyWorkspace()
+    delete omitted.can_invite
+    delete omitted.can_create_channel
+    delete omitted.can_manage_workspace
+    delete omitted.categories[0]!.channels[0]!.can_invite
+    expect(() => requireWorkspace(omitted)).not.toThrow()
+
+    for (const bad of [null, 'true', 1, []]) {
+      for (const field of ['can_invite', 'can_create_channel', 'can_manage_workspace'] as const) {
+        const workspace = readyWorkspace()
+        Object.assign(workspace, { [field]: bad })
+        expect(() => requireWorkspace(workspace)).toThrow()
+      }
+      const workspace = readyWorkspace()
+      Object.assign(workspace.categories[0]!.channels[0]!, { can_invite: bad })
+      expect(() => requireWorkspace(workspace)).toThrow()
+    }
+  })
 })
 
 describe('retryWorkspaceRead', () => {

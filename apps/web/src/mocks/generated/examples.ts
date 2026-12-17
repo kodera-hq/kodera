@@ -904,6 +904,9 @@ export const EXAMPLES = {
         "reason": null
       },
       "can_initialise": false,
+      "can_invite": false,
+      "can_create_channel": false,
+      "can_manage_workspace": false,
       "id": "0192f3a4-5b6c-7d8e-9f01-23456789abcd",
       "categories": [
         {
@@ -919,7 +922,8 @@ export const EXAMPLES = {
               "topic": "",
               "lifecycle": "active",
               "room_state": "ready",
-              "is_confidential": false
+              "is_confidential": false,
+              "can_invite": false
             },
             {
               "id": "0192f3a4-5b6c-7d8e-9f01-23456789abd1",
@@ -929,7 +933,8 @@ export const EXAMPLES = {
               "topic": "",
               "lifecycle": "active",
               "room_state": "ready",
-              "is_confidential": false
+              "is_confidential": false,
+              "can_invite": false
             }
           ]
         },
@@ -946,7 +951,8 @@ export const EXAMPLES = {
               "topic": "",
               "lifecycle": "active",
               "room_state": "pending",
-              "is_confidential": false
+              "is_confidential": false,
+              "can_invite": false
             }
           ]
         }

@@ -417,7 +417,13 @@ def test_live_category_decisions_match_document_sql_and_workspace_reads(category
     with transaction.atomic():
         caller = read_caller(tokens[3], org.id)
         shown, loose = _visible_structure(
-            caller, workspace.id, org.id, workspace.default_policy_id, arrivals_id=None
+            caller,
+            workspace.id,
+            org.id,
+            workspace.default_policy_id,
+            arrivals_id=None,
+            invites_paused=workspace.invites_paused,
+            lane="customer",
         )
     assert not loose and not any(item.channels for item in shown)
     WorkspaceChannelRoleOverride.objects.create(

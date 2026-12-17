@@ -386,4 +386,44 @@ class CoreWorkspaceClientTests {
         }
     }
 
+    @Test fun testOptionalCapabilitiesDecodeAndDefaultToNullWhenAbsent() {
+        val legacy = decode(tree())
+        assertEquals(null, legacy.canInvite)
+        assertEquals(null, legacy.canCreateChannel)
+        assertEquals(null, legacy.canManageWorkspace)
+        assertEquals(null, legacy.categories.single().channels.first().canInvite)
+
+        val withCaps = decode(tree().apply {
+            addProperty("can_invite", true)
+            addProperty("can_create_channel", false)
+            addProperty("can_manage_workspace", true)
+            firstChannel().addProperty("can_invite", true)
+            getAsJsonArray("uncategorised_channels")[0].asJsonObject.addProperty("can_invite", false)
+        })
+        assertEquals(true, withCaps.canInvite)
+        assertEquals(false, withCaps.canCreateChannel)
+        assertEquals(true, withCaps.canManageWorkspace)
+        assertEquals(true, withCaps.categories.single().channels[0].canInvite)
+        assertEquals(null, withCaps.categories.single().channels[1].canInvite)
+        assertEquals(false, withCaps.uncategorisedChannels.single().canInvite)
+    }
+
+    @Test fun testNonBooleanCapabilitiesFailClosed() {
+        val badWriters: List<JsonObject.(String) -> Unit> = listOf(
+            { key -> add(key, JsonNull.INSTANCE) },
+            { key -> addProperty(key, "true") },
+            { key -> addProperty(key, 1) },
+            { key -> add(key, JsonArray()) },
+            { key -> add(key, JsonObject()) },
+        )
+        for (key in listOf("can_invite", "can_create_channel", "can_manage_workspace")) {
+            for (writeBad in badWriters) {
+                refused(tree().apply { writeBad(key) })
+            }
+        }
+        for (writeBad in badWriters) {
+            refused(tree().apply { firstChannel().writeBad("can_invite") })
+        }
+    }
+
 }

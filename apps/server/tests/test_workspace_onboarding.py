@@ -363,7 +363,14 @@ STARTER_CHANNELS = [
 ]
 
 
-def expected_view(w, *, can_initialise=False):
+def expected_view(
+    w,
+    *,
+    can_initialise=False,
+    can_invite=True,
+    can_create_channel=True,
+    can_manage_workspace=True,
+):
     data = starter(w)
     categories = {
         key: str(pk)
@@ -388,6 +395,7 @@ def expected_view(w, *, can_initialise=False):
             "lifecycle": "active",
             "room_state": "pending",
             "is_confidential": False,
+            "can_invite": can_invite,
         }
 
     return {
@@ -399,6 +407,9 @@ def expected_view(w, *, can_initialise=False):
         "allow_member_invites": True,
         "allow_link_previews": True,
         "arrivals_channel_id": None,
+        "can_invite": can_invite,
+        "can_create_channel": can_create_channel,
+        "can_manage_workspace": can_manage_workspace,
         "organisation_id": str(w.alpha.id),
         "state": "initialised",
         "setup": {"state": "ready", "reason": None},

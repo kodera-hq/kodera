@@ -82,7 +82,7 @@ def workspace(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
             return responses.finish(_problem(403, request_id), request_id)
         # Authorisation and filtering run before the tag is compared: a revoked view never 304s.
         content, etag = serialize_workspace(
-            read_workspace(verified=verified, organisation_id=organisation_id)
+            read_workspace(verified=verified, organisation_id=organisation_id, lane=lane)
         )
         from apps.workspaces.services import record_workspace_activity
 

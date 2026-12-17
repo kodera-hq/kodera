@@ -35,6 +35,11 @@ from apps.orgs.workspace_members import (
 )
 from services.identity.access_tokens import VerifiedAccessToken
 
+from .capabilities import (
+    INVITABLE_CHANNEL_LIFECYCLES,
+    can_invite_to_channel,
+    can_invite_to_workspace,
+)
 from .models import (
     Channel,
     ChannelNotice,
@@ -359,7 +364,7 @@ def create_link(
     auto_role_ids: Any = _UNSET,
 ) -> tuple[WorkspaceInviteLink, str]:
     workspace, caller = _context(verified, organisation_id, admin=True)
-    if workspace.invites_paused:
+    if not can_invite_to_workspace(caller=caller, invites_paused=workspace.invites_paused):
         raise RefusalError(403)
     from .iam import check_manage, resolve_roles
 
@@ -379,17 +384,23 @@ def create_link(
         from .channel_access import resolve
         from .structure import WorkspaceUnavailableError
 
-        channel = Channel.objects.filter(
-            id=channel_id, workspace=workspace, lifecycle__in=["active", "provisioning"]
-        ).first()
+        channel = Channel.objects.filter(id=channel_id, workspace=workspace).first()
         if channel is None:
             raise RefusalError(404)
-        try:
-            channel_access = resolve(channel.id)
-        except WorkspaceUnavailableError:
-            raise RefusalError(404) from None
-        if not _member_view_allowed(
-            workspace, channel_access, caller.membership_id, caller.authority_revision
+        can_view = False
+        if channel.lifecycle in INVITABLE_CHANNEL_LIFECYCLES:
+            try:
+                channel_access = resolve(channel.id)
+            except WorkspaceUnavailableError:
+                raise RefusalError(404) from None
+            can_view = _member_view_allowed(
+                workspace, channel_access, caller.membership_id, caller.authority_revision
+            )
+        if not can_invite_to_channel(
+            caller=caller,
+            invites_paused=workspace.invites_paused,
+            channel_lifecycle=channel.lifecycle,
+            caller_can_view_channel=can_view,
         ):
             raise RefusalError(404)
     code = secrets.token_urlsafe(32)
@@ -974,6 +985,6 @@ def _grant_link_channel(
 @transaction.atomic
 def authorise_link_creation(*, verified: VerifiedAccessToken, organisation_id: UUID) -> None:
     """Pause and current authority gate the initial effect and every stored response replay."""
-    workspace, _ = _context(verified, organisation_id, admin=True, lock=False)
-    if workspace.invites_paused:
+    workspace, caller = _context(verified, organisation_id, admin=True, lock=False)
+    if not can_invite_to_workspace(caller=caller, invites_paused=workspace.invites_paused):
         raise RefusalError(403)

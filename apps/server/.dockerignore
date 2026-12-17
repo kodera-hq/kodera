@@ -171,6 +171,7 @@ config/settings/deploy_worker.py
 !apps/workspaces/templates.py
 !apps/workspaces/administration.py
 !apps/workspaces/bridges.py
+!apps/workspaces/capabilities.py
 !apps/workspaces/channel_access.py
 !apps/workspaces/channel_order.py
 !apps/workspaces/channel_sets.py

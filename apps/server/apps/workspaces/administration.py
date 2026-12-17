@@ -43,6 +43,7 @@ from apps.orgs.actor_selectors import (
 )
 from services.identity.access_tokens import VerifiedAccessToken
 
+from .capabilities import can_create_channel, can_manage_workspace
 from .channel_order import arrivals_order
 from .models import Category, Channel, Workspace
 from .structure import (
@@ -302,13 +303,14 @@ def require_administrator(caller: TenantCaller) -> None:
 
 
 def require_channel_creator(caller: TenantCaller) -> None:
-    if (
-        caller.role == "org_member"
-        and caller.organisation_state == "active"
-        and Workspace.objects.filter(
+    allow_member = (
+        Workspace.objects.filter(
             organisation_id=caller.organisation_id, allow_member_channel_creation=True
         ).exists()
-    ):
+        if caller.role == "org_member"
+        else False
+    )
+    if can_create_channel(caller=caller, allow_member_channel_creation=allow_member):
         return
     require_administrator(caller)
 
@@ -570,9 +572,14 @@ def begin(
             raise WorkspaceBusyError() from error
         raise
     caller = read_caller(verified, organisation_id)
-    require_channel_creator(caller) if channel_creation else require_administrator(caller)
-    if caller.organisation_state != "active":
-        raise AdministrationForbiddenError(caller)
+    if channel_creation:
+        require_channel_creator(caller)
+        if caller.organisation_state != "active":
+            raise AdministrationForbiddenError(caller)
+    else:
+        require_administrator(caller)
+        if not can_manage_workspace(caller=caller):
+            raise AdministrationForbiddenError(caller)
     if revised is None:
         if creating:
             raise StructureStateError(("initialised",))

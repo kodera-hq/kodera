@@ -36,6 +36,7 @@ public struct WorkspaceChannel: Equatable, Sendable {
     public let topic: String
     public let lifecycle: WorkspaceChannelLifecycle
     public let isConfidential: Bool?
+    public let canInvite: Bool?
     public let roomState: WorkspaceChannelRoomState
 
     public init(
@@ -46,7 +47,8 @@ public struct WorkspaceChannel: Equatable, Sendable {
         topic: String,
         lifecycle: WorkspaceChannelLifecycle,
         roomState: WorkspaceChannelRoomState,
-        isConfidential: Bool? = nil
+        isConfidential: Bool? = nil,
+        canInvite: Bool? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -56,6 +58,7 @@ public struct WorkspaceChannel: Equatable, Sendable {
         self.lifecycle = lifecycle
         self.roomState = roomState
         self.isConfidential = isConfidential
+        self.canInvite = canInvite
     }
 }
 
@@ -75,6 +78,33 @@ public struct WorkspaceSnapshot: Equatable, Sendable {
     public let id: String?
     public let categories: [WorkspaceCategory]
     public let uncategorisedChannels: [WorkspaceChannel]
+    public let canInvite: Bool?
+    public let canCreateChannel: Bool?
+    public let canManageWorkspace: Bool?
+
+    public init(
+        organisationId: String,
+        state: WorkspaceState,
+        setup: WorkspaceSetup,
+        canInitialise: Bool,
+        id: String?,
+        categories: [WorkspaceCategory],
+        uncategorisedChannels: [WorkspaceChannel],
+        canInvite: Bool? = nil,
+        canCreateChannel: Bool? = nil,
+        canManageWorkspace: Bool? = nil
+    ) {
+        self.organisationId = organisationId
+        self.state = state
+        self.setup = setup
+        self.canInitialise = canInitialise
+        self.id = id
+        self.categories = categories
+        self.uncategorisedChannels = uncategorisedChannels
+        self.canInvite = canInvite
+        self.canCreateChannel = canCreateChannel
+        self.canManageWorkspace = canManageWorkspace
+    }
 }
 
 public enum WorkspaceFailure: Error, Equatable, Sendable {
@@ -124,7 +154,15 @@ public actor CoreWorkspaceClient {
     }
 
     static func decode(_ data: Data, organisationId: String) throws -> WorkspaceSnapshot {
-        let root = try object(StrictJSON.parse(data, byteLimit: coreResponseByteLimit), fields: ["organisation_id", "state", "setup", "can_initialise", "id", "categories", "uncategorised_channels"], optional: ["arrivals_channel_id", "display_name", "logo_url", "default_ui_mode", "default_channel_id", "allow_member_channel_creation", "allow_member_invites", "allow_link_previews"])
+        let root = try object(
+            StrictJSON.parse(data, byteLimit: coreResponseByteLimit),
+            fields: ["organisation_id", "state", "setup", "can_initialise", "id", "categories", "uncategorised_channels"],
+            optional: [
+                "arrivals_channel_id", "display_name", "logo_url", "default_ui_mode",
+                "default_channel_id", "allow_member_channel_creation", "allow_member_invites",
+                "allow_link_previews", "can_invite", "can_create_channel", "can_manage_workspace",
+            ]
+        )
         let returnedOrganisation = try uuid(root["organisation_id"])
         guard TrustPolicy.canonicalNonNilUUID(organisationId), returnedOrganisation == organisationId,
               let state = WorkspaceState(rawValue: try text(root["state"])),
@@ -133,6 +171,9 @@ public actor CoreWorkspaceClient {
               let uncategorisedValues = root["uncategorised_channels"]?.array else {
             throw WorkspaceFailure.protocolViolation
         }
+        let canInvite = try optionalBool(root["can_invite"])
+        let canCreateChannel = try optionalBool(root["can_create_channel"])
+        let canManageWorkspace = try optionalBool(root["can_manage_workspace"])
         let setup = try setup(root["setup"])
         let id = try optionalText(root["id"])
         if let id, !TrustPolicy.canonicalNonNilUUID(id) { throw WorkspaceFailure.protocolViolation }
@@ -154,7 +195,8 @@ public actor CoreWorkspaceClient {
         }
         guard !canInitialise || setup.state == .ready else { throw WorkspaceFailure.protocolViolation }
         return WorkspaceSnapshot(organisationId: returnedOrganisation, state: state, setup: setup,
-            canInitialise: canInitialise, id: id, categories: categories, uncategorisedChannels: uncategorised)
+            canInitialise: canInitialise, id: id, categories: categories, uncategorisedChannels: uncategorised,
+            canInvite: canInvite, canCreateChannel: canCreateChannel, canManageWorkspace: canManageWorkspace)
     }
 
     private static func setup(_ value: StrictJSONValue?) throws -> WorkspaceSetup {
@@ -186,13 +228,18 @@ public actor CoreWorkspaceClient {
     private static func channel(_ value: StrictJSONValue) throws -> WorkspaceChannel {
         guard let raw = value.object else { throw WorkspaceFailure.protocolViolation }
         let securityKeys: Set<String> = ["isConfidential", "is_confidential", "confidential"]
-        let fields = try object(value, fields: Set(["id", "kind", "name", "template_key", "topic", "lifecycle", "room_state"]).union(Set(raw.keys).intersection(securityKeys)))
+        let fields = try object(
+            value,
+            fields: Set(["id", "kind", "name", "template_key", "topic", "lifecycle", "room_state"]).union(Set(raw.keys).intersection(securityKeys)),
+            optional: ["can_invite"]
+        )
         var confidential: Bool?
         for key in securityKeys where fields[key] != nil {
             guard case let .boolean(flag) = fields[key] else { throw WorkspaceFailure.protocolViolation }
             if let confidential, confidential != flag { throw WorkspaceFailure.protocolViolation }
             confidential = flag
         }
+        let canInvite = try optionalBool(fields["can_invite"])
         guard let kind = WorkspaceChannelKind(rawValue: try text(fields["kind"])),
               let lifecycle = WorkspaceChannelLifecycle(rawValue: try text(fields["lifecycle"])),
               let roomState = WorkspaceChannelRoomState(rawValue: try text(fields["room_state"])) else {
@@ -201,7 +248,14 @@ public actor CoreWorkspaceClient {
         let topic = try text(fields["topic"])
         guard topic.unicodeScalars.count <= 1024 else { throw WorkspaceFailure.protocolViolation }
         return try WorkspaceChannel(id: uuid(fields["id"]), kind: kind, name: name(fields["name"]),
-            templateKey: templateKey(fields["template_key"]), topic: topic, lifecycle: lifecycle, roomState: roomState, isConfidential: confidential)
+            templateKey: templateKey(fields["template_key"]), topic: topic, lifecycle: lifecycle, roomState: roomState,
+            isConfidential: confidential, canInvite: canInvite)
+    }
+
+    private static func optionalBool(_ value: StrictJSONValue?) throws -> Bool? {
+        guard let value else { return nil }
+        guard case let .boolean(flag) = value else { throw WorkspaceFailure.protocolViolation }
+        return flag
     }
 
     private static func object(_ value: StrictJSONValue?, fields: Set<String>, optional: Set<String> = []) throws -> [String: StrictJSONValue] {

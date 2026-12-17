@@ -4,6 +4,17 @@ Status: Active
 
 ## Unreleased
 
+- Core API 0.76.0 adds per-channel `can_invite` on `WorkspaceChannel` and workspace-level caller
+  capabilities (`can_invite`, `can_create_channel`, `can_manage_workspace`, omitted while
+  `not_initialised`) on `getWorkspace` (`GET /api/v1/organisations/{organisation_id}/workspace`).
+  Each capability is computed with zero extra per-channel database queries by the single pure
+  evaluator module (`apps/workspaces/capabilities.py`) shared with `createWorkspaceInviteLink`,
+  `createChannel`, and workspace administration. Every capability fails closed when restricted,
+  inactive, or ineligible for the caller's lane/realm; `invites_paused` and archived channel
+  lifecycles disable `can_invite` only, while `can_create_channel` and `can_manage_workspace`
+  remain governed by role, active organisation state, and direct tenant access. No schema migration
+  is required.
+
 - Core API 0.75.0 adds `resolveAbuseReportSenders`
   (`POST /api/v1/organisations/{organisation_id}/workspace/reports/resolve-senders`), a
   current-authority read scoped to `workspace_report:create` that maps up to 50 Matrix user IDs in

@@ -406,4 +406,43 @@ final class CoreWorkspaceClientTests: XCTestCase {
         XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
     }
 
+    func testOptionalCapabilitiesDecodeAndDefaultToNilWhenAbsent() throws {
+        let legacy = try decode(Data(Self.raw.utf8))
+        XCTAssertNil(legacy.canInvite)
+        XCTAssertNil(legacy.canCreateChannel)
+        XCTAssertNil(legacy.canManageWorkspace)
+        XCTAssertNil(legacy.categories[0].channels[0].canInvite)
+
+        let withCaps = try decode(changed { root in
+            root["can_invite"] = true
+            root["can_create_channel"] = false
+            root["can_manage_workspace"] = true
+            channel(&root) { $0["can_invite"] = true }
+            var uncat = root["uncategorised_channels"] as! [Object]
+            uncat[0]["can_invite"] = false
+            root["uncategorised_channels"] = uncat
+        })
+        XCTAssertEqual(withCaps.canInvite, true)
+        XCTAssertEqual(withCaps.canCreateChannel, false)
+        XCTAssertEqual(withCaps.canManageWorkspace, true)
+        XCTAssertEqual(withCaps.categories[0].channels[0].canInvite, true)
+        XCTAssertNil(withCaps.categories[0].channels[1].canInvite)
+        XCTAssertEqual(withCaps.uncategorisedChannels[0].canInvite, false)
+    }
+
+    func testNonBooleanCapabilitiesFailClosedWithProtocolViolation() throws {
+        let invalidValues: [Any] = [NSNull(), "true", 1, [], [:]]
+        for key in ["can_invite", "can_create_channel", "can_manage_workspace"] {
+            for bad in invalidValues {
+                XCTAssertThrowsError(try decode(changed { $0[key] = bad }), "root \(key)=\(bad)")
+            }
+        }
+        for bad in invalidValues {
+            XCTAssertThrowsError(
+                try decode(changed { root in channel(&root) { $0["can_invite"] = bad } }),
+                "channel can_invite=\(bad)"
+            )
+        }
+    }
+
 }

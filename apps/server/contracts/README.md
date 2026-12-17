@@ -594,3 +594,8 @@ the error and label-refusal assertions. Every remaining override has a deletion 
   `workspace_report:create`), a current-authority read that resolves up to 50 Matrix sender IDs in
   a visible channel to canonical Core membership UUIDs under strict tenant homeserver domain
   verification, with silent omission of unmatched/foreign/non-visible senders and `Cache-Control: no-store`.
+- `core-api.openapi.yaml` 0.75.0 → 0.76.0, additive: adds per-channel `WorkspaceChannel.can_invite`
+  and workspace-level optional caller capabilities (`Workspace.can_invite`,
+  `Workspace.can_create_channel`, `Workspace.can_manage_workspace`, omitted while `not_initialised`)
+  to `getWorkspace`, each derived from the shared authoritative backend helper backing its
+  corresponding write operation (`apps/workspaces/capabilities.py`).

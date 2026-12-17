@@ -22,7 +22,7 @@ fun isArrivalsChannelName(name: String, templateKey: String? = null): Boolean =
 
 data class WorkspaceChannel(val id: String, val kind: ChannelKind, val name: String,
     val templateKey: String?, val topic: String, val lifecycle: WorkspaceChannelLifecycle,
-    val roomState: ChannelRoomState, val isConfidential: Boolean? = null)
+    val roomState: ChannelRoomState, val isConfidential: Boolean? = null, val canInvite: Boolean? = null)
 
 data class WorkspaceCategory(val id: String, val name: String, val templateKey: String?,
     val channels: List<WorkspaceChannel>)
@@ -30,7 +30,9 @@ data class WorkspaceCategory(val id: String, val name: String, val templateKey: 
 /** One caller's ordered view; never messages, room identifiers, occupancy or provider authority. */
 data class WorkspaceSnapshot(val organisationId: String, val state: WorkspaceState,
     val setup: WorkspaceSetup, val canInitialise: Boolean, val id: String?,
-    val categories: List<WorkspaceCategory>, val uncategorisedChannels: List<WorkspaceChannel>)
+    val categories: List<WorkspaceCategory>, val uncategorisedChannels: List<WorkspaceChannel>,
+    val canInvite: Boolean? = null, val canCreateChannel: Boolean? = null,
+    val canManageWorkspace: Boolean? = null)
 
 sealed interface WorkspaceFailure {
     data object ProtocolViolation : WorkspaceFailure
@@ -85,7 +87,13 @@ class CoreWorkspaceClient(private val requester: CoreRequester) {
 
         fun decode(data: ByteArray, organisationId: String): WorkspaceSnapshot {
             val root = StrictJson.parse(data, CoreRequester.BODY_LIMIT).objectValue()
-            fields(root.filterKeys { it !in setOf("arrivals_channel_id", "display_name", "logo_url", "default_ui_mode", "default_channel_id", "allow_member_channel_creation", "allow_member_invites", "allow_link_previews") }, "organisation_id", "state", "setup", "can_initialise", "id", "categories", "uncategorised_channels")
+            fields(root.filterKeys {
+                it !in setOf(
+                    "arrivals_channel_id", "display_name", "logo_url", "default_ui_mode",
+                    "default_channel_id", "allow_member_channel_creation", "allow_member_invites",
+                    "allow_link_previews", "can_invite", "can_create_channel", "can_manage_workspace"
+                )
+            }, "organisation_id", "state", "setup", "can_initialise", "id", "categories", "uncategorised_channels")
             val returnedOrganisation = uuid(root.getValue("organisation_id"))
             if (!TrustPolicy.canonicalNonNilUUID(organisationId) || returnedOrganisation != organisationId) refused()
             val state = when (root.getValue("state").stringValue()) {
@@ -95,6 +103,9 @@ class CoreWorkspaceClient(private val requester: CoreRequester) {
             }
             val setup = setup(root.getValue("setup"))
             val canInitialise = (root.getValue("can_initialise") as? JsonValue.BooleanValue)?.value ?: refused()
+            val canInvite = optionalBoolean(root, "can_invite")
+            val canCreateChannel = optionalBoolean(root, "can_create_channel")
+            val canManageWorkspace = optionalBoolean(root, "can_manage_workspace")
             val id = root.getValue("id").let { if (it == JsonValue.NullValue) null else uuid(it) }
             val storedCategories = root.getValue("categories").arrayValue().map(::category)
             val storedUncategorised = root.getValue("uncategorised_channels").arrayValue().map(::channel)
@@ -108,7 +119,8 @@ class CoreWorkspaceClient(private val requester: CoreRequester) {
             } else if (id == null || canInitialise) refused()
             if (canInitialise && setup.state != WorkspaceSetupState.READY) refused()
             return WorkspaceSnapshot(returnedOrganisation, state, setup, canInitialise, id,
-                immutableCopy(categories), immutableCopy(uncategorised))
+                immutableCopy(categories), immutableCopy(uncategorised),
+                canInvite, canCreateChannel, canManageWorkspace)
         }
 
         private fun setup(value: JsonValue): WorkspaceSetup {
@@ -147,12 +159,13 @@ class CoreWorkspaceClient(private val requester: CoreRequester) {
         private fun channel(value: JsonValue): WorkspaceChannel {
             val objectValue = value.objectValue()
             val securityKeys = setOf("isConfidential", "is_confidential", "confidential")
-            fields(objectValue.filterKeys { it !in securityKeys }, "id", "kind", "name", "template_key", "topic", "lifecycle", "room_state")
+            fields(objectValue.filterKeys { it !in securityKeys && it != "can_invite" }, "id", "kind", "name", "template_key", "topic", "lifecycle", "room_state")
             val flags = securityKeys.filter { it in objectValue }.map {
                 (objectValue[it] as? JsonValue.BooleanValue)?.value ?: refused()
             }
             if (flags.distinct().size > 1) refused()
             val confidential = flags.firstOrNull()
+            val canInvite = optionalBoolean(objectValue, "can_invite")
             val kind = when (objectValue.getValue("kind").stringValue()) {
                 "text" -> ChannelKind.TEXT
                 "audio" -> ChannelKind.AUDIO
@@ -172,7 +185,12 @@ class CoreWorkspaceClient(private val requester: CoreRequester) {
             val topic = objectValue.getValue("topic").stringValue()
             if (topic.scalarCount() > 1024) refused()
             return WorkspaceChannel(uuid(objectValue.getValue("id")), kind, name(objectValue.getValue("name")),
-                templateKey(objectValue.getValue("template_key")), topic, lifecycle, roomState, confidential)
+                templateKey(objectValue.getValue("template_key")), topic, lifecycle, roomState, confidential, canInvite)
+        }
+
+        private fun optionalBoolean(value: Map<String, JsonValue>, key: String): Boolean? {
+            val entry = value[key] ?: return null
+            return (entry as? JsonValue.BooleanValue)?.value ?: refused()
         }
 
         private fun fields(value: Map<String, JsonValue>, vararg names: String) {

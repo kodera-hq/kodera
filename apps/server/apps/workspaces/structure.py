@@ -25,6 +25,13 @@ from apps.orgs.actor_selectors import (
 from services.identity.access_tokens import VerifiedAccessToken
 from services.workspace_policy.projection import evaluate
 
+from .capabilities import (
+    CUSTOMER_LANE,
+    can_create_channel,
+    can_invite_to_channel,
+    can_invite_to_workspace,
+    can_manage_workspace,
+)
 from .channel_order import arrivals_order, is_arrivals
 from .models import (
     Category,
@@ -66,6 +73,7 @@ class ChannelView:
     lifecycle: str
     room_state: str
     is_confidential: bool = False
+    can_invite: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +100,9 @@ class WorkspaceView:
     allow_member_invites: bool = True
     allow_link_previews: bool = True
     arrivals_channel_id: UUID | None = None
+    can_invite: bool = False
+    can_create_channel: bool = False
+    can_manage_workspace: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +120,35 @@ def _require_reading_role(caller: TenantCaller) -> None:
         raise WorkspaceNotFoundError()
 
 
-def read_workspace(*, verified: VerifiedAccessToken, organisation_id: UUID) -> WorkspaceView:
+def _has_direct_tenant_access(
+    *,
+    verified: VerifiedAccessToken,
+    organisation_id: UUID,
+    caller: TenantCaller,
+    lane: str,
+) -> bool:
+    """Whether `administration.py` (which resolves callers without `allow_community=True`) admits
+    this caller in the current snapshot."""
+    if lane != CUSTOMER_LANE or verified.issuer != caller.issuer:
+        return False
+    from apps.orgs.community import is_community
+
+    if not is_community(organisation_id):
+        return True
+    try:
+        read_tenant_caller(
+            verified=verified,
+            organisation_id=organisation_id,
+            allow_community=False,
+        )
+    except (TenantCallerUnknownError, TenantCallerNotFoundError):
+        return False
+    return True
+
+
+def read_workspace(
+    *, verified: VerifiedAccessToken, organisation_id: UUID, lane: str = CUSTOMER_LANE
+) -> WorkspaceView:
     if connection.in_atomic_block or not connection.get_autocommit():
         raise RuntimeError("the workspace read requires its own transaction")
     with transaction.atomic():
@@ -131,7 +170,8 @@ def read_workspace(*, verified: VerifiedAccessToken, organisation_id: UUID) -> W
                 organisation_id=organisation_id,
                 setup=setup,
                 can_initialise=(
-                    caller.role in INITIALISING_ROLES
+                    lane == CUSTOMER_LANE
+                    and caller.role in INITIALISING_ROLES
                     and caller.organisation_state == "active"
                     and setup.state == "ready"
                     and has_accepted_agreements(organisation_id=organisation_id)
@@ -144,12 +184,20 @@ def read_workspace(*, verified: VerifiedAccessToken, organisation_id: UUID) -> W
 
         if member_restrictions(identity.id, caller.membership_id)[0]:
             raise WorkspaceNotFoundError()
+        direct_tenant_access = _has_direct_tenant_access(
+            verified=verified,
+            organisation_id=organisation_id,
+            caller=caller,
+            lane=lane,
+        )
         categories, uncategorised = _visible_structure(
             caller,
             identity.id,
             identity.organisation_id,
             identity.default_policy_id,
             arrivals_id=identity.arrivals_channel_id,
+            invites_paused=identity.invites_paused,
+            lane=lane,
         )
         visible_channels = [
             *uncategorised,
@@ -194,6 +242,22 @@ def read_workspace(*, verified: VerifiedAccessToken, organisation_id: UUID) -> W
             allow_member_channel_creation=identity.allow_member_channel_creation,
             allow_member_invites=identity.allow_member_invites,
             allow_link_previews=identity.allow_link_previews,
+            can_invite=can_invite_to_workspace(
+                caller=caller,
+                invites_paused=identity.invites_paused,
+                lane=lane,
+            ),
+            can_create_channel=can_create_channel(
+                caller=caller,
+                allow_member_channel_creation=identity.allow_member_channel_creation,
+                lane=lane,
+                direct_tenant_access=direct_tenant_access,
+            ),
+            can_manage_workspace=can_manage_workspace(
+                caller=caller,
+                lane=lane,
+                direct_tenant_access=direct_tenant_access,
+            ),
         )
 
 
@@ -204,6 +268,8 @@ def _visible_structure(
     default_policy_id: UUID | None,
     *,
     arrivals_id: UUID | None,
+    invites_paused: bool,
+    lane: str,
 ) -> tuple[tuple[CategoryView, ...], tuple[ChannelView, ...]]:
     categories = list(
         Category.objects.filter(workspace_id=workspace_id)
@@ -293,7 +359,23 @@ def _visible_structure(
             raise WorkspaceUnavailableError()
         if may_view(resolved, kind, lifecycle, overrides_by_channel.get(pk)):
             visible.setdefault(category_id, []).append(
-                ChannelView(pk, kind, name, key, topic, lifecycle, room, confidential)
+                ChannelView(
+                    pk,
+                    kind,
+                    name,
+                    key,
+                    topic,
+                    lifecycle,
+                    room,
+                    confidential,
+                    can_invite_to_channel(
+                        caller=caller,
+                        invites_paused=invites_paused,
+                        channel_lifecycle=lifecycle,
+                        caller_can_view_channel=True,
+                        lane=lane,
+                    ),
+                )
             )
 
     # Lift arrivals into the first display list without changing stored category authority.
