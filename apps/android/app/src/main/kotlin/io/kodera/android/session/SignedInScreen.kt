@@ -171,7 +171,9 @@ fun SignedInScreen(
     val context = LocalContext.current
     val safetyController = SessionController.safetyController(member, workspace)
     val deletionSubmit = onRequestAccountDeletion ?: safetyController?.let { it::requestAccountDeletion }
-    val reportActions = remember(safetyController) { safetyController?.let { SafetyReportActions(it::reportSubmission) } }
+    val reportActions = remember(safetyController) {
+        safetyController?.let { SafetyReportActions(it::reportSubmission, it::prepareReportActions) }
+    }
     val reduceMotion = LocalKoderaReduceMotion.current
     // One owner for the #proximity presence: switching tabs or opening a conversation keeps it alive, and
     // only leaving the signed-in shell itself ends it. An Activity recreated for a configuration change

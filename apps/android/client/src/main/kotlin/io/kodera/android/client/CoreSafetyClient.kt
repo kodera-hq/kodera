@@ -1,5 +1,6 @@
 package io.kodera.android.client
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import io.kodera.android.domain.TrustPolicy
 import okhttp3.Response
@@ -84,6 +85,33 @@ class CoreSafetyClient(private val requester: CoreRequester) {
         })
     }
 
+    /** Resolves Matrix sender IDs in a visible channel to verified Core membership UUIDs. Not idempotent. */
+    fun resolveReportSenders(
+        organisationId: String,
+        channelId: String,
+        matrixUserIds: List<String>,
+    ): SafetyOutcome<Map<String, String>> {
+        if (!uuid(organisationId) || !uuid(channelId) || matrixUserIds.isEmpty()) return rejected()
+        val unique = LinkedHashSet<String>(minOf(matrixUserIds.size, MAX_RESOLVE_REPORT_SENDERS_BATCH_SIZE))
+        for (userId in matrixUserIds) {
+            if (!isValidMatrixUserId(userId)) return rejected()
+            unique.add(userId)
+            if (unique.size > MAX_RESOLVE_REPORT_SENDERS_BATCH_SIZE) return rejected()
+        }
+        val body = JsonObject().apply {
+            addProperty("channelId", channelId)
+            add("matrixUserIds", JsonArray().apply { unique.forEach(::add) })
+        }
+        return map(
+            requester.post(
+                "/api/v1/organisations/$organisationId/workspace/reports/resolve-senders",
+                body.toString().toByteArray(Charsets.UTF_8),
+            ) { response ->
+                read(response, setOf(200)) { data -> resolvedSenders(data, channelId, unique) }
+            },
+        )
+    }
+
     private fun <T> read(response: Response, statuses: Set<Int>, decode: (ByteArray) -> T): SafetyOutcome<T> {
         if (response.code in statuses) {
             val body = CoreRequester.bounded(response.body.byteStream())
@@ -110,11 +138,20 @@ class CoreSafetyClient(private val requester: CoreRequester) {
         is CoreReply.Transport -> SafetyOutcome.Refused(SafetyFailure.Transport(reply.reason))
     }
 
-    private companion object {
-        const val DELETIONS = "/api/v1/me/privacy/deletions"
-        fun uuid(value: String) = TrustPolicy.canonicalNonNilUUID(value)
-        fun rejected() = SafetyOutcome.Refused(SafetyFailure.Rejected)
-        fun validText(value: String): Boolean {
+    companion object {
+        const val MAX_RESOLVE_REPORT_SENDERS_BATCH_SIZE = 50
+        private const val DELETIONS = "/api/v1/me/privacy/deletions"
+
+        fun isValidMatrixUserId(value: String): Boolean {
+            if (value.length !in 4..255 || !value.startsWith("@")) return false
+            val colon = value.indexOf(':')
+            if (colon <= 1 || colon >= value.length - 1) return false
+            return value.all { it.code in 0x21..0x7E }
+        }
+
+        private fun uuid(value: String) = TrustPolicy.canonicalNonNilUUID(value)
+        private fun rejected() = SafetyOutcome.Refused(SafetyFailure.Rejected)
+        private fun validText(value: String): Boolean {
             var index = 0
             while (index < value.length) {
                 val c = value[index++]
@@ -124,14 +161,14 @@ class CoreSafetyClient(private val requester: CoreRequester) {
             }
             return true
         }
-        fun reasonIsValid(value: String) = validText(value) && value.trim().scalarCount() in 1..500 && value.isNotBlank() &&
+        private fun reasonIsValid(value: String) = validText(value) && value.trim().scalarCount() in 1..500 && value.isNotBlank() &&
             value.codePoints().noneMatch {
                 (Character.isISOControl(it) && it != '\n'.code && it != '\r'.code && it != '\t'.code) ||
                     Character.getType(it) == Character.FORMAT.toInt()
             }
-        fun required(root: Map<String, JsonValue>, name: String) = root[name]?.stringValue() ?: refused()
-        fun requiredUuid(root: Map<String, JsonValue>, name: String) = required(root, name).also { if (!uuid(it)) refused() }
-        fun deletion(data: ByteArray): AccountDeletionReceipt {
+        private fun required(root: Map<String, JsonValue>, name: String) = root[name]?.stringValue() ?: refused()
+        private fun requiredUuid(root: Map<String, JsonValue>, name: String) = required(root, name).also { if (!uuid(it)) refused() }
+        private fun deletion(data: ByteArray): AccountDeletionReceipt {
             val root = StrictJson.parse(data, CoreRequester.BODY_LIMIT).objectValue()
             val id = requiredUuid(root, "id")
             if (required(root, "scope") != "account" || required(root, "kind") != "deletion") refused()
@@ -145,7 +182,7 @@ class CoreSafetyClient(private val requester: CoreRequester) {
             }
             return AccountDeletionReceipt(id, status)
         }
-        fun report(data: ByteArray): AbuseReportReceipt {
+        private fun report(data: ByteArray): AbuseReportReceipt {
             val root = StrictJson.parse(data, CoreRequester.BODY_LIMIT).objectValue()
             val id = requiredUuid(root, "id")
             val membershipId = requiredUuid(root, "membershipId")
@@ -158,6 +195,26 @@ class CoreSafetyClient(private val requester: CoreRequester) {
                 else -> refused()
             }
             return AbuseReportReceipt(id, membershipId, reason, status)
+        }
+        private fun resolvedSenders(
+            data: ByteArray,
+            expectedChannelId: String,
+            requestedSenders: Set<String>,
+        ): Map<String, String> {
+            val root = StrictJson.parse(data, CoreRequester.BODY_LIMIT).objectValue()
+            if (root.size != 2) refused()
+            val channelId = requiredUuid(root, "channelId")
+            if (channelId != expectedChannelId) refused()
+            val members = root["members"]?.objectValue() ?: refused()
+            if (members.size > requestedSenders.size) refused()
+            val resolved = LinkedHashMap<String, String>(members.size)
+            for ((sender, value) in members) {
+                if (!isValidMatrixUserId(sender) || !requestedSenders.contains(sender)) refused()
+                val membershipId = value.stringValue()
+                if (!uuid(membershipId)) refused()
+                resolved[sender] = membershipId
+            }
+            return resolved
         }
     }
 }

@@ -216,6 +216,7 @@ class ChannelConversationController internal constructor(
     private val onAuthenticatedSync: (String, MatrixSyncBatch) -> Unit = { _, _ -> },
     private val onTransportFailure: (MatrixClientException) -> Unit = {},
     private val onSecurityBoundaryChanged: () -> Unit = {},
+    private val onMessagesUpdated: (List<MatrixTimelineMessage>) -> Unit = {},
 ) {
     private val lock = Any()
     private val reducer = MatrixTimelineReducer(transport?.ownUserId ?: ownUserId)
@@ -244,6 +245,9 @@ class ChannelConversationController internal constructor(
 
     val hasLiveTransport: Boolean
         get() = transport != null
+
+    internal val ownUserId: String
+        get() = synchronized(lock) { reducer.ownUserId }
 
     private fun newChildSyncFence(): SessionFence =
         SessionFence().also { child -> fence.registerCancellation { child.invalidate() } }
@@ -535,6 +539,7 @@ class ChannelConversationController internal constructor(
                     refreshFailures = 0
                     plaintextAllowed = isConfidential == false && boot.initialBatch.plaintextAllowedRooms.contains(boot.roomId)
                     syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
+                    onMessagesUpdated(snapshot)
                     if (shouldCatchUpAfterSso) {
                         refreshAutomatically()
                     }
@@ -664,6 +669,7 @@ class ChannelConversationController internal constructor(
                     refreshFailures = 0
                     plaintextAllowed = isConfidential == false && batch.plaintextAllowedRooms.contains(currentRoom)
                     syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
+                    onMessagesUpdated(snapshot)
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     plaintextAllowed = false

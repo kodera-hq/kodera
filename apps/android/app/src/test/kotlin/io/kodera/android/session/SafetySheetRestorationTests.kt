@@ -111,4 +111,45 @@ class SafetySheetRestorationTests : DebugComposeTest() {
         restoration.emulateSavedInstanceStateRestore()
         compose.onNodeWithText(text(R.string.safety_report_sent)).assertIsDisplayed()
     }
+
+    @Test fun messageActionSheetPreparesReportAndRecomposesLiveWhenSenderResolves() {
+        val f = ReportResolverFixture()
+        f.roomEventsByChannel[ReportResolverFixture.CHANNEL_A] = listOf(
+            ReportResolverFixture.textEvent("\$evt-alice", ReportResolverFixture.ALICE, "hello"),
+        )
+        f.resolveHandler = { _, _, _ -> SafetyOutcome.Refused(SafetyFailure.Unavailable) }
+        val conversation = f.openChannelA()
+        val aliceMessage = conversation.messages.first { it.eventId == "\$evt-alice" }
+        assertEquals(1, f.resolveCalls.size)
+
+        // Core recovers before the user opens MessageActionSheet.
+        f.resolveHandler = { _, _, _ ->
+            SafetyOutcome.Accepted(mapOf(ReportResolverFixture.ALICE to ReportResolverFixture.ALICE_MEMBERSHIP))
+        }
+        compose.setContent {
+            KoderaTheme {
+                CompositionLocalProvider(
+                    LocalSafetyReportActions provides SafetyReportActions(
+                        f.controller::reportSubmission,
+                        f.controller::prepareReportActions,
+                    ),
+                    LocalAbuseReportAttempts provides f.controller::abuseReportAttempt,
+                ) {
+                    MessageActionSheet(aliceMessage, false, {}, null, null, {}, {})
+                }
+            }
+        }
+        // Initially hidden while the retry resolve is still queued on workers.
+        compose.onNodeWithText(text(R.string.safety_report_message)).assertDoesNotExist()
+        assertEquals(1, f.workers.size)
+
+        // Complete the async resolve; MessageActionSheet must recompose live via reportSendersRevision.
+        compose.runOnIdle { f.drainAll() }
+        compose.onNodeWithText(text(R.string.safety_report_message)).assertIsDisplayed().performClick()
+        button(R.string.safety_send_report).performClick()
+        compose.runOnIdle { f.drainAll() }
+        compose.onNodeWithText(text(R.string.safety_report_sent)).assertIsDisplayed()
+        assertEquals(1, f.reportCalls.size)
+        assertEquals(ReportResolverFixture.ALICE_MEMBERSHIP, f.reportCalls.single().membershipId)
+    }
 }

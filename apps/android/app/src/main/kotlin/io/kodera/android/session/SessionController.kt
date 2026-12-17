@@ -316,8 +316,10 @@ class SessionController internal constructor(
         { client, reason, key -> client.requestAccountDeletion(reason, key) },
     private val requestReport: (CoreSafetyClient, String, String, String, String, String?, String?) -> SafetyOutcome<AbuseReportReceipt> =
         CoreSafetyClient::reportAbuse,
-    /** Optional verified directory lookup. Absence means message reporting is hidden. */
+    /** Optional verified directory lookup override; when absent, uses the in-memory B10 resolver cache. */
     private val reportMembershipId: ((organisationId: String, sender: String) -> String?)? = null,
+    private val requestResolveSenders: (CoreSafetyClient, String, String, List<String>) -> SafetyOutcome<Map<String, String>> =
+        CoreSafetyClient::resolveReportSenders,
 ) : AutoCloseable {
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
@@ -420,6 +422,24 @@ class SessionController internal constructor(
             listeners.forEach { listener -> runCatching { listener(outcome) } }
         }
     }
+
+    private class ReportSenderCache(
+        val owner: AcceptedOwner,
+        val requester: CoreRequester,
+        val organisationId: String,
+        val channelId: String,
+        val conversation: ChannelConversationController,
+    ) {
+        @Volatile var invalidated = false
+        val resolved = HashMap<String, String>()
+        val settled = HashSet<String>()
+        val inFlight = HashSet<String>()
+        val retryableFailed = HashSet<String>()
+    }
+
+    /** Strictly memory-only (Cache-Control: no-store), conversation-scoped B10 sender resolution state. */
+    @Volatile private var reportSenderCache: ReportSenderCache? = null
+    private var reportSendersRevision by mutableLongStateOf(0L)
 
     private val deletionAttempts = mutableStateMapOf<String, SafetyAttempt<AccountDeletionReceipt>>()
     private val reportAttempts = mutableStateMapOf<String, SafetyAttempt<AbuseReportReceipt>>()
@@ -533,6 +553,8 @@ class SessionController internal constructor(
      */
     private var stateDirDeletionSynced = false
     @Volatile private var activeMatrixSession: PersistedMatrixSession? = null
+    @Volatile private var activeConversationMatrixSession:
+        Pair<ChannelConversationController, java.util.concurrent.atomic.AtomicReference<PersistedMatrixSession?>>? = null
     /** Cancellations still registered on the live session fence: for leak checks. */
     internal val sessionFenceCancellations: Int get() = activeSessionFence.pendingCancellations
     private val _isForeground = MutableStateFlow(false)
@@ -545,7 +567,7 @@ class SessionController internal constructor(
     private var proximityPermissionPause: Any? = null
     private var proximityScope: Pair<String, String>? = null
     private var resumed = false
-    private var closed = false
+    @Volatile private var closed = false
     /** The signed-in session's Core clients; null when signed out or when Core is not configured. */
     private var core: CoreClients? = null
     private var started = false
@@ -613,6 +635,7 @@ class SessionController internal constructor(
         preferredOrganisationSlug = slug
         navigationFenceId = java.util.UUID.randomUUID().toString()
         invalidateRead(retainPresentation = false)
+        clearReportSenderCache()
         closeChannel()
         if (phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
     }
@@ -1061,24 +1084,203 @@ class SessionController internal constructor(
         }
     }
 
+    private fun clearReportSenderCache() {
+        requireMain()
+        val previous = reportSenderCache
+        if (previous != null) {
+            previous.invalidated = true
+            previous.resolved.clear()
+            previous.settled.clear()
+            previous.inFlight.clear()
+            previous.retryableFailed.clear()
+            reportSenderCache = null
+            reportSendersRevision++
+        }
+    }
+
+    private fun isReportResolutionActive(
+        owner: AcceptedOwner,
+        requester: CoreRequester,
+        conversation: ChannelConversationController,
+        organisationId: String,
+    ): Boolean = !closed && phase is SessionPhase.SignedIn && !requestingAccountDeletion &&
+        !owner.isRetired && generation === owner && core?.requester === requester && !requester.isClosed &&
+        activeConversation === conversation && !conversation.isCleared && !conversation.fence.isInvalidated &&
+        conversation.messagesNotice != MatrixClientError.ACCESS_ENDED &&
+        (workspaceMessages as? WorkspaceMessagesState.Failed)?.reason != MatrixClientError.ACCESS_ENDED &&
+        (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId == organisationId &&
+        activeMemberOrganisation?.id == organisationId
+
+    private fun verifiedOwnUserId(conversation: ChannelConversationController): String? {
+        if (activeConversation !== conversation) return null
+        if (conversationTransportFactory != null) {
+            if (!conversation.isBootstrapped) return null
+            return conversation.ownUserId.takeIf { CoreSafetyClient.isValidMatrixUserId(it) }
+        }
+        val bound = activeConversationMatrixSession?.takeIf { it.first === conversation } ?: return null
+        return bound.second.get()?.userId?.takeIf { CoreSafetyClient.isValidMatrixUserId(it) }
+    }
+
+    private fun activeReportSenderCache(
+        owner: AcceptedOwner,
+        requester: CoreRequester,
+        organisationId: String,
+        channelId: String,
+        conversation: ChannelConversationController,
+    ): ReportSenderCache {
+        val existing = reportSenderCache
+        if (existing != null && !existing.invalidated &&
+            existing.owner === owner && existing.requester === requester &&
+            existing.organisationId == organisationId && existing.channelId == channelId &&
+            existing.conversation === conversation
+        ) {
+            return existing
+        }
+        clearReportSenderCache()
+        return ReportSenderCache(owner, requester, organisationId, channelId, conversation).also {
+            reportSenderCache = it
+        }
+    }
+
+    private fun lookupReportMembershipId(
+        owner: AcceptedOwner,
+        requester: CoreRequester,
+        scope: ChannelConversationScope,
+        conversation: ChannelConversationController,
+        sender: String,
+    ): String? {
+        reportMembershipId?.let { return it.invoke(scope.organisationId, sender) }
+        val cache = reportSenderCache ?: return null
+        if (cache.invalidated || cache.owner !== owner || cache.requester !== requester ||
+            cache.organisationId != scope.organisationId || cache.channelId != scope.channelId ||
+            cache.conversation !== conversation
+        ) return null
+        return cache.resolved[sender]
+    }
+
+    private fun resolveReportSendersForActiveConversation(messages: List<MatrixTimelineMessage>) {
+        resolveReportSenders(messages, retryTransientFailures = false)
+    }
+
+    internal fun prepareReportActions(message: MatrixTimelineMessage) {
+        resolveReportSenders(listOf(message), retryTransientFailures = true)
+    }
+
+    private fun resolveReportSenders(
+        candidates: Iterable<MatrixTimelineMessage>,
+        retryTransientFailures: Boolean,
+    ) {
+        requireMain()
+        if (reportMembershipId != null) return
+        val conversation = activeConversation ?: return
+        val requester = core?.requester ?: return
+        val owner = generation ?: return
+        val scope = conversation.scope
+        if (!TrustPolicy.canonicalNonNilUUID(scope.organisationId) || !TrustPolicy.canonicalNonNilUUID(scope.channelId)) return
+        if (!isReportResolutionActive(owner, requester, conversation, scope.organisationId)) return
+        val ownUserId = verifiedOwnUserId(conversation) ?: return
+        val boundSessionRef = if (conversationTransportFactory == null) {
+            activeConversationMatrixSession?.takeIf { it.first === conversation }?.second ?: return
+        } else null
+        val cache = activeReportSenderCache(owner, requester, scope.organisationId, scope.channelId, conversation)
+        val toResolve = LinkedHashSet<String>()
+        for (message in candidates) {
+            if (message.isRedacted || message.deliveryStatus != MatrixDeliveryStatus.SENT) continue
+            val eventId = message.eventId
+            if (eventId == null || eventId.isBlank()) continue
+            val sender = message.sender
+            if (sender == ownUserId || !CoreSafetyClient.isValidMatrixUserId(sender)) continue
+            if (sender in cache.resolved || sender in cache.settled || sender in cache.inFlight) continue
+            if (!retryTransientFailures && sender in cache.retryableFailed) continue
+            toResolve.add(sender)
+        }
+        if (toResolve.isEmpty()) return
+        if (retryTransientFailures) cache.retryableFailed.removeAll(toResolve)
+        for (batch in toResolve.toList().chunked(CoreSafetyClient.MAX_RESOLVE_REPORT_SENDERS_BATCH_SIZE)) {
+            cache.inFlight.addAll(batch)
+            try {
+                workers.execute {
+                    val outcome = if (cache.invalidated || closed || owner.isRetired || generation !== owner ||
+                        requester.isClosed || conversation.isCleared || conversation.fence.isInvalidated ||
+                        (boundSessionRef != null && boundSessionRef.get()?.userId != ownUserId)
+                    ) {
+                        null
+                    } else {
+                        runCatching {
+                            requestResolveSenders(CoreSafetyClient(requester), scope.organisationId, scope.channelId, batch)
+                        }.getOrElse { SafetyOutcome.Refused(SafetyFailure.ProtocolViolation) }
+                    }
+                    try {
+                        main.execute {
+                            if (closed) return@execute
+                            if (outcome === SafetyOutcome.SignedOut) {
+                                if (generation === owner || reportSenderCache === cache) {
+                                    clearReportSenderCache()
+                                }
+                                return@execute
+                            }
+                            cache.inFlight.removeAll(batch)
+                            if (cache.invalidated || reportSenderCache !== cache ||
+                                !isReportResolutionActive(owner, requester, conversation, scope.organisationId)
+                            ) {
+                                return@execute
+                            }
+                            when (outcome) {
+                                is SafetyOutcome.Accepted -> {
+                                    var changed = false
+                                    for (sender in batch) {
+                                        cache.retryableFailed.remove(sender)
+                                        cache.settled.add(sender)
+                                        val membershipId = outcome.receipt[sender]
+                                        if (membershipId != null && TrustPolicy.canonicalNonNilUUID(membershipId)) {
+                                            if (cache.resolved.put(sender, membershipId) != membershipId) {
+                                                changed = true
+                                            }
+                                        }
+                                    }
+                                    if (changed) reportSendersRevision++
+                                }
+                                is SafetyOutcome.Refused -> {
+                                    if (outcome.error.isRetryable) {
+                                        cache.retryableFailed.addAll(batch)
+                                    } else {
+                                        cache.retryableFailed.removeAll(batch)
+                                        cache.settled.addAll(batch)
+                                    }
+                                }
+                                null, SafetyOutcome.SignedOut -> Unit
+                            }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        // Main executor shutting down; no further main-thread publication is possible.
+                    }
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                cache.inFlight.removeAll(batch)
+            }
+        }
+    }
+
     /** A verified, conversation-bound submission; no directory lookup means no report action. */
     internal fun reportSubmission(message: MatrixTimelineMessage): ReportMessageSubmission? {
         requireMain()
+        if (reportMembershipId == null) {
+            // Subscribe Compose callers to cache updates even before resolution populates a membership ID.
+            reportSendersRevision
+        }
         val conversation = activeConversation ?: return null
         val requester = core?.requester ?: return null
         val owner = generation ?: return null
-        val ownUserId = activeMatrixSession?.userId ?: return null
+        val ownUserId = verifiedOwnUserId(conversation) ?: return null
         val scope = conversation.scope
         val eventId = message.eventId ?: return null
-        val membershipId = reportMembershipId?.invoke(scope.organisationId, message.sender) ?: return null
+        if (reportMembershipId == null && !CoreSafetyClient.isValidMatrixUserId(message.sender)) return null
+        val membershipId = lookupReportMembershipId(owner, requester, scope, conversation, message.sender) ?: return null
         if (!TrustPolicy.canonicalNonNilUUID(membershipId) || !TrustPolicy.canonicalNonNilUUID(scope.organisationId) ||
             !TrustPolicy.canonicalNonNilUUID(scope.channelId) || eventId.isBlank() || message.sender == ownUserId) return null
-        fun current(): Boolean = !closed && phase is SessionPhase.SignedIn && !requestingAccountDeletion &&
-            generation === owner && core?.requester === requester && !requester.isClosed &&
-            activeConversation === conversation && !conversation.fence.isInvalidated &&
-            conversation.messagesNotice != MatrixClientError.ACCESS_ENDED &&
-            (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId == scope.organisationId &&
-            reportMembershipId.invoke(scope.organisationId, message.sender) == membershipId &&
+        fun current(): Boolean = isReportResolutionActive(owner, requester, conversation, scope.organisationId) &&
+            verifiedOwnUserId(conversation)?.let { it == ownUserId && message.sender != it } == true &&
+            lookupReportMembershipId(owner, requester, scope, conversation, message.sender) == membershipId &&
             conversation.messages.any { it.eventId == eventId && it.sender == message.sender &&
                 !it.isRedacted && it.deliveryStatus == MatrixDeliveryStatus.SENT }
         if (!current() || message.isRedacted || message.deliveryStatus != MatrixDeliveryStatus.SENT) return null
@@ -1165,6 +1367,8 @@ class SessionController internal constructor(
             }
             activeMatrixTransport = null
             activeMatrixSession = null
+            activeConversationMatrixSession?.second?.set(null)
+            activeConversationMatrixSession = null
             activeMemberProfile = null
             activeMemberOrganisation = null
             preferredOrganisationId = null
@@ -1194,6 +1398,7 @@ class SessionController internal constructor(
                     }
                 } })
             val exchangeRetired = retireExchangeState(issuerAtSignOut)
+            clearReportSenderCache()
             invalidateRead(retainPresentation = false)
             endCore()
             if (signOutIntents != null) {
@@ -1302,11 +1507,14 @@ class SessionController internal constructor(
             val matrixToClose = activeMatrixTransport
             activeMatrixTransport = null
             activeMatrixSession = null
+            activeConversationMatrixSession?.second?.set(null)
+            activeConversationMatrixSession = null
             activeMemberProfile = null
             activeMemberOrganisation = null
             activeVaultOrganisationId = null
             val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
             val exchangeRetired = retireExchangeState(endedIssuer)
+            clearReportSenderCache()
             invalidateRead(retainPresentation = false)
             endCore()
             if (phase is SessionPhase.SignedIn) member = MemberState.CoreUnavailable
@@ -1342,6 +1550,8 @@ class SessionController internal constructor(
         val matrixToClose = activeMatrixTransport
         activeMatrixTransport = null
         activeMatrixSession = null
+        activeConversationMatrixSession?.second?.set(null)
+        activeConversationMatrixSession = null
         activeMemberProfile = null
         activeMemberOrganisation = null
         preferredOrganisationId = null
@@ -1349,6 +1559,7 @@ class SessionController internal constructor(
         activeVaultOrganisationId = null
         val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
         val exchangeRetired = retireExchangeState(endedIssuer)
+        clearReportSenderCache()
         invalidateRead(retainPresentation = false)
         endCore()
         phase = SessionPhase.SignedOut
@@ -1375,6 +1586,7 @@ class SessionController internal constructor(
         // Every way out of a session closes its requester (signOut, onSessionEnded, close). Closed here
         // too, so a path that enters without one of them can never leave a requester or pool open behind it.
         if (closed || accepted.isRetired) return false
+        clearReportSenderCache()
         invalidateRead(retainPresentation = false)
         val previousOwner = generation
         synchronized(vaultStateLock) {
@@ -2059,18 +2271,28 @@ class SessionController internal constructor(
         closeChannel()
         val conversationFence = SessionFence()
         activeSessionFence.registerCancellation { conversationFence.invalidate() }
-        val ownerSubject = generation?.authenticatedSubject()
+        val owner = generation ?: return
+        val ownerSubject = owner.authenticatedSubject()
+        val establishedConversationSession = java.util.concurrent.atomic.AtomicReference<PersistedMatrixSession?>(null)
         val transport = if (conversationTransportFactory != null) {
             conversationTransportFactory.invoke(
                 scope,
                 core?.requester,
-                generation,
+                owner,
                 activeMemberOrganisation,
                 ownerSubject,
                 conversationFence,
             )
         } else {
-            buildMatrixTransport(scope.organisationId, conversationFence)?.also { activeMatrixTransport = it }
+            buildMatrixTransport(
+                scope.organisationId,
+                conversationFence,
+                onConversationSessionEstablished = { established ->
+                    if (!conversationFence.isInvalidated && !owner.isRetired) {
+                        establishedConversationSession.set(established)
+                    }
+                },
+            )?.also { activeMatrixTransport = it }
         }
         val ownId = transport?.ownUserId
             ?: ownerSubject?.let { sub ->
@@ -2079,7 +2301,7 @@ class SessionController internal constructor(
                 if (slug != null && domain != null) "@$sub:$slug.$domain" else "@me:kodera.local"
             }
             ?: "@me:kodera.local"
-        activeConversation = ChannelConversationController(
+        val conversation = ChannelConversationController(
             scope = scope,
             transport = transport,
             ownUserId = ownId,
@@ -2093,11 +2315,17 @@ class SessionController internal constructor(
             },
             onTransportFailure = { failure ->
                 if (!conversationFence.isInvalidated) nativeCalls?.coordinator?.consumeTransportFailure(failure)
+                if (failure.reason == MatrixClientError.ACCESS_ENDED) clearReportSenderCache()
             },
             onSecurityBoundaryChanged = {
                 if (!conversationFence.isInvalidated) nativeCalls?.coordinator?.revoke()
             },
+            onMessagesUpdated = { updatedMessages ->
+                if (!conversationFence.isInvalidated) resolveReportSendersForActiveConversation(updatedMessages)
+            },
         )
+        activeConversationMatrixSession = conversation to establishedConversationSession
+        activeConversation = conversation
     }
 
     /** Provisioned call adapters share the selected audio channel's authenticated transport. */
@@ -2115,7 +2343,10 @@ class SessionController internal constructor(
 
     fun closeChannel() {
         requireMain()
+        clearReportSenderCache()
         nativeCalls?.stop(); nativeCalls = null
+        activeConversationMatrixSession?.second?.set(null)
+        activeConversationMatrixSession = null
         activeConversation?.clear()
         activeConversation = null
         val matrixToClose = activeMatrixTransport
@@ -2221,7 +2452,13 @@ class SessionController internal constructor(
                     try {
                         child.checkActive()
                         val device = synchronized(vaultStateLock) { storedVaultDeviceIdLocked() } ?: continue
-                        val transport = buildMatrixTransport(org.id, child, cancelExchange = true, storedDeviceId = device) ?: continue
+                        val transport = buildMatrixTransport(
+                            org.id,
+                            child,
+                            cancelExchange = true,
+                            storedDeviceId = device,
+                            recordActiveSession = false,
+                        ) ?: continue
                         try { transport.maintainSession() } finally { transport.close() }
                     } catch (_: Exception) {
                         // A workspace whose session ended or whose storage is unavailable cannot block the others.
@@ -2244,9 +2481,14 @@ class SessionController internal constructor(
             val transport = workspaceMatrixTransport ?: return
             if (workspaceMessages is WorkspaceMessagesState.Synced) workers.execute {
                 val result = runCatching { transport.syncWorkspace(revalidateTenant = true) }
-                main.execute { if (workspaceMatrixTransport === transport && !running.second.isInvalidated)
-                    workspaceMessages = result.fold({ WorkspaceMessagesState.Synced },
-                        { WorkspaceMessagesState.Failed((it as? MatrixClientException)?.reason) }) }
+                main.execute { if (workspaceMatrixTransport === transport && !running.second.isInvalidated) {
+                    val next = result.fold({ WorkspaceMessagesState.Synced },
+                        { WorkspaceMessagesState.Failed((it as? MatrixClientException)?.reason) })
+                    workspaceMessages = next
+                    if ((next as? WorkspaceMessagesState.Failed)?.reason == MatrixClientError.ACCESS_ENDED) {
+                        clearReportSenderCache()
+                    }
+                } }
             }
             return
         }
@@ -2266,8 +2508,12 @@ class SessionController internal constructor(
             val result = runCatching { transport.syncWorkspace() }
             main.execute {
                 if (workspaceMatrixTransport !== transport || fence.isInvalidated) return@execute
-                workspaceMessages = result.fold({ WorkspaceMessagesState.Synced },
+                val next = result.fold({ WorkspaceMessagesState.Synced },
                     { WorkspaceMessagesState.Failed((it as? MatrixClientException)?.reason) })
+                workspaceMessages = next
+                if ((next as? WorkspaceMessagesState.Failed)?.reason == MatrixClientError.ACCESS_ENDED) {
+                    clearReportSenderCache()
+                }
             }
         }
     }
@@ -2287,6 +2533,8 @@ class SessionController internal constructor(
         conversationFence: SessionFence,
         cancelExchange: Boolean = false,
         storedDeviceId: String? = null,
+        recordActiveSession: Boolean = true,
+        onConversationSessionEstablished: ((PersistedMatrixSession) -> Unit)? = null,
     ): MatrixChannelConversationTransport? {
         if (requestingAccountDeletionOnWorker) return null
         val clients = core ?: return null
@@ -2363,7 +2611,10 @@ class SessionController internal constructor(
             onSessionEstablished = { established ->
                 if (!conversationFence.isInvalidated && !owner.isRetired) {
                     telecomCoordinator.matrixPusher?.let { matrixSessionExchange.client?.setPusher(established, it, conversationFence) }
-                    activeMatrixSession = established
+                    if (recordActiveSession) {
+                        activeMatrixSession = established
+                    }
+                    onConversationSessionEstablished?.invoke(established)
                 }
             },
             exchange = if (matrixSessionExchange.isEnabled) {
@@ -2825,6 +3076,16 @@ class SessionController internal constructor(
         val ended = binding.account
         if (activeMatrixSession?.let { it.serverName == ended.serverName && it.userId == ended.userId } == true) {
             activeMatrixSession = null
+            reportSenderCache?.invalidated = true
+            runCatching { main.execute { if (!closed) clearReportSenderCache() } }
+        }
+        activeConversationMatrixSession?.second?.let { ref ->
+            val current = ref.get()
+            if (current != null && current.serverName == ended.serverName && current.userId == ended.userId) {
+                ref.compareAndSet(current, null)
+                reportSenderCache?.invalidated = true
+                runCatching { main.execute { if (!closed) clearReportSenderCache() } }
+            }
         }
         return try { vault.removeSessionIfActive(binding, isActive = sessionActive) } finally { settleDrainedRetirements(vault) }
     }
@@ -2845,12 +3106,14 @@ class SessionController internal constructor(
     private fun configureSessionCoordinators(organisationId: String?) {
         val currentOpenOrg = activeConversation?.scope?.organisationId
         if (currentOpenOrg != null && currentOpenOrg != organisationId) {
+            clearReportSenderCache()
             closeChannel()
         }
         val previousVaultOrg = activeVaultOrganisationId
         if (organisationId != null && previousVaultOrg != null && previousVaultOrg != organisationId) {
             // Switching workspace keeps every vault entry: each workspace's session stays sealed in its slot.
             rotateSessionFence()
+            clearReportSenderCache()
             closeChannel()
             stopWorkspaceMessages()
             activeMatrixSession = null
@@ -3418,10 +3681,13 @@ class SessionController internal constructor(
         _isForeground.value = false
         generation = null
         activeMatrixSession = null
+        activeConversationMatrixSession?.second?.set(null)
+        activeConversationMatrixSession = null
         activeMemberProfile = null
         activeMemberOrganisation = null
         activeVaultOrganisationId = null
         rotateSessionFence()
+        clearReportSenderCache()
         invalidateRead(retainPresentation = false)
         endCore()
         telecomCoordinator.stop()
