@@ -56,7 +56,7 @@ fun SecurityCodeVerificationSheet(
     isBusy: Boolean,
     isFeatureEnabled: Boolean,
     onPublishOwnBundle: () -> Unit,
-    onMarkVerified: (String) -> Unit,
+    onMarkVerified: (deviceId: String, expectedMasterKeyBase64: String) -> Unit,
     onRemoveVerification: (String) -> Unit,
     onDismissRequest: () -> Unit,
 ) {
@@ -170,10 +170,11 @@ fun SecurityCodeVerificationSheet(
                     )
                 }
 
-                if (peerDevice.canPin) {
+                val expectedMasterKey = peerDevice.masterKey
+                if (peerDevice.canPin && expectedMasterKey != null) {
                     KButton(
                         label = stringResource(R.string.confidential_mark_verified_action),
-                        onClick = { onMarkVerified(peerDevice.deviceId) },
+                        onClick = { onMarkVerified(peerDevice.deviceId, expectedMasterKey) },
                         variant = KButtonVariant.Primary,
                         size = KButtonSize.Md,
                         loading = isBusy,

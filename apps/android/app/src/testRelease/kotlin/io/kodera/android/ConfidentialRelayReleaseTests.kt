@@ -149,7 +149,7 @@ class ConfidentialRelayReleaseTests {
         controller.retireParticipant("55555555-5555-4555-8555-555555555555")
         controller.revokeDevice("44444444-4444-4444-8444-444444444444")
         controller.rekeyRoom()
-        controller.trustDevice("55555555-5555-4555-8555-555555555555")
+        controller.trustDevice("55555555-5555-4555-8555-555555555555", "ERERERERERERERERERERERERERERERERERERERERERE=")
         controller.untrustDevice("55555555-5555-4555-8555-555555555555")
         controller.applySurfaceStateForTesting(
             ConfidentialSurfaceState.Ready(ConfidentialVerificationLevel.VERIFIED, false)

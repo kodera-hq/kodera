@@ -90,22 +90,29 @@ class ConfidentialDevicesAndSecurityCodeUiTests : DebugComposeTest() {
         )
         override fun sendEncrypted(organisationId: String, channelId: String, roomId: String, plaintextPayload: ByteArray) =
             ConfidentialSendOutcome.Failed(ConfidentialRoomFailure.REKEY_REQUIRED)
-        override fun loadRoomDevices(organisationId: String, channelId: String, roomId: String) = devicesState
+        override fun loadRoomDevices(organisationId: String, channelId: String, roomId: String) =
+            ConfidentialRoomDevicesResult.Loaded(devicesState)
         override fun publishOwnVerificationBundle(): ConfidentialVerificationPublishResult {
             publishBundleCount++
             return ConfidentialVerificationPublishResult.Success(devicesState.ownDeviceId, 1L, sampleKey, "9046 0382 8680 4832 6632 1690 0548 4855")
         }
-        override fun addDevice(targetDeviceId: String): Boolean { added.add(targetDeviceId); return true }
-        override fun removeDevice(targetDeviceId: String): Boolean { removed.add(targetDeviceId); return true }
-        override fun retireParticipant(targetDeviceId: String): Boolean { retired.add(targetDeviceId); return true }
-        override fun revokeDevice(targetDeviceId: String): Boolean { revoked.add(targetDeviceId); return true }
-        override fun rekeyRoom(retiredOrRevokedDeviceIds: List<String>): Boolean {
+        override fun addDevice(targetDeviceId: String): ConfidentialDeviceActionResult { added.add(targetDeviceId); return ConfidentialDeviceActionResult.Succeeded }
+        override fun removeDevice(targetDeviceId: String): ConfidentialDeviceActionResult { removed.add(targetDeviceId); return ConfidentialDeviceActionResult.Succeeded }
+        override fun retireParticipant(targetDeviceId: String): ConfidentialDeviceActionResult { retired.add(targetDeviceId); return ConfidentialDeviceActionResult.Succeeded }
+        override fun revokeDevice(targetDeviceId: String): ConfidentialDeviceActionResult { revoked.add(targetDeviceId); return ConfidentialDeviceActionResult.Succeeded }
+        override fun rekeyRoom(retiredOrRevokedDeviceIds: List<String>): ConfidentialDeviceActionResult {
             rekeyCount++
             rekeyRequired = false
-            return true
+            return ConfidentialDeviceActionResult.Succeeded
         }
-        override fun trustDevice(targetDeviceId: String): Boolean { trusted.add(targetDeviceId); return true }
-        override fun untrustDevice(targetDeviceId: String): Boolean { untrusted.add(targetDeviceId); return true }
+        override fun trustDevice(targetDeviceId: String, expectedMasterKeyBase64: String): ConfidentialDeviceActionResult {
+            trusted.add(targetDeviceId)
+            return ConfidentialDeviceActionResult.Succeeded
+        }
+        override fun untrustDevice(targetDeviceId: String): ConfidentialDeviceActionResult {
+            untrusted.add(targetDeviceId)
+            return ConfidentialDeviceActionResult.Succeeded
+        }
 
         private companion object {
             const val sampleKey = "ERERERERERERERERERERERERERERERERERERERERERE="
@@ -247,7 +254,7 @@ class ConfidentialDevicesAndSecurityCodeUiTests : DebugComposeTest() {
 
     @Test
     fun securityCodeSheetShowsKeyChangedWarningAndRefusesPinningInvalidDevice() {
-        val marked = mutableListOf<String>()
+        val marked = mutableListOf<Pair<String, String>>()
         val unmarked = mutableListOf<String>()
         val state = sampleDevicesState()
         val keyChangedPeer = state.devices.first { it.deviceId == peerChangedId }
@@ -261,7 +268,7 @@ class ConfidentialDevicesAndSecurityCodeUiTests : DebugComposeTest() {
                     isBusy = false,
                     isFeatureEnabled = true,
                     onPublishOwnBundle = {},
-                    onMarkVerified = { marked.add(it) },
+                    onMarkVerified = { id, key -> marked.add(id to key) },
                     onRemoveVerification = { unmarked.add(it) },
                     onDismissRequest = {},
                 )
@@ -273,7 +280,7 @@ class ConfidentialDevicesAndSecurityCodeUiTests : DebugComposeTest() {
         compose.onNodeWithTag("security-code-key-changed-warning").assertIsDisplayed()
         compose.onNodeWithTag("security-code-mark-verified").assertIsEnabled().performClick()
         compose.onNodeWithTag("security-code-remove-verified").assertIsEnabled().performClick()
-        assertEquals(listOf(peerChangedId), marked)
+        assertEquals(listOf(peerChangedId to sampleKey), marked)
         assertEquals(listOf(peerChangedId), unmarked)
     }
 
@@ -291,7 +298,7 @@ class ConfidentialDevicesAndSecurityCodeUiTests : DebugComposeTest() {
                     isBusy = false,
                     isFeatureEnabled = true,
                     onPublishOwnBundle = {},
-                    onMarkVerified = {},
+                    onMarkVerified = { _, _ -> },
                     onRemoveVerification = {},
                     onDismissRequest = {},
                 )
@@ -303,5 +310,185 @@ class ConfidentialDevicesAndSecurityCodeUiTests : DebugComposeTest() {
         compose.onNodeWithTag("security-code-peer-grid").assertDoesNotExist()
         compose.onNodeWithTag("security-code-mark-verified").assertDoesNotExist()
         assertFalse(invalidPeer.canPin)
+    }
+
+    @Test
+    fun refreshDevicesPropagatesRekeyRequiredToSurfaceAndPreservesErrorKindsAndSerializesActions() {
+        val queuedWorker = java.util.ArrayDeque<Runnable>()
+        var loadResult: ConfidentialRoomDevicesResult = ConfidentialRoomDevicesResult.Loaded(sampleDevicesState(rekeyRequired = true))
+        var removeResult: ConfidentialDeviceActionResult = ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.FORBIDDEN)
+        var removeCalls = 0
+        val driver = object : ConfidentialConversationDriver {
+            override val isAdmin = true
+            override fun checkDeviceStatus() = ConfidentialDeviceStatus.Ready(ownDeviceId, sampleKey)
+            override fun resolveRoom(organisationId: String, channelId: String) =
+                ConfidentialRoomDiscoveryOutcome.Ready(roomId, ConfidentialVerificationLevel.VERIFIED, rekeyRequired = false)
+            override fun syncRoom(organisationId: String, channelId: String, roomId: String) =
+                ConfidentialSyncOutcome.Ready(ConfidentialVerificationLevel.VERIFIED, rekeyRequired = false)
+            override fun sendEncrypted(organisationId: String, channelId: String, roomId: String, plaintextPayload: ByteArray) =
+                ConfidentialSendOutcome.Failed(ConfidentialRoomFailure.REKEY_REQUIRED)
+            override fun loadRoomDevices(organisationId: String, channelId: String, roomId: String) = loadResult
+            override fun removeDevice(targetDeviceId: String): ConfidentialDeviceActionResult {
+                removeCalls++
+                return removeResult
+            }
+        }
+        val controller = ConfidentialConversationController(
+            scope = scope,
+            featureGate = enabledGate,
+            driver = driver,
+            workerExecutor = { queuedWorker.addLast(it) },
+            initialStateOverride = ConfidentialSurfaceState.Ready(ConfidentialVerificationLevel.VERIFIED, rekeyRequired = false),
+        ).also { it.seedRoomDevicesForTesting(sampleDevicesState(rekeyRequired = false), roomId) }
+
+        // 1) refreshDevices propagates rekeyRequired = true into surfaceState immediately!
+        controller.refreshDevices()
+        assertTrue(controller.isDeviceActionBusy)
+        // Overlapping device mutation while busy is rejected cleanly.
+        controller.removeDevice(peerVerifiedId)
+        assertEquals(1, queuedWorker.size)
+        queuedWorker.removeFirst().run()
+        assertFalse(controller.isDeviceActionBusy)
+        assertEquals(
+            ConfidentialSurfaceState.Ready(ConfidentialVerificationLevel.UNVERIFIED, rekeyRequired = true),
+            controller.surfaceState,
+        )
+        assertFalse(controller.surfaceState.canSendMessages)
+
+        // 2) Exact error fidelity: FORBIDDEN is preserved (not collapsed into CONFLICT/NETWORK).
+        controller.removeDevice(peerVerifiedId)
+        queuedWorker.removeFirst().run()
+        assertEquals(1, removeCalls)
+        assertEquals(ConfidentialRoomFailure.FORBIDDEN, controller.deviceActionError)
+
+        // 3) Self-device revocation surfaced from coordinator failure transitions screen to DeviceSetupRequired.
+        removeResult = ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.UNAUTHORISED, selfDeviceRevoked = true)
+        controller.removeDevice(peerVerifiedId)
+        queuedWorker.removeFirst().run()
+        assertEquals(ConfidentialSurfaceState.DeviceSetupRequired, controller.surfaceState)
+        assertTrue(controller.isClosed)
+    }
+
+    @Test
+    fun coordinatorBackedDriverFailsExplicitlyOnDiscoveryErrorNeverUsesServerOwnCodeAndStartsPublishAtNextRevision() {
+        val memberId = "01950000-0000-7000-8000-0000000000a2"
+        val ownSigner = io.kodera.android.client.confidential.Ed25519ConfidentialRelaySigner(ByteArray(32) { 0x01 })
+        val ownSigningKeyB64 = java.util.Base64.getEncoder().encodeToString(ownSigner.signingPublicKey)
+        val ownRoster = io.kodera.android.client.confidential.ConfidentialRosterEntry(ownDeviceId, ownSigningKeyB64, ownSigner.signingPublicKey)
+        val legitBundle = io.kodera.android.client.confidential.ConfidentialRelayRequestSigner.prepareVerificationBundle(
+            io.kodera.android.client.confidential.ConfidentialRelayScope(orgId, memberId),
+            ownDeviceId, 1L, ByteArray(32) { 0x11 }, ByteArray(32) { 0x21 }, ownSigner,
+        )
+        val localMasterB64 = java.util.Base64.getEncoder().encodeToString(legitBundle.masterKey)
+        val swappedBundle = io.kodera.android.client.confidential.ConfidentialRelayRequestSigner.prepareVerificationBundle(
+            io.kodera.android.client.confidential.ConfidentialRelayScope(orgId, memberId),
+            ownDeviceId, 5L, ByteArray(32) { 0x51 }, ByteArray(32) { 0x52 }, ownSigner,
+        )
+        val swappedObj = org.json.JSONObject(String(swappedBundle.request.body, Charsets.UTF_8))
+        val swappedEntry = io.kodera.android.client.confidential.ConfidentialVerificationBundleEntry(
+            deviceId = ownDeviceId,
+            membershipId = memberId,
+            revision = 5L,
+            masterKey = swappedObj.getString("masterKey"),
+            selfSigningKey = swappedObj.getString("selfSigningKey"),
+            signingKey = ownSigningKeyB64,
+            crossSigningSignature = swappedObj.getString("crossSigningSignature"),
+            deviceSignature = swappedObj.getString("deviceSignature"),
+            signature = swappedObj.getString("signature"),
+        )
+
+        var failDiscovery = false
+        val publishedRevisions = mutableListOf<Long>()
+        val relay = object : io.kodera.android.client.confidential.ConfidentialRelayApi {
+            override fun discoverRoom(organisationId: String, roomId: String, deviceId: String) =
+                if (failDiscovery) {
+                    io.kodera.android.client.confidential.ConfidentialRelayResult.Failure(
+                        io.kodera.android.client.confidential.ConfidentialRelayError.Transport(
+                            io.kodera.android.client.TransportFailure.OFFLINE
+                        )
+                    )
+                } else {
+                    io.kodera.android.client.confidential.ConfidentialRelayResult.Success(
+                        io.kodera.android.client.confidential.ConfidentialRoomDiscovery(
+                            roomId, channelId, 1L, "io.kodera.mls.v1", false,
+                            listOf(ownDeviceId), 1L, "a".repeat(64), "2026-12-17T00:00:00Z", listOf(swappedEntry),
+                        )
+                    )
+                }
+            override fun listEnvelopes(organisationId: String, roomId: String, deviceId: String, after: Long) =
+                io.kodera.android.client.confidential.ConfidentialRelayResult.Success(
+                    io.kodera.android.client.confidential.ConfidentialEnvelopePage(
+                        roomId, "io.kodera.mls.v1", 1L, false, false, after, listOf(ownRoster), emptyList(),
+                    )
+                )
+            override fun publishVerificationBundle(organisationId: String, signedBody: ByteArray, idempotencyKey: String):
+                io.kodera.android.client.confidential.ConfidentialRelayResult<io.kodera.android.client.confidential.ConfidentialVerificationBundlePublished> {
+                val obj = org.json.JSONObject(String(signedBody, Charsets.UTF_8))
+                val rev = obj.getLong("revision")
+                publishedRevisions.add(rev)
+                return io.kodera.android.client.confidential.ConfidentialRelayResult.Success(
+                    io.kodera.android.client.confidential.ConfidentialVerificationBundlePublished(ownDeviceId, rev)
+                )
+            }
+            override fun registerDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun revokeDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun publishKeyPackage(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun createRoom(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun claimKeyPackage(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun commitEpoch(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun retireRoomDevice(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun sendEnvelope(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun readOperation(organisationId: String, roomId: String, operationId: String, operation: io.kodera.android.client.confidential.ConfidentialRecordedOperation, signedBody: ByteArray) = throw UnsupportedOperationException()
+            override fun getKeyBackup(organisationId: String) = throw UnsupportedOperationException()
+            override fun publishKeyBackup(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun discardKeyBackup(organisationId: String) = throw UnsupportedOperationException()
+        }
+        val engine = object : io.kodera.android.client.confidential.ConfidentialRoomEngine {
+            override fun restore(roomId: String, roster: List<io.kodera.android.client.confidential.ConfidentialRosterEntry>) =
+                io.kodera.android.client.confidential.ConfidentialRestoreResult.State(1L)
+            override fun create(roomId: String) = 0L
+            override fun join(roomId: String, welcome: io.kodera.android.client.confidential.ConfidentialRelayEnvelope, roster: List<io.kodera.android.client.confidential.ConfidentialRosterEntry>) = 1L
+            override fun ingest(roomId: String, envelope: io.kodera.android.client.confidential.ConfidentialRelayEnvelope, roster: List<io.kodera.android.client.confidential.ConfidentialRosterEntry>) =
+                io.kodera.android.client.confidential.ConfidentialIngestResult.Skipped
+            override fun stageAdd(roomId: String, target: io.kodera.android.client.confidential.ConfidentialKeyPackageClaim, roster: List<io.kodera.android.client.confidential.ConfidentialRosterEntry>) = throw UnsupportedOperationException()
+            override fun stageRotate(roomId: String, roster: List<io.kodera.android.client.confidential.ConfidentialRosterEntry>) = throw UnsupportedOperationException()
+            override fun confirmPendingCommit(roomId: String, pendingCommitId: String, sequence: Long) = 1L
+            override fun abortPendingCommit(roomId: String, pendingCommitId: String, roster: List<io.kodera.android.client.confidential.ConfidentialRosterEntry>) = 1L
+            override fun prepareApplicationMessage(roomId: String, plaintext: ByteArray) = ByteArray(16)
+            override fun signClaimKeyPackage(roomId: String, targetDeviceId: String, epoch: Long) = ByteArray(16)
+            override fun ownCrossSigningMasterKeyBase64(): String = localMasterB64
+            override fun prepareVerificationBundle(revision: Long) =
+                io.kodera.android.client.confidential.ConfidentialRelayRequestSigner.prepareVerificationBundle(
+                    io.kodera.android.client.confidential.ConfidentialRelayScope(orgId, memberId),
+                    ownDeviceId, revision, ByteArray(32) { 0x11 }, ByteArray(32) { 0x21 }, ownSigner,
+                )
+            override fun halt(roomId: String, stop: io.kodera.android.client.confidential.ConfidentialRoomStop) = true
+            override fun readStop(roomId: String) = null
+        }
+
+        val coordinator = io.kodera.android.client.confidential.ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, ownDeviceId, ownSigningKeyB64, relay, engine,
+            io.kodera.android.client.confidential.InMemoryConfidentialClaimKeyStore(),
+            io.kodera.android.client.confidential.InMemoryConfidentialRoomPersistence(),
+            enabledGate,
+            membershipId = memberId,
+        )
+        coordinator.sync()
+        val driver = CoordinatorBackedConfidentialDriver(ownDeviceId, ownSigningKeyB64, roomId, coordinator, isAdmin = true)
+
+        // 1) Server returned swapped bundle rev 5 -> ownSecurityCode MUST be local, trustState MUST be KEY_CHANGED.
+        val loaded = driver.loadRoomDevices(orgId, channelId, roomId) as ConfidentialRoomDevicesResult.Loaded
+        assertEquals(io.kodera.android.client.confidential.crossSigningSecurityCode(orgId, ownDeviceId, localMasterB64), loaded.state.ownSecurityCode)
+        assertEquals(ConfidentialDeviceTrustState.KEY_CHANGED, loaded.state.devices.single().trustState)
+
+        // 2) publishOwnVerificationBundle starts at discovered revision 5 + 1 = 6 (NOT hardcoded 1)!
+        val published = driver.publishOwnVerificationBundle()
+        assertTrue(published is ConfidentialVerificationPublishResult.Success)
+        assertEquals(listOf(6L), publishedRevisions)
+
+        // 3) Discovery failure MUST return Failed (never stale cached Loaded)!
+        failDiscovery = true
+        val failed = driver.loadRoomDevices(orgId, channelId, roomId)
+        assertEquals(ConfidentialRoomDevicesResult.Failed(ConfidentialRoomFailure.NETWORK), failed)
     }
 }

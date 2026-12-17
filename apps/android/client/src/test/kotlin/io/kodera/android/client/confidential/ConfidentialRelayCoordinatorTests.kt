@@ -194,6 +194,8 @@ class ConfidentialRelayCoordinatorTests {
             )
         }
         var haltHandler: (ConfidentialRoomStop) -> Boolean = { true }
+        var ownCrossSigningMasterKeyHandler: () -> String? = { null }
+        var currentGroupDeviceIdsHandler: () -> Set<String> = { emptySet() }
         var sealedStop: ConfidentialRoomStop? = null
 
         val confirmCalls = AtomicInteger()
@@ -241,6 +243,8 @@ class ConfidentialRelayCoordinatorTests {
             preparedRevisions.add(revision)
             return prepareVerificationHandler(revision)
         }
+        override fun ownCrossSigningMasterKeyBase64(): String? = ownCrossSigningMasterKeyHandler()
+        override fun currentGroupDeviceIds(roomId: String): Set<String> = currentGroupDeviceIdsHandler()
         override fun halt(roomId: String, stop: ConfidentialRoomStop): Boolean {
             haltedStops.add(stop)
             val ok = haltHandler(stop)
@@ -1891,5 +1895,171 @@ class ConfidentialRelayCoordinatorTests {
             assertTrue("Trust store must be wiped on self-device revocation", trustStore.read(trustScope).isEmpty())
             assertEquals(ConfidentialRoomFailure.UNAUTHORISED, coordinator.sync().failure)
         }
+    }
+
+    @Test fun rekeyRoomEmptyListDiffsMlsGroupAgainstDiscoveryAndRemovesRetiredMembers() {
+        val (commitBody, commitSha) = signedCommitBody(epoch = 2L)
+        var currentEpoch = 2L
+        var currentRekey = true
+        var currentSeq = 2L
+        val removedTargets = mutableListOf<List<String>>()
+        val relay = FakeRelay().apply {
+            // Core already dropped retired targetId from discovery.deviceIds and page.devices!
+            discoverHandler = {
+                ConfidentialRelayResult.Success(
+                    ConfidentialRoomDiscovery(
+                        roomId, channelId, currentEpoch, "io.kodera.mls.v1", currentRekey,
+                        listOf(deviceId), currentSeq, hex64, "2026-12-17T00:00:00Z", emptyList(),
+                    )
+                )
+            }
+            listHandler = { after ->
+                ConfidentialRelayResult.Success(
+                    ConfidentialEnvelopePage(
+                        roomId, "io.kodera.mls.v1", currentEpoch, currentRekey, false,
+                        maxOf(after, currentSeq), listOf(ownRosterEntry), emptyList(),
+                    )
+                )
+            }
+            commitHandler = { _, _ ->
+                currentEpoch = 3L
+                currentRekey = false
+                currentSeq = 3L
+                ConfidentialRelayResult.Success(ConfidentialEpochCommitted(3L, envId1, 3L, 3L, listOf(deviceId), commitSha))
+            }
+        }
+        val engine = FakeEngine().apply {
+            restoreHandler = { ConfidentialRestoreResult.State(currentEpoch) }
+            // Local MLS engine still holds retired targetId in its group!
+            currentGroupDeviceIdsHandler = { setOf(deviceId, targetId) }
+            stageRemoveHandler = { targets, nextRoster ->
+                removedTargets.add(targets)
+                assertEquals(listOf(ownRosterEntry), nextRoster)
+                ConfidentialPendingCommit(commitOpId, commitBody)
+            }
+            confirmHandler = { _, _ -> 3L }
+        }
+        val coordinator = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+        )
+
+        // Exact UI call path: rekeyRoom(emptyList()) MUST call stageRemove([targetId]), NEVER stageRotate!
+        assertTrue(coordinator.rekeyRoom(emptyList()))
+        assertEquals(listOf(listOf(targetId)), removedTargets)
+        assertEquals(1, engine.removeCalls.get())
+        assertEquals(0, engine.rotateCalls.get())
+        assertFalse(coordinator.snapshot().rekeyRequired)
+    }
+
+    @Test fun retireRejectsRekeyRequiredFalseAndHoldsRekeyTrueAcrossSameEpochDiscovery() {
+        // 1) Server returning rekeyRequired == false is rejected fail-closed as PROTOCOL_VIOLATION.
+        run {
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 1L) }
+                listHandler = { after -> emptyPage(1L, after, listOf(ownRosterEntry, targetRosterEntry)) }
+                retireHandler = { _, _ -> ConfidentialRelayResult.Success(ConfidentialParticipantRetired(epoch = 1L, rekeyRequired = false)) }
+            }
+            val engine = FakeEngine().apply { restoreHandler = { ConfidentialRestoreResult.State(1L) } }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertFalse(coordinator.retireParticipant(targetId))
+            assertEquals(ConfidentialRoomFailure.PROTOCOL_VIOLATION, coordinator.snapshot().failure)
+        }
+
+        // 2) After retiring a peer at epoch 1, even if a same-epoch poll/discovery returns rekeyRequired=false,
+        //    coordinator holds rekeyRequired=true until a newer epoch / confirmed commit clears it.
+        run {
+            val relay = FakeRelay().apply {
+                discoverHandler = { discoveryOk(epoch = 1L) }
+                listHandler = { after -> emptyPage(1L, after, listOf(ownRosterEntry, targetRosterEntry)) }
+                retireHandler = { _, _ -> ConfidentialRelayResult.Success(ConfidentialParticipantRetired(epoch = 1L, rekeyRequired = true)) }
+            }
+            val engine = FakeEngine().apply { restoreHandler = { ConfidentialRestoreResult.State(1L) } }
+            val coordinator = ConfidentialRelayCoordinator(
+                orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+                InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            )
+            assertTrue(coordinator.retireParticipant(targetId))
+            assertTrue(coordinator.snapshot().rekeyRequired)
+            coordinator.sync()
+            assertTrue("Must hold rekeyRequired=true at same epoch 1", coordinator.snapshot().rekeyRequired)
+            assertNull(coordinator.sendApplication("blocked".toByteArray()))
+            assertEquals(ConfidentialRoomFailure.REKEY_REQUIRED, coordinator.snapshot().failure)
+        }
+    }
+
+    @Test fun trustDeviceEnforcesExpectedMasterKeyToctouAndSurfacesTrustStoreReadFailures() {
+        val memberId = "01950000-0000-7000-8000-0000000000a2"
+        val targetSigner = Ed25519ConfidentialRelaySigner(ByteArray(32) { 0x22 })
+        val targetRoster = ConfidentialRosterEntry(targetId, Base64.getEncoder().encodeToString(targetSigner.signingPublicKey), targetSigner.signingPublicKey)
+        val preparedV1 = ConfidentialRelayRequestSigner.prepareVerificationBundle(
+            ConfidentialRelayScope(orgId, memberId), targetId, 1L, ByteArray(32) { 0x31 }, ByteArray(32) { 0x32 }, targetSigner,
+        )
+        val objV1 = io.kodera.android.client.StrictJson.parse(preparedV1.request.body).let {
+            (it as io.kodera.android.client.JsonValue.ObjectValue).fields
+        }
+        val bundleV1 = ConfidentialVerificationBundleEntry(
+            deviceId = targetId,
+            membershipId = memberId,
+            revision = 1L,
+            masterKey = (objV1["masterKey"] as io.kodera.android.client.JsonValue.StringValue).value,
+            selfSigningKey = (objV1["selfSigningKey"] as io.kodera.android.client.JsonValue.StringValue).value,
+            signingKey = targetRoster.signingKey,
+            crossSigningSignature = (objV1["crossSigningSignature"] as io.kodera.android.client.JsonValue.StringValue).value,
+            deviceSignature = (objV1["deviceSignature"] as io.kodera.android.client.JsonValue.StringValue).value,
+            signature = (objV1["signature"] as io.kodera.android.client.JsonValue.StringValue).value,
+        )
+        val otherKey = Base64.getEncoder().encodeToString(ByteArray(32) { 0x77 })
+
+        val trustStore = InMemoryConfidentialTrustStore()
+        val relay = FakeRelay().apply {
+            discoverHandler = {
+                ConfidentialRelayResult.Success(
+                    ConfidentialRoomDiscovery(
+                        roomId, channelId, 1L, "io.kodera.mls.v1", false,
+                        listOf(deviceId, targetId), 1L, hex64, "2026-12-17T00:00:00Z", listOf(bundleV1),
+                    )
+                )
+            }
+            listHandler = { after -> emptyPage(1L, after, listOf(ownRosterEntry, targetRoster)) }
+        }
+        val engine = FakeEngine().apply { restoreHandler = { ConfidentialRestoreResult.State(1L) } }
+        val coordinator = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            membershipId = memberId,
+            trustStore = trustStore,
+        )
+        coordinator.sync()
+        assertNotNull(coordinator.refreshDiscovery())
+
+        // TOCTOU: pinning with stale/wrong expectedMasterKeyBase64 MUST fail!
+        assertFalse(coordinator.trustDevice(targetId, otherKey))
+        assertTrue(trustStore.read(ConfidentialTrustScope(orgId, memberId, deviceId)).isEmpty())
+
+        // Matching expectedMasterKeyBase64 pins cleanly.
+        assertTrue(coordinator.trustDevice(targetId, bundleV1.masterKey))
+        assertEquals(bundleV1.masterKey, trustStore.read(ConfidentialTrustScope(orgId, memberId, deviceId))[targetId])
+
+        // Failing trust store read MUST fail closed with STORAGE (never silently return empty map).
+        val brokenStore = object : ConfidentialTrustStore {
+            override fun read(scope: ConfidentialTrustScope): Map<String, String> = throw ConfidentialTrustStorageException()
+            override fun pin(scope: ConfidentialTrustScope, deviceId: String, masterKeyBase64: String) = throw ConfidentialTrustStorageException()
+            override fun unpin(scope: ConfidentialTrustScope, deviceId: String) = throw ConfidentialTrustStorageException()
+            override fun wipeScope(scope: ConfidentialTrustScope) = Unit
+            override fun wipeAll() = Unit
+        }
+        val cBroken = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            InMemoryConfidentialClaimKeyStore(), InMemoryConfidentialRoomPersistence(), enabledGate,
+            membershipId = memberId,
+            trustStore = brokenStore,
+        )
+        assertNull(cBroken.refreshDiscovery())
+        assertTrue(cBroken.snapshot().trustStoreUnreadable)
+        assertEquals(ConfidentialRoomFailure.STORAGE, cBroken.snapshot().failure)
     }
 }

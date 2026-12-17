@@ -95,6 +95,16 @@ enum class ConfidentialDeviceActionNotice {
     VERIFICATION_REMOVED,
 }
 
+sealed interface ConfidentialRoomDevicesResult {
+    data class Loaded(val state: ConfidentialRoomDevicesState) : ConfidentialRoomDevicesResult
+    data class Failed(val failure: ConfidentialRoomFailure, val selfDeviceRevoked: Boolean = false) : ConfidentialRoomDevicesResult
+}
+
+sealed interface ConfidentialDeviceActionResult {
+    data object Succeeded : ConfidentialDeviceActionResult
+    data class Failed(val failure: ConfidentialRoomFailure, val selfDeviceRevoked: Boolean = false) : ConfidentialDeviceActionResult
+}
+
 /**
  * Pure Kotlin driver seam between [ConfidentialConversationController] and the G-06 coordinator.
  * Implementations never expose plaintext to ordinary Matrix paths and carry zero native FFI linkage.
@@ -114,16 +124,24 @@ interface ConfidentialConversationDriver {
         roomId: String,
         plaintextPayload: ByteArray,
     ): ConfidentialSendOutcome
-    fun loadRoomDevices(organisationId: String, channelId: String, roomId: String): ConfidentialRoomDevicesState? = null
+    fun loadRoomDevices(organisationId: String, channelId: String, roomId: String): ConfidentialRoomDevicesResult =
+        ConfidentialRoomDevicesResult.Failed(ConfidentialRoomFailure.UNAUTHORISED)
     fun publishOwnVerificationBundle(): ConfidentialVerificationPublishResult =
         ConfidentialVerificationPublishResult.Failure(ConfidentialRoomFailure.UNAUTHORISED)
-    fun addDevice(targetDeviceId: String): Boolean = false
-    fun removeDevice(targetDeviceId: String): Boolean = false
-    fun retireParticipant(targetDeviceId: String): Boolean = false
-    fun revokeDevice(targetDeviceId: String): Boolean = false
-    fun rekeyRoom(retiredOrRevokedDeviceIds: List<String> = emptyList()): Boolean = false
-    fun trustDevice(targetDeviceId: String): Boolean = false
-    fun untrustDevice(targetDeviceId: String): Boolean = false
+    fun addDevice(targetDeviceId: String): ConfidentialDeviceActionResult =
+        ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.UNAUTHORISED)
+    fun removeDevice(targetDeviceId: String): ConfidentialDeviceActionResult =
+        ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.UNAUTHORISED)
+    fun retireParticipant(targetDeviceId: String): ConfidentialDeviceActionResult =
+        ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.UNAUTHORISED)
+    fun revokeDevice(targetDeviceId: String): ConfidentialDeviceActionResult =
+        ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.UNAUTHORISED)
+    fun rekeyRoom(retiredOrRevokedDeviceIds: List<String> = emptyList()): ConfidentialDeviceActionResult =
+        ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.UNAUTHORISED)
+    fun trustDevice(targetDeviceId: String, expectedMasterKeyBase64: String): ConfidentialDeviceActionResult =
+        ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.UNAUTHORISED)
+    fun untrustDevice(targetDeviceId: String): ConfidentialDeviceActionResult =
+        ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.UNAUTHORISED)
     fun close() {}
 }
 
@@ -143,6 +161,7 @@ class CoordinatorBackedConfidentialDriver(
     @Volatile private var closed = false
     @Volatile private var ownPublishedSecurityCode: String? = null
     @Volatile private var ownPublishedRevision: Long? = null
+    @Volatile private var ownDiscoveredRevision: Long? = null
     val isClosed: Boolean get() = closed
 
     override fun checkDeviceStatus(): ConfidentialDeviceStatus =
@@ -256,74 +275,88 @@ class CoordinatorBackedConfidentialDriver(
         }
     }
 
-    override fun loadRoomDevices(organisationId: String, channelId: String, roomId: String): ConfidentialRoomDevicesState? {
-        if (closed) return null
-        coordinator.refreshDiscovery()
+    override fun loadRoomDevices(organisationId: String, channelId: String, roomId: String): ConfidentialRoomDevicesResult {
+        if (closed) return ConfidentialRoomDevicesResult.Failed(ConfidentialRoomFailure.SIGNED_OUT)
+        val refreshed = coordinator.refreshDiscovery()
         val snap = coordinator.snapshot()
+        if (refreshed == null) {
+            return ConfidentialRoomDevicesResult.Failed(
+                failure = snap.failure ?: ConfidentialRoomFailure.NETWORK,
+                selfDeviceRevoked = snap.selfDeviceRevoked,
+            )
+        }
+        if (snap.trustStoreUnreadable) {
+            return ConfidentialRoomDevicesResult.Failed(ConfidentialRoomFailure.STORAGE)
+        }
+        val localOwnMasterKey = snap.ownLocalMasterKeyBase64
         val devices = buildRoomDeviceInfoList(
+            organisationId = organisationId,
             ownDeviceId = ownDeviceId,
             roster = snap.roster,
             discoveredDevices = snap.discoveredDevices,
             trustedMasterKeys = snap.trustedMasterKeys,
+            ownMasterKeyBase64 = localOwnMasterKey,
         )
         val ownEntry = devices.firstOrNull { it.isOwn }
-        val ownCode = ownEntry?.takeIf { it.verificationState == ConfidentialDeviceVerificationState.SIGNED }?.securityCode
-            ?: ownPublishedSecurityCode
+        ownEntry?.revision?.let { ownDiscoveredRevision = it }
+        // Own security code MUST come strictly from locally held master key, NEVER from server discovery.
+        val ownCode = snap.ownLocalSecurityCode ?: ownPublishedSecurityCode
         val ownRev = ownEntry?.revision ?: ownPublishedRevision
-        return ConfidentialRoomDevicesState(
-            ownDeviceId = ownDeviceId,
-            ownSecurityCode = ownCode,
-            ownBundleRevision = ownRev,
-            rekeyRequired = snap.rekeyRequired,
-            devices = devices,
+        return ConfidentialRoomDevicesResult.Loaded(
+            ConfidentialRoomDevicesState(
+                ownDeviceId = ownDeviceId,
+                ownSecurityCode = ownCode,
+                ownBundleRevision = ownRev,
+                rekeyRequired = snap.rekeyRequired,
+                devices = devices,
+            )
         )
     }
 
     override fun publishOwnVerificationBundle(): ConfidentialVerificationPublishResult {
         if (closed) return ConfidentialVerificationPublishResult.Failure(ConfidentialRoomFailure.SIGNED_OUT)
-        val nextRev = ((ownPublishedRevision ?: 0L) + 1L).coerceAtLeast(1L)
+        val snapshotOwnRev = coordinator.snapshot().discoveredDevices.firstOrNull { it.deviceId == ownDeviceId }?.revision
+        val currentRev = maxOf(ownDiscoveredRevision ?: 0L, ownPublishedRevision ?: 0L, snapshotOwnRev ?: 0L)
+        val nextRev = (currentRev + 1L).coerceAtLeast(1L)
         val result = coordinator.publishOwnVerificationBundle(nextRev)
         if (result is ConfidentialVerificationPublishResult.Success) {
             ownPublishedSecurityCode = result.securityCode
             ownPublishedRevision = result.revision
+            ownDiscoveredRevision = result.revision
             coordinator.refreshDiscovery()
         }
         return result
     }
 
-    override fun addDevice(targetDeviceId: String): Boolean {
-        if (closed) return false
-        return coordinator.addDevice(targetDeviceId)
-    }
+    override fun addDevice(targetDeviceId: String): ConfidentialDeviceActionResult =
+        runCoordinatorAction { coordinator.addDevice(targetDeviceId) }
 
-    override fun removeDevice(targetDeviceId: String): Boolean {
-        if (closed) return false
-        return coordinator.removeDevice(targetDeviceId)
-    }
+    override fun removeDevice(targetDeviceId: String): ConfidentialDeviceActionResult =
+        runCoordinatorAction { coordinator.removeDevice(targetDeviceId) }
 
-    override fun retireParticipant(targetDeviceId: String): Boolean {
-        if (closed) return false
-        return coordinator.retireParticipant(targetDeviceId)
-    }
+    override fun retireParticipant(targetDeviceId: String): ConfidentialDeviceActionResult =
+        runCoordinatorAction { coordinator.retireParticipant(targetDeviceId) }
 
-    override fun revokeDevice(targetDeviceId: String): Boolean {
-        if (closed) return false
-        return coordinator.revokeDevice(targetDeviceId)
-    }
+    override fun revokeDevice(targetDeviceId: String): ConfidentialDeviceActionResult =
+        runCoordinatorAction { coordinator.revokeDevice(targetDeviceId) }
 
-    override fun rekeyRoom(retiredOrRevokedDeviceIds: List<String>): Boolean {
-        if (closed) return false
-        return coordinator.rekeyRoom(retiredOrRevokedDeviceIds)
-    }
+    override fun rekeyRoom(retiredOrRevokedDeviceIds: List<String>): ConfidentialDeviceActionResult =
+        runCoordinatorAction { coordinator.rekeyRoom(retiredOrRevokedDeviceIds) }
 
-    override fun trustDevice(targetDeviceId: String): Boolean {
-        if (closed) return false
-        return coordinator.trustDevice(targetDeviceId)
-    }
+    override fun trustDevice(targetDeviceId: String, expectedMasterKeyBase64: String): ConfidentialDeviceActionResult =
+        runCoordinatorAction { coordinator.trustDevice(targetDeviceId, expectedMasterKeyBase64) }
 
-    override fun untrustDevice(targetDeviceId: String): Boolean {
-        if (closed) return false
-        return coordinator.untrustDevice(targetDeviceId)
+    override fun untrustDevice(targetDeviceId: String): ConfidentialDeviceActionResult =
+        runCoordinatorAction { coordinator.untrustDevice(targetDeviceId) }
+
+    private fun runCoordinatorAction(block: () -> Boolean): ConfidentialDeviceActionResult {
+        if (closed) return ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.SIGNED_OUT)
+        if (block()) return ConfidentialDeviceActionResult.Succeeded
+        val snap = coordinator.snapshot()
+        return ConfidentialDeviceActionResult.Failed(
+            failure = snap.failure ?: ConfidentialRoomFailure.CONFLICT,
+            selfDeviceRevoked = snap.selfDeviceRevoked,
+        )
     }
 
     override fun close() {
@@ -331,6 +364,7 @@ class CoordinatorBackedConfidentialDriver(
             closed = true
             ownPublishedSecurityCode = null
             ownPublishedRevision = null
+            ownDiscoveredRevision = null
             runCatching { onClose() }
         }
     }
@@ -369,8 +403,11 @@ class ConfidentialConversationController internal constructor(
         if (!BuildConfig.DEBUG) ConfidentialRelayAppFeatureGate.releaseDisabled() else featureGate
 
     private val lock = Any()
+    private val deviceActionLock = Any()
     private val controllerFence = SessionFence()
     private val generation = AtomicLong(1L)
+    private val deviceActionEpoch = AtomicLong(1L)
+    private var deviceActionInFlight = false
     @Volatile private var closed = false
     @Volatile private var latchedTerminalStop: ConfidentialRoomStop? = null
     @Volatile private var latchedQuarantine: ConfidentialQuarantineReason? = null
@@ -870,20 +907,27 @@ class ConfidentialConversationController internal constructor(
         if (latchedQuarantine != null || latchedTerminalStop != null) return
         val activeDriver = driver ?: return
         val roomId = synchronized(lock) { activeRoomId } ?: return
-        val capturedGen = generation.get()
+        val capturedEpoch = tryBeginDeviceAction() ?: return
         isDeviceActionBusy = true
         deviceActionError = null
         workerExecutor.execute {
-            if (!isActiveGeneration(capturedGen)) return@execute
-            val loaded = runCatching {
+            if (!isActiveDeviceActionEpoch(capturedEpoch)) {
+                releaseDeviceActionLock()
+                return@execute
+            }
+            val result = runCatching {
                 activeDriver.loadRoomDevices(scope.organisationId, scope.channelId, roomId)
-            }.getOrNull()
-            postIfActive(capturedGen) {
-                isDeviceActionBusy = false
-                if (loaded != null) {
-                    roomDevices = loaded
-                } else {
-                    deviceActionError = ConfidentialRoomFailure.NETWORK
+            }.getOrElse {
+                ConfidentialRoomDevicesResult.Failed(ConfidentialRoomFailure.NETWORK)
+            }
+            finishDeviceAction(capturedEpoch) {
+                when (result) {
+                    is ConfidentialRoomDevicesResult.Loaded -> {
+                        applyLoadedDevicesToSurface(result.state)
+                    }
+                    is ConfidentialRoomDevicesResult.Failed -> {
+                        handleDeviceActionFailure(result.failure, result.selfDeviceRevoked)
+                    }
                 }
             }
         }
@@ -895,28 +939,40 @@ class ConfidentialConversationController internal constructor(
         if (latchedQuarantine != null || latchedTerminalStop != null) return
         val activeDriver = driver ?: return
         val roomId = synchronized(lock) { activeRoomId } ?: return
-        val capturedGen = generation.get()
+        val capturedEpoch = tryBeginDeviceAction() ?: return
         isDeviceActionBusy = true
         deviceActionError = null
         deviceActionNotice = null
         workerExecutor.execute {
-            if (!isActiveGeneration(capturedGen)) return@execute
+            if (!isActiveDeviceActionEpoch(capturedEpoch)) {
+                releaseDeviceActionLock()
+                return@execute
+            }
             val result = runCatching { activeDriver.publishOwnVerificationBundle() }
                 .getOrElse { ConfidentialVerificationPublishResult.Failure(ConfidentialRoomFailure.NETWORK) }
-            val loaded = if (result is ConfidentialVerificationPublishResult.Success) {
-                runCatching { activeDriver.loadRoomDevices(scope.organisationId, scope.channelId, roomId) }.getOrNull()
+            val loadedResult = if (result is ConfidentialVerificationPublishResult.Success) {
+                runCatching { activeDriver.loadRoomDevices(scope.organisationId, scope.channelId, roomId) }
+                    .getOrElse { ConfidentialRoomDevicesResult.Failed(ConfidentialRoomFailure.NETWORK) }
             } else {
                 null
             }
-            postIfActive(capturedGen) {
-                isDeviceActionBusy = false
+            finishDeviceAction(capturedEpoch) {
                 when (result) {
                     is ConfidentialVerificationPublishResult.Success -> {
-                        if (loaded != null) roomDevices = loaded
-                        deviceActionNotice = ConfidentialDeviceActionNotice.BUNDLE_PUBLISHED
+                        when (loadedResult) {
+                            is ConfidentialRoomDevicesResult.Loaded -> {
+                                applyLoadedDevicesToSurface(loadedResult.state)
+                                deviceActionNotice = ConfidentialDeviceActionNotice.BUNDLE_PUBLISHED
+                            }
+                            is ConfidentialRoomDevicesResult.Failed -> {
+                                deviceActionNotice = ConfidentialDeviceActionNotice.BUNDLE_PUBLISHED
+                                handleDeviceActionFailure(loadedResult.failure, loadedResult.selfDeviceRevoked)
+                            }
+                            null -> deviceActionNotice = ConfidentialDeviceActionNotice.BUNDLE_PUBLISHED
+                        }
                     }
                     is ConfidentialVerificationPublishResult.Failure -> {
-                        deviceActionError = result.failure
+                        handleDeviceActionFailure(result.failure, selfDeviceRevoked = false)
                     }
                 }
             }
@@ -960,31 +1016,40 @@ class ConfidentialConversationController internal constructor(
             deviceActionError = ConfidentialRoomFailure.PROTOCOL_VIOLATION
             return
         }
-        val ownId = synchronized(lock) { activeOwnDeviceId } ?: roomDevices?.ownDeviceId
-        val isSelf = ownId != null && targetDeviceId == ownId
-        if (!isSelf && !canManageDevices) {
+        val activeDriver = driver ?: return
+        val roomId = synchronized(lock) { activeRoomId } ?: return
+        val cachedOwnId = synchronized(lock) { activeOwnDeviceId } ?: roomDevices?.ownDeviceId
+        if (cachedOwnId != null && targetDeviceId != cachedOwnId && !canManageDevices) {
             deviceActionError = ConfidentialRoomFailure.FORBIDDEN
             return
         }
-        val activeDriver = driver ?: return
-        val roomId = synchronized(lock) { activeRoomId } ?: return
-        val capturedGen = generation.get()
+        val capturedEpoch = tryBeginDeviceAction() ?: return
         isDeviceActionBusy = true
         deviceActionError = null
         deviceActionNotice = null
         workerExecutor.execute {
-            if (!isActiveGeneration(capturedGen)) return@execute
-            val ok = runCatching { activeDriver.retireParticipant(targetDeviceId) }.getOrDefault(false)
-            if (!ok) {
-                postIfActive(capturedGen) {
-                    isDeviceActionBusy = false
-                    deviceActionError = ConfidentialRoomFailure.NETWORK
+            if (!isActiveDeviceActionEpoch(capturedEpoch)) {
+                releaseDeviceActionLock()
+                return@execute
+            }
+            val resolvedOwnId = resolveOwnDeviceId(activeDriver)
+            val isSelf = resolvedOwnId != null && targetDeviceId == resolvedOwnId
+            if (!isSelf && !activeDriver.isAdmin) {
+                finishDeviceAction(capturedEpoch) {
+                    deviceActionError = ConfidentialRoomFailure.FORBIDDEN
+                }
+                return@execute
+            }
+            val actionResult = runCatching { activeDriver.retireParticipant(targetDeviceId) }
+                .getOrElse { ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.NETWORK) }
+            if (actionResult is ConfidentialDeviceActionResult.Failed) {
+                finishDeviceAction(capturedEpoch) {
+                    handleDeviceActionFailure(actionResult.failure, actionResult.selfDeviceRevoked)
                 }
                 return@execute
             }
             if (isSelf) {
-                postIfActive(capturedGen) {
-                    isDeviceActionBusy = false
+                finishDeviceAction(capturedEpoch) {
                     wipeAndClose()
                     surfaceState = ConfidentialSurfaceState.TransientFailure(ConfidentialRoomFailure.UNAUTHORISED)
                 }
@@ -992,10 +1057,19 @@ class ConfidentialConversationController internal constructor(
             }
             val synced = runCatching { activeDriver.syncRoom(scope.organisationId, scope.channelId, roomId) }.getOrNull()
             val loaded = runCatching { activeDriver.loadRoomDevices(scope.organisationId, scope.channelId, roomId) }.getOrNull()
-            postIfActive(capturedGen) {
-                isDeviceActionBusy = false
+            finishDeviceAction(capturedEpoch) {
                 if (synced != null) applySyncOutcome(synced)
-                if (loaded != null) roomDevices = loaded
+                when (loaded) {
+                    is ConfidentialRoomDevicesResult.Loaded -> applyLoadedDevicesToSurface(loaded.state)
+                    is ConfidentialRoomDevicesResult.Failed -> handleDeviceActionFailure(loaded.failure, loaded.selfDeviceRevoked)
+                    null -> Unit
+                }
+                if (surfaceState is ConfidentialSurfaceState.Ready) {
+                    surfaceState = ConfidentialSurfaceState.Ready(
+                        verification = ConfidentialVerificationLevel.UNVERIFIED,
+                        rekeyRequired = true,
+                    )
+                }
                 deviceActionNotice = ConfidentialDeviceActionNotice.DEVICE_RETIRED
             }
         }
@@ -1011,25 +1085,27 @@ class ConfidentialConversationController internal constructor(
         }
         val activeDriver = driver ?: return
         val roomId = synchronized(lock) { activeRoomId }
-        val ownId = synchronized(lock) { activeOwnDeviceId } ?: roomDevices?.ownDeviceId
-        val isSelf = ownId != null && targetDeviceId == ownId
-        val capturedGen = generation.get()
+        val capturedEpoch = tryBeginDeviceAction() ?: return
         isDeviceActionBusy = true
         deviceActionError = null
         deviceActionNotice = null
         workerExecutor.execute {
-            if (!isActiveGeneration(capturedGen)) return@execute
-            val ok = runCatching { activeDriver.revokeDevice(targetDeviceId) }.getOrDefault(false)
-            if (!ok) {
-                postIfActive(capturedGen) {
-                    isDeviceActionBusy = false
-                    deviceActionError = ConfidentialRoomFailure.NETWORK
+            if (!isActiveDeviceActionEpoch(capturedEpoch)) {
+                releaseDeviceActionLock()
+                return@execute
+            }
+            val resolvedOwnId = resolveOwnDeviceId(activeDriver)
+            val isSelf = resolvedOwnId != null && targetDeviceId == resolvedOwnId
+            val actionResult = runCatching { activeDriver.revokeDevice(targetDeviceId) }
+                .getOrElse { ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.NETWORK) }
+            if (actionResult is ConfidentialDeviceActionResult.Failed) {
+                finishDeviceAction(capturedEpoch) {
+                    handleDeviceActionFailure(actionResult.failure, actionResult.selfDeviceRevoked)
                 }
                 return@execute
             }
             if (isSelf) {
-                postIfActive(capturedGen) {
-                    isDeviceActionBusy = false
+                finishDeviceAction(capturedEpoch) {
                     wipeAndClose()
                     surfaceState = ConfidentialSurfaceState.DeviceSetupRequired
                 }
@@ -1038,9 +1114,12 @@ class ConfidentialConversationController internal constructor(
             val loaded = roomId?.let {
                 runCatching { activeDriver.loadRoomDevices(scope.organisationId, scope.channelId, it) }.getOrNull()
             }
-            postIfActive(capturedGen) {
-                isDeviceActionBusy = false
-                if (loaded != null) roomDevices = loaded
+            finishDeviceAction(capturedEpoch) {
+                when (loaded) {
+                    is ConfidentialRoomDevicesResult.Loaded -> applyLoadedDevicesToSurface(loaded.state)
+                    is ConfidentialRoomDevicesResult.Failed -> handleDeviceActionFailure(loaded.failure, loaded.selfDeviceRevoked)
+                    null -> Unit
+                }
                 deviceActionNotice = ConfidentialDeviceActionNotice.DEVICE_REVOKED
             }
         }
@@ -1056,14 +1135,14 @@ class ConfidentialConversationController internal constructor(
         )
     }
 
-    /** Pins a peer device's locally verified master key in `ConfidentialTrustStore`. */
-    fun trustDevice(targetDeviceId: String) {
+    /** Pins a peer device's locally verified master key in `ConfidentialTrustStore` with TOCTOU key check. */
+    fun trustDevice(targetDeviceId: String, expectedMasterKeyBase64: String) {
         if (!BuildConfig.DEBUG || !effectiveFeatureGate.isEnabled || isClosed || accessEnded) return
         if (latchedQuarantine != null || latchedTerminalStop != null) return
-        if (!TrustPolicy.canonicalNonNilUUID(targetDeviceId)) return
+        if (!TrustPolicy.canonicalNonNilUUID(targetDeviceId) || expectedMasterKeyBase64.length != 44) return
         runRoomDeviceMutation(
             notice = ConfidentialDeviceActionNotice.DEVICE_VERIFIED,
-            action = { it.trustDevice(targetDeviceId) },
+            action = { it.trustDevice(targetDeviceId, expectedMasterKeyBase64) },
         )
     }
 
@@ -1080,32 +1159,122 @@ class ConfidentialConversationController internal constructor(
 
     private fun runRoomDeviceMutation(
         notice: ConfidentialDeviceActionNotice,
-        action: (ConfidentialConversationDriver) -> Boolean,
+        action: (ConfidentialConversationDriver) -> ConfidentialDeviceActionResult,
     ) {
         val activeDriver = driver ?: return
         val roomId = synchronized(lock) { activeRoomId } ?: return
-        val capturedGen = generation.get()
+        val capturedEpoch = tryBeginDeviceAction() ?: return
         isDeviceActionBusy = true
         deviceActionError = null
         deviceActionNotice = null
         workerExecutor.execute {
-            if (!isActiveGeneration(capturedGen)) return@execute
-            val ok = runCatching { action(activeDriver) }.getOrDefault(false)
-            if (!ok) {
-                postIfActive(capturedGen) {
-                    isDeviceActionBusy = false
-                    deviceActionError = ConfidentialRoomFailure.CONFLICT
+            if (!isActiveDeviceActionEpoch(capturedEpoch)) {
+                releaseDeviceActionLock()
+                return@execute
+            }
+            val actionResult = runCatching { action(activeDriver) }
+                .getOrElse { ConfidentialDeviceActionResult.Failed(ConfidentialRoomFailure.NETWORK) }
+            if (actionResult is ConfidentialDeviceActionResult.Failed) {
+                finishDeviceAction(capturedEpoch) {
+                    handleDeviceActionFailure(actionResult.failure, actionResult.selfDeviceRevoked)
                 }
                 return@execute
             }
             val synced = runCatching { activeDriver.syncRoom(scope.organisationId, scope.channelId, roomId) }.getOrNull()
             val loaded = runCatching { activeDriver.loadRoomDevices(scope.organisationId, scope.channelId, roomId) }.getOrNull()
-            postOutcome(capturedGen, isTerminal = synced != null && isTerminalSync(synced)) {
-                isDeviceActionBusy = false
+            finishDeviceAction(capturedEpoch) {
                 if (synced != null) applySyncOutcome(synced)
-                if (loaded != null) roomDevices = loaded
+                when (loaded) {
+                    is ConfidentialRoomDevicesResult.Loaded -> applyLoadedDevicesToSurface(loaded.state)
+                    is ConfidentialRoomDevicesResult.Failed -> handleDeviceActionFailure(loaded.failure, loaded.selfDeviceRevoked)
+                    null -> Unit
+                }
                 deviceActionNotice = notice
             }
+        }
+    }
+
+    private fun resolveOwnDeviceId(activeDriver: ConfidentialConversationDriver): String? {
+        synchronized(lock) { activeOwnDeviceId }?.let { return it }
+        roomDevices?.ownDeviceId?.let {
+            synchronized(lock) { activeOwnDeviceId = it }
+            return it
+        }
+        val status = runCatching { activeDriver.checkDeviceStatus() }.getOrNull()
+        return (status as? ConfidentialDeviceStatus.Ready)?.ownDeviceId?.also {
+            synchronized(lock) { activeOwnDeviceId = it }
+        }
+    }
+
+    private fun tryBeginDeviceAction(): Long? = synchronized(deviceActionLock) {
+        if (isClosed || accessEnded || latchedQuarantine != null || latchedTerminalStop != null || deviceActionInFlight) {
+            return@synchronized null
+        }
+        deviceActionInFlight = true
+        deviceActionEpoch.get()
+    }
+
+    private fun releaseDeviceActionLock() {
+        synchronized(deviceActionLock) {
+            deviceActionInFlight = false
+        }
+    }
+
+    private fun isActiveDeviceActionEpoch(capturedEpoch: Long): Boolean =
+        !isClosed && !accessEnded && latchedQuarantine == null && latchedTerminalStop == null &&
+            deviceActionEpoch.get() == capturedEpoch
+
+    private fun finishDeviceAction(capturedEpoch: Long, block: () -> Unit) {
+        mainExecutor.execute {
+            releaseDeviceActionLock()
+            if (isActiveDeviceActionEpoch(capturedEpoch)) {
+                isDeviceActionBusy = false
+                block()
+            }
+        }
+    }
+
+    private fun applyLoadedDevicesToSurface(loaded: ConfidentialRoomDevicesState) {
+        roomDevices = loaded
+        synchronized(lock) {
+            if (activeOwnDeviceId == null) activeOwnDeviceId = loaded.ownDeviceId
+        }
+        val current = surfaceState
+        if (current is ConfidentialSurfaceState.Ready) {
+            val nextVerification = if (loaded.rekeyRequired) {
+                ConfidentialVerificationLevel.UNVERIFIED
+            } else {
+                current.verification
+            }
+            if (current.rekeyRequired != loaded.rekeyRequired || current.verification != nextVerification) {
+                surfaceState = ConfidentialSurfaceState.Ready(
+                    verification = nextVerification,
+                    rekeyRequired = loaded.rekeyRequired,
+                )
+            }
+        }
+    }
+
+    private fun handleDeviceActionFailure(failure: ConfidentialRoomFailure, selfDeviceRevoked: Boolean) {
+        if (selfDeviceRevoked) {
+            wipeAndClose()
+            surfaceState = ConfidentialSurfaceState.DeviceSetupRequired
+            return
+        }
+        when (failure) {
+            ConfidentialRoomFailure.CHANNEL_MISMATCH -> quarantine(ConfidentialQuarantineReason.CHANNEL_MISMATCH)
+            ConfidentialRoomFailure.RE_ADMISSION_REQUIRED -> latchTerminalStop(ConfidentialRoomStop.RE_ADMISSION_REQUIRED)
+            ConfidentialRoomFailure.CATCH_UP_REQUIRED -> latchTerminalStop(ConfidentialRoomStop.CATCH_UP_REQUIRED)
+            ConfidentialRoomFailure.REKEY_REQUIRED -> {
+                deviceActionError = failure
+                if (surfaceState is ConfidentialSurfaceState.Ready) {
+                    surfaceState = ConfidentialSurfaceState.Ready(
+                        verification = ConfidentialVerificationLevel.UNVERIFIED,
+                        rekeyRequired = true,
+                    )
+                }
+            }
+            else -> deviceActionError = failure
         }
     }
 
@@ -1130,7 +1299,10 @@ class ConfidentialConversationController internal constructor(
         if (latchedQuarantine != null) return
         val effectiveStop = latchedTerminalStop ?: stop.also { latchedTerminalStop = it }
         generation.incrementAndGet()
+        deviceActionEpoch.incrementAndGet()
+        releaseDeviceActionLock()
         isBusy = false
+        isDeviceActionBusy = false
         composerText = ""
         composerValidationError = null
         attachmentUploadUnavailable = false
@@ -1380,6 +1552,8 @@ class ConfidentialConversationController internal constructor(
 
     private fun wipeDecryptedState(markClosed: Boolean) {
         generation.incrementAndGet()
+        deviceActionEpoch.incrementAndGet()
+        releaseDeviceActionLock()
         if (markClosed) {
             closed = true
         }

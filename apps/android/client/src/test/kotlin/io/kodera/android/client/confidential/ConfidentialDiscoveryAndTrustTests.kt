@@ -200,4 +200,66 @@ class ConfidentialDiscoveryAndTrustTests {
         store.wipeAll()
         assertTrue(store.read(scopeA).isEmpty())
     }
+
+    @Test fun ownDeviceNeverTrustsServerSwappedBundleForCodeOrVerifiedBadge() {
+        val (legitOwnBundle, ownRoster) = signedBundleEntry(ownDeviceId, 0x01, 0x11, 0x21, revision = 1L)
+        val (attackerSwappedBundle, _) = signedBundleEntry(ownDeviceId, 0x01, 0x99.toByte(), 0x88.toByte(), revision = 2L)
+
+        val discoveredSwapped = verifyDiscoveredDevices(
+            orgId,
+            ConfidentialRoomDiscovery(
+                roomId, channelId, 1L, "io.kodera.mls.v1", false, listOf(ownDeviceId),
+                1L, hex64, "2026-12-17T00:00:00Z", listOf(attackerSwappedBundle),
+            ),
+            listOf(ownRoster),
+        )
+        assertEquals(ConfidentialDeviceVerificationState.SIGNED, discoveredSwapped.single().state)
+
+        // 1) Local master key is legitOwnBundle.masterKey while server returned attackerSwappedBundle:
+        //    own device MUST surface KEY_CHANGED and keep strictly the local security code (never attacker's!).
+        val withLocalKey = buildRoomDeviceInfoList(
+            organisationId = orgId,
+            ownDeviceId = ownDeviceId,
+            roster = listOf(ownRoster),
+            discoveredDevices = discoveredSwapped,
+            trustedMasterKeys = emptyMap(),
+            ownMasterKeyBase64 = legitOwnBundle.masterKey,
+        ).single()
+        assertEquals(ConfidentialDeviceTrustState.KEY_CHANGED, withLocalKey.trustState)
+        assertEquals(crossSigningSecurityCode(orgId, ownDeviceId, legitOwnBundle.masterKey), withLocalKey.securityCode)
+        assertFalse(withLocalKey.securityCode == discoveredSwapped.single().securityCode)
+
+        // 2) Local master key unavailable: own device MUST be UNVERIFIED_SIGNED with null securityCode (never VERIFIED!).
+        val withoutLocalKey = buildRoomDeviceInfoList(
+            organisationId = orgId,
+            ownDeviceId = ownDeviceId,
+            roster = listOf(ownRoster),
+            discoveredDevices = discoveredSwapped,
+            trustedMasterKeys = emptyMap(),
+            ownMasterKeyBase64 = null,
+        ).single()
+        assertEquals(ConfidentialDeviceTrustState.UNVERIFIED_SIGNED, withoutLocalKey.trustState)
+        assertNull(withoutLocalKey.securityCode)
+        assertNull(withoutLocalKey.masterKey)
+
+        // 3) Matching local master key yields VERIFIED + local security code.
+        val discoveredLegit = verifyDiscoveredDevices(
+            orgId,
+            ConfidentialRoomDiscovery(
+                roomId, channelId, 1L, "io.kodera.mls.v1", false, listOf(ownDeviceId),
+                1L, hex64, "2026-12-17T00:00:00Z", listOf(legitOwnBundle),
+            ),
+            listOf(ownRoster),
+        )
+        val matchedOwn = buildRoomDeviceInfoList(
+            organisationId = orgId,
+            ownDeviceId = ownDeviceId,
+            roster = listOf(ownRoster),
+            discoveredDevices = discoveredLegit,
+            trustedMasterKeys = emptyMap(),
+            ownMasterKeyBase64 = legitOwnBundle.masterKey,
+        ).single()
+        assertEquals(ConfidentialDeviceTrustState.VERIFIED, matchedOwn.trustState)
+        assertEquals(crossSigningSecurityCode(orgId, ownDeviceId, legitOwnBundle.masterKey), matchedOwn.securityCode)
+    }
 }

@@ -105,11 +105,8 @@ private fun verifySingleBundle(
     val crossSig = decodeCanonicalExact(bundle.crossSigningSignature, 64) ?: return invalidDiscoveredDevice(deviceId, bundle.revision)
     val deviceSig = decodeCanonicalExact(bundle.deviceSignature, 64) ?: return invalidDiscoveredDevice(deviceId, bundle.revision)
 
-    // Reject key reuse: masterKey MUST be distinct from selfSigningKey (and distinct from device signingKey).
-    if (MessageDigest.isEqual(masterKey, selfSigningKey) ||
-        MessageDigest.isEqual(masterKey, signingKey) ||
-        MessageDigest.isEqual(selfSigningKey, signingKey)
-    ) {
+    // Reject key reuse matching Web parity (`confidential-discovery-http.ts`): masterKey MUST differ from selfSigningKey.
+    if (MessageDigest.isEqual(masterKey, selfSigningKey)) {
         return invalidDiscoveredDevice(deviceId, bundle.revision)
     }
 
@@ -241,13 +238,20 @@ fun deriveDeviceTrustState(
 
 /**
  * Builds the UI-ready [ConfidentialRoomDeviceInfo] list from roster, locally verified discovery,
- * and pinned master keys. Own device appears first, followed by peer devices in roster order.
+ * pinned peer master keys, and THIS device's locally held master key ([ownMasterKeyBase64]).
+ *
+ * Security invariant: own device's security code and `VERIFIED` badge NEVER trust the server's
+ * discovered bundle alone. `isOwn` is marked `VERIFIED` ONLY when `SIGNED` AND constant-time
+ * equal to [ownMasterKeyBase64]; mismatch yields `KEY_CHANGED`; absent local key yields
+ * `UNVERIFIED_SIGNED` with `securityCode = null`.
  */
 fun buildRoomDeviceInfoList(
+    organisationId: String? = null,
     ownDeviceId: String,
     roster: List<ConfidentialRosterEntry>,
     discoveredDevices: List<ConfidentialDiscoveredDevice>,
     trustedMasterKeys: Map<String, String>,
+    ownMasterKeyBase64: String? = null,
 ): List<ConfidentialRoomDeviceInfo> {
     val discoveredById = discoveredDevices.associateBy { it.deviceId }
     val rosterById = roster.associateBy { it.deviceId }
@@ -260,6 +264,19 @@ fun buildRoomDeviceInfoList(
     }
     for (entry in discoveredDevices) {
         orderedIds.add(entry.deviceId)
+    }
+
+    val localOwnMasterBytes = ownMasterKeyBase64?.let { decodeCanonicalExact(it, 32) }
+    val localOwnCode = if (localOwnMasterBytes != null && organisationId != null &&
+        TrustPolicy.canonicalNonNilUUID(organisationId) && TrustPolicy.canonicalNonNilUUID(ownDeviceId)
+    ) {
+        try {
+            ConfidentialRelayRequestSigner.crossSigningSecurityCode(organisationId, ownDeviceId, localOwnMasterBytes)
+        } catch (_: ConfidentialSigningException) {
+            null
+        }
+    } else {
+        null
     }
 
     return orderedIds.map { id ->
@@ -280,7 +297,21 @@ fun buildRoomDeviceInfoList(
                         (discovered.signingKey == rosterEntry.signingKey &&
                             decodeCanonicalExact(discovered.signingKey.orEmpty(), 32)
                                 ?.let { MessageDigest.isEqual(it, rosterEntry.publicKey) } == true)
-                    if (signingOk) ConfidentialDeviceTrustState.VERIFIED else ConfidentialDeviceTrustState.INVALID
+                    if (!signingOk) {
+                        ConfidentialDeviceTrustState.INVALID
+                    } else if (localOwnMasterBytes == null) {
+                        ConfidentialDeviceTrustState.UNVERIFIED_SIGNED
+                    } else {
+                        val serverMasterBytes = discovered.masterKey?.let { decodeCanonicalExact(it, 32) }
+                        if (serverMasterBytes != null &&
+                            MessageDigest.isEqual(serverMasterBytes, localOwnMasterBytes) &&
+                            discovered.masterKey == ownMasterKeyBase64
+                        ) {
+                            ConfidentialDeviceTrustState.VERIFIED
+                        } else {
+                            ConfidentialDeviceTrustState.KEY_CHANGED
+                        }
+                    }
                 }
                 ConfidentialDeviceVerificationState.INVALID -> ConfidentialDeviceTrustState.INVALID
                 ConfidentialDeviceVerificationState.MISSING -> ConfidentialDeviceTrustState.MISSING
@@ -293,9 +324,21 @@ fun buildRoomDeviceInfoList(
             deviceId = id,
             isOwn = isOwn,
             signingKey = rosterEntry?.signingKey ?: discovered.signingKey,
-            masterKey = if (discovered.state == ConfidentialDeviceVerificationState.SIGNED) discovered.masterKey else null,
+            masterKey = if (isOwn) {
+                ownMasterKeyBase64.takeIf { localOwnMasterBytes != null }
+            } else if (discovered.state == ConfidentialDeviceVerificationState.SIGNED) {
+                discovered.masterKey
+            } else {
+                null
+            },
             revision = discovered.revision,
-            securityCode = if (discovered.state == ConfidentialDeviceVerificationState.SIGNED) discovered.securityCode else null,
+            securityCode = if (isOwn) {
+                localOwnCode
+            } else if (discovered.state == ConfidentialDeviceVerificationState.SIGNED) {
+                discovered.securityCode
+            } else {
+                null
+            },
             verificationState = discovered.state,
             trustState = trustState,
         )

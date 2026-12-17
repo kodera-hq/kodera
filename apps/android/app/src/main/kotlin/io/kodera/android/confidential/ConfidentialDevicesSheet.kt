@@ -383,6 +383,7 @@ private fun DestructiveConfirmationCard(
 private fun deviceFailureMessageRes(failure: ConfidentialRoomFailure): Int = when (failure) {
     ConfidentialRoomFailure.PROTOCOL_VIOLATION -> R.string.confidential_invalid_device_id
     ConfidentialRoomFailure.FORBIDDEN, ConfidentialRoomFailure.UNAUTHORISED -> R.string.confidential_failure_forbidden
+    ConfidentialRoomFailure.REKEY_REQUIRED -> R.string.confidential_rekey_banner
     ConfidentialRoomFailure.CONFLICT, ConfidentialRoomFailure.DEVICE_UNAVAILABLE -> R.string.confidential_failure_conflict
     ConfidentialRoomFailure.NETWORK -> R.string.confidential_failure_network
     ConfidentialRoomFailure.STORAGE -> R.string.confidential_failure_storage

@@ -644,9 +644,11 @@ class ConfidentialRelayClient(
         internal fun parseParticipantRetired(bytes: ByteArray): ConfidentialParticipantRetired {
             val obj = parseObject(bytes)
             requireExactKeys(obj, setOf("epoch", "rekeyRequired"))
+            val rekeyRequired = requireBool(obj["rekeyRequired"])
+            if (!rekeyRequired) violate()
             return ConfidentialParticipantRetired(
                 epoch = safeInteger(obj["epoch"], 0L),
-                rekeyRequired = requireBool(obj["rekeyRequired"]),
+                rekeyRequired = true,
             )
         }
 
