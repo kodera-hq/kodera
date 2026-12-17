@@ -284,4 +284,194 @@ class CoreSafetyClientTests {
             assertTrue(client.sendReport(reason, "e".repeat(512)) is SafetyOutcome.Accepted)
         }
     }
+
+    private fun resolveResponse(channelId: String = channel, members: Map<String, String>): String = JsonObject().apply {
+        addProperty("channelId", channelId)
+        add("members", JsonObject().apply { members.forEach { (sender, id) -> addProperty(sender, id) } })
+    }.toString()
+
+    @Test fun resolveReportSendersSendsExactBodyWithoutIdempotencyKeyAndDeduplicatesInOrder() {
+        val alice = "@alice:tenant.kodera.io"
+        val bob = "@bob:tenant.kodera.io"
+        val carol = "@carol:tenant.kodera.io:8448"
+        val bobMembership = "66666666-2222-4333-8444-555555555555"
+        withClient(answer = {
+            reply(200, resolveResponse(members = mapOf(alice to membership, bob to bobMembership)))
+        }) { client, wire, _ ->
+            val outcome = client.resolveReportSenders(organisation, channel, listOf(alice, bob, alice, carol, bob))
+            assertEquals(SafetyOutcome.Accepted(mapOf(alice to membership, bob to bobMembership)), outcome)
+            val request = wire.requests.single()
+            assertEquals("POST", request.method)
+            assertEquals("/api/v1/organisations/$organisation/workspace/reports/resolve-senders", request.target)
+            assertNull(request.headers["idempotency-key"])
+            assertEquals("application/json", request.headers["content-type"])
+            val body = JsonParser.parseString(request.body.toString(Charsets.UTF_8)).asJsonObject
+            assertEquals(setOf("channelId", "matrixUserIds"), body.keySet())
+            assertEquals(channel, body["channelId"].asString)
+            assertEquals(listOf(alice, bob, carol), body["matrixUserIds"].asJsonArray.map { it.asString })
+        }
+    }
+
+    @Test fun resolveReportSendersAcceptsEmptyMembersAndExactBatchLimit() {
+        val fifty = (1..CoreSafetyClient.MAX_RESOLVE_REPORT_SENDERS_BATCH_SIZE).map { "@u$it:tenant.kodera.io" }
+        var members = emptyMap<String, String>()
+        withClient(answer = { reply(200, resolveResponse(members = members)) }) { client, wire, _ ->
+            assertEquals(
+                SafetyOutcome.Accepted(emptyMap<String, String>()),
+                client.resolveReportSenders(organisation, channel, listOf("@ghost:tenant.kodera.io")),
+            )
+            members = mapOf(fifty.first() to membership, fifty.last() to requestId)
+            val outcome = client.resolveReportSenders(organisation, channel, fifty + fifty.take(5))
+            assertEquals(SafetyOutcome.Accepted(members), outcome)
+            val sentIds = JsonParser.parseString(wire.requests.last().body.toString(Charsets.UTF_8))
+                .asJsonObject["matrixUserIds"].asJsonArray.map { it.asString }
+            assertEquals(fifty, sentIds)
+            assertNull(wire.requests.last().headers["idempotency-key"])
+        }
+    }
+
+    @Test fun isValidMatrixUserIdEnforcesLengthStructureAndPrintableAscii() {
+        assertTrue(CoreSafetyClient.isValidMatrixUserId("@a:b"))
+        assertTrue(CoreSafetyClient.isValidMatrixUserId("@alice:tenant.kodera.io:8448"))
+        assertTrue(CoreSafetyClient.isValidMatrixUserId("@a:" + "b".repeat(252)))
+        assertFalse(CoreSafetyClient.isValidMatrixUserId("@a:" + "b".repeat(253)))
+        for (invalid in listOf(
+            "", "@", "@a", "@a:", "@:b", "a:b", "a@b:c", "@a b:c", "@a\tb:c", "@a\nb:c",
+            "@a\u0000:b", "@a\u001f:b", "@a\u007f:b", "@a\u0080:b", "@\u00e9:b", "@a:\uD83C\uDF31", "@a:\uD800",
+        )) {
+            assertFalse(invalid, CoreSafetyClient.isValidMatrixUserId(invalid))
+        }
+    }
+
+    @Test fun resolveReportSendersRejectsInvalidInputsBeforeTokensOrNetwork() {
+        val tokens = FakeTokens()
+        CoreRequester("https://core.test", LoopbackPolicy.REFUSE, tokens).use { requester ->
+            val client = CoreSafetyClient(requester)
+            val expected = SafetyOutcome.Refused(SafetyFailure.Rejected)
+            val valid = listOf("@alice:tenant.kodera.io")
+            for (badId in listOf(nil, "bad", "$organisation/extra", organisation.uppercase().replace("11111111", "AAAAAAAA"))) {
+                assertEquals(expected, client.resolveReportSenders(badId, channel, valid))
+                assertEquals(expected, client.resolveReportSenders(organisation, badId, valid))
+            }
+            assertEquals(expected, client.resolveReportSenders(organisation, channel, emptyList()))
+            val fiftyOne = (1..51).map { "@u$it:tenant.kodera.io" }
+            assertEquals(expected, client.resolveReportSenders(organisation, channel, fiftyOne))
+            for (badSender in listOf("", "@a:", "@:b", "@alice:tenant.kodera.io ", "@al\u0000ice:b", "@al\u00e9:b")) {
+                assertEquals(expected, client.resolveReportSenders(organisation, channel, listOf("@alice:tenant.kodera.io", badSender)))
+            }
+            assertEquals(0, tokens.requested.get())
+        }
+    }
+
+    @Test fun resolveReportSendersRejectsProtocolViolationsFailClosed() {
+        val alice = "@alice:tenant.kodera.io"
+        val unsolicited = "@bob:tenant.kodera.io"
+        var body = "{}"
+        var status = 200
+        withClient(answer = { reply(status, body) }) { client, _, _ ->
+            val invalidBodies = listOf(
+                "{}",
+                "[]",
+                "not json",
+                """{"channelId":"$channel"}""",
+                """{"members":{}}""",
+                """{"channelId":"$channel","members":{},"extra":1}""",
+                """{"channelId":"$organisation","members":{}}""",
+                """{"channelId":"$nil","members":{}}""",
+                """{"channelId":"${channel.uppercase().replace("33333333", "AAAAAAAA")}","members":{}}""",
+                """{"channelId":"$channel","members":[]}""",
+                """{"channelId":"$channel","members":null}""",
+                """{"channelId":"$channel","members":{"$unsolicited":"$membership"}}""",
+                """{"channelId":"$channel","members":{"@al\u00e9:tenant.kodera.io":"$membership"}}""",
+                """{"channelId":"$channel","members":{"$alice":"$nil"}}""",
+                """{"channelId":"$channel","members":{"$alice":"not-a-uuid"}}""",
+                """{"channelId":"$channel","members":{"$alice":"${membership.uppercase().replace("22222222", "AAAAAAAA")}"}}""",
+                """{"channelId":"$channel","members":{"$alice":123}}""",
+                """{"channelId":"$channel","members":{"$alice":null}}""",
+                """{"channelId":"$channel","channelId":"$channel","members":{}}""",
+                """{"channelId":"$channel","members":{"$alice":"$membership","$alice":"$requestId"}}""",
+                resolveResponse(members = mapOf(alice to membership)) + "{}",
+            )
+            for (invalid in invalidBodies) {
+                body = invalid
+                assertEquals(
+                    invalid.take(80),
+                    SafetyOutcome.Refused(SafetyFailure.ProtocolViolation),
+                    client.resolveReportSenders(organisation, channel, listOf(alice)),
+                )
+            }
+            for (unexpectedStatus in listOf(201, 202, 204, 302)) {
+                status = unexpectedStatus
+                body = if (unexpectedStatus == 204) "" else resolveResponse(members = mapOf(alice to membership))
+                assertEquals(
+                    "status $unexpectedStatus",
+                    SafetyOutcome.Refused(SafetyFailure.ProtocolViolation),
+                    client.resolveReportSenders(organisation, channel, listOf(alice)),
+                )
+            }
+        }
+    }
+
+    @Test fun resolveReportSendersMapsHttpErrorsAndUnauthorizedRefreshWithoutIdempotencyKey() {
+        val alice = "@alice:tenant.kodera.io"
+        var code = 400
+        withClient(answer = { reply(code) }) { client, wire, tokens ->
+            for ((status, failure) in listOf(
+                400 to SafetyFailure.Rejected,
+                422 to SafetyFailure.Rejected,
+                403 to SafetyFailure.Forbidden,
+                404 to SafetyFailure.NotFound,
+                409 to SafetyFailure.Conflict,
+                429 to SafetyFailure.Unavailable,
+                500 to SafetyFailure.Unavailable,
+                503 to SafetyFailure.Unavailable,
+            )) {
+                code = status
+                assertEquals(
+                    "resolve $status",
+                    SafetyOutcome.Refused(failure),
+                    client.resolveReportSenders(organisation, channel, listOf(alice)),
+                )
+            }
+            assertEquals(0, tokens.forcedRefreshes.get())
+            assertEquals(0, tokens.signOuts.get())
+            wire.requests.forEach { assertNull(it.headers["idempotency-key"]) }
+        }
+
+        var count = 0
+        withClient(answer = {
+            if (++count == 1) reply(401) else reply(200, resolveResponse(members = mapOf(alice to membership)))
+        }) { client, wire, tokens ->
+            assertEquals(
+                SafetyOutcome.Accepted(mapOf(alice to membership)),
+                client.resolveReportSenders(organisation, channel, listOf(alice)),
+            )
+            assertEquals(1, tokens.forcedRefreshes.get())
+            assertEquals(0, tokens.signOuts.get())
+            assertEquals(2, wire.requests.size)
+            assertArrayEquals(wire.requests[0].body, wire.requests[1].body)
+            wire.requests.forEach { assertNull(it.headers["idempotency-key"]) }
+        }
+
+        withClient(answer = { reply(401) }) { client, wire, tokens ->
+            assertEquals(SafetyOutcome.SignedOut, client.resolveReportSenders(organisation, channel, listOf(alice)))
+            assertEquals(2, wire.requests.size)
+            assertEquals(1, tokens.forcedRefreshes.get())
+            assertEquals(1, tokens.signOuts.get())
+        }
+
+        withClient(FakeTokens(unavailable = true), { error("No request expected") }) { client, wire, _ ->
+            assertEquals(
+                SafetyOutcome.Refused(SafetyFailure.IdentityUnavailable),
+                client.resolveReportSenders(organisation, channel, listOf(alice)),
+            )
+            assertTrue(wire.requests.isEmpty())
+        }
+
+        withClient(answer = { WireReply(drop = true) }) { client, _, _ ->
+            val outcome = client.resolveReportSenders(organisation, channel, listOf(alice)) as SafetyOutcome.Refused
+            assertTrue(outcome.error is SafetyFailure.Transport)
+            assertTrue(outcome.error.isRetryable)
+        }
+    }
 }

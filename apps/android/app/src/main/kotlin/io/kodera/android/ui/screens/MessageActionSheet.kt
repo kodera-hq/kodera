@@ -10,6 +10,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +50,7 @@ internal fun MessageActionSheet(
     // Supplied only when the host has verified the target Core membership and bound it to this event.
     onReport: ReportMessageSubmission? = LocalSafetyReportActions.current?.submission?.invoke(message),
 ) {
+    val safetyReportActions = LocalSafetyReportActions.current
     var reportOpen by rememberSaveable(message.key) { mutableStateOf(false) }
     var activeReportSubmission by remember(message.key) { mutableStateOf(onReport.takeIf { reportOpen }) }
     if (reportOpen) {
@@ -57,6 +59,9 @@ internal fun MessageActionSheet(
             completion(SafetyOutcome.Refused(SafetyFailure.Forbidden))
         })
         return
+    }
+    LaunchedEffect(safetyReportActions, message.key, message.eventId, message.sender) {
+        safetyReportActions?.prepare?.invoke(message)
     }
     val palette = LocalKoderaPalette.current
     fun select(action: () -> Unit) {

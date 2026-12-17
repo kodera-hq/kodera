@@ -49,7 +49,10 @@ import io.kodera.tokens.KoderaTokens
 import java.util.UUID
 
 internal typealias ReportMessageSubmission = (String, String, (SafetyOutcome<AbuseReportReceipt>) -> Unit) -> Unit
-internal class SafetyReportActions(val submission: (MatrixTimelineMessage) -> ReportMessageSubmission?)
+internal class SafetyReportActions(
+    val submission: (MatrixTimelineMessage) -> ReportMessageSubmission?,
+    val prepare: ((MatrixTimelineMessage) -> Unit)? = null,
+)
 internal val LocalSafetyReportActions = staticCompositionLocalOf<SafetyReportActions?> { null }
 
 /** A null outcome denotes an active attempt; results remain observable until an explicit retry. */
