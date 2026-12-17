@@ -26,9 +26,12 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import io.kodera.android.BuildConfig
 import io.kodera.android.R
 import io.kodera.android.client.AccountDeletionReceipt
 import io.kodera.android.client.SafetyOutcome
+import io.kodera.android.confidential.backup.KeyBackupEntryGate
+import io.kodera.android.confidential.backup.KeyBackupModel
 import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.session.MemberState
 import io.kodera.android.session.NotificationsActions
@@ -56,6 +59,10 @@ import io.kodera.android.ui.theme.LocalUiPreferences
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 
+internal fun resolveKeyBackupEntryFactory(
+    requested: (() -> KeyBackupModel?)?,
+): (() -> KeyBackupModel?)? = if (BuildConfig.DEBUG) requested else null
+
 @Composable
 internal fun YouScreen(
     member: MemberState,
@@ -68,8 +75,12 @@ internal fun YouScreen(
     uiPreferences: UiPreferencesStore? = LocalUiPreferences.current,
     onRequestAccountDeletion: ((String?, String, (SafetyOutcome<AccountDeletionReceipt>) -> Unit) -> Unit)? = null,
     notificationsActions: NotificationsActions? = remember(member) { SessionController.notificationsActions(member) },
+    keyBackupModelFactory: (() -> KeyBackupModel?)? = if (BuildConfig.DEBUG) KeyBackupEntryGate.currentFactory() else null,
 ) {
+    // REL-10: key backup entry point is unconditionally hidden in Release builds.
+    val effectiveKeyBackupFactory = resolveKeyBackupEntryFactory(keyBackupModelFactory)
     var inboxActions by remember(member) { mutableStateOf<NotificationsActions?>(null) }
+    var activeKeyBackupModel by remember(member) { mutableStateOf<KeyBackupModel?>(null) }
     val palette = LocalKoderaPalette.current
     val theme = uiPreferences?.themePreference?.collectAsState()?.value ?: ThemePreference.Default
     var appearanceOpen by rememberSaveable { mutableStateOf(false) }
@@ -107,6 +118,16 @@ internal fun YouScreen(
                                 onClick = { inboxActions = notificationsActions },
                             )
                         }
+                        if (effectiveKeyBackupFactory != null) {
+                            KListDivider()
+                            KSettingsRow(
+                                title = stringResource(R.string.key_backup_title),
+                                accessory = KSettingsRowAccessory.Chevron,
+                                onClick = {
+                                    activeKeyBackupModel = effectiveKeyBackupFactory.invoke()
+                                },
+                            )
+                        }
                     }
                     ProfileSection.SIGN_OUT -> YouAccount(onSignOut, onSignOutWorkspace, workspaceSignOutNotice,
                         onRequestAccountDeletion?.let { { deletionOpen = true } })
@@ -121,6 +142,14 @@ internal fun YouScreen(
     }
     inboxActions?.let { captured ->
         NotificationsInboxSheet(captured, onDismissRequest = { inboxActions = null })
+    }
+    if (BuildConfig.DEBUG) {
+        activeKeyBackupModel?.let { backupModel ->
+            KeyBackupSheet(
+                model = backupModel,
+                onDismissRequest = { activeKeyBackupModel = null },
+            )
+        }
     }
     if (appearanceOpen) {
         AppearanceSheet(onDismissRequest = { appearanceOpen = false }, uiPreferences = uiPreferences)

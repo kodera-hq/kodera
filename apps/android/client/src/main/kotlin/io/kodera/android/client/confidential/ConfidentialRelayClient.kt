@@ -437,22 +437,36 @@ class ConfidentialRelayClient(
         internal fun parseErrorResponse(response: ConfidentialHttpResponse): ConfidentialRelayError {
             val headerRetry = parseNonNegativeHeaderInt(response, HEADER_RETRY_AFTER)
             val headerRequestId = response.singleHeader(HEADER_REQUEST_ID)?.trim()?.takeIf { it.isNotEmpty() && it.length <= 64 }
+            val hasNextBackupEpochHeader = response.headers(HEADER_NEXT_BACKUP_EPOCH).isNotEmpty()
+            val nextBackupEpoch = parsePositiveHeaderInt(response, HEADER_NEXT_BACKUP_EPOCH)
+            val nextBackupEpochMalformed = hasNextBackupEpochHeader && nextBackupEpoch == null
             if (mediaType(response) != "application/problem+json") {
                 return ConfidentialRelayError.HttpStatus(
                     status = response.status,
                     retryAfterSeconds = headerRetry,
                     requestId = headerRequestId,
+                    nextBackupEpochMalformed = nextBackupEpochMalformed,
                 )
             }
             val parsed = try {
                 StrictJson.parse(response.body, CoreRequester.CONFIDENTIAL_RESPONSE_BODY_LIMIT).objectValue()
             } catch (_: DiscoveryDecodingException) {
-                return ConfidentialRelayError.HttpStatus(response.status, headerRetry, headerRequestId)
+                return ConfidentialRelayError.HttpStatus(
+                    response.status,
+                    headerRetry,
+                    headerRequestId,
+                    nextBackupEpochMalformed = nextBackupEpochMalformed,
+                )
             }
             val type = (parsed["type"] as? JsonValue.StringValue)?.value
             val status = try { parsed["status"]?.integerValue() } catch (_: DiscoveryDecodingException) { null }
             if (type == null || !type.startsWith(ConfidentialProblemTypes.PREFIX) || status != response.status.toLong()) {
-                return ConfidentialRelayError.HttpStatus(response.status, headerRetry, headerRequestId)
+                return ConfidentialRelayError.HttpStatus(
+                    response.status,
+                    headerRetry,
+                    headerRequestId,
+                    nextBackupEpochMalformed = nextBackupEpochMalformed,
+                )
             }
             val title = (parsed["title"] as? JsonValue.StringValue)?.value
             val detail = (parsed["detail"] as? JsonValue.StringValue)?.value
@@ -467,7 +481,6 @@ class ConfidentialRelayClient(
             }
             val retryAfter = rawRetry ?: headerRetry
             val nextRevision = parsePositiveHeaderInt(response, HEADER_NEXT_VERIFICATION_REVISION)
-            val nextBackupEpoch = parsePositiveHeaderInt(response, HEADER_NEXT_BACKUP_EPOCH)
             val replayed = response.singleHeader(HEADER_IDEMPOTENCY_REPLAYED)?.trim()?.equals("true", ignoreCase = true) == true
             return ConfidentialRelayError.Problem(
                 ConfidentialProblem(
@@ -480,6 +493,7 @@ class ConfidentialRelayClient(
                     nextVerificationRevision = nextRevision,
                     nextBackupEpoch = nextBackupEpoch,
                     idempotencyReplayed = replayed,
+                    nextBackupEpochMalformed = nextBackupEpochMalformed,
                 )
             )
         }

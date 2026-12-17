@@ -446,6 +446,43 @@ class ConfidentialRelayClientTests {
         }
     }
 
+    @Test fun parseErrorResponseFlagsOversizedOrMalformedNextBackupEpochHeader() {
+        val problem409 = """{"type":"https://kodera.io/problems/conflict","status":409,"title":"Conflict"}""".toByteArray()
+        for (badHeader in listOf("9007199254740992", "0", "-1", "not-a-number")) {
+            val response = io.kodera.android.client.ConfidentialHttpResponse(
+                status = 409,
+                rawHeaders = listOf(
+                    "Content-Type" to "application/problem+json",
+                    "X-Kodera-Next-Backup-Epoch" to badHeader,
+                ),
+                body = problem409,
+            )
+            val parsed = ConfidentialRelayClient.parseErrorResponse(response) as ConfidentialRelayError.Problem
+            assertNull(badHeader, parsed.problem.nextBackupEpoch)
+            assertTrue(badHeader, parsed.problem.nextBackupEpochMalformed)
+        }
+        val validResponse = io.kodera.android.client.ConfidentialHttpResponse(
+            status = 409,
+            rawHeaders = listOf(
+                "Content-Type" to "application/problem+json",
+                "X-Kodera-Next-Backup-Epoch" to "9007199254740991",
+            ),
+            body = problem409,
+        )
+        val validParsed = ConfidentialRelayClient.parseErrorResponse(validResponse) as ConfidentialRelayError.Problem
+        assertEquals(9007199254740991L, validParsed.problem.nextBackupEpoch)
+        assertFalse(validParsed.problem.nextBackupEpochMalformed)
+
+        val absentResponse = io.kodera.android.client.ConfidentialHttpResponse(
+            status = 409,
+            rawHeaders = listOf("Content-Type" to "application/problem+json"),
+            body = problem409,
+        )
+        val absentParsed = ConfidentialRelayClient.parseErrorResponse(absentResponse) as ConfidentialRelayError.Problem
+        assertNull(absentParsed.problem.nextBackupEpoch)
+        assertFalse(absentParsed.problem.nextBackupEpochMalformed)
+    }
+
     private fun assertFailsParse(block: () -> Unit) {
         try {
             block()

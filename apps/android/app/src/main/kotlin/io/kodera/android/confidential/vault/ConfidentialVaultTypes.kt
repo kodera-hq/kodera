@@ -43,10 +43,33 @@ object ConfidentialVaultNamespace {
 
 /** Owns a defensive copy; erasure is best effort on the managed heap. */
 class ConfidentialSecretBytes(bytes: ByteArray) : AutoCloseable {
+    private val lock = Any()
     private val bytes = bytes.also { valid(it.size == 32) }.copyOf()
     private var closed = false
-    @Synchronized fun copyBytes(): ByteArray { check(!closed); return bytes.copyOf() }
-    @Synchronized override fun close() { Arrays.fill(bytes, 0.toByte()); closed = true }
+
+    val isZeroized: Boolean get() = synchronized(lock) { closed }
+
+    fun copyBytes(): ByteArray = synchronized(lock) {
+        check(!closed)
+        bytes.copyOf()
+    }
+
+    fun <T> withBytes(block: (ByteArray) -> T): T {
+        val copy = copyBytes()
+        try {
+            return block(copy)
+        } finally {
+            Arrays.fill(copy, 0.toByte())
+        }
+    }
+
+    fun zeroize() = synchronized(lock) {
+        Arrays.fill(bytes, 0.toByte())
+        closed = true
+    }
+
+    override fun close() = zeroize()
+
     override fun toString(): String = "[REDACTED]"
 }
 
@@ -112,6 +135,13 @@ data class ConfidentialDeviceCasRequest(
     val checkpoint: ConfidentialBytes, val httpRecord: ConfidentialBytes,
     val kmve1: ConfidentialBytes? = null,
 )
+data class ConfidentialDeviceRestoreRequest(
+    val hostGen: ULong, val nativeGen: ULong,
+    val checkpoint: ConfidentialBytes, val httpRecord: ConfidentialBytes,
+    val kmve1: ConfidentialBytes? = null,
+) {
+    override fun toString(): String = "[REDACTED]"
+}
 data class ConfidentialRoomCasRequest(
     val scope: ConfidentialRoomScope,
     val expectedRoomGen: ULong, val roomGen: ULong,

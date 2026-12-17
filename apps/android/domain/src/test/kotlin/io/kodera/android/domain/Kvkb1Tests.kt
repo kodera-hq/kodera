@@ -144,4 +144,92 @@ class Kvkb1Tests {
             assertThrows(Kvkb1Failure::class.java) { Kvkb1.sealKvkb1WithPassphrase(plaintext, context(), value) }
         }
     }
+
+    @Test fun mobileSealingClampsToUInt32WhileRestoreAcceptsUpToMaxSafeInteger() {
+        val secret = ByteArray(32) { (it + 3).toByte() }
+        val plaintext = "mobile-vs-web-epoch".toByteArray()
+        val maxMobile = Kvkb1.MAX_MOBILE_SEAL_EPOCH
+        assertEquals(0xFFFF_FFFFL, maxMobile)
+
+        val mobileSealed = Kvkb1.sealKvkb1WithRecoveryKey(plaintext, context(maxMobile), secret)
+        assertArrayEquals(plaintext, Kvkb1.openKvkb1WithRecoveryKey(mobileSealed, context(maxMobile), secret))
+
+        val overflowContext = context(maxMobile + 1L)
+        assertEquals(
+            Kvkb1Error.INVALID_EPOCH,
+            assertThrows(Kvkb1Failure::class.java) {
+                Kvkb1.sealKvkb1WithRecoveryKey(plaintext, overflowContext, secret)
+            }.reason,
+        )
+        assertEquals(
+            Kvkb1Error.INVALID_EPOCH,
+            assertThrows(Kvkb1Failure::class.java) {
+                Kvkb1.sealKvkb1WithPassphrase(plaintext, overflowContext, "Valid long passphrase 123")
+            }.reason,
+        )
+        assertEquals(
+            Kvkb1Error.INVALID_EPOCH,
+            assertThrows(Kvkb1Failure::class.java) {
+                Kvkb1.sealKvkb1WithDerivedSecret(
+                    plaintext, overflowContext, secret, Kvkb1.KDF_KIND_RECOVERY_KEY, 0, Kvkb1.generateSalt()
+                )
+            }.reason,
+        )
+
+        // Restore accepts Web-sealed capsules up to 2^53 - 1 (MAX_EPOCH).
+        val webMaxContext = context(Kvkb1.MAX_EPOCH)
+        val webCapsule = Kvkb1.seal(
+            plaintext,
+            webMaxContext,
+            secret,
+            Kvkb1.KDF_KIND_RECOVERY_KEY,
+            0,
+            ByteArray(16) { it.toByte() },
+            ByteArray(12) { (it + 16).toByte() },
+            maxEpoch = Kvkb1.MAX_EPOCH,
+        )
+        assertArrayEquals(plaintext, Kvkb1.openKvkb1WithRecoveryKey(webCapsule, webMaxContext, secret))
+        assertArrayEquals(
+            plaintext,
+            Kvkb1.openKvkb1WithDerivedSecret(webCapsule, webMaxContext, secret, Kvkb1.KDF_KIND_RECOVERY_KEY),
+        )
+    }
+
+    @Test fun kdfKindMismatchAndAuthFailureAreDistinctTypedErrors() {
+        val secret = ByteArray(32) { (it + 5).toByte() }
+        val plaintext = "kdf-mismatch-check".toByteArray()
+        val recoveryCapsule = Kvkb1.sealKvkb1WithRecoveryKey(plaintext, context(1), secret)
+        val passCapsule = Kvkb1.sealKvkb1WithPassphrase(plaintext, context(2), "Distinct passphrase 2026")
+
+        assertEquals(
+            Kvkb1Error.KDF_KIND_MISMATCH,
+            assertThrows(Kvkb1Failure::class.java) {
+                Kvkb1.openKvkb1WithPassphrase(recoveryCapsule, context(1), "Distinct passphrase 2026")
+            }.reason,
+        )
+        assertEquals(
+            Kvkb1Error.KDF_KIND_MISMATCH,
+            assertThrows(Kvkb1Failure::class.java) {
+                Kvkb1.openKvkb1WithRecoveryKey(passCapsule, context(2), secret)
+            }.reason,
+        )
+        assertEquals(
+            Kvkb1Error.KDF_KIND_MISMATCH,
+            assertThrows(Kvkb1Failure::class.java) {
+                Kvkb1.openKvkb1WithDerivedSecret(passCapsule, context(2), secret, Kvkb1.KDF_KIND_RECOVERY_KEY)
+            }.reason,
+        )
+        assertEquals(
+            Kvkb1Error.AUTHENTICATION_FAILED,
+            assertThrows(Kvkb1Failure::class.java) {
+                Kvkb1.openKvkb1WithRecoveryKey(recoveryCapsule, context(1), ByteArray(32) { 0x99.toByte() })
+            }.reason,
+        )
+        assertEquals(
+            Kvkb1Error.AUTHENTICATION_FAILED,
+            assertThrows(Kvkb1Failure::class.java) {
+                Kvkb1.openKvkb1WithPassphrase(passCapsule, context(2), "Wrong distinct passphrase")
+            }.reason,
+        )
+    }
 }
