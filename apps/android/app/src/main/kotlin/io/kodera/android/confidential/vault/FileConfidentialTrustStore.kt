@@ -448,34 +448,32 @@ class FileConfidentialTrustStore internal constructor(
                                 }
                             }
                         }
-                        if (Files.exists(lockPath, NOFOLLOW_LINKS) && !Files.isSymbolicLink(lockPath)) {
-                            val lockedWipeSucceeded = runCatching {
-                                FileChannel.open(lockPath, WRITE, NOFOLLOW_LINKS).use { channel ->
-                                    channel.lock().use {
-                                        wipeChildren()
-                                    }
-                                }
-                                true
-                            }.getOrDefault(false)
-                            if (!lockedWipeSucceeded) {
+                        if (Files.isSymbolicLink(lockPath)) {
+                            if (!runCatching { Files.deleteIfExists(lockPath) }.getOrDefault(false) &&
+                                Files.exists(lockPath, NOFOLLOW_LINKS)
+                            ) {
                                 allCleared = false
+                                continue
                             }
+                        }
+                        val lockedWipeSucceeded = runCatching {
+                            FileChannel.open(lockPath, java.nio.file.StandardOpenOption.CREATE, WRITE, NOFOLLOW_LINKS).use { channel ->
+                                channel.lock().use {
+                                    wipeChildren()
+                                }
+                            }
+                            true
+                        }.getOrDefault(false)
+                        if (!lockedWipeSucceeded) {
+                            allCleared = false
+                        } else {
                             if (!runCatching { Files.deleteIfExists(lockPath) }.getOrDefault(false) &&
                                 Files.exists(lockPath, NOFOLLOW_LINKS)
                             ) {
                                 allCleared = false
                             }
-                        } else {
-                            if (Files.isSymbolicLink(lockPath)) {
-                                if (!runCatching { Files.deleteIfExists(lockPath) }.getOrDefault(false) &&
-                                    Files.exists(lockPath, NOFOLLOW_LINKS)
-                                ) {
-                                    allCleared = false
-                                }
-                            }
-                            wipeChildren()
+                            runCatching { Files.deleteIfExists(trustDir.toPath()) }
                         }
-                        runCatching { Files.deleteIfExists(trustDir.toPath()) }
                     }
                 }
             }

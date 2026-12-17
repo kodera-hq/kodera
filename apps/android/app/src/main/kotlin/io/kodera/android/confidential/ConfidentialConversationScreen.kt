@@ -235,7 +235,9 @@ fun ConfidentialConversationScreen(
                 },
                 onDismissRequest = {
                     showDevicesSheet = false
-                    controller.clearDeviceActionFeedback()
+                    if (controller.surfaceState !is ConfidentialSurfaceState.DeviceSetupRequired) {
+                        controller.clearDeviceActionFeedback()
+                    }
                 },
             )
         }
