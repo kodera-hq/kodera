@@ -117,6 +117,15 @@ final class AppSessionModel: ObservableObject {
     typealias ConfidentialAttachmentSealerFactory = @MainActor (ChannelConversationScope) -> any ConfidentialAttachmentSealer
     private let confidentialConversationControllerFactory: ConfidentialConversationControllerFactory?
     private let confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory?
+#if DEBUG
+    typealias KeyBackupServiceFactory = @MainActor () -> any KeyBackupService
+    /// Injectable DEBUG seam so development builds and integration tests can wire a live
+    /// `CoordinatorKeyBackupService` while defaulting fail-closed to `UnavailableKeyBackupService`.
+    var keyBackupServiceFactory: KeyBackupServiceFactory?
+    func makeKeyBackupService() -> any KeyBackupService {
+        keyBackupServiceFactory?() ?? UnavailableKeyBackupService()
+    }
+#endif
     typealias ConversationTransportFactory = @MainActor (ChannelConversationScope, CoreRequester?) -> (any ChannelConversationTransport)?
     private let conversationTransportFactory: ConversationTransportFactory?
     private let matrixSsoAuthorizerFactory: (@MainActor (SessionFence) -> MatrixSsoAuthorizer)?

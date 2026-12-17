@@ -61,13 +61,26 @@ public final class ConfidentialAuthorityToken: @unchecked Sendable {
 public struct ConfidentialSecretBytes: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     final class Storage: @unchecked Sendable {
         let buffer: UnsafeMutableRawBufferPointer
+        private let lock = NSLock()
         private let beforeDeallocate: (@Sendable (UnsafeRawBufferPointer) -> Void)?
         init(beforeDeallocate: (@Sendable (UnsafeRawBufferPointer) -> Void)? = nil) {
             buffer = .allocate(byteCount: 32, alignment: MemoryLayout<UInt8>.alignment)
             self.beforeDeallocate = beforeDeallocate
         }
+        func withUnsafeBytes<T>(_ body: (UnsafeRawBufferPointer) throws -> T) rethrows -> T {
+            try lock.withLock {
+                try body(UnsafeRawBufferPointer(buffer))
+            }
+        }
+        func zeroize() {
+            lock.withLock {
+                if let base = buffer.baseAddress {
+                    _ = memset_s(base, buffer.count, 0, buffer.count)
+                }
+            }
+        }
         deinit {
-            _ = memset_s(buffer.baseAddress, buffer.count, 0, buffer.count)
+            zeroize()
             beforeDeallocate?(UnsafeRawBufferPointer(buffer))
             buffer.deallocate()
         }
@@ -83,9 +96,12 @@ public struct ConfidentialSecretBytes: Sendable, CustomStringConvertible, Custom
         self.storage = storage
     }
     public func withUnsafeBytes<T>(_ body: (UnsafeRawBufferPointer) throws -> T) rethrows -> T {
-        try withExtendedLifetime(storage) {
-            try body(UnsafeRawBufferPointer(storage.buffer))
-        }
+        try storage.withUnsafeBytes(body)
+    }
+    /// Deterministically zeroes the underlying 32-byte buffer via `memset_s`.
+    /// Safe to call multiple times and idempotent with `deinit`.
+    public func zeroize() {
+        storage.zeroize()
     }
     public var description: String { "[redacted]" }
     public var debugDescription: String { "[redacted]" }

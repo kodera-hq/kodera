@@ -12,6 +12,7 @@ struct SignedInView: View {
     @State private var lastAnnouncement: String? = nil
 #if DEBUG
     @State private var isShowingDiagnostics = false
+    @State private var presentedKeyBackup: KeyBackupModel? = nil
 #endif
     @ObservedObject var session: AppSessionModel
     @ObservedObject private var router: AppRouter
@@ -207,18 +208,42 @@ struct SignedInView: View {
     private func diagnosticsEntry(_ screen: YouScreen) -> some View {
         var screen = screen
         screen.onOpenDiagnostics = { isShowingDiagnostics = true }
-        return screen.fullScreenCover(isPresented: $isShowingDiagnostics) {
-            DeveloperDiagnosticsView(
-                voiceScope: voiceScope,
-                passkeyOrganisationId: soundScope?.organisationId,
-                docsScope: docsScope,
-                confidentialDocsChannelName: confidentialDocsChannelName,
-                soundScope: soundScope,
-                pollScope: pollScope,
-                preferencesScope: preferencesScope,
-                onBack: { isShowingDiagnostics = false }
-            )
+        if YouScreen.isKeyBackupEntryEnabled() {
+            screen.onOpenKeyBackup = {
+                presentedKeyBackup = KeyBackupModel(service: session.makeKeyBackupService())
+            }
         }
+        return screen
+            .fullScreenCover(isPresented: $isShowingDiagnostics) {
+                DeveloperDiagnosticsView(
+                    voiceScope: voiceScope,
+                    passkeyOrganisationId: soundScope?.organisationId,
+                    docsScope: docsScope,
+                    confidentialDocsChannelName: confidentialDocsChannelName,
+                    soundScope: soundScope,
+                    pollScope: pollScope,
+                    preferencesScope: preferencesScope,
+                    onBack: { isShowingDiagnostics = false }
+                )
+            }
+            .sheet(item: $presentedKeyBackup, onDismiss: {
+                presentedKeyBackup?.handleDismiss()
+                presentedKeyBackup = nil
+            }) { model in
+                KeyBackupSheet(model: model, onDismiss: {
+                    presentedKeyBackup?.handleDismiss()
+                    presentedKeyBackup = nil
+                })
+            }
+            .onChange(of: session.phase) { phase in
+                if case .signedIn = phase { return }
+                presentedKeyBackup?.handleSignOut()
+                presentedKeyBackup = nil
+            }
+            .onChange(of: session.notificationSessionGeneration) { _ in
+                presentedKeyBackup?.handleNavigationAway()
+                presentedKeyBackup = nil
+            }
     }
 
     /// Current authenticated workspace metadata supplies context, never live-media authority.

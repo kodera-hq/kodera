@@ -21,7 +21,19 @@ struct YouScreen: View {
     var notificationsActions: NotificationsInboxActions? = nil
 #if DEBUG
     var onOpenDiagnostics: (() -> Void)? = nil
+    var onOpenKeyBackup: (() -> Void)? = nil
 #endif
+
+    static func isKeyBackupEntryEnabled(
+        featureGate: ConfidentialRelayFeatureGate = ConfidentialRelayFeatureGate()
+    ) -> Bool {
+        #if DEBUG
+        return featureGate.isEnabled
+        #else
+        _ = featureGate
+        return false
+        #endif
+    }
 
     private var palette: KoderaTokens.Palette { kodera.resolvedPalette(for: colorScheme) }
 
@@ -141,6 +153,17 @@ struct YouScreen: View {
             ) {
                 showsAppearance = true
             }
+#if DEBUG
+            if let onOpenKeyBackup {
+                KListDivider()
+                KSettingsRow(
+                    title: NSLocalizedString("backup.entry.title", comment: "Key backup and recovery entry"),
+                    icon: .lock,
+                    accessory: .chevron,
+                    action: onOpenKeyBackup
+                )
+            }
+#endif
         }
     }
 
