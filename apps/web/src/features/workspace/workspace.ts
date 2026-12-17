@@ -25,6 +25,7 @@ const channel = z.object({
   topic: z.string(),
   lifecycle: z.enum(['active', 'archived']),
   is_confidential: z.boolean(),
+  can_invite: z.boolean().optional(),
   room_state: z.enum(['pending', 'ready', 'failed']),
 })
 const workspaceSchema = z.object({
@@ -37,6 +38,9 @@ const workspaceSchema = z.object({
       .nullable(),
   }),
   can_initialise: z.boolean(),
+  can_invite: z.boolean().optional(),
+  can_create_channel: z.boolean().optional(),
+  can_manage_workspace: z.boolean().optional(),
   id: z.string().nullable(),
   categories: z.array(
     z.object({

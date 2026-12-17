@@ -23,6 +23,7 @@ def _channel(channel: ChannelView) -> dict[str, Any]:
         "lifecycle": channel.lifecycle,
         "room_state": channel.room_state,
         "is_confidential": channel.is_confidential,
+        "can_invite": channel.can_invite,
     }
 
 
@@ -36,6 +37,9 @@ def serialize_workspace(view: WorkspaceView) -> tuple[bytes, str]:
         "allow_member_channel_creation": view.allow_member_channel_creation,
         "allow_member_invites": view.allow_member_invites,
         "allow_link_previews": view.allow_link_previews,
+        "can_invite": view.can_invite,
+        "can_create_channel": view.can_create_channel,
+        "can_manage_workspace": view.can_manage_workspace,
         "organisation_id": str(view.organisation_id),
         "state": "not_initialised" if view.workspace_id is None else "initialised",
         "setup": {"state": view.setup.state, "reason": view.setup.reason},
@@ -62,6 +66,9 @@ def serialize_workspace(view: WorkspaceView) -> tuple[bytes, str]:
             "allow_member_invites",
             "allow_link_previews",
             "arrivals_channel_id",
+            "can_invite",
+            "can_create_channel",
+            "can_manage_workspace",
         ):
             projection.pop(field)
     content = json.dumps(

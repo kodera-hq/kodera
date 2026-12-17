@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.75.0
+  version: 0.76.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -20737,6 +20737,27 @@ components:
           type: boolean
         allow_link_previews:
           type: boolean
+        can_invite:
+          type: boolean
+          description: |
+            True when the caller may call `createWorkspaceInviteLink` now for this workspace: an
+            `org_owner` or `org_admin` in an `active` organisation, not restricted, while workspace
+            invites are not paused. Omitted while `state` is `not_initialised`. Advice for rendering,
+            not authorisation; the operation checks the same conditions itself.
+        can_create_channel:
+          type: boolean
+          description: |
+            True when the caller may call `createChannel` now for this workspace: an `org_owner` or
+            `org_admin`, or an `org_member` while `allow_member_channel_creation` is enabled, in an
+            `active` organisation and not restricted. Omitted while `state` is `not_initialised`.
+            Advice for rendering, not authorisation; the operation checks the same conditions itself.
+        can_manage_workspace:
+          type: boolean
+          description: |
+            True when the caller may administer this workspace now: an `org_owner` or `org_admin` in
+            an `active` organisation and not restricted. Omitted while `state` is `not_initialised`.
+            Advice for rendering, not authorisation; each write operation checks the same conditions
+            itself.
         organisation_id: { type: string, format: uuid }
         state: { $ref: '#/components/schemas/WorkspaceState' }
         setup: { $ref: '#/components/schemas/WorkspaceSetup' }
@@ -20766,6 +20787,9 @@ components:
           state: initialised
           setup: { state: ready, reason: null }
           can_initialise: false
+          can_invite: false
+          can_create_channel: false
+          can_manage_workspace: false
           id: 0192f3a4-5b6c-7d8e-9f01-23456789abcd
           categories:
             - id: 0192f3a4-5b6c-7d8e-9f01-23456789abce
@@ -20780,6 +20804,7 @@ components:
                   lifecycle: active
                   room_state: ready
                   is_confidential: false
+                  can_invite: false
                 - id: 0192f3a4-5b6c-7d8e-9f01-23456789abd1
                   kind: text
                   name: general
@@ -20788,6 +20813,7 @@ components:
                   lifecycle: active
                   room_state: ready
                   is_confidential: false
+                  can_invite: false
             - id: 0192f3a4-5b6c-7d8e-9f01-23456789abcf
               name: Team
               template_key: team
@@ -20800,6 +20826,7 @@ components:
                   lifecycle: active
                   room_state: pending
                   is_confidential: false
+                  can_invite: false
           uncategorised_channels: []
         - organisation_id: 6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f
           state: not_initialised
@@ -20916,6 +20943,13 @@ components:
         is_confidential:
           type: boolean
           description: Authoritative stored confidentiality designation. Plaintext clients require false.
+        can_invite:
+          type: boolean
+          description: |
+            True when the caller may call `createWorkspaceInviteLink` scoped to this channel now:
+            same authority as workspace-level `can_invite` plus an active channel the caller may
+            view. False when archived, paused, or unauthorized. Advice for rendering, not
+            authorisation; `createWorkspaceInviteLink` evaluates the same helper.
         room_state:
           $ref: '#/components/schemas/ChannelRoomState'
           description: |

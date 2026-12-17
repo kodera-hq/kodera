@@ -155,7 +155,12 @@ def test_the_writer_role_serves_both_workspace_operations(w, writer):
         problem(read(w, w.staff), 403, "forbidden")
         after = read(w, w.member)
         assert after.status_code == 200, after.content
-    assert after.json() == expected_view(w), "the writer role read a different structure"
+    assert after.json() == expected_view(
+        w,
+        can_invite=False,
+        can_create_channel=False,
+        can_manage_workspace=False,
+    ), "the writer role read a different structure"
     assert model("workspaces", "Workspace").objects.count() == 1
     assert model("audit", "AuditEvent").objects.filter(action="authz.denied").count() == 2
 

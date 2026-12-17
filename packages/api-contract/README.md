@@ -2,7 +2,7 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.75.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.76.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
@@ -22,6 +22,21 @@ Every `409`, `429` and `503` carries a required `Retry-After`. Its four
 problem types, `account-not-ready`, `access-ended`, `exchange-unavailable` and `header-too-large`,
 are registered in their own table of `apps/server/docs/api/CONVENTIONS.md` §14, not in §6. Neither
 the Core nor the Agent API changes.
+
+## Per-channel `can_invite` and caller capabilities on `getWorkspace` 0.76.0
+
+Adds additive caller capability booleans to `getWorkspace` (`GET /organisations/{organisation_id}/workspace`):
+- `WorkspaceChannel.can_invite`: authoritative per-channel invite-link creation capability derived
+  from the single backend helper shared with `createWorkspaceInviteLink`, accounting for org role,
+  organisation state, workspace `invites_paused`, channel lifecycle (archived -> `false`), and
+  channel visibility.
+- `Workspace.can_invite`, `Workspace.can_create_channel`, `Workspace.can_manage_workspace`:
+  workspace-level caller capabilities omitted while `state` is `not_initialised` and derived from
+  the shared backend helpers backing `createWorkspaceInviteLink`, `createChannel`, and workspace
+  administration. Every capability fails closed (`false`) when restricted, inactive, or ineligible
+  for the caller's lane/realm; `invites_paused` disables `can_invite` (workspace and per-channel)
+  only, while `can_create_channel` and `can_manage_workspace` remain governed by role, active
+  organisation state, and direct tenant access.
 
 ## Verified Matrix sender resolution for abuse reports 0.75.0
 

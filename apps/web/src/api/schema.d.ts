@@ -8565,6 +8565,9 @@ export interface components {
          *         "reason": null
          *       },
          *       "can_initialise": false,
+         *       "can_invite": false,
+         *       "can_create_channel": false,
+         *       "can_manage_workspace": false,
          *       "id": "0192f3a4-5b6c-7d8e-9f01-23456789abcd",
          *       "categories": [
          *         {
@@ -8580,7 +8583,8 @@ export interface components {
          *               "topic": "",
          *               "lifecycle": "active",
          *               "room_state": "ready",
-         *               "is_confidential": false
+         *               "is_confidential": false,
+         *               "can_invite": false
          *             },
          *             {
          *               "id": "0192f3a4-5b6c-7d8e-9f01-23456789abd1",
@@ -8590,7 +8594,8 @@ export interface components {
          *               "topic": "",
          *               "lifecycle": "active",
          *               "room_state": "ready",
-         *               "is_confidential": false
+         *               "is_confidential": false,
+         *               "can_invite": false
          *             }
          *           ]
          *         },
@@ -8607,7 +8612,8 @@ export interface components {
          *               "topic": "",
          *               "lifecycle": "active",
          *               "room_state": "pending",
-         *               "is_confidential": false
+         *               "is_confidential": false,
+         *               "can_invite": false
          *             }
          *           ]
          *         }
@@ -8644,6 +8650,27 @@ export interface components {
             allow_member_channel_creation?: boolean;
             allow_member_invites?: boolean;
             allow_link_previews?: boolean;
+            /**
+             * @description True when the caller may call `createWorkspaceInviteLink` now for this workspace: an
+             *     `org_owner` or `org_admin` in an `active` organisation, not restricted, while workspace
+             *     invites are not paused. Omitted while `state` is `not_initialised`. Advice for rendering,
+             *     not authorisation; the operation checks the same conditions itself.
+             */
+            can_invite?: boolean;
+            /**
+             * @description True when the caller may call `createChannel` now for this workspace: an `org_owner` or
+             *     `org_admin`, or an `org_member` while `allow_member_channel_creation` is enabled, in an
+             *     `active` organisation and not restricted. Omitted while `state` is `not_initialised`.
+             *     Advice for rendering, not authorisation; the operation checks the same conditions itself.
+             */
+            can_create_channel?: boolean;
+            /**
+             * @description True when the caller may administer this workspace now: an `org_owner` or `org_admin` in
+             *     an `active` organisation and not restricted. Omitted while `state` is `not_initialised`.
+             *     Advice for rendering, not authorisation; each write operation checks the same conditions
+             *     itself.
+             */
+            can_manage_workspace?: boolean;
             /** Format: uuid */
             organisation_id: string;
             state: components["schemas"]["WorkspaceState"];
@@ -8749,6 +8776,13 @@ export interface components {
             lifecycle: "active" | "archived";
             /** @description Authoritative stored confidentiality designation. Plaintext clients require false. */
             is_confidential: boolean;
+            /**
+             * @description True when the caller may call `createWorkspaceInviteLink` scoped to this channel now:
+             *     same authority as workspace-level `can_invite` plus an active channel the caller may
+             *     view. False when archived, paused, or unauthorized. Advice for rendering, not
+             *     authorisation; `createWorkspaceInviteLink` evaluates the same helper.
+             */
+            can_invite?: boolean;
             /**
              * @description Whether the channel's Matrix room exists yet. A channel is `active` as soon as Core
              *     commits it; until a tenant agent acknowledges its room, the console shows it as not yet

@@ -499,11 +499,34 @@ describe('the three workspace copies of each contract', () => {
   })
 })
 
+describe('Core 0.76.0 workspace capabilities', () => {
+  it('declares per-channel can_invite and workspace capability booleans with fail-closed examples', () => {
+    const workspace = schema(pinned, 'Workspace')
+    const workspaceProps = object(workspace['properties'])
+    for (const field of ['can_invite', 'can_create_channel', 'can_manage_workspace']) {
+      expect(workspaceProps[field]).toMatchObject({ type: 'boolean' })
+      expect(list(workspace['required'], 'Workspace required')).not.toContain(field)
+    }
+    const channel = schema(pinned, 'WorkspaceChannel')
+    expect(object(channel['properties'])['can_invite']).toMatchObject({ type: 'boolean' })
+    expect(EXAMPLES.getWorkspace.body).toMatchObject({
+      can_invite: false,
+      can_create_channel: false,
+      can_manage_workspace: false,
+    })
+    for (const category of EXAMPLES.getWorkspace.body.categories) {
+      for (const ch of category.channels) {
+        expect(ch).toMatchObject({ can_invite: false })
+      }
+    }
+  })
+})
+
 describe('vertical workspace template vocabulary', () => {
   it.each(['hackathon', 'higher-education', 'nonprofit-foundation'])(
-    'declares and documents %s in contract 0.75.0',
+    'declares and documents %s in contract 0.76.0',
     (templateId) => {
-      expect(object(pinned['info'])['version']).toBe('0.75.0')
+      expect(object(pinned['info'])['version']).toBe('0.76.0')
       const template = schema(pinned, 'WorkspaceTemplateId')
       expect(list(template['enum'], 'template identifiers')).toContain(templateId)
       expect(prose(template['description'], 'template description')).toContain(`\`${templateId}\``)
