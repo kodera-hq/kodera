@@ -366,6 +366,46 @@ impl ConfidentialDevice {
                 .to_vec(),
         )
     }
+    pub fn sign_retire_room_device(
+        &self,
+        room_id: String,
+        target_device_id: String,
+        epoch: u64,
+    ) -> Result<Vec<u8>> {
+        id(&room_id)?;
+        id(&target_device_id)?;
+        let room_uuid = mobile_ffi::parse_uuid_v7_str(&room_id)
+            .map_err(|_| ConfidentialFfiError::InvalidInput)?;
+        if epoch > MAX_SAFE_INTEGER {
+            return Err(ConfidentialFfiError::InvalidInput);
+        }
+        let target = RelayId::parse(&target_device_id)?;
+        let mut guard = self.lock()?;
+        let s = Self::active(&mut guard)?;
+        let room = NativeRoomScope::new(s.device.scope().organisation().clone(), room_uuid);
+        self.release(
+            s.device
+                .sign_relay_request(RelayStatement::RetireRoomDevice {
+                    room: &room,
+                    target: &target,
+                    epoch,
+                })?
+                .body()
+                .to_vec(),
+        )
+    }
+    pub fn sign_revoke_device(&self, target_device_id: String) -> Result<Vec<u8>> {
+        id(&target_device_id)?;
+        let target = RelayId::parse(&target_device_id)?;
+        let mut guard = self.lock()?;
+        let s = Self::active(&mut guard)?;
+        self.release(
+            s.device
+                .sign_relay_request(RelayStatement::RevokeDevice { target: &target })?
+                .body()
+                .to_vec(),
+        )
+    }
     pub fn cross_signing_bundle(&self, revision: u64) -> Result<FfiVerificationBundle> {
         let mut guard = self.lock()?;
         let s = Self::active(&mut guard)?;
