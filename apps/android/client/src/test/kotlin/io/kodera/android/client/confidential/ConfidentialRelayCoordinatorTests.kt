@@ -1030,11 +1030,12 @@ class ConfidentialRelayCoordinatorTests {
                 restoreHandler = { ConfidentialRestoreResult.State(1L) }
                 ingestHandler = { _, _ -> ConfidentialIngestResult.MessageDelivered(3L, targetId, "secret-msg".toByteArray()) }
             }
-            override fun acknowledgeDelivery(roomId: String, sequence: Long): Boolean {
+            override fun acknowledgeDelivery(roomId: String, sequence: Long): ConfidentialDeliveryAckResult {
                 eventOrder.add("ack:$sequence")
-                if (!acceptAck) return false
+                if (!acceptAck) return ConfidentialDeliveryAckResult.FAILED
+                val first = ackedSequences.none { it == sequence }
                 ackedSequences.add(sequence)
-                return true
+                return if (first) ConfidentialDeliveryAckResult.ACKNOWLEDGED else ConfidentialDeliveryAckResult.ALREADY_ACKNOWLEDGED
             }
         }
 
@@ -1066,6 +1067,12 @@ class ConfidentialRelayCoordinatorTests {
         assertTrue(retiredCalls.isEmpty())
         assertTrue(ackedSequences.isEmpty())
 
+        // 2b) Receipt claiming a future sequence (> envelope.sequence) MUST fail closed without ack or retire!
+        returnedReceipts = listOf(ConfidentialDeliveryReceipt(4L, "mls:4:$hex64", hex64))
+        assertEquals(ConfidentialRoomFailure.STORAGE, coordinator.sync().failure)
+        assertTrue(retiredCalls.isEmpty())
+        assertTrue(ackedSequences.isEmpty())
+
         // 3) If engine.acknowledgeDelivery fails, pin MUST stay unretired on disk (didDeliverVisibleHistory NOT called)!
         returnedReceipts = listOf(expectedReceipt)
         acceptAck = false
@@ -1084,14 +1091,16 @@ class ConfidentialRelayCoordinatorTests {
         assertArrayEquals("secret-msg".toByteArray(), deliveredMessages.last().plaintextPayload)
     }
 
-    @Test fun multiReceiptPendingDeliveryAcknowledgesAllSequencesBeforePinRetirement() {
+    @Test fun multiReceiptPendingDeliveryAcknowledgesAllSequencesIdempotentlyBeforePinRetirement() {
         val r2 = ConfidentialDeliveryReceipt(2L, "mls:2:$hex64", hex64)
         val r4 = ConfidentialDeliveryReceipt(4L, "mls:4:$hex64", hex64)
         val r5 = ConfidentialDeliveryReceipt(5L, "mls:5:$hex64", hex64)
         val pending = ConfidentialPendingDelivery(roomId, cursor = 5L, receipts = listOf(r5, r2, r4), sealedHistory = "KRY1-batch".toByteArray())
         val events = mutableListOf<String>()
+        val alreadyAcked = HashSet<Long>()
         var pinStillPresent = true
         var failAckAtSeq: Long? = 4L
+        var extraFutureReceipt = false
 
         val persistence = object : ConfidentialRoomPersistence {
             override fun didAdvanceState(roomId: String, epoch: Long, cursor: Long) = ConfidentialPersistenceAck.Committed(epoch, cursor)
@@ -1111,30 +1120,127 @@ class ConfidentialRelayCoordinatorTests {
         }
         val engine = object : FakeEngine() {
             init { restoreHandler = { ConfidentialRestoreResult.State(1L) } }
-            override fun acknowledgeDelivery(roomId: String, sequence: Long): Boolean {
-                events.add("ack:$sequence")
-                return sequence != failAckAtSeq
+            override fun acknowledgeDelivery(roomId: String, sequence: Long): ConfidentialDeliveryAckResult {
+                if (sequence == failAckAtSeq) {
+                    events.add("ack:$sequence:FAILED")
+                    return ConfidentialDeliveryAckResult.FAILED
+                }
+                val result = if (alreadyAcked.add(sequence)) {
+                    ConfidentialDeliveryAckResult.ACKNOWLEDGED
+                } else {
+                    ConfidentialDeliveryAckResult.ALREADY_ACKNOWLEDGED
+                }
+                events.add("ack:$sequence:${result.name}")
+                return result
             }
         }
         val coordinator = ConfidentialRelayCoordinator(
             orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
             InMemoryConfidentialClaimKeyStore(), persistence, enabledGate,
-            onReplayPendingDelivery = { it.receipts },
+            onReplayPendingDelivery = { delivery ->
+                if (extraFutureReceipt) delivery.receipts + ConfidentialDeliveryReceipt(6L, "mls:6:$hex64", hex64)
+                else delivery.receipts
+            },
         )
 
-        // 1) Failure acknowledging sequence 4 leaves pin unretired on disk for the next retry!
+        // 0) Receipt beyond delivery.cursor (seq=6 > cursor=5) fails closed WITHOUT acknowledging or retiring!
+        extraFutureReceipt = true
+        assertEquals(ConfidentialRoomFailure.STORAGE, coordinator.sync().failure)
+        assertTrue(pinStillPresent)
+        assertTrue(events.isEmpty())
+        extraFutureReceipt = false
+
+        // 1) Failure acknowledging sequence 4 leaves pin unretired on disk after sequence 2 was ACKNOWLEDGED!
         assertEquals(ConfidentialRoomFailure.STORAGE, coordinator.sync().failure)
         assertTrue("Pin MUST remain pending when any receipt ack fails", pinStillPresent)
-        assertEquals(listOf("ack:2", "ack:4"), events)
+        assertEquals(listOf("ack:2:ACKNOWLEDGED", "ack:4:FAILED"), events)
 
-        // 2) Next sync acknowledges all 3 receipt sequences in ascending order BEFORE retiring the pin!
+        // 2) Next sync sees 2 -> ALREADY_ACKNOWLEDGED (Rust Ok(false)), 4 -> ACKNOWLEDGED, 5 -> ACKNOWLEDGED,
+        //    retires the pin cleanly, and reaches READY!
         events.clear()
         failAckAtSeq = null
         val snap = coordinator.sync()
         assertEquals(ConfidentialRoomPhase.READY, snap.phase)
         assertFalse(pinStillPresent)
-        assertEquals(listOf("ack:2", "ack:4", "ack:5", "retire:5"), events)
+        assertEquals(
+            listOf("ack:2:ALREADY_ACKNOWLEDGED", "ack:4:ACKNOWLEDGED", "ack:5:ACKNOWLEDGED", "retire:5"),
+            events,
+        )
         assertEquals(5L, snap.durableCursor)
+    }
+
+    @Test fun cancellationDuringOrphanRecoveryLeavesOpenedFalseAndNextSyncSettlesPendingCommit() {
+        val (commitBody, commitSha) = signedCommitBody(epoch = 2L)
+        val orphanOpId = "01950000-0000-7000-8000-0000000000c8"
+        val orphanClaimKey = "01950000-0000-7000-8000-0000000000f8"
+        val backing = InMemoryConfidentialClaimKeyStore()
+        backing.retainOrLoad(roomId, targetId, 1L) { ConfidentialRetainedClaim(orphanClaimKey, signedClaimBody(targetId, 1L)) }
+        backing.bindOperationClaims(roomId, orphanOpId, listOf(ConfidentialClaimTarget(targetId, 1L, orphanClaimKey)))
+
+        var cancelListOnce = true
+        val claimStore = object : ConfidentialClaimKeyStore by backing {
+            override fun listOperationClaimIds(roomId: String): List<String> {
+                if (cancelListOnce) {
+                    cancelListOnce = false
+                    throw CancellationException("cancelled mid-orphan-recovery")
+                }
+                return backing.listOperationClaimIds(roomId)
+            }
+        }
+
+        var confirmed = false
+        val pending = ConfidentialPendingCommit(commitOpId, commitBody)
+        val relay = FakeRelay().apply {
+            discoverHandler = { discoveryOk(epoch = 2L) }
+            listHandler = { after ->
+                if (confirmed && after < 5L) {
+                    ConfidentialRelayResult.Success(
+                        ConfidentialEnvelopePage(
+                            roomId, "io.kodera.mls.v1", 3L, false, false, 5L, listOf(ownRosterEntry),
+                            listOf(ConfidentialRelayEnvelope(envId1, ConfidentialEnvelopeKind.COMMIT, 3L, 5L, deviceId, ByteArray(16) { 3 }, listOf(ownRosterEntry))),
+                        )
+                    )
+                } else emptyPage(if (confirmed) 3L else 2L, after)
+            }
+            commitHandler = { _, _ ->
+                ConfidentialRelayResult.Success(ConfidentialEpochCommitted(3L, envId1, 5L, 5L, listOf(deviceId), commitSha))
+            }
+        }
+        val engine = FakeEngine().apply {
+            restoreHandler = {
+                if (!confirmed) ConfidentialRestoreResult.State(2L, pendingCommit = pending)
+                else ConfidentialRestoreResult.State(3L, confirmedSequence = 5L)
+            }
+            confirmHandler = { _, _ ->
+                confirmed = true
+                3L
+            }
+            ingestHandler = { _, _ -> ConfidentialIngestResult.EpochAdvanced(3L) }
+        }
+        val coordinator = ConfidentialRelayCoordinator(
+            orgId, roomId, channelId, deviceId, ownSigningKey, relay, engine,
+            claimStore, InMemoryConfidentialRoomPersistence(), enabledGate,
+        )
+
+        // Sync 1: CancellationException during orphan recovery leaves `opened = false` and does NOT publish pendingCommit.
+        try {
+            coordinator.sync()
+            fail("Expected CancellationException")
+        } catch (_: CancellationException) {
+            // Expected.
+        }
+        assertEquals(0, relay.commitCalls.get())
+        assertEquals(0, engine.confirmCalls.get())
+        assertNotNull(backing.load(roomId, targetId, 1L))
+
+        // Sync 2: Re-runs openFromPage(), settles orphaned binding, publishes & confirms pendingCommit, reaches READY!
+        val snap = coordinator.sync()
+        assertEquals(ConfidentialRoomPhase.READY, snap.phase)
+        assertEquals(1, relay.commitCalls.get())
+        assertEquals(1, engine.confirmCalls.get())
+        assertTrue(backing.loadOperationClaims(roomId, orphanOpId).isEmpty())
+        assertNull(backing.load(roomId, targetId, 1L))
+        assertEquals(3L, snap.epoch)
     }
 
     @Test fun secondaryParkedRestoreRejectsMismatchedCommitRequestBodyInAcceptedAndUndecidedPaths() {
@@ -1412,6 +1518,7 @@ class ConfidentialRelayCoordinatorTests {
             override fun bindOperationClaims(roomId: String, operationId: String, targets: List<ConfidentialClaimTarget>) = Unit
             override fun loadOperationClaims(roomId: String, operationId: String): List<ConfidentialClaimTarget> = throw ConfidentialAuthorityInvalidatedException()
             override fun clearOperationClaims(roomId: String, operationId: String) = Unit
+            override fun listOperationClaimIds(roomId: String): List<String> = emptyList()
         }
         val relay = FakeRelay().apply {
             discoverHandler = { discoveryOk(epoch = 1L) }

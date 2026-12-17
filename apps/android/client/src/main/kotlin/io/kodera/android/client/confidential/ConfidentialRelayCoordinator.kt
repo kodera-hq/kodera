@@ -98,7 +98,7 @@ interface ConfidentialClaimKeyStore {
     fun bindOperationClaims(roomId: String, operationId: String, targets: List<ConfidentialClaimTarget>)
     fun loadOperationClaims(roomId: String, operationId: String): List<ConfidentialClaimTarget>
     fun clearOperationClaims(roomId: String, operationId: String)
-    fun listOperationClaimIds(roomId: String): List<String> = emptyList()
+    fun listOperationClaimIds(roomId: String): List<String>
 }
 
 /** Raised when the host authority token has been invalidated (distinct from transient storage errors). */
@@ -406,6 +406,13 @@ sealed interface ConfidentialIngestResult {
     data class Refused(val code: ConfidentialEngineRefusal) : ConfidentialIngestResult
 }
 
+/** Outcome of acknowledging visible message delivery in the local engine (matching Rust `acknowledge_delivery`). */
+enum class ConfidentialDeliveryAckResult {
+    ACKNOWLEDGED,
+    ALREADY_ACKNOWLEDGED,
+    FAILED,
+}
+
 /** Pure Kotlin engine seam representing local MLS room state transitions. */
 interface ConfidentialRoomEngine {
     fun restore(roomId: String, roster: List<ConfidentialRosterEntry>): ConfidentialRestoreResult
@@ -418,7 +425,8 @@ interface ConfidentialRoomEngine {
     fun abortPendingCommit(roomId: String, pendingCommitId: String, roster: List<ConfidentialRosterEntry>): Long
     fun prepareApplicationMessage(roomId: String, plaintext: ByteArray): ByteArray
     fun signClaimKeyPackage(roomId: String, targetDeviceId: String, epoch: Long): ByteArray
-    fun acknowledgeDelivery(roomId: String, sequence: Long): Boolean = true
+    fun acknowledgeDelivery(roomId: String, sequence: Long): ConfidentialDeliveryAckResult =
+        ConfidentialDeliveryAckResult.ACKNOWLEDGED
     fun halt(roomId: String, stop: ConfidentialRoomStop): Boolean
     fun readStop(roomId: String): ConfidentialRoomStop?
 }
@@ -1072,9 +1080,10 @@ class ConfidentialRelayCoordinator(
                 if (sealedStop != null) stopTerminal(sealedStop)
                 stopOnReadmission(page, restored.epoch, cursor)
                 mustReach = maxOf(mustReach, restored.confirmedSequence)
-                opened = true
                 updateState(epoch = restored.epoch)
                 // Retry settling any orphaned operationClaims bindings whose commit outcome is already durable.
+                // Keep `opened = false` until BOTH orphan recovery and pending commit settlement complete so
+                // cancellation cannot skip openFromPage() on the next sync.
                 recoverOrphanedOperationClaims(activeOperationId = restored.pendingCommit?.id)
                 if (restored.pendingCommit != null) {
                     when (val settlement = publishCommitInternal(restored.pendingCommit)) {
@@ -1097,6 +1106,7 @@ class ConfidentialRelayCoordinator(
                         }
                     }
                 }
+                opened = true
                 return OpenOutcome.OPENED
             }
             is ConfidentialRestoreResult.Refused -> {
@@ -1211,9 +1221,7 @@ class ConfidentialRelayCoordinator(
                     if (deliveryHandler == null) {
                         // Fail closed whenever a durable history pin was committed without a visible-delivery handler.
                         if (committedHasPin) throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-                        if (!engine.acknowledgeDelivery(roomId, envelope.sequence)) {
-                            throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-                        }
+                        acknowledgeDeliveryOrFail(envelope.sequence)
                     } else {
                         val receipts = deliveryHandler.invoke(
                             ConfidentialDeliveredMessage(
@@ -1226,13 +1234,14 @@ class ConfidentialRelayCoordinator(
                         if (committedHasPin && receipts.isEmpty()) {
                             throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
                         }
+                        if (receipts.any { it.sequence > envelope.sequence }) {
+                            throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+                        }
                         // Acknowledge engine delivery BEFORE retiring the durable history pin so a crash or
                         // acknowledgement failure keeps the pin on disk for replay recovery.
                         val sequencesToAck = (receipts.map { it.sequence } + envelope.sequence).distinct().sorted()
                         for (seq in sequencesToAck) {
-                            if (!engine.acknowledgeDelivery(roomId, seq)) {
-                                throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-                            }
+                            acknowledgeDeliveryOrFail(seq)
                         }
                         if (!persistence.didDeliverVisibleHistory(roomId, envelope.sequence, receipts)) {
                             throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
@@ -1252,9 +1261,7 @@ class ConfidentialRelayCoordinator(
                 val activeEpoch = epoch ?: envelope.epoch
                 persistProgress(activeEpoch, envelope.sequence)
                 if (envelope.kind == ConfidentialEnvelopeKind.APPLICATION && envelope.senderDeviceId != deviceId) {
-                    if (!engine.acknowledgeDelivery(roomId, envelope.sequence)) {
-                        throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-                    }
+                    acknowledgeDeliveryOrFail(envelope.sequence)
                 }
                 return false
             }
@@ -1683,21 +1690,23 @@ class ConfidentialRelayCoordinator(
             ?: throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
         for (delivery in pending) {
             checkNotCancelled()
-            val receipts = replayHandler.invoke(delivery)
-                ?: throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-            if (receipts.isEmpty() || delivery.receipts.any { it !in receipts }) {
+            if (delivery.receipts.any { it.sequence > delivery.cursor }) {
                 throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
             }
-            // Acknowledge EVERY receipt sequence covered by the pin BEFORE retiring it on disk.
-            val sequencesToAck = if (delivery.receipts.isNotEmpty()) {
-                delivery.receipts.map { it.sequence }.distinct().sorted()
-            } else {
-                receipts.map { it.sequence }.distinct().sorted()
+            val receipts = replayHandler.invoke(delivery)
+                ?: throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
+            if (receipts.isEmpty() ||
+                delivery.receipts.any { it !in receipts } ||
+                receipts.any { it.sequence > delivery.cursor }) {
+                throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
             }
+            // Acknowledge EVERY receipt sequence covered by the pin (plus pin cursor) BEFORE retiring it on disk.
+            // Both ACKNOWLEDGED and ALREADY_ACKNOWLEDGED succeed idempotently across crash restarts.
+            val sequencesToAck = (delivery.receipts.map { it.sequence } + receipts.map { it.sequence } + delivery.cursor)
+                .distinct()
+                .sorted()
             for (seq in sequencesToAck) {
-                if (!engine.acknowledgeDelivery(roomId, seq)) {
-                    throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
-                }
+                acknowledgeDeliveryOrFail(seq)
             }
             if (!persistence.didDeliverVisibleHistory(roomId, delivery.cursor, receipts)) {
                 throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
@@ -1710,6 +1719,14 @@ class ConfidentialRelayCoordinator(
                     cursor = delivery.cursor
                 }
             }
+        }
+    }
+
+    private fun acknowledgeDeliveryOrFail(sequence: Long) {
+        when (engine.acknowledgeDelivery(roomId, sequence)) {
+            ConfidentialDeliveryAckResult.ACKNOWLEDGED,
+            ConfidentialDeliveryAckResult.ALREADY_ACKNOWLEDGED -> Unit
+            ConfidentialDeliveryAckResult.FAILED -> throw CoordinatorStop(ConfidentialRoomFailure.STORAGE)
         }
     }
 

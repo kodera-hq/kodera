@@ -4,6 +4,7 @@ import io.kodera.android.client.confidential.CommitSettlement
 import io.kodera.android.client.confidential.ConfidentialAuthorityInvalidatedException
 import io.kodera.android.client.confidential.ConfidentialClaimStorageException
 import io.kodera.android.client.confidential.ConfidentialClaimTarget
+import io.kodera.android.client.confidential.ConfidentialDeliveryAckResult
 import io.kodera.android.client.confidential.ConfidentialDeliveryReceipt
 import io.kodera.android.client.confidential.ConfidentialEnvelopeKind
 import io.kodera.android.client.confidential.ConfidentialEnvelopePage
@@ -719,9 +720,9 @@ class ConfidentialRelayVaultBridgeTests {
             override fun abortPendingCommit(roomId: String, pendingCommitId: String, roster: List<ConfidentialRosterEntry>) = 1L
             override fun prepareApplicationMessage(roomId: String, plaintext: ByteArray) = throw UnsupportedOperationException()
             override fun signClaimKeyPackage(roomId: String, targetDeviceId: String, epoch: Long) = throw UnsupportedOperationException()
-            override fun acknowledgeDelivery(roomId: String, sequence: Long): Boolean {
+            override fun acknowledgeDelivery(roomId: String, sequence: Long): ConfidentialDeliveryAckResult {
                 acked.add(sequence)
-                return true
+                return ConfidentialDeliveryAckResult.ACKNOWLEDGED
             }
             override fun halt(roomId: String, stop: ConfidentialRoomStop) = true
             override fun readStop(roomId: String): ConfidentialRoomStop? = null
