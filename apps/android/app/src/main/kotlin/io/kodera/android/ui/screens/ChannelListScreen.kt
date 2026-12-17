@@ -43,6 +43,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import io.kodera.android.R
+import io.kodera.android.client.VoiceCallSnapshot
+import io.kodera.android.client.VoiceSessionPhase
 import io.kodera.android.client.WorkspaceChannel
 import io.kodera.android.client.WorkspaceSetupState
 import io.kodera.android.client.WorkspaceState
@@ -86,6 +88,9 @@ internal fun ChannelListScreen(
     modifier: Modifier = Modifier,
     presentation: WorkspaceViewState.Loaded? = null,
     onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
+    voiceCall: VoiceCallSnapshot = VoiceCallSnapshot(),
+    onEnterVoiceChannel: ((WorkspaceChannel, String) -> Unit)? = null,
+    onOpenActiveVoiceCall: (() -> Unit)? = null,
     onSignOutWorkspace: (() -> Unit)? = null,
     collapseStore: ChannelSectionCollapseStore? = null,
     proximityCard: (@Composable () -> Unit)? = null,
@@ -274,13 +279,22 @@ internal fun ChannelListScreen(
                                         contentType = { "channel" },
                                     ) { channel ->
                                         val confidentialRow = isChannelConfidentialOrQuarantined(channel, snapshot.organisationId)
+                                        val isActiveVoiceChannel = voiceCall.isActive &&
+                                            voiceCall.target?.organisationId == snapshot.organisationId &&
+                                            voiceCall.target?.channelId == channel.id
                                         WorkspaceChannelRow(
                                             channel = channel,
                                             isConfidentialOrQuarantined = confidentialRow,
+                                            activeVoicePhase = voiceCall.phase.takeIf { isActiveVoiceChannel },
                                             onOpen = onOpenChannel
                                                 ?.takeIf { actionsEnabled && !refreshing && failure == null }
                                                 ?.let { open -> { open(channel, snapshot.organisationId) } },
-                                            onVoiceSoon = { sheet = ChannelListSheet.VoiceSoon(channel.name) },
+                                            onEnterVoice = when {
+                                                isActiveVoiceChannel -> onOpenActiveVoiceCall
+                                                actionsEnabled && !refreshing && failure == null ->
+                                                    onEnterVoiceChannel?.let { enter -> { enter(channel, snapshot.organisationId) } }
+                                                else -> null
+                                            },
                                             onConfidentialVoiceRefused = {
                                                 sheet = ChannelListSheet.ConfidentialCallsRefused
                                             },
@@ -295,7 +309,7 @@ internal fun ChannelListScreen(
         }
     }
 
-    when (val currentSheet = sheet) {
+    when (sheet) {
         ChannelListSheet.WorkspaceMenu -> WorkspaceMenuSheet(
             workspaceName = workspaceName,
             channelCount = channelCount,
@@ -306,7 +320,6 @@ internal fun ChannelListScreen(
             onSignOutWorkspace = onSignOutWorkspace,
             onDismiss = { sheet = null },
         )
-        is ChannelListSheet.VoiceSoon -> VoiceSoonSheet(currentSheet.channelName, onDismiss = { sheet = null })
         ChannelListSheet.ConfidentialCallsRefused -> ConfidentialCallsRefusedSheet(onDismiss = { sheet = null })
         null -> Unit
     }
@@ -316,7 +329,6 @@ private data class ChannelSection(val id: String, val title: String, val channel
 
 private sealed interface ChannelListSheet {
     data object WorkspaceMenu : ChannelListSheet
-    data class VoiceSoon(val channelName: String) : ChannelListSheet
     data object ConfidentialCallsRefused : ChannelListSheet
 }
 
@@ -325,14 +337,12 @@ private val channelListSheetSaver = listSaver<ChannelListSheet?, String>(
         when (sheet) {
             null -> emptyList()
             ChannelListSheet.WorkspaceMenu -> listOf("workspace")
-            is ChannelListSheet.VoiceSoon -> listOf("voice", sheet.channelName)
             ChannelListSheet.ConfidentialCallsRefused -> listOf("confidential-calls-refused")
         }
     },
     restore = { saved ->
         when (saved.firstOrNull()) {
             "workspace" -> ChannelListSheet.WorkspaceMenu
-            "voice" -> saved.getOrNull(1)?.let { ChannelListSheet.VoiceSoon(it) }
             "confidential-calls-refused" -> ChannelListSheet.ConfidentialCallsRefused
             else -> null
         }
@@ -448,14 +458,15 @@ private fun ChannelListEmptyState(isSearching: Boolean) {
 private fun WorkspaceChannelRow(
     channel: WorkspaceChannel,
     isConfidentialOrQuarantined: Boolean,
+    activeVoicePhase: VoiceSessionPhase?,
     onOpen: (() -> Unit)?,
-    onVoiceSoon: () -> Unit,
+    onEnterVoice: (() -> Unit)?,
     onConfidentialVoiceRefused: () -> Unit,
 ) {
     val presentation = channelRowPresentation(channel)
     val isVoice = channel.kind == ChannelKind.AUDIO
-    val isVoiceSoon = isVoice && presentation.isActive && !isConfidentialOrQuarantined
     val isConfidentialVoice = isVoice && presentation.isActive && isConfidentialOrQuarantined
+    val isJoinedVoice = isVoice && activeVoicePhase != null
     val rawSubtitle = when {
         !presentation.isActive -> stringResource(R.string.workspace_channel_archived)
         isConfidentialOrQuarantined -> null
@@ -470,8 +481,15 @@ private fun WorkspaceChannelRow(
     val action = when {
         !presentation.isActive -> null
         isConfidentialVoice -> onConfidentialVoiceRefused
-        isVoiceSoon -> onVoiceSoon
+        isVoice -> onEnterVoice
         else -> onOpen
+    }
+    val activeVoiceBadge = when (activeVoicePhase) {
+        VoiceSessionPhase.JOINING -> stringResource(R.string.voice_call_status_joining)
+        VoiceSessionPhase.CONNECTED -> stringResource(R.string.voice_call_connected_badge)
+        VoiceSessionPhase.RECONNECTING -> stringResource(R.string.voice_call_status_reconnecting)
+        VoiceSessionPhase.HELD -> stringResource(R.string.voice_call_status_held)
+        else -> null
     }
     val rowKind = if (isVoice) KChannelKind.Voice else KChannelKind.Text
     KChannelRow(
@@ -479,9 +497,9 @@ private fun WorkspaceChannelRow(
         onClick = { action?.invoke() },
         subtitle = subtitle,
         kind = rowKind,
+        isSelected = isJoinedVoice,
         isArchived = !presentation.isActive,
-        isVoiceSoon = isVoiceSoon,
-        trailingBadgeText = if (isVoiceSoon) stringResource(R.string.channel_voice_soon_badge) else null,
+        trailingBadgeText = activeVoiceBadge,
         enabled = action != null,
         isConfidential = isConfidentialOrQuarantined,
     )

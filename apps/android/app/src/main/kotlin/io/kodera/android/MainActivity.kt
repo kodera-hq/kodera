@@ -1,5 +1,7 @@
 package io.kodera.android
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Color
@@ -73,6 +75,31 @@ class MainActivity : ComponentActivity() {
     private val proximityPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         session.onProximityPermissionResult()
         completeProximityPermissionWhenResumed()
+    }
+    private var pendingVoiceEntry: Pair<io.kodera.android.client.WorkspaceChannel, String>? = null
+    private val voiceMicPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val pending = pendingVoiceEntry
+        pendingVoiceEntry = null
+        if (pending != null) {
+            session.enterVoiceChannel(pending.first, pending.second, microphoneDenied = !granted)
+        }
+    }
+
+    private fun enterVoiceChannelWithPermissionCheck(
+        channel: io.kodera.android.client.WorkspaceChannel,
+        organisationId: String,
+    ) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            session.enterVoiceChannel(channel, organisationId, microphoneDenied = false)
+            return
+        }
+        pendingVoiceEntry = channel to organisationId
+        try {
+            voiceMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+        } catch (_: Exception) {
+            pendingVoiceEntry = null
+            session.enterVoiceChannel(channel, organisationId, microphoneDenied = true)
+        }
     }
 
     private fun launchProximityPermissions(permissions: Array<String>): Boolean {
@@ -201,6 +228,12 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onOpenChannel = session::openChannel,
                                     onCloseChannel = session::closeChannel,
+                                    voiceCall = session.voiceCallSnapshot,
+                                    onEnterVoiceChannel = ::enterVoiceChannelWithPermissionCheck,
+                                    onToggleVoiceMute = session::toggleVoiceMute,
+                                    onSelectVoiceAudioRoute = session::setVoiceAudioRoute,
+                                    onLeaveVoiceChannel = session::leaveVoiceChannel,
+                                    onDismissVoiceEndedNotice = session::dismissVoiceEndedNotice,
                                     onActivateProximity = ::activateProximityWithPermissionCheck,
                                     onLeaveProximity = session::leaveProximitySession,
                                     canActivateProximity = session.canActivateProximity,
