@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Join ordinary voice channels directly from Channels with a persistent voice bar across tabs and open conversations, a call details sheet with live speakers and audio output switching (speaker, earpiece, Bluetooth, headset), pause-and-resume during phone calls, and fail-closed protection on confidential voice channels.
 - Resolve active workspace message authors in memory so the Report message action appears in channel conversations for reportable members, while staying hidden when a sender cannot be verified.
 - Read notifications from the You tab, load older updates, and mark one or all displayed notifications as read.
 - Use clearer English and French labels to open Around Me, and proportional text for nearby names, badges, counts, and visibility durations.

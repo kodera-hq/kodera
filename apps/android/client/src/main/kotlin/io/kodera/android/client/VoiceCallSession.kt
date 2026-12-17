@@ -1,0 +1,1161 @@
+package io.kodera.android.client
+
+import java.util.UUID
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+import kotlin.math.roundToLong
+
+enum class VoiceSessionPhase {
+    IDLE,
+    JOINING,
+    CONNECTED,
+    RECONNECTING,
+    HELD,
+    ENDED,
+}
+
+enum class VoiceAudioRoute {
+    SPEAKER,
+    EARPIECE,
+    BLUETOOTH,
+    WIRED_HEADSET,
+}
+
+data class VoiceParticipant(
+    val userId: String,
+    val displayName: String,
+    val isLocal: Boolean = false,
+    val isMuted: Boolean = false,
+    val isSpeaking: Boolean = false,
+)
+
+enum class VoiceCallProblem {
+    UNAUTHENTICATED,
+    FORBIDDEN,
+    RATE_LIMITED,
+    UNAVAILABLE,
+    NETWORK,
+    MALFORMED,
+    CONFIDENTIAL_UNAVAILABLE,
+    REMOVED,
+    ROOM_CLOSED,
+    ELSEWHERE,
+    CONNECTION_LOST,
+    MICROPHONE_DENIED,
+    MICROPHONE_UNAVAILABLE,
+}
+
+data class VoiceCallTarget(
+    val organisationId: String,
+    val channelId: String,
+    val channelName: String,
+    val matrixRoomId: String,
+    val isConfidential: Boolean = false,
+)
+
+data class VoiceCallSnapshot(
+    val phase: VoiceSessionPhase = VoiceSessionPhase.IDLE,
+    val target: VoiceCallTarget? = null,
+    val participants: List<VoiceParticipant> = emptyList(),
+    val activeSpeakers: Set<String> = emptySet(),
+    val isMuted: Boolean = false,
+    val isListenOnly: Boolean = false,
+    val audioRoute: VoiceAudioRoute = VoiceAudioRoute.SPEAKER,
+    val availableRoutes: Set<VoiceAudioRoute> = setOf(VoiceAudioRoute.SPEAKER, VoiceAudioRoute.EARPIECE),
+    val connectedAtEpochMs: Long? = null,
+    val problem: VoiceCallProblem? = null,
+    val reconnectAttempt: Int = 0,
+    val maxReconnectAttempts: Int = VoiceCallSession.REJOIN_ATTEMPTS,
+    /** Monotonic sequence assigned by [VoiceCallSession] so UI never applies stale snapshots. */
+    val seq: Long = 0L,
+) {
+    val isActive: Boolean
+        get() = phase == VoiceSessionPhase.JOINING ||
+            phase == VoiceSessionPhase.CONNECTED ||
+            phase == VoiceSessionPhase.RECONNECTING ||
+            phase == VoiceSessionPhase.HELD
+}
+
+enum class VoiceMediaDisconnectReason {
+    CLIENT_INITIATED,
+    PARTICIPANT_REMOVED,
+    ROOM_CLOSED,
+    DUPLICATE_IDENTITY,
+    CONNECTION_LOST,
+}
+
+/** Opaque per-connection result returned by [VoiceMediaEngine.connect]. */
+data class VoiceMediaConnectResult(
+    val handle: Any,
+    val microphonePublished: Boolean,
+)
+
+interface VoiceMediaCallbacks {
+    fun onParticipantsChanged(participants: List<VoiceParticipant>)
+    fun onActiveSpeakersChanged(speakerUserIds: Set<String>)
+    fun onPublishPermissionChanged(canPublish: Boolean)
+    fun onReconnecting()
+    fun onReconnected()
+    fun onDisconnected(reason: VoiceMediaDisconnectReason)
+}
+
+/** Pure-Kotlin media engine contract implemented in `:app` over the LiveKit Android SDK. */
+interface VoiceMediaEngine {
+    /**
+     * Connects audio-only to the validated [grant] and returns a connection handle plus whether
+     * microphone publication succeeded. Must never persist or log [grant.token].
+     */
+    fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult
+
+    /** Enables or disables microphone capture/publishing on [handle]. Returns true if the requested state succeeded. */
+    fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean
+
+    /** Pauses or resumes remote audio playback on [handle] (e.g. while held for an incoming GSM call). */
+    fun setRemoteAudioPaused(handle: Any, paused: Boolean)
+
+    /**
+     * Cleanly disconnects and releases only the specific connection identified by [handle].
+     * A delayed disconnect for an older call must never affect a newer call's handle.
+     */
+    fun disconnect(handle: Any)
+}
+
+/** Supplies fresh short-lived room grants for each join and reconnect attempt. */
+fun interface VoiceCallGrantProvider {
+    fun fetchGrant(target: VoiceCallTarget): RoomAccessOutcome
+}
+
+/** Platform Telecom / audio routing bridge implemented in `:app`. */
+interface VoiceSystemCallBridge {
+    fun startOutgoingVoiceRoomCall(
+        callId: String,
+        channelName: String,
+        onHeld: () -> Unit,
+        onUnhold: () -> Unit,
+        onMuteFromSystem: (Boolean) -> Unit,
+        onRouteChanged: (VoiceAudioRoute, Set<VoiceAudioRoute>) -> Unit,
+        onEndedFromSystem: () -> Unit,
+        onFailedFromSystem: () -> Unit = onEndedFromSystem,
+    )
+
+    fun markVoiceRoomCallActive(callId: String)
+    fun setVoiceRoomAudioRoute(callId: String, route: VoiceAudioRoute)
+    fun endVoiceRoomCall(callId: String)
+
+    companion object {
+        val NoOp: VoiceSystemCallBridge = object : VoiceSystemCallBridge {
+            override fun startOutgoingVoiceRoomCall(
+                callId: String,
+                channelName: String,
+                onHeld: () -> Unit,
+                onUnhold: () -> Unit,
+                onMuteFromSystem: (Boolean) -> Unit,
+                onRouteChanged: (VoiceAudioRoute, Set<VoiceAudioRoute>) -> Unit,
+                onEndedFromSystem: () -> Unit,
+                onFailedFromSystem: () -> Unit,
+            ) = Unit
+
+            override fun markVoiceRoomCallActive(callId: String) = Unit
+            override fun setVoiceRoomAudioRoute(callId: String, route: VoiceAudioRoute) = Unit
+            override fun endVoiceRoomCall(callId: String) = Unit
+        }
+    }
+}
+
+/**
+ * Extracts the Matrix user ID from a LiveKit participant identity (`{matrix_user_id}|{device_id}`).
+ * Mirrors `apps/web/src/features/espace/audio/call.ts:matrixUserOf`.
+ */
+fun matrixUserOf(identity: String): String? {
+    val separator = identity.indexOf('|')
+    val userId = if (separator == -1) identity else identity.substring(0, separator)
+    return if (userId.startsWith("@") && userId.indexOf(':') > 1) userId else null
+}
+
+/**
+ * App-owned voice call session state machine.
+ *
+ * Security & privacy invariants:
+ * - Desired [localMuted] and [held] states are tracked independently of connection phase and
+ *   reconciled on the serial media executor before reporting `CONNECTED` on BOTH initial connect
+ *   and SDK reconnect (no unmuted/unpaused audio leak during join or reconnect).
+ * - All media operations (`connect`, `disconnect`, `setMicrophoneEnabled`, `setRemoteAudioPaused`)
+ *   execute on a dedicated single-thread serial [mediaExecutor] and are bound to a per-connection
+ *   handle so delayed teardown of Call A can never disconnect Call B.
+ * - Fail-closed on confidential channels (UI flag, live confidentiality updates, AND server
+ *   `e2ee_required == true` -> [VoiceCallProblem.CONFIDENTIAL_UNAVAILABLE]).
+ * - Never persists room tokens; every join and bounded reconnect requests a fresh token.
+ * - Stops reconnecting cleanly on 401, 403, `e2ee_required`, removal, room closure, or duplicate identity.
+ */
+class VoiceCallSession private constructor(
+    private val grantProvider: VoiceCallGrantProvider,
+    private val mediaEngine: VoiceMediaEngine,
+    private val systemBridge: VoiceSystemCallBridge,
+    private val grantExecutor: Executor,
+    private val mediaExecutor: Executor,
+    private val ownedMediaExecutor: ExecutorService?,
+    private val ownedScheduler: ScheduledExecutorService?,
+    private val scheduleDelay: (delayMs: Long, action: () -> Unit) -> AutoCloseable,
+    private val clockEpochMs: () -> Long,
+    private val randomUnit: () -> Double,
+    private val callIdGenerator: () -> String,
+) : AutoCloseable {
+
+    constructor(
+        grantProvider: VoiceCallGrantProvider,
+        mediaEngine: VoiceMediaEngine,
+        systemBridge: VoiceSystemCallBridge = VoiceSystemCallBridge.NoOp,
+        workerExecutor: Executor = defaultGrantExecutor(),
+        mediaExecutor: Executor? = null,
+        scheduleDelay: ((delayMs: Long, action: () -> Unit) -> AutoCloseable)? = null,
+        clockEpochMs: () -> Long = System::currentTimeMillis,
+        randomUnit: () -> Double = Math::random,
+        callIdGenerator: () -> String = { UUID.randomUUID().toString() },
+    ) : this(
+        grantProvider = grantProvider,
+        mediaEngine = mediaEngine,
+        systemBridge = systemBridge,
+        grantExecutor = workerExecutor,
+        mediaExecutor = mediaExecutor ?: defaultMediaExecutor(),
+        ownedMediaExecutor = if (mediaExecutor == null) null else null,
+        ownedScheduler = if (scheduleDelay == null) defaultScheduledExecutor() else null,
+        scheduleDelay = scheduleDelay ?: { _, _ -> AutoCloseable {} },
+        clockEpochMs = clockEpochMs,
+        randomUnit = randomUnit,
+        callIdGenerator = callIdGenerator,
+    )
+
+    // Secondary factory wiring owned executors cleanly for close() shutdown.
+    private val managedMediaExecutor: ExecutorService? =
+        if (mediaExecutor is ExecutorService && ownedMediaExecutor == null && isInternalMediaExecutor(mediaExecutor)) {
+            mediaExecutor
+        } else {
+            ownedMediaExecutor
+        }
+
+    private val effectiveScheduleDelay: (Long, () -> Unit) -> AutoCloseable =
+        if (ownedScheduler != null) {
+            { delayMs, action ->
+                val future: ScheduledFuture<*> = ownedScheduler.schedule(action, delayMs, TimeUnit.MILLISECONDS)
+                AutoCloseable { future.cancel(false) }
+            }
+        } else {
+            scheduleDelay
+        }
+
+    private val lock = Any()
+    private val observers = LinkedHashMap<Any, (VoiceCallSnapshot) -> Unit>()
+
+    private var closed = false
+    private var generation = 0L
+    private var snapshotSeq = 0L
+    private var activeCallId: String? = null
+    private var activeMediaHandle: Any? = null
+
+    /** Desired user mute choice, tracked independently of connection phase. */
+    private var localMuted = false
+
+    /** GSM/Telecom hold state, tracked independently of connection phase. */
+    private var held = false
+
+    private var pendingReconnect: AutoCloseable? = null
+    private var snapshot = VoiceCallSnapshot()
+
+    fun snapshot(): VoiceCallSnapshot = synchronized(lock) { snapshot }
+
+    fun observe(observer: (VoiceCallSnapshot) -> Unit): AutoCloseable {
+        val key = Any()
+        val current = synchronized(lock) {
+            observers[key] = observer
+            snapshot
+        }
+        runCatching { observer(current) }
+        return AutoCloseable { synchronized(lock) { observers.remove(key) } }
+    }
+
+    /**
+     * Joins [target]. If already active on the same channel, does nothing.
+     * If active on another channel, cleanly leaves the previous channel first while preserving
+     * [localMuted]. Refuses confidential channels fail-closed without requesting a token or connecting.
+     *
+     * Pass [initialMuted] = `true` and [initialProblem] = [VoiceCallProblem.MICROPHONE_DENIED]
+     * when the member declined microphone permission (listen-only degraded join).
+     */
+    fun join(
+        target: VoiceCallTarget,
+        initialMuted: Boolean? = null,
+        initialProblem: VoiceCallProblem? = null,
+    ) {
+        val prevCallId: String?
+        val prevHandle: Any?
+        val newGen: Long
+        val newCallId: String
+        val startingMuted: Boolean
+        synchronized(lock) {
+            if (closed) return
+            if (target.isConfidential) {
+                if (snapshot.isActive) {
+                    // Do not tear down an active ordinary call just because the user tapped a confidential channel.
+                    return
+                }
+                publishLocked(
+                    VoiceCallSnapshot(
+                        phase = VoiceSessionPhase.ENDED,
+                        target = target,
+                        problem = VoiceCallProblem.CONFIDENTIAL_UNAVAILABLE,
+                    )
+                )
+                return
+            }
+            if (snapshot.isActive &&
+                snapshot.target?.organisationId == target.organisationId &&
+                snapshot.target?.channelId == target.channelId
+            ) {
+                return
+            }
+            cancelPendingReconnectLocked()
+            prevCallId = activeCallId
+            prevHandle = activeMediaHandle
+            activeMediaHandle = null
+            generation += 1
+            newGen = generation
+            newCallId = callIdGenerator()
+            activeCallId = newCallId
+            held = false
+            if (initialMuted == true) {
+                localMuted = true
+            }
+            startingMuted = localMuted
+            publishLocked(
+                VoiceCallSnapshot(
+                    phase = VoiceSessionPhase.JOINING,
+                    target = target,
+                    isMuted = startingMuted,
+                    isListenOnly = false,
+                    audioRoute = defaultPreferredRoute(snapshot.availableRoutes),
+                    availableRoutes = snapshot.availableRoutes,
+                    problem = initialProblem,
+                    reconnectAttempt = 0,
+                )
+            )
+        }
+
+        if (prevCallId != null) {
+            runCatching { systemBridge.endVoiceRoomCall(prevCallId) }
+        }
+        if (prevHandle != null) {
+            enqueueMedia { runCatching { mediaEngine.disconnect(prevHandle) } }
+        }
+        startSystemBridgeCall(newGen, newCallId, target)
+        grantExecutor.execute {
+            performGrantAndConnect(newGen, newCallId, target, isReconnect = false)
+        }
+    }
+
+    fun setMuted(muted: Boolean) {
+        val gen: Long
+        val callId: String?
+        val target: VoiceCallTarget?
+        val handle: Any?
+        val shouldApplyMedia: Boolean
+        synchronized(lock) {
+            if (closed || !snapshot.isActive) return
+            if (snapshot.isListenOnly && !muted) return
+            localMuted = muted
+            gen = generation
+            callId = activeCallId
+            target = snapshot.target
+            handle = activeMediaHandle
+            shouldApplyMedia = handle != null && !held &&
+                (snapshot.phase == VoiceSessionPhase.CONNECTED || snapshot.phase == VoiceSessionPhase.RECONNECTING)
+            val effectiveMuted = snapshot.isListenOnly || held || localMuted
+            publishLocked(snapshot.copy(isMuted = effectiveMuted))
+        }
+        if (shouldApplyMedia && handle != null && callId != null && target != null) {
+            enqueueMedia {
+                reconcileMediaState(
+                    gen = gen,
+                    callId = callId,
+                    target = target,
+                    handle = handle,
+                    listenOnlyFromGrant = null,
+                    markTelecomActive = false,
+                    promoteToConnected = false,
+                )
+            }
+        }
+    }
+
+    fun toggleMute() {
+        val currentlyMuted = synchronized(lock) { localMuted || snapshot.isMuted }
+        setMuted(!currentlyMuted)
+    }
+
+    fun setAudioRoute(route: VoiceAudioRoute) {
+        val callId = synchronized(lock) {
+            if (closed || !snapshot.isActive) return
+            activeCallId
+        }
+        if (callId != null) {
+            // Do not optimistically overwrite snapshot.audioRoute before Telecom accepts;
+            // onRouteChanged updates the displayed route once applied/accepted.
+            runCatching { systemBridge.setVoiceRoomAudioRoute(callId, route) }
+        }
+    }
+
+    /**
+     * Transitions an active call (`JOINING`, `CONNECTED`, or `RECONNECTING`) into GSM
+     * [VoiceSessionPhase.HELD] without disconnecting LiveKit.
+     * If fired during `JOINING`, latches [held] so connect lands in `HELD` with mic off and
+     * remote audio paused.
+     */
+    fun onHold() {
+        val gen: Long
+        val callId: String?
+        val target: VoiceCallTarget?
+        val handle: Any?
+        synchronized(lock) {
+            if (closed || !snapshot.isActive) return
+            if (held && snapshot.phase == VoiceSessionPhase.HELD) return
+            held = true
+            gen = generation
+            callId = activeCallId
+            target = snapshot.target
+            handle = activeMediaHandle
+            publishLocked(snapshot.copy(phase = VoiceSessionPhase.HELD, isMuted = true))
+        }
+        if (handle != null && callId != null && target != null) {
+            enqueueMedia {
+                reconcileMediaState(
+                    gen = gen,
+                    callId = callId,
+                    target = target,
+                    handle = handle,
+                    listenOnlyFromGrant = null,
+                    markTelecomActive = false,
+                    promoteToConnected = false,
+                )
+            }
+        }
+    }
+
+    /** Resumes a GSM-held call after the phone call ends. */
+    fun onUnhold() {
+        val gen: Long
+        val callId: String?
+        val target: VoiceCallTarget?
+        val handle: Any?
+        synchronized(lock) {
+            if (closed || !held) return
+            held = false
+            gen = generation
+            callId = activeCallId
+            target = snapshot.target
+            handle = activeMediaHandle
+            if (!snapshot.isActive) return
+            if (handle == null) {
+                // Still connecting/reconnecting: return to JOINING/RECONNECTING so connect finishes unheld.
+                val nextPhase = if (snapshot.reconnectAttempt > 0) VoiceSessionPhase.RECONNECTING else VoiceSessionPhase.JOINING
+                publishLocked(snapshot.copy(phase = nextPhase, isMuted = snapshot.isListenOnly || localMuted))
+                return
+            }
+            val effectiveMuted = snapshot.isListenOnly || localMuted
+            publishLocked(snapshot.copy(phase = VoiceSessionPhase.CONNECTED, isMuted = effectiveMuted))
+        }
+        if (handle != null && callId != null && target != null) {
+            enqueueMedia {
+                reconcileMediaState(
+                    gen = gen,
+                    callId = callId,
+                    target = target,
+                    handle = handle,
+                    listenOnlyFromGrant = null,
+                    markTelecomActive = false,
+                    promoteToConnected = false,
+                )
+            }
+        }
+    }
+
+    /**
+     * Immediately disconnects an active voice call when its channel transitions to confidential
+     * or quarantined live, surfacing [VoiceCallProblem.CONFIDENTIAL_UNAVAILABLE].
+     */
+    fun disconnectForConfidentialBoundary(organisationId: String, channelId: String) {
+        val prevCallId: String?
+        val prevHandle: Any?
+        synchronized(lock) {
+            val currentTarget = snapshot.target
+            if (!snapshot.isActive || currentTarget == null) return
+            if (currentTarget.organisationId != organisationId || currentTarget.channelId != channelId) return
+            cancelPendingReconnectLocked()
+            generation += 1
+            held = false
+            prevCallId = activeCallId
+            prevHandle = activeMediaHandle
+            activeCallId = null
+            activeMediaHandle = null
+            publishLocked(
+                VoiceCallSnapshot(
+                    phase = VoiceSessionPhase.ENDED,
+                    target = currentTarget.copy(isConfidential = true),
+                    problem = VoiceCallProblem.CONFIDENTIAL_UNAVAILABLE,
+                )
+            )
+        }
+        teardownHandleAsync(prevCallId, prevHandle)
+    }
+
+    /** Clears an ended/error banner back to [VoiceSessionPhase.IDLE]. */
+    fun dismissEndedState() {
+        synchronized(lock) {
+            if (snapshot.phase == VoiceSessionPhase.ENDED) {
+                publishLocked(VoiceCallSnapshot())
+            }
+        }
+    }
+
+    /** Explicit member leave; disconnects cleanly and forgets mute choice. */
+    fun leave() {
+        val prevCallId: String?
+        val prevHandle: Any?
+        synchronized(lock) {
+            if (!snapshot.isActive && snapshot.phase != VoiceSessionPhase.ENDED) return
+            cancelPendingReconnectLocked()
+            generation += 1
+            localMuted = false
+            held = false
+            prevCallId = activeCallId
+            prevHandle = activeMediaHandle
+            activeCallId = null
+            activeMediaHandle = null
+            publishLocked(VoiceCallSnapshot())
+        }
+        teardownHandleAsync(prevCallId, prevHandle)
+    }
+
+    /** Called on sign-out, workspace sign-out, organisation switch, or session expiry. */
+    fun disconnectForSessionEnd() {
+        val prevCallId: String?
+        val prevHandle: Any?
+        synchronized(lock) {
+            cancelPendingReconnectLocked()
+            generation += 1
+            localMuted = false
+            held = false
+            prevCallId = activeCallId
+            prevHandle = activeMediaHandle
+            activeCallId = null
+            activeMediaHandle = null
+            if (snapshot.phase != VoiceSessionPhase.IDLE) {
+                publishLocked(VoiceCallSnapshot())
+            }
+        }
+        teardownHandleAsync(prevCallId, prevHandle)
+    }
+
+    override fun close() {
+        val prevCallId: String?
+        val prevHandle: Any?
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            cancelPendingReconnectLocked()
+            generation += 1
+            localMuted = false
+            held = false
+            prevCallId = activeCallId
+            prevHandle = activeMediaHandle
+            activeCallId = null
+            activeMediaHandle = null
+            publishLocked(VoiceCallSnapshot())
+            observers.clear()
+        }
+        if (prevCallId != null) {
+            runCatching { systemBridge.endVoiceRoomCall(prevCallId) }
+        }
+        if (prevHandle != null) {
+            runCatching {
+                mediaExecutor.execute { runCatching { mediaEngine.disconnect(prevHandle) } }
+            }.onFailure {
+                runCatching { mediaEngine.disconnect(prevHandle) }
+            }
+        }
+        ownedScheduler?.shutdownNow()
+        managedMediaExecutor?.shutdown()
+    }
+
+    private fun startSystemBridgeCall(gen: Long, callId: String, target: VoiceCallTarget) {
+        runCatching {
+            systemBridge.startOutgoingVoiceRoomCall(
+                callId = callId,
+                channelName = target.channelName,
+                onHeld = {
+                    if (isCurrentGeneration(gen)) onHold()
+                },
+                onUnhold = {
+                    if (isCurrentGeneration(gen)) onUnhold()
+                },
+                onMuteFromSystem = { muted ->
+                    if (isCurrentGeneration(gen)) setMuted(muted)
+                },
+                onRouteChanged = { route, available ->
+                    synchronized(lock) {
+                        if (!closed && generation == gen && snapshot.isActive) {
+                            publishLocked(snapshot.copy(audioRoute = route, availableRoutes = available))
+                        }
+                    }
+                },
+                onEndedFromSystem = {
+                    if (isCurrentGeneration(gen)) leave()
+                },
+                onFailedFromSystem = {
+                    if (isCurrentGeneration(gen)) {
+                        endWithProblem(gen, callId, target, VoiceCallProblem.UNAVAILABLE)
+                    }
+                },
+            )
+        }
+    }
+
+    private fun performGrantAndConnect(
+        gen: Long,
+        callId: String,
+        target: VoiceCallTarget,
+        isReconnect: Boolean,
+    ) {
+        if (!isCurrentGeneration(gen)) return
+
+        val outcome = try {
+            grantProvider.fetchGrant(target)
+        } catch (_: Exception) {
+            RoomAccessOutcome.Failed(RoomAccessFailure.Network)
+        }
+        if (!isCurrentGeneration(gen)) return
+
+        when (outcome) {
+            is RoomAccessOutcome.Failed -> {
+                handleGrantFailure(gen, callId, target, outcome.failure, isReconnect)
+            }
+            is RoomAccessOutcome.Granted -> {
+                val grant = outcome.grant
+                if (grant.e2eeRequired) {
+                    endWithProblem(gen, callId, target, VoiceCallProblem.CONFIDENTIAL_UNAVAILABLE)
+                    return
+                }
+                enqueueMedia {
+                    performMediaConnectOnSerialExecutor(gen, callId, target, grant, isReconnect)
+                }
+            }
+        }
+    }
+
+    private fun performMediaConnectOnSerialExecutor(
+        gen: Long,
+        callId: String,
+        target: VoiceCallTarget,
+        grant: RoomGrant,
+        isReconnect: Boolean,
+    ) {
+        synchronized(lock) {
+            if (closed || generation != gen) return
+        }
+
+        val handleBox = arrayOfNulls<Any>(1)
+        val callbacks = object : VoiceMediaCallbacks {
+            override fun onParticipantsChanged(participants: List<VoiceParticipant>) {
+                synchronized(lock) {
+                    if (closed || generation != gen || !snapshot.isActive) return
+                    val speakers = snapshot.activeSpeakers
+                    val merged = participants.map { p ->
+                        p.copy(isSpeaking = p.userId in speakers || p.isSpeaking)
+                    }
+                    publishLocked(snapshot.copy(participants = merged))
+                }
+            }
+
+            override fun onActiveSpeakersChanged(speakerUserIds: Set<String>) {
+                synchronized(lock) {
+                    if (closed || generation != gen || !snapshot.isActive) return
+                    val updated = snapshot.participants.map { p ->
+                        p.copy(isSpeaking = p.userId in speakerUserIds)
+                    }
+                    publishLocked(snapshot.copy(activeSpeakers = speakerUserIds, participants = updated))
+                }
+            }
+
+            override fun onPublishPermissionChanged(canPublish: Boolean) {
+                val handle = synchronized(lock) {
+                    if (closed || generation != gen || !snapshot.isActive) return
+                    val listenOnly = !canPublish
+                    publishLocked(
+                        snapshot.copy(
+                            isListenOnly = listenOnly,
+                            isMuted = if (listenOnly) true else (held || localMuted),
+                        )
+                    )
+                    activeMediaHandle
+                }
+                if (!canPublish && handle != null) {
+                    enqueueMedia {
+                        reconcileMediaState(
+                            gen = gen,
+                            callId = callId,
+                            target = target,
+                            handle = handle,
+                            listenOnlyFromGrant = true,
+                            markTelecomActive = false,
+                            promoteToConnected = false,
+                        )
+                    }
+                }
+            }
+
+            override fun onReconnecting() {
+                synchronized(lock) {
+                    if (closed || generation != gen || !snapshot.isActive) return
+                    if (!held) {
+                        publishLocked(snapshot.copy(phase = VoiceSessionPhase.RECONNECTING))
+                    }
+                }
+            }
+
+            override fun onReconnected() {
+                val handle = synchronized(lock) {
+                    if (closed || generation != gen || !snapshot.isActive) return
+                    activeMediaHandle ?: handleBox[0]
+                } ?: return
+                // P0 #1 & #2: Reconcile desired mute & hold state on serial media thread BEFORE
+                // transitioning to CONNECTED so muted/held audio can never leak on reconnect!
+                enqueueMedia {
+                    reconcileMediaState(
+                        gen = gen,
+                        callId = callId,
+                        target = target,
+                        handle = handle,
+                        listenOnlyFromGrant = null,
+                        markTelecomActive = false,
+                        promoteToConnected = true,
+                    )
+                }
+            }
+
+            override fun onDisconnected(reason: VoiceMediaDisconnectReason) {
+                // Keep the handle reference so handleMediaDisconnected releases engine resources
+                // before clearing activeMediaHandle.
+                val disconnectedHandle = handleBox[0]
+                handleMediaDisconnected(gen, callId, target, reason, disconnectedHandle)
+            }
+        }
+
+        // P0 #1 & #2: Always connect with publishMicrophone = false; never capture mic audio
+        // before state reconciliation runs on the serial media executor.
+        val connectResult = try {
+            mediaEngine.connect(grant, publishMicrophone = false, callbacks = callbacks)
+        } catch (_: Exception) {
+            if (!isCurrentGeneration(gen)) return
+            if (isReconnect) {
+                scheduleReconnectOrGiveUp(gen, callId, target, VoiceCallProblem.CONNECTION_LOST, null)
+            } else {
+                endWithProblem(gen, callId, target, VoiceCallProblem.CONNECTION_LOST, null)
+            }
+            return
+        }
+
+        val handle = connectResult.handle
+        handleBox[0] = handle
+
+        // Check if user left, switched rooms, or a terminal remote disconnect (REMOVED/ROOM_CLOSED/ELSEWHERE)
+        // incremented generation WHILE connect() was running!
+        val accepted = synchronized(lock) {
+            if (closed || generation != gen || !snapshot.isActive) {
+                false
+            } else {
+                activeMediaHandle = handle
+                true
+            }
+        }
+        if (!accepted) {
+            runCatching { mediaEngine.disconnect(handle) }
+            return
+        }
+
+        reconcileMediaState(
+            gen = gen,
+            callId = callId,
+            target = target,
+            handle = handle,
+            listenOnlyFromGrant = grant.listenOnly,
+            markTelecomActive = true,
+            promoteToConnected = true,
+        )
+    }
+
+    /**
+     * Reconciles hardware microphone and remote audio playback state on the serial media executor
+     * until the applied state matches desired `(held, localMuted, isListenOnly)` under [lock].
+     *
+     * Privacy invariant:
+     * - If disabling the microphone (`setMicrophoneEnabled(handle, false)`) ever returns `false`
+     *   or throws (during mute, hold, connect, or reconnect), fails closed immediately by
+     *   disconnecting [handle] and ending with [VoiceCallProblem.UNAVAILABLE].
+     * - If desired mute/hold intent changes while a media call is in flight, loops and re-applies
+     *   before publishing `CONNECTED` or `HELD`.
+     */
+    private fun reconcileMediaState(
+        gen: Long,
+        callId: String,
+        target: VoiceCallTarget,
+        handle: Any,
+        listenOnlyFromGrant: Boolean?,
+        markTelecomActive: Boolean,
+        promoteToConnected: Boolean,
+    ) {
+        var iterations = 0
+        while (iterations < MAX_RECONCILE_ITERATIONS) {
+            iterations += 1
+            val desired = synchronized(lock) {
+                if (closed || generation != gen || activeMediaHandle !== handle || !snapshot.isActive) {
+                    null
+                } else {
+                    val listenOnly = listenOnlyFromGrant ?: snapshot.isListenOnly
+                    Triple(held, localMuted, listenOnly)
+                }
+            }
+            if (desired == null) {
+                if (markTelecomActive) {
+                    runCatching { mediaEngine.disconnect(handle) }
+                }
+                return
+            }
+
+            val (wantHeld, wantLocalMuted, listenOnly) = desired
+            val wantMic = !wantHeld && !wantLocalMuted && !listenOnly
+            var micActuallyEnabled = false
+            var micProblem: VoiceCallProblem? = null
+
+            if (wantHeld) {
+                val micOff = runCatching { mediaEngine.setMicrophoneEnabled(handle, false) }.getOrDefault(false)
+                if (!micOff) {
+                    failClosedMediaDisableFailed(gen, callId, target, handle)
+                    return
+                }
+                runCatching { mediaEngine.setRemoteAudioPaused(handle, true) }
+                micActuallyEnabled = false
+            } else {
+                runCatching { mediaEngine.setRemoteAudioPaused(handle, false) }
+                if (!wantMic) {
+                    val micOff = runCatching { mediaEngine.setMicrophoneEnabled(handle, false) }.getOrDefault(false)
+                    if (!micOff) {
+                        failClosedMediaDisableFailed(gen, callId, target, handle)
+                        return
+                    }
+                    micActuallyEnabled = false
+                } else {
+                    val published = runCatching { mediaEngine.setMicrophoneEnabled(handle, true) }.getOrDefault(false)
+                    micActuallyEnabled = published
+                    if (!published) {
+                        micProblem = VoiceCallProblem.MICROPHONE_UNAVAILABLE
+                    }
+                }
+            }
+
+            // Re-check under lock whether intent changed while the engine call was executing!
+            val outcome = synchronized(lock) {
+                if (closed || generation != gen || activeMediaHandle !== handle || !snapshot.isActive) {
+                    -1 // stale
+                } else {
+                    val nowListenOnly = listenOnlyFromGrant ?: snapshot.isListenOnly
+                    val nowWantMic = !held && !localMuted && !nowListenOnly
+                    if (held != wantHeld || nowWantMic != wantMic) {
+                        0 // intent changed mid-reconciliation -> loop and re-apply
+                    } else {
+                        val finalPhase = when {
+                            wantHeld -> VoiceSessionPhase.HELD
+                            promoteToConnected -> VoiceSessionPhase.CONNECTED
+                            snapshot.phase == VoiceSessionPhase.RECONNECTING -> VoiceSessionPhase.RECONNECTING
+                            else -> VoiceSessionPhase.CONNECTED
+                        }
+                        val finalMuted = wantHeld || nowListenOnly || localMuted || !micActuallyEnabled
+                        val nextProblem = when {
+                            micProblem != null -> micProblem
+                            snapshot.problem == VoiceCallProblem.MICROPHONE_DENIED && finalMuted ->
+                                VoiceCallProblem.MICROPHONE_DENIED
+                            else -> null
+                        }
+                        publishLocked(
+                            snapshot.copy(
+                                phase = finalPhase,
+                                isListenOnly = nowListenOnly,
+                                isMuted = finalMuted,
+                                connectedAtEpochMs = snapshot.connectedAtEpochMs ?: clockEpochMs(),
+                                problem = nextProblem,
+                                reconnectAttempt = if (promoteToConnected) 0 else snapshot.reconnectAttempt,
+                            )
+                        )
+                        1 // converged
+                    }
+                }
+            }
+            when (outcome) {
+                1 -> {
+                    if (markTelecomActive) {
+                        runCatching { systemBridge.markVoiceRoomCallActive(callId) }
+                    }
+                    return
+                }
+                -1 -> {
+                    if (markTelecomActive) {
+                        runCatching { mediaEngine.disconnect(handle) }
+                    }
+                    return
+                }
+                // 0 -> continue loop to re-apply updated intent
+            }
+        }
+        // Bounded safety net: if intent oscillated past MAX_RECONCILE_ITERATIONS, fail closed.
+        failClosedMediaDisableFailed(gen, callId, target, handle)
+    }
+
+    private fun failClosedMediaDisableFailed(
+        gen: Long,
+        callId: String,
+        target: VoiceCallTarget,
+        handle: Any,
+    ) {
+        // Disconnect handle synchronously on the serial media thread first so capture stops immediately!
+        runCatching { mediaEngine.disconnect(handle) }
+        endWithProblem(gen, callId, target, VoiceCallProblem.UNAVAILABLE, explicitHandle = handle)
+    }
+
+    private fun handleGrantFailure(
+        gen: Long,
+        callId: String,
+        target: VoiceCallTarget,
+        failure: RoomAccessFailure,
+        isReconnect: Boolean,
+    ) {
+        val problem = when (failure) {
+            RoomAccessFailure.Unauthenticated -> VoiceCallProblem.UNAUTHENTICATED
+            RoomAccessFailure.Forbidden -> VoiceCallProblem.FORBIDDEN
+            is RoomAccessFailure.RateLimited -> VoiceCallProblem.RATE_LIMITED
+            RoomAccessFailure.Unavailable -> VoiceCallProblem.UNAVAILABLE
+            RoomAccessFailure.Network -> VoiceCallProblem.NETWORK
+            RoomAccessFailure.Malformed -> VoiceCallProblem.MALFORMED
+            RoomAccessFailure.ConfidentialVoiceUnavailable -> VoiceCallProblem.CONFIDENTIAL_UNAVAILABLE
+        }
+        val retryable = isReconnect &&
+            (failure == RoomAccessFailure.Network || failure == RoomAccessFailure.Unavailable)
+        if (retryable) {
+            scheduleReconnectOrGiveUp(gen, callId, target, problem)
+        } else {
+            endWithProblem(gen, callId, target, problem)
+        }
+    }
+
+    private fun handleMediaDisconnected(
+        gen: Long,
+        callId: String,
+        target: VoiceCallTarget,
+        reason: VoiceMediaDisconnectReason,
+        disconnectedHandle: Any?,
+    ) {
+        if (!isCurrentGeneration(gen)) return
+        when (reason) {
+            VoiceMediaDisconnectReason.CLIENT_INITIATED -> return
+            VoiceMediaDisconnectReason.PARTICIPANT_REMOVED ->
+                endWithProblem(gen, callId, target, VoiceCallProblem.REMOVED, explicitHandle = disconnectedHandle)
+            VoiceMediaDisconnectReason.ROOM_CLOSED ->
+                endWithProblem(gen, callId, target, VoiceCallProblem.ROOM_CLOSED, explicitHandle = disconnectedHandle)
+            VoiceMediaDisconnectReason.DUPLICATE_IDENTITY ->
+                endWithProblem(gen, callId, target, VoiceCallProblem.ELSEWHERE, explicitHandle = disconnectedHandle)
+            VoiceMediaDisconnectReason.CONNECTION_LOST ->
+                scheduleReconnectOrGiveUp(gen, callId, target, VoiceCallProblem.CONNECTION_LOST, explicitHandle = disconnectedHandle)
+        }
+    }
+
+    private fun scheduleReconnectOrGiveUp(
+        gen: Long,
+        callId: String,
+        target: VoiceCallTarget,
+        fallbackProblem: VoiceCallProblem,
+        explicitHandle: Any? = null,
+    ) {
+        var releaseHandle: Any? = null
+        var gaveUp = false
+        synchronized(lock) {
+            if (closed || generation != gen) return
+            cancelPendingReconnectLocked()
+            val attemptIndex = snapshot.reconnectAttempt
+            val currentHandle = activeMediaHandle
+            releaseHandle = explicitHandle ?: currentHandle
+            if (currentHandle != null && (explicitHandle == null || currentHandle === explicitHandle)) {
+                activeMediaHandle = null
+            }
+            if (attemptIndex >= REJOIN_ATTEMPTS) {
+                generation += 1
+                activeCallId = null
+                activeMediaHandle = null
+                held = false
+                gaveUp = true
+                publishLocked(
+                    snapshot.copy(
+                        phase = VoiceSessionPhase.ENDED,
+                        problem = fallbackProblem,
+                    )
+                )
+            } else {
+                val nextAttempt = attemptIndex + 1
+                val nextPhase = if (held) VoiceSessionPhase.HELD else VoiceSessionPhase.RECONNECTING
+                publishLocked(
+                    snapshot.copy(
+                        phase = nextPhase,
+                        reconnectAttempt = nextAttempt,
+                        problem = fallbackProblem,
+                    )
+                )
+                val delayMs = rejoinDelayMs(attemptIndex, randomUnit)
+                pendingReconnect = effectiveScheduleDelay(delayMs) {
+                    grantExecutor.execute {
+                        if (isCurrentGeneration(gen)) {
+                            val staleHandle = synchronized(lock) {
+                                activeMediaHandle.also { activeMediaHandle = null }
+                            }
+                            if (staleHandle != null) {
+                                enqueueMedia { runCatching { mediaEngine.disconnect(staleHandle) } }
+                            }
+                            performGrantAndConnect(gen, callId, target, isReconnect = true)
+                        }
+                    }
+                }
+            }
+        }
+        if (gaveUp) {
+            teardownHandleAsync(callId, releaseHandle)
+        } else if (releaseHandle != null) {
+            enqueueMedia { runCatching { mediaEngine.disconnect(releaseHandle) } }
+        }
+    }
+
+    private fun endWithProblem(
+        gen: Long,
+        callId: String,
+        target: VoiceCallTarget,
+        problem: VoiceCallProblem,
+        explicitHandle: Any? = null,
+    ) {
+        val prevHandle: Any?
+        val shouldTeardown = synchronized(lock) {
+            if (closed || generation != gen) {
+                prevHandle = null
+                false
+            } else {
+                cancelPendingReconnectLocked()
+                // Increment generation so any in-flight connect() or queued callback for gen
+                // can NEVER resurrect this ended call as CONNECTED!
+                generation += 1
+                activeCallId = null
+                prevHandle = explicitHandle ?: activeMediaHandle
+                activeMediaHandle = null
+                held = false
+                publishLocked(
+                    VoiceCallSnapshot(
+                        phase = VoiceSessionPhase.ENDED,
+                        target = target,
+                        problem = problem,
+                        audioRoute = snapshot.audioRoute,
+                        availableRoutes = snapshot.availableRoutes,
+                    )
+                )
+                true
+            }
+        }
+        if (shouldTeardown) {
+            teardownHandleAsync(callId, prevHandle)
+        }
+    }
+
+    private fun teardownHandleAsync(callId: String?, handle: Any?) {
+        if (callId != null) {
+            runCatching { systemBridge.endVoiceRoomCall(callId) }
+        }
+        if (handle != null) {
+            enqueueMedia { runCatching { mediaEngine.disconnect(handle) } }
+        }
+    }
+
+    private fun enqueueMedia(task: () -> Unit) {
+        runCatching { mediaExecutor.execute(task) }
+    }
+
+    private fun isCurrentGeneration(gen: Long): Boolean = synchronized(lock) { !closed && generation == gen }
+
+    private fun isHandleStillActive(gen: Long, handle: Any): Boolean =
+        synchronized(lock) { !closed && generation == gen && activeMediaHandle === handle }
+
+    private fun cancelPendingReconnectLocked() {
+        pendingReconnect?.let { runCatching { it.close() } }
+        pendingReconnect = null
+    }
+
+    private fun publishLocked(next: VoiceCallSnapshot) {
+        val sequenced = next.copy(seq = ++snapshotSeq)
+        snapshot = sequenced
+        val listeners = observers.values.toList()
+        for (listener in listeners) {
+            runCatching { listener(sequenced) }
+        }
+    }
+
+    companion object {
+        const val REJOIN_ATTEMPTS = 5
+        const val REJOIN_BASE_MS = 1_000L
+        const val REJOIN_MAX_MS = 30_000L
+        private const val MAX_RECONCILE_ITERATIONS = 8
+
+        /**
+         * Jittered exponential backoff matching `apps/web/src/features/espace/audio/rejoin.ts`:
+         * ~1, 2, 4, 8, 16 seconds (jittered in `[0.5x, 1.0x]`, capped at 30 seconds).
+         */
+        fun rejoinDelayMs(attempt: Int, random: () -> Double = Math::random): Long {
+            val shift = attempt.coerceIn(0, 10)
+            val ceiling = min(REJOIN_MAX_MS, REJOIN_BASE_MS * (1L shl shift))
+            val jitter = random().coerceIn(0.0, 1.0)
+            return (ceiling * (0.5 + jitter / 2.0)).roundToLong()
+        }
+
+        /** R7 default: speakerphone for voice rooms unless wired headset or Bluetooth is connected. */
+        fun defaultPreferredRoute(available: Set<VoiceAudioRoute>): VoiceAudioRoute = when {
+            VoiceAudioRoute.BLUETOOTH in available -> VoiceAudioRoute.BLUETOOTH
+            VoiceAudioRoute.WIRED_HEADSET in available -> VoiceAudioRoute.WIRED_HEADSET
+            VoiceAudioRoute.SPEAKER in available -> VoiceAudioRoute.SPEAKER
+            else -> VoiceAudioRoute.EARPIECE
+        }
+
+        private class OwnedSerialMediaExecutor(
+            private val delegate: ExecutorService,
+        ) : ExecutorService by delegate
+
+        private fun isInternalMediaExecutor(executor: Executor): Boolean = executor is OwnedSerialMediaExecutor
+
+        private fun defaultGrantExecutor(): Executor = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "kodera-voice-grant").apply { isDaemon = true }
+        }
+
+        private fun defaultMediaExecutor(): ExecutorService = OwnedSerialMediaExecutor(
+            Executors.newSingleThreadExecutor { task ->
+                Thread(task, "kodera-voice-media").apply { isDaemon = true }
+            }
+        )
+
+        private fun defaultScheduledExecutor(): ScheduledExecutorService =
+            Executors.newSingleThreadScheduledExecutor { task ->
+                Thread(task, "kodera-voice-reconnect").apply { isDaemon = true }
+            }
+    }
+}

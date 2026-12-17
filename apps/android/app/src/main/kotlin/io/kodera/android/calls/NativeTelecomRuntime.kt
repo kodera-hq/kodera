@@ -7,17 +7,19 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Person
 import android.app.Service
-import android.content.pm.ServiceInfo
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -30,9 +32,12 @@ import android.telecom.TelecomManager
 import io.kodera.android.R
 import io.kodera.android.client.AuthenticatedNativeCall
 import io.kodera.android.client.NativeCallAudioFocus
-import io.kodera.android.client.NativeCallWakeData
 import io.kodera.android.client.NativeCallCoordinator
 import io.kodera.android.client.NativeCallPresenter
+import io.kodera.android.client.NativeCallWakeData
+import io.kodera.android.client.VoiceAudioRoute
+import io.kodera.android.client.VoiceCallSession
+import io.kodera.android.client.VoiceSystemCallBridge
 import io.kodera.android.domain.NativeRingPhase
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -53,11 +58,19 @@ class NativeTelecomRuntime(private val context: Context, val coordinator: Native
     private var foreground: Service? = null
     private val connections = mutableMapOf<String, KoderaConnection>()
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-        .setOnAudioFocusChangeListener { change ->
-            if (change == AudioManager.AUDIOFOCUS_LOSS) coordinator.revoke()
-            else coordinator.audioSession(change == AudioManager.AUDIOFOCUS_GAIN)
-        }.build()
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
+        .setOnAudioFocusChangeListener(::handleAudioFocusChange).build()
+
+    internal fun handleAudioFocusChange(change: Int) {
+        // Preserve native 1:1 call audio-focus revocation semantics unchanged.
+        if (change == AudioManager.AUDIOFOCUS_LOSS) coordinator.revoke()
+        else coordinator.audioSession(change == AudioManager.AUDIOFOCUS_GAIN)
+    }
     private val audioFocus = NativeCallAudioFocus(
         request = { audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED },
         abandon = { audio.abandonAudioFocusRequest(focus) },
@@ -69,22 +82,38 @@ class NativeTelecomRuntime(private val context: Context, val coordinator: Native
     private val expiry = object : Runnable {
         override fun run() { coordinator.tick(); if (current.get() === this@NativeTelecomRuntime) main.postDelayed(this, 1000) }
     }
+
     fun start() {
         check(context.checkSelfPermission(Manifest.permission.MANAGE_OWN_CALLS) == PackageManager.PERMISSION_GRANTED)
         check(current.compareAndSet(null, this))
         try {
-            telecom.registerPhoneAccount(PhoneAccount.builder(account, context.getString(R.string.brand_name)).setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED).build())
-            notifications.createNotificationChannel(NotificationChannel(CHANNEL, context.getString(R.string.native_call_channel), NotificationManager.IMPORTANCE_HIGH))
-            coordinator.bind(this); connectivity.registerDefaultNetworkCallback(network); main.post(expiry)
+            @Suppress("DEPRECATION")
+            telecom.registerPhoneAccount(
+                PhoneAccount.builder(account, context.getString(R.string.brand_name))
+                    .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
+                    .build()
+            )
+            notifications.createNotificationChannel(
+                NotificationChannel(CHANNEL, context.getString(R.string.native_call_channel), NotificationManager.IMPORTANCE_HIGH)
+            )
+            coordinator.bind(this)
+            connectivity.registerDefaultNetworkCallback(network)
+            main.post(expiry)
             timeline.scheduleWithFixedDelay({ coordinator.pollCompanionTimeline() }, 0, 1, TimeUnit.SECONDS)
         } catch (failure: Exception) { stop(); throw failure }
     }
+
     fun stop() {
         if (!current.compareAndSet(this, null)) return
-        coordinator.revoke(); main.removeCallbacks(expiry)
-        runCatching { connectivity.unregisterNetworkCallback(network) }; audioFocus.release()
-        telecom.unregisterPhoneAccount(account); worker.shutdownNow(); timeline.shutdownNow()
+        coordinator.revoke()
+        main.removeCallbacks(expiry)
+        runCatching { connectivity.unregisterNetworkCallback(network) }
+        audioFocus.release()
+        telecom.unregisterPhoneAccount(account)
+        worker.shutdownNow()
+        timeline.shutdownNow()
     }
+
     /** Entry point for a provisioned messaging provider's high-priority data callback. No notification payload is accepted. */
     fun onFcmCallWake(data: Map<String, String>, highPriority: Boolean, hasNotification: Boolean = false) {
         if (current.get() !== this || !highPriority || hasNotification) return
@@ -92,6 +121,7 @@ class NativeTelecomRuntime(private val context: Context, val coordinator: Native
         // Cancellation bypasses the worker so it cannot queue behind a blocked authenticated lookup.
         if (wake.state == NativeRingPhase.RINGING) work { coordinator.receive(wake) } else coordinator.receive(wake)
     }
+
     override fun ringing(call: AuthenticatedNativeCall) = onMain {
         if (coordinator.phase(call.wake.callId) != NativeRingPhase.RINGING) return@onMain
         try {
@@ -99,52 +129,95 @@ class NativeTelecomRuntime(private val context: Context, val coordinator: Native
             telecom.addNewIncomingCall(account, extras)
         } catch (_: Exception) { coordinator.end(call.wake.callId) }
     }
+
     internal fun attach(id: String, connection: KoderaConnection): Boolean {
         if (coordinator.currentCall()?.wake?.callId != id || coordinator.phase(id) != NativeRingPhase.RINGING) return false
-        connections[id] = connection; return true
+        connections[id] = connection
+        return true
     }
+
     internal fun showIncoming(id: String) {
         if (coordinator.phase(id) != NativeRingPhase.RINGING) return
         notifications.notify(id.hashCode(), notification(id, incoming = true))
     }
+
     internal fun answer(id: String) = onMain {
         if (coordinator.currentCall()?.wake?.callId != id || coordinator.phase(id) != NativeRingPhase.RINGING) return@onMain
         try {
             context.startForegroundService(Intent(context, KoderaConnectionService::class.java).putExtra(CALL_ID, id))
         } catch (_: Exception) { coordinator.end(id) }
     }
+
     internal fun answerWithForeground(id: String, service: Service) {
-        if (coordinator.currentCall()?.wake?.callId != id || coordinator.phase(id) != NativeRingPhase.RINGING) { service.stopSelf(); return }
+        if (coordinator.currentCall()?.wake?.callId != id || coordinator.phase(id) != NativeRingPhase.RINGING) {
+            KoderaConnectionService.releaseForegroundIfIdle(service)
+            return
+        }
         try {
             check(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
             val notification = notification(id, incoming = false)
-            if (Build.VERSION.SDK_INT >= 30) service.startForeground(id.hashCode(), notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            else service.startForeground(id.hashCode(), notification)
+            if (Build.VERSION.SDK_INT >= 30) {
+                service.startForeground(
+                    id.hashCode(),
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                )
+            } else {
+                service.startForeground(id.hashCode(), notification)
+            }
             foreground = service
             answerWithFocus(id)
-        } catch (_: Exception) { coordinator.end(id); service.stopSelf() }
+        } catch (_: Exception) {
+            coordinator.end(id)
+            KoderaConnectionService.releaseForegroundIfIdle(service)
+        }
     }
+
     private fun answerWithFocus(id: String) = work {
         val owner = coordinator.ownership(id) ?: return@work
         fun stillOwned() = current.get() === this && coordinator.ownsCall(id, owner)
         if (!stillOwned() || coordinator.phase(id) != NativeRingPhase.RINGING) return@work
         try {
             check(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
-            if (!audioFocus.acquire(id, ::stillOwned)) { if (stillOwned()) coordinator.end(id); return@work }
+            if (!audioFocus.acquire(id, ::stillOwned)) {
+                if (stillOwned()) coordinator.end(id)
+                return@work
+            }
             if (!stillOwned()) return@work
             coordinator.answer(id, expectedOwner = owner, activateAudio = true)
-        } catch (_: Exception) { if (stillOwned()) coordinator.end(id) }
-        finally { if (!stillOwned()) audioFocus.release(id) }
+        } catch (_: Exception) {
+            if (stillOwned()) coordinator.end(id)
+        } finally {
+            if (!stillOwned()) audioFocus.release(id)
+        }
     }
+
+    internal fun hold(id: String) = work {
+        if (coordinator.currentCall()?.wake?.callId == id) coordinator.audioSession(false)
+    }
+
+    internal fun unhold(id: String) = work {
+        if (coordinator.currentCall()?.wake?.callId == id) coordinator.audioSession(true)
+    }
+
     internal fun end(id: String, declined: Boolean) { coordinator.end(id, declined) }
-    internal fun muted(id: String, muted: Boolean) = work { if (coordinator.currentCall()?.wake?.callId == id) coordinator.setMuted(muted) }
-    fun route(id: String, route: Int) = onMain {
-        if (route in setOf(CallAudioState.ROUTE_BLUETOOTH, CallAudioState.ROUTE_SPEAKER, CallAudioState.ROUTE_EARPIECE)) connections[id]?.setAudioRoute(route)
+
+    internal fun muted(id: String, muted: Boolean) = work {
+        if (coordinator.currentCall()?.wake?.callId == id) coordinator.setMuted(muted)
     }
+
+    @Suppress("DEPRECATION")
+    fun route(id: String, route: Int) = onMain {
+        if (route in setOf(CallAudioState.ROUTE_BLUETOOTH, CallAudioState.ROUTE_SPEAKER, CallAudioState.ROUTE_EARPIECE)) {
+            connections[id]?.setAudioRoute(route)
+        }
+    }
+
     override fun connected(callId: String) = onMain {
         connections[callId]?.setActive()
         notifications.notify(callId.hashCode(), notification(callId, incoming = false))
     }
+
     // Always enqueue: releasing focus must never take its lock while the coordinator state lock is held.
     override fun ended(callId: String, reason: NativeRingPhase) {
         main.post {
@@ -156,10 +229,14 @@ class NativeTelecomRuntime(private val context: Context, val coordinator: Native
                 else -> DisconnectCause.REMOTE
             }
             connections.remove(callId)?.apply { setDisconnected(DisconnectCause(cause)); destroy() }
-            notifications.cancel(callId.hashCode()); audioFocus.release(callId)
-            foreground?.stopForeground(Service.STOP_FOREGROUND_REMOVE); foreground?.stopSelf(); foreground = null
+            notifications.cancel(callId.hashCode())
+            audioFocus.release(callId)
+            val fg = foreground
+            foreground = null
+            KoderaConnectionService.releaseForegroundIfIdle(fg)
         }
     }
+
     private fun notification(id: String, incoming: Boolean): Notification {
         val end = action(id, "end")
         val builder = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.kodera_monogram)
@@ -167,18 +244,24 @@ class NativeTelecomRuntime(private val context: Context, val coordinator: Native
             .setVisibility(Notification.VISIBILITY_PRIVATE).setOngoing(true)
         if (Build.VERSION.SDK_INT >= 31) {
             val person = Person.Builder().setName(context.getString(R.string.brand_name)).setImportant(true).build()
-            builder.setStyle(if (incoming) Notification.CallStyle.forIncomingCall(person, end, action(id, "answer")) else Notification.CallStyle.forOngoingCall(person, end))
+            builder.setStyle(
+                if (incoming) Notification.CallStyle.forIncomingCall(person, end, action(id, "answer"))
+                else Notification.CallStyle.forOngoingCall(person, end)
+            )
         } else {
             if (incoming) builder.addAction(Notification.Action.Builder(null, context.getString(R.string.native_call_answer), action(id, "answer")).build())
             builder.addAction(Notification.Action.Builder(null, context.getString(R.string.native_call_end), end).build())
         }
         return builder.build()
     }
+
     private fun action(id: String, action: String): PendingIntent {
         val intent = Intent(context, NativeCallActionReceiver::class.java).setAction(action).putExtra(CALL_ID, id)
         return PendingIntent.getBroadcast(context, id.hashCode(), intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
+
     private fun onMain(body: () -> Unit) { if (Looper.myLooper() == Looper.getMainLooper()) body() else main.post(body) }
+
     private fun work(body: () -> Unit) {
         if (worker.isShutdown) return
         try {
@@ -186,18 +269,514 @@ class NativeTelecomRuntime(private val context: Context, val coordinator: Native
             worker.execute { if (current.get() === this) runCatching(body) }
         } catch (_: RejectedExecutionException) { /* Stop raced with queue submission. */ }
     }
+
     companion object {
         internal val current = AtomicReference<NativeTelecomRuntime?>()
         internal const val CALL_ID = "call_id"
         private const val CHANNEL = "native-calls"
+
+        internal fun hasActiveCall(): Boolean = current.get()?.coordinator?.currentCall() != null
+    }
+}
+
+/**
+ * Outgoing-only Telecom + AudioFocus + R7 audio-routing bridge for Voice V1 room joins.
+ *
+ * Key invariants:
+ * - F8 Zero Ringing: declares room joins via `TelecomManager.placeCall` -> `onCreateOutgoingConnection`
+ *   (never `addNewIncomingCall`), and runs zero 1-second companion polling executors.
+ * - Sole Telecom Hold Authority (P0 #2): while a Telecom connection exists, Telecom's `onHold` /
+ *   `onUnhold` is the sole hold authority — `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` is ignored and
+ *   audio-focus `GAIN` can never unhold a Telecom-held GSM call.
+ * - Telecom Refusal (P1 #5): if `onCreateOutgoingConnectionFailed` fires, cancels/ends the voice
+ *   join cleanly instead of leaving media running.
+ * - R7 Audio Routing: while Telecom owns the connection, routes exclusively via Telecom
+ *   (`requestCallEndpointChange` / `setAudioRoute`); falls back to `AudioManager` only when
+ *   Telecom is unavailable.
+ */
+class VoiceRoomTelecomBridge(
+    context: Context,
+) : VoiceSystemCallBridge {
+
+    private val appContext = context.applicationContext
+    private val main = Handler(Looper.getMainLooper())
+    private val mainExecutor = java.util.concurrent.Executor { task ->
+        if (Looper.myLooper() == Looper.getMainLooper()) task.run() else main.post(task)
+    }
+    private val telecom: TelecomManager? = appContext.getSystemService(TelecomManager::class.java)
+    private val audio: AudioManager? = appContext.getSystemService(AudioManager::class.java)
+    private val notifications: NotificationManager? = appContext.getSystemService(NotificationManager::class.java)
+    private val account = PhoneAccountHandle(
+        ComponentName(appContext, KoderaConnectionService::class.java),
+        VOICE_ROOM_ACCOUNT_ID,
+    )
+
+    private data class ActiveVoiceCall(
+        val callId: String,
+        val channelName: String,
+        val onHeld: () -> Unit,
+        val onUnhold: () -> Unit,
+        val onMuteFromSystem: (Boolean) -> Unit,
+        val onRouteChanged: (VoiceAudioRoute, Set<VoiceAudioRoute>) -> Unit,
+        val onEndedFromSystem: () -> Unit,
+        val onFailedFromSystem: () -> Unit,
+        var markedActive: Boolean = false,
+        var telecomHeld: Boolean = false,
+        var telecomRequested: Boolean = false,
+    )
+
+    private val lock = Any()
+    private var activeCall: ActiveVoiceCall? = null
+    private var activeConnection: KoderaVoiceRoomConnection? = null
+    private var foregroundService: Service? = null
+    private var accountRegistered = false
+
+    private val focusRequest: AudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
+        .setOnAudioFocusChangeListener { change -> handleVoiceFocusChange(change) }
+        .build()
+
+    /**
+     * Audio focus listener:
+     * - Ignores `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`.
+     * - While a Telecom connection is attached (or Telecom holds the call), Telecom's `onHold` /
+     *   `onUnhold` is the sole hold authority: focus `GAIN` never unholds a Telecom-held GSM call.
+     */
+    internal fun handleVoiceFocusChange(change: Int) {
+        if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) return
+        val active: ActiveVoiceCall
+        val hasTelecomAuthority: Boolean
+        val isTelecomHeld: Boolean
+        synchronized(lock) {
+            active = activeCall ?: return
+            hasTelecomAuthority = activeConnection != null
+            isTelecomHeld = active.telecomHeld
+        }
+        if (hasTelecomAuthority || isTelecomHeld) {
+            // Telecom owns hold/unhold lifecycle when a Telecom Connection exists.
+            return
+        }
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            -> active.onHeld()
+            AudioManager.AUDIOFOCUS_GAIN -> active.onUnhold()
+        }
+    }
+
+    override fun startOutgoingVoiceRoomCall(
+        callId: String,
+        channelName: String,
+        onHeld: () -> Unit,
+        onUnhold: () -> Unit,
+        onMuteFromSystem: (Boolean) -> Unit,
+        onRouteChanged: (VoiceAudioRoute, Set<VoiceAudioRoute>) -> Unit,
+        onEndedFromSystem: () -> Unit,
+        onFailedFromSystem: () -> Unit,
+    ) {
+        current.set(this)
+        val entry = ActiveVoiceCall(
+            callId = callId,
+            channelName = channelName,
+            onHeld = onHeld,
+            onUnhold = onUnhold,
+            onMuteFromSystem = onMuteFromSystem,
+            onRouteChanged = onRouteChanged,
+            onEndedFromSystem = onEndedFromSystem,
+            onFailedFromSystem = onFailedFromSystem,
+        )
+        synchronized(lock) {
+            activeCall = entry
+            activeConnection = null
+        }
+
+        onMain {
+            ensureNotificationChannel()
+            acquireVoiceAudioFocus()
+
+            val hasManageCalls = appContext.checkSelfPermission(Manifest.permission.MANAGE_OWN_CALLS) ==
+                PackageManager.PERMISSION_GRANTED
+            val telecomManager = telecom
+            var placedWithTelecom = false
+            if (hasManageCalls && telecomManager != null) {
+                placedWithTelecom = runCatching {
+                    registerPhoneAccountIfNeeded()
+                    val callExtras = Bundle().apply {
+                        putString(NativeTelecomRuntime.CALL_ID, callId)
+                        putBoolean(KoderaConnectionService.EXTRA_VOICE_ROOM, true)
+                    }
+                    val placeExtras = Bundle().apply {
+                        putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, account)
+                        putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, callExtras)
+                    }
+                    val address = Uri.fromParts("tel", "kodera-voice", null)
+                    telecomManager.placeCall(address, placeExtras)
+                    true
+                }.getOrDefault(false)
+            }
+            synchronized(lock) {
+                if (activeCall?.callId == callId) {
+                    activeCall?.telecomRequested = placedWithTelecom
+                }
+            }
+            if (!placedWithTelecom) {
+                // Fallback only when Telecom is unavailable: use AudioManager routing directly.
+                val available = detectAvailableAudioRoutes()
+                val preferred = VoiceCallSession.defaultPreferredRoute(available)
+                applyAudioManagerRoute(preferred)
+                onRouteChanged(preferred, available)
+            }
+            runCatching {
+                val fgIntent = Intent(appContext, KoderaConnectionService::class.java)
+                    .putExtra(NativeTelecomRuntime.CALL_ID, callId)
+                    .putExtra(KoderaConnectionService.EXTRA_VOICE_ROOM, true)
+                appContext.startForegroundService(fgIntent)
+            }
+        }
+    }
+
+    override fun markVoiceRoomCallActive(callId: String) {
+        onMain {
+            val active: ActiveVoiceCall
+            val connection: KoderaVoiceRoomConnection?
+            synchronized(lock) {
+                active = activeCall?.takeIf { it.callId == callId } ?: return@onMain
+                active.markedActive = true
+                connection = activeConnection
+            }
+            if (connection != null && !active.telecomHeld) {
+                connection.setActive()
+            }
+            runCatching {
+                notifications?.notify(callId.hashCode(), ongoingNotification(callId, active.channelName))
+            }
+        }
+    }
+
+    override fun setVoiceRoomAudioRoute(callId: String, route: VoiceAudioRoute) {
+        onMain {
+            val connection: KoderaVoiceRoomConnection?
+            val telecomRequested: Boolean
+            val onRouteChanged: ((VoiceAudioRoute, Set<VoiceAudioRoute>) -> Unit)
+            synchronized(lock) {
+                val entry = activeCall?.takeIf { it.callId == callId } ?: return@onMain
+                connection = activeConnection
+                telecomRequested = entry.telecomRequested
+                onRouteChanged = entry.onRouteChanged
+            }
+            if (connection != null) {
+                // Drive routing strictly through Telecom while a Telecom connection exists.
+                // UI route updates only when Telecom accepts via onCallEndpointChanged/onCallAudioStateChanged.
+                connection.applyRoute(route, mainExecutor)
+            } else if (!telecomRequested) {
+                if (applyAudioManagerRoute(route)) {
+                    onRouteChanged(route, detectAvailableAudioRoutes())
+                }
+            }
+        }
+    }
+
+    override fun endVoiceRoomCall(callId: String) {
+        onMain {
+            val conn: KoderaVoiceRoomConnection?
+            val fg: Service?
+            synchronized(lock) {
+                if (activeCall?.callId != callId) return@onMain
+                activeCall = null
+                conn = activeConnection
+                activeConnection = null
+                fg = foregroundService
+                foregroundService = null
+            }
+            conn?.apply {
+                setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
+                destroy()
+            }
+            runCatching { notifications?.cancel(callId.hashCode()) }
+            releaseVoiceAudioFocus()
+            KoderaConnectionService.releaseForegroundIfIdle(fg)
+        }
+    }
+
+    internal fun attachOutgoingConnection(callId: String, connection: KoderaVoiceRoomConnection): VoiceRoomAttachState {
+        synchronized(lock) {
+            val entry = activeCall?.takeIf { it.callId == callId } ?: return VoiceRoomAttachState.REJECTED
+            activeConnection = connection
+            return if (entry.markedActive) VoiceRoomAttachState.ALREADY_ACTIVE else VoiceRoomAttachState.DIALING
+        }
+    }
+
+    /**
+     * P1 #5: When Telecom refuses the outgoing call (`onCreateOutgoingConnectionFailed`),
+     * cancel/end the voice join cleanly with an error banner instead of leaving media running.
+     */
+    internal fun onOutgoingConnectionFailed(callId: String) {
+        val callback = synchronized(lock) {
+            activeCall?.takeIf { it.callId == callId }?.onFailedFromSystem
+        } ?: return
+        endVoiceRoomCall(callId)
+        callback.invoke()
+    }
+
+    internal fun attachForegroundService(callId: String, service: Service) {
+        val active = synchronized(lock) { activeCall?.takeIf { it.callId == callId } }
+        if (active == null) {
+            // Ensure startForeground() was invoked before stopping to avoid ForegroundServiceDidNotStartInTimeException.
+            startMinimalForeground(service, callId)
+            KoderaConnectionService.releaseForegroundIfIdle(service)
+            return
+        }
+        try {
+            ensureNotificationChannel()
+            val notification = ongoingNotification(callId, active.channelName)
+            if (Build.VERSION.SDK_INT >= 30) {
+                val hasMic = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                val types = if (hasMic) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+                }
+                service.startForeground(callId.hashCode(), notification, types)
+            } else {
+                service.startForeground(callId.hashCode(), notification)
+            }
+            synchronized(lock) { foregroundService = service }
+        } catch (_: Exception) {
+            startMinimalForeground(service, callId)
+            KoderaConnectionService.releaseForegroundIfIdle(service)
+        }
+    }
+
+    internal fun onConnectionHold(callId: String) {
+        val cb = synchronized(lock) {
+            val entry = activeCall?.takeIf { it.callId == callId } ?: return
+            entry.telecomHeld = true
+            entry.onHeld
+        }
+        cb.invoke()
+    }
+
+    internal fun onConnectionUnhold(callId: String) {
+        val cb = synchronized(lock) {
+            val entry = activeCall?.takeIf { it.callId == callId } ?: return
+            entry.telecomHeld = false
+            entry.onUnhold
+        }
+        cb.invoke()
+    }
+
+    internal fun onConnectionMuted(callId: String, muted: Boolean) {
+        synchronized(lock) { activeCall?.takeIf { it.callId == callId } }?.onMuteFromSystem?.invoke(muted)
+    }
+
+    internal fun onConnectionRouteChanged(
+        callId: String,
+        route: VoiceAudioRoute,
+        available: Set<VoiceAudioRoute>,
+    ) {
+        synchronized(lock) { activeCall?.takeIf { it.callId == callId } }?.onRouteChanged?.invoke(route, available)
+    }
+
+    internal fun onConnectionEnded(callId: String) {
+        val callback = synchronized(lock) { activeCall?.takeIf { it.callId == callId }?.onEndedFromSystem }
+        endVoiceRoomCall(callId)
+        callback?.invoke()
+    }
+
+    internal fun endFromNotification(callId: String): Boolean {
+        val callback = synchronized(lock) { activeCall?.takeIf { it.callId == callId }?.onEndedFromSystem } ?: return false
+        endVoiceRoomCall(callId)
+        callback.invoke()
+        return true
+    }
+
+    private fun registerPhoneAccountIfNeeded() {
+        if (accountRegistered) return
+        @Suppress("DEPRECATION")
+        telecom?.registerPhoneAccount(
+            PhoneAccount.builder(account, appContext.getString(R.string.brand_name))
+                .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
+                .build()
+        )
+        accountRegistered = true
+    }
+
+    private fun ensureNotificationChannel() {
+        notifications?.createNotificationChannel(
+            NotificationChannel(CHANNEL, appContext.getString(R.string.native_call_channel), NotificationManager.IMPORTANCE_LOW)
+        )
+    }
+
+    private fun ongoingNotification(callId: String, channelName: String): Notification {
+        val endIntent = Intent(appContext, NativeCallActionReceiver::class.java)
+            .setAction("end")
+            .putExtra(NativeTelecomRuntime.CALL_ID, callId)
+        val endPending = PendingIntent.getBroadcast(
+            appContext,
+            callId.hashCode(),
+            endIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val title = appContext.getString(R.string.brand_name) + " · " + channelName
+        val builder = Notification.Builder(appContext, CHANNEL)
+            .setSmallIcon(R.drawable.kodera_monogram)
+            .setContentTitle(title)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setOngoing(true)
+        if (Build.VERSION.SDK_INT >= 31) {
+            val person = Person.Builder().setName(title).setImportant(true).build()
+            builder.setStyle(Notification.CallStyle.forOngoingCall(person, endPending))
+        } else {
+            builder.addAction(
+                Notification.Action.Builder(null, appContext.getString(R.string.native_call_end), endPending).build()
+            )
+        }
+        return builder.build()
+    }
+
+    private fun acquireVoiceAudioFocus() {
+        val mgr = audio ?: return
+        runCatching {
+            mgr.requestAudioFocus(focusRequest)
+            mgr.mode = AudioManager.MODE_IN_COMMUNICATION
+        }
+    }
+
+    private fun releaseVoiceAudioFocus() {
+        val mgr = audio ?: return
+        runCatching { mgr.abandonAudioFocusRequest(focusRequest) }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 31) {
+                mgr.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                mgr.isSpeakerphoneOn = false
+            }
+            mgr.mode = AudioManager.MODE_NORMAL
+        }
+    }
+
+    private fun detectAvailableAudioRoutes(): Set<VoiceAudioRoute> {
+        val mgr = audio ?: return setOf(VoiceAudioRoute.SPEAKER, VoiceAudioRoute.EARPIECE)
+        val routes = LinkedHashSet<VoiceAudioRoute>()
+        routes += VoiceAudioRoute.SPEAKER
+        routes += VoiceAudioRoute.EARPIECE
+        val devices = if (Build.VERSION.SDK_INT >= 31) {
+            runCatching { mgr.availableCommunicationDevices }.getOrDefault(emptyList())
+        } else {
+            runCatching { mgr.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() }.getOrDefault(emptyList())
+        }
+        for (device in devices) {
+            when (device.type) {
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_HEARING_AID,
+                -> routes += VoiceAudioRoute.BLUETOOTH
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                -> routes += VoiceAudioRoute.WIRED_HEADSET
+            }
+        }
+        return routes
+    }
+
+    private fun applyAudioManagerRoute(route: VoiceAudioRoute): Boolean {
+        val mgr = audio ?: return false
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= 31) {
+                val devices = mgr.availableCommunicationDevices
+                val match = when (route) {
+                    VoiceAudioRoute.BLUETOOTH -> devices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    }
+                    VoiceAudioRoute.WIRED_HEADSET -> devices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    }
+                    VoiceAudioRoute.EARPIECE -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+                    VoiceAudioRoute.SPEAKER -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                }
+                if (match != null) mgr.setCommunicationDevice(match) else false
+            } else {
+                when (route) {
+                    VoiceAudioRoute.SPEAKER -> {
+                        @Suppress("DEPRECATION")
+                        mgr.isSpeakerphoneOn = true
+                        true
+                    }
+                    VoiceAudioRoute.EARPIECE -> {
+                        @Suppress("DEPRECATION")
+                        mgr.isSpeakerphoneOn = false
+                        true
+                    }
+                    VoiceAudioRoute.BLUETOOTH,
+                    VoiceAudioRoute.WIRED_HEADSET,
+                    -> false
+                }
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun onMain(body: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) body() else main.post(body)
+    }
+
+    companion object {
+        internal val current = AtomicReference<VoiceRoomTelecomBridge?>()
+        private const val VOICE_ROOM_ACCOUNT_ID = "voice-rooms"
+        private const val CHANNEL = "voice-room-calls"
+
+        internal fun hasActiveCall(): Boolean = current.get()?.let { bridge ->
+            synchronized(bridge.lock) { bridge.activeCall != null }
+        } == true
+
+        /**
+         * Satisfies Android's `startForegroundService()` -> `startForeground()` contract even if
+         * the voice call already ended before `KoderaConnectionService.onStartCommand` executed.
+         */
+        internal fun startMinimalForeground(service: Service, callId: String) {
+            runCatching {
+                val nm = service.getSystemService(NotificationManager::class.java)
+                nm?.createNotificationChannel(
+                    NotificationChannel(CHANNEL, service.getString(R.string.native_call_channel), NotificationManager.IMPORTANCE_LOW)
+                )
+                val notification = Notification.Builder(service, CHANNEL)
+                    .setSmallIcon(R.drawable.kodera_monogram)
+                    .setContentTitle(service.getString(R.string.brand_name))
+                    .setCategory(Notification.CATEGORY_CALL)
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setOngoing(true)
+                    .build()
+                if (Build.VERSION.SDK_INT >= 30) {
+                    service.startForeground(callId.hashCode(), notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                } else {
+                    service.startForeground(callId.hashCode(), notification)
+                }
+            }
+        }
     }
 }
 
 /** Explicit immutable PendingIntents are the only external route to this non-exported receiver. */
 class NativeCallActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val runtime = NativeTelecomRuntime.current.get() ?: return
         val id = intent.getStringExtra(NativeTelecomRuntime.CALL_ID) ?: return
-        when (intent.action) { "answer" -> runtime.answer(id); "end" -> runtime.end(id, runtime.coordinator.phase(id) == NativeRingPhase.RINGING) }
+        if (intent.action == "end" && VoiceRoomTelecomBridge.current.get()?.endFromNotification(id) == true) {
+            return
+        }
+        val runtime = NativeTelecomRuntime.current.get() ?: return
+        when (intent.action) {
+            "answer" -> runtime.answer(id)
+            "end" -> runtime.end(id, runtime.coordinator.phase(id) == NativeRingPhase.RINGING)
+        }
     }
 }

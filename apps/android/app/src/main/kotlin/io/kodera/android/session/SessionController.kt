@@ -37,10 +37,24 @@ import io.kodera.android.auth.MatrixSsoCallbackGuard
 import io.kodera.android.auth.AuthorizationPresenter
 import io.kodera.android.auth.BrowserAuthorization
 import io.kodera.android.auth.SessionStorage
+import io.kodera.android.calls.LiveKitMediaEngine
 import io.kodera.android.calls.NativeTelecomRuntime
+import io.kodera.android.calls.VoiceRoomTelecomBridge
+import io.kodera.android.client.MatrixAccessTokenProvider
 import io.kodera.android.client.NativeCallCoordinator
 import io.kodera.android.client.NativeCallResolver
 import io.kodera.android.client.LiveKitWebRTCSession
+import io.kodera.android.client.RoomAccessClient
+import io.kodera.android.client.RoomAccessFailure
+import io.kodera.android.client.RoomAccessOutcome
+import io.kodera.android.client.VoiceAudioRoute
+import io.kodera.android.client.VoiceCallGrantProvider
+import io.kodera.android.client.VoiceCallProblem
+import io.kodera.android.client.VoiceCallSession
+import io.kodera.android.client.VoiceCallSnapshot
+import io.kodera.android.client.VoiceCallTarget
+import io.kodera.android.client.VoiceMediaEngine
+import io.kodera.android.client.VoiceSystemCallBridge
 import io.kodera.android.domain.ChannelKind
 import io.kodera.android.client.AcceptedOwner
 import io.kodera.android.client.AccessTokenException
@@ -334,6 +348,9 @@ class SessionController internal constructor(
         SessionFence,
         ConfidentialBoundaryTracker,
     ) -> ConfidentialConversationController?)? = null,
+    private val voiceMediaEngine: VoiceMediaEngine? = null,
+    private val voiceSystemCallBridge: VoiceSystemCallBridge = VoiceSystemCallBridge.NoOp,
+    private val voiceGrantProvider: VoiceCallGrantProvider? = null,
 ) : AutoCloseable {
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
@@ -635,6 +652,21 @@ class SessionController internal constructor(
         private set
     var activeConfidentialConversation by mutableStateOf<ConfidentialConversationController?>(null)
         private set
+    /** App-owned voice call snapshot; survives channel switches, tab switches, and backgrounding. */
+    var voiceCallSnapshot by mutableStateOf(VoiceCallSnapshot())
+        private set
+    private var voiceCallAppliedSeq = 0L
+    private var voiceCallSession: VoiceCallSession? = null
+    private var voiceCallObserver: AutoCloseable? = null
+    @Volatile private var voiceRoomAccessClient: RoomAccessClient? = null
+    private data class VoiceGrantContext(
+        val parentFence: SessionFence,
+        val owner: AcceptedOwner,
+        val organisation: MemberOrganisation,
+        val requester: CoreRequester,
+        val cachedMatrixSession: PersistedMatrixSession?,
+    )
+    @Volatile private var activeVoiceGrantContext: VoiceGrantContext? = null
 
     /** Whether this build can sign in at all; when false, entry says sign-in is not offered yet. */
     val signInConfigured: Boolean get() = service != null
@@ -656,6 +688,7 @@ class SessionController internal constructor(
         invalidateRead(retainPresentation = false)
         clearReportSenderCache()
         closeChannel()
+        disconnectVoiceCallForSessionBoundary()
         stopAllDocsControllers()
         confidentialBoundaryTracker.clear()
         observedChannelAlgorithms.clear()
@@ -1016,7 +1049,9 @@ class SessionController internal constructor(
                 account.markEndedNow()
                 main.execute { if (generation === owner && activeMemberOrganisation?.id == org.id) {
                     activeConfidentialConversation?.onAccessEnded()
-                    closeChannel(); stopWorkspaceMessages()
+                    closeChannel()
+                    disconnectVoiceCallForSessionBoundary()
+                    stopWorkspaceMessages()
                     workspaceMessages = WorkspaceMessagesState.Failed(MatrixClientError.ACCESS_ENDED)
                 } }
                 var removed = false
@@ -1402,6 +1437,7 @@ class SessionController internal constructor(
             preferredOrganisationId = null
             preferredOrganisationSlug = null
             activeVaultOrganisationId = null
+            disconnectVoiceCallForSessionBoundary()
             // Decided before sign-in is possible again: a replacement's first open or seal of this issuer runs
             // it first, so the clean-up below can never wipe what a newer session stores.
             val retirement = beginVaultRetirement(issuerAtSignOut, legacyOrganisations, retiringFence, logoutAccount,
@@ -1543,6 +1579,7 @@ class SessionController internal constructor(
             activeMemberProfile = null
             activeMemberOrganisation = null
             activeVaultOrganisationId = null
+            disconnectVoiceCallForSessionBoundary()
             val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
             val exchangeRetired = retireExchangeState(endedIssuer)
             clearReportSenderCache()
@@ -1635,6 +1672,7 @@ class SessionController internal constructor(
                 rotateSessionFence()
                 // The first workspace this session opens migrates its legacy vault item.
                 activeVaultOrganisationId = null
+            disconnectVoiceCallForSessionBoundary()
             }
             generation = accepted
         }
@@ -2267,7 +2305,10 @@ class SessionController internal constructor(
                 else { leaveEndedSession(); WorkspaceViewState.Hidden }
             }
         }
-        if ((workspace as? WorkspaceViewState.Loaded)?.snapshot?.state == WorkspaceState.NOT_INITIALISED) closeChannel()
+        if ((workspace as? WorkspaceViewState.Loaded)?.snapshot?.state == WorkspaceState.NOT_INITIALISED) {
+            closeChannel()
+            disconnectVoiceCallForSessionBoundary()
+        }
         val nextWorkspace = (workspace as? WorkspaceViewState.Loaded)?.snapshot
         val nextKey = nextWorkspace?.let { "${it.organisationId}:${it.id}" }
         if (nextKey != null && nextKey != loadedWorkspaceKey) {
@@ -2323,6 +2364,24 @@ class SessionController internal constructor(
                     }
                 }
             }
+            // Revalidate active voice call against live workspace confidentiality & lifecycle changes.
+            voiceCallSnapshot.takeIf { it.isActive }?.target?.let { activeTarget ->
+                if (activeTarget.organisationId == outcome.workspace.organisationId) {
+                    val voiceChannel = loadedChannels.firstOrNull { it.id == activeTarget.channelId }
+                    when {
+                        voiceChannel == null || voiceChannel.lifecycle != WorkspaceChannelLifecycle.ACTIVE ->
+                            disconnectVoiceCallForSessionBoundary()
+                        isChannelConfidentialOrQuarantined(
+                            activeTarget.organisationId,
+                            activeTarget.channelId,
+                            voiceChannel.isConfidential,
+                        ) -> voiceCallSession?.disconnectForConfidentialBoundary(
+                            activeTarget.organisationId,
+                            activeTarget.channelId,
+                        )
+                    }
+                }
+            }
             // Notify Docs observers strictly AFTER ordinary plaintext permissions have been revoked.
             revalidateDocsConfidentiality()
         } else if (
@@ -2330,6 +2389,7 @@ class SessionController internal constructor(
             (outcome.failure == WorkspaceFailure.Forbidden || outcome.failure == WorkspaceFailure.NotFound)
         ) {
             closeChannel()
+            disconnectVoiceCallForSessionBoundary()
         }
     }
 
@@ -2428,6 +2488,7 @@ class SessionController internal constructor(
                             openConfidentialReplacement(scope, nextBoundary)
                         }
                         revalidateDocsConfidentiality()
+                        voiceCallSession?.disconnectForConfidentialBoundary(scope.organisationId, scope.channelId)
                     }
                 }
             },
@@ -2468,6 +2529,328 @@ class SessionController internal constructor(
         val coordinator = NativeCallCoordinator(scope.organisationId, localPartyId, resolver, media, transport, clockUnixSeconds)
         val runtime = NativeTelecomRuntime(context.applicationContext, coordinator)
         runtime.start(); nativeCalls = runtime
+    }
+
+    /**
+     * Joins an ordinary active voice channel using the app-owned [VoiceCallSession].
+     * Survives channel switches, tab switches, and backgrounding; refuses confidential channels fail-closed.
+     */
+    fun enterVoiceChannel(
+        channel: WorkspaceChannel,
+        organisationId: String,
+        microphoneDenied: Boolean = false,
+    ) {
+        requireMain()
+        if (closed || requestingAccountDeletion || phase !is SessionPhase.SignedIn || member !is MemberState.Loaded) return
+        val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return
+        if (snapshot.organisationId != organisationId || snapshot.state != WorkspaceState.INITIALISED ||
+            snapshot.setup.state != WorkspaceSetupState.READY) return
+        val visible = snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels }
+        if (visible.none { it == channel && it.kind == ChannelKind.AUDIO && it.lifecycle == WorkspaceChannelLifecycle.ACTIVE }) return
+        val confidential = isChannelConfidentialOrQuarantined(organisationId, channel.id, channel.isConfidential)
+        val session = ensureVoiceCallSession() ?: return
+        val owner = generation
+        val org = activeMemberOrganisation?.takeIf { it.id == organisationId }
+        val requester = core?.requester
+        if (owner != null && org != null && requester != null) {
+            activeVoiceGrantContext = VoiceGrantContext(
+                parentFence = activeSessionFence,
+                owner = owner,
+                organisation = org,
+                requester = requester,
+                cachedMatrixSession = activeMatrixSession,
+            )
+        }
+        val target = VoiceCallTarget(
+            organisationId = organisationId,
+            channelId = channel.id,
+            channelName = channel.name,
+            matrixRoomId = "",
+            isConfidential = confidential,
+        )
+        session.join(
+            target = target,
+            initialMuted = if (microphoneDenied) true else null,
+            initialProblem = if (microphoneDenied) VoiceCallProblem.MICROPHONE_DENIED else null,
+        )
+    }
+
+    fun toggleVoiceMute() {
+        requireMain()
+        voiceCallSession?.toggleMute()
+    }
+
+    fun setVoiceAudioRoute(route: VoiceAudioRoute) {
+        requireMain()
+        voiceCallSession?.setAudioRoute(route)
+    }
+
+    fun leaveVoiceChannel() {
+        requireMain()
+        voiceCallSession?.leave()
+    }
+
+    fun dismissVoiceEndedNotice() {
+        requireMain()
+        voiceCallSession?.dismissEndedState()
+    }
+
+    private fun ensureVoiceCallSession(): VoiceCallSession? {
+        voiceCallSession?.let { return it }
+        val engine = voiceMediaEngine ?: return null
+        val provider = voiceGrantProvider ?: VoiceCallGrantProvider { target ->
+            resolveAndFetchVoiceGrant(target)
+        }
+        val session = VoiceCallSession(
+            grantProvider = provider,
+            mediaEngine = engine,
+            systemBridge = voiceSystemCallBridge,
+            workerExecutor = workers,
+        )
+        voiceCallSession = session
+        voiceCallObserver = session.observe {
+            val publishLatest = {
+                if (!closed && voiceCallSession === session) {
+                    val latest = session.snapshot()
+                    if (latest.seq >= voiceCallAppliedSeq) {
+                        voiceCallAppliedSeq = latest.seq
+                        voiceCallSnapshot = latest
+                    }
+                }
+            }
+            if (onMainThread()) {
+                publishLatest()
+            } else {
+                main.execute(publishLatest)
+            }
+        }
+        return session
+    }
+
+    private fun resolveAndFetchVoiceGrant(target: VoiceCallTarget): RoomAccessOutcome {
+        val ctx = activeVoiceGrantContext
+            ?: return RoomAccessOutcome.Failed(RoomAccessFailure.Unauthenticated)
+        val parentFence = ctx.parentFence
+        if (parentFence.isInvalidated || ctx.owner.isRetired || closed) {
+            return RoomAccessOutcome.Failed(RoomAccessFailure.Unauthenticated)
+        }
+        if (target.isConfidential || isChannelConfidentialOrQuarantined(target.organisationId, target.channelId, null)) {
+            return RoomAccessOutcome.Failed(RoomAccessFailure.ConfidentialVoiceUnavailable)
+        }
+        if (ctx.organisation.id != target.organisationId) {
+            return RoomAccessOutcome.Failed(RoomAccessFailure.Forbidden)
+        }
+
+        // P1 #3: Dedicated child fence linked to parentFence — closing the short-lived MatrixRoomClient
+        // invalidates ONLY this child fence, NEVER the shared activeSessionFence!
+        val voiceFence = SessionFence()
+        val parentCancelToken = parentFence.registerCancellation { voiceFence.invalidate() }
+        val isOwnerActive = { !voiceFence.isInvalidated && !parentFence.isInvalidated && !ctx.owner.isRetired && !closed }
+
+        try {
+            val expectedDomain = deployment.coreApiOrigin?.let { origin ->
+                MatrixRoomClient.deriveMatrixDomain(origin, DevelopmentBuild.loopback)
+            }?.lowercase()
+            val expectedAccount = vaultAccount(ctx.organisation, ctx.owner)
+
+            fun matchesBoundSession(candidate: PersistedMatrixSession): Boolean {
+                // Fail closed when expected domain or vault account binding cannot be resolved.
+                val domain = expectedDomain ?: return false
+                val account = expectedAccount ?: return false
+                val host = candidate.serverName.lowercase()
+                val domainOk = host == domain || host.endsWith(".$domain")
+                val accountOk = candidate.userId == account.userId && candidate.serverName == account.serverName
+                return domainOk && accountOk
+            }
+
+            val sessionRef = java.util.concurrent.atomic.AtomicReference<PersistedMatrixSession?>(
+                (activeMatrixSession ?: ctx.cachedMatrixSession)?.takeIf(::matchesBoundSession)
+            )
+            var resolvedRoomId = target.matrixRoomId
+
+            fun publishMatrixSessionOnMain(established: PersistedMatrixSession) {
+                main.execute {
+                    if (!closed && generation === ctx.owner && !parentFence.isInvalidated && !ctx.owner.isRetired) {
+                        activeMatrixSession = established
+                    }
+                }
+            }
+
+            // Load sealed Matrix session from vault if not yet in memory.
+            val vault = rustSessionVault
+            val binding = vaultBinding(ctx.organisation, ctx.owner)
+            if (sessionRef.get() == null && vault != null && binding != null) {
+                runCatching {
+                    vault.open(binding, isOwnerActive)
+                        ?.session?.let { persistedSession(it, binding.account) }
+                }.getOrNull()?.takeIf(::matchesBoundSession)?.let { restored ->
+                    sessionRef.set(restored)
+                    publishMatrixSessionOnMain(restored)
+                }
+            }
+
+            // If still no Matrix session, bootstrap via MatrixChannelConversationTransport (handles SSO/exchange).
+            // Use a SEPARATE child bootstrapFence so closing bootstrapTransport NEVER invalidates voiceFence!
+            if (sessionRef.get() == null) {
+                val bootstrapFence = SessionFence()
+                val bootstrapCancelToken = parentFence.registerCancellation { bootstrapFence.invalidate() }
+                try {
+                    val bootstrapTransport = buildMatrixTransport(
+                        organisationId = target.organisationId,
+                        conversationFence = bootstrapFence,
+                        recordActiveSession = false,
+                        onConversationSessionEstablished = { established ->
+                            if (isOwnerActive()) {
+                                sessionRef.set(established)
+                                publishMatrixSessionOnMain(established)
+                            }
+                        },
+                    ) ?: return RoomAccessOutcome.Failed(RoomAccessFailure.Unauthenticated)
+                    try {
+                        val bootstrapped = bootstrapTransport.asMemberAction {
+                            bootstrapTransport.bootstrapRoom(target.organisationId, target.channelId, bootstrapFence)
+                        }
+                        if (resolvedRoomId.isEmpty()) resolvedRoomId = bootstrapped.roomId
+                    } catch (error: MatrixClientException) {
+                        return mapMatrixErrorToRoomAccess(error.reason)
+                    } finally {
+                        runCatching { bootstrapTransport.close() }
+                    }
+                } finally {
+                    parentFence.unregisterCancellation(bootstrapCancelToken)
+                    bootstrapFence.invalidate()
+                }
+            }
+
+            val initialSession = sessionRef.get()
+                ?: return RoomAccessOutcome.Failed(RoomAccessFailure.Unauthenticated)
+
+            val matrixClient = MatrixRoomClient(
+                coreRequester = ctx.requester,
+                loopback = DevelopmentBuild.loopback,
+                fence = voiceFence,
+                httpStub = matrixHttpStub,
+                ssoCallbackUri = DevelopmentBuild.matrixSsoCallbackUri,
+            )
+            val accessClient = RoomAccessClient(
+                loopback = DevelopmentBuild.loopback,
+                fence = voiceFence,
+                httpStub = matrixHttpStub,
+            ).also { voiceRoomAccessClient = it }
+
+            return try {
+                val tokenProvider = object : MatrixAccessTokenProvider {
+                    override fun currentAccessToken(): String = sessionRef.get()?.accessToken ?: initialSession.accessToken
+
+                    override fun refreshAccessToken(staleToken: String): String? {
+                        if (!isOwnerActive()) return null
+                        val current = sessionRef.get() ?: return null
+                        val refresh = current.refreshToken ?: return null
+                        val (newAccess, newRefresh) = matrixClient.refreshSession(current.homeserverOrigin, refresh)
+                        val updated = current.copy(accessToken = newAccess, refreshToken = newRefresh ?: current.refreshToken)
+                        // Fail closed if a vault is configured and binding cannot be resolved or sealing fails:
+                        // never publish or adopt unsealed rotated credentials!
+                        if (vault != null) {
+                            val resolvedBinding = binding
+                                ?: throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+                            val vaultReadFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+                            val sealed = sealAfterRetirements(vault, resolvedBinding) {
+                                sealIntoVault(vault, updated.encodeVaultBytes(), resolvedBinding, isOwnerActive, vaultReadFailed)
+                            }
+                            if (!sealed || vaultReadFailed.get()) {
+                                throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+                            }
+                        }
+                        sessionRef.set(updated)
+                        publishMatrixSessionOnMain(updated)
+                        return newAccess
+                    }
+                }
+
+                if (resolvedRoomId.isEmpty()) {
+                    val roomIdObj = try {
+                        matrixClient.resolveChannelRoomId(
+                            homeserverOrigin = initialSession.homeserverOrigin,
+                            matrixAccessToken = tokenProvider.currentAccessToken(),
+                            channelId = target.channelId,
+                            serverName = initialSession.serverName,
+                            extraFence = voiceFence,
+                        )
+                    } catch (error: MatrixClientException) {
+                        if (error.reason == MatrixClientError.UNAUTHORIZED) {
+                            val refreshed = tokenProvider.refreshAccessToken(tokenProvider.currentAccessToken())
+                                ?: throw error
+                            matrixClient.resolveChannelRoomId(
+                                homeserverOrigin = initialSession.homeserverOrigin,
+                                matrixAccessToken = refreshed,
+                                channelId = target.channelId,
+                                serverName = initialSession.serverName,
+                                extraFence = voiceFence,
+                            )
+                        } else {
+                            throw error
+                        }
+                    }
+                    resolvedRoomId = roomIdObj.rawValue
+                    runCatching {
+                        matrixClient.joinRoom(
+                            initialSession.homeserverOrigin,
+                            tokenProvider.currentAccessToken(),
+                            resolvedRoomId,
+                        )
+                    }
+                }
+
+                accessClient.fetchGrant(
+                    homeserverOrigin = initialSession.homeserverOrigin,
+                    tokenProvider = tokenProvider,
+                    roomId = resolvedRoomId,
+                    serverName = initialSession.serverName,
+                )
+            } catch (error: MatrixClientException) {
+                mapMatrixErrorToRoomAccess(error.reason)
+            } finally {
+                runCatching { matrixClient.close() }
+                runCatching { accessClient.close() }
+                if (voiceRoomAccessClient === accessClient) voiceRoomAccessClient = null
+            }
+        } finally {
+            parentFence.unregisterCancellation(parentCancelToken)
+            voiceFence.invalidate()
+        }
+    }
+
+    private fun mapMatrixErrorToRoomAccess(reason: MatrixClientError): RoomAccessOutcome =
+        RoomAccessOutcome.Failed(
+            when (reason) {
+                MatrixClientError.PLAINTEXT_FORBIDDEN -> RoomAccessFailure.ConfidentialVoiceUnavailable
+                MatrixClientError.UNAUTHORIZED,
+                MatrixClientError.SIGNED_OUT,
+                MatrixClientError.ACCESS_ENDED,
+                MatrixClientError.OPEN_MESSAGES_REQUIRED,
+                MatrixClientError.SSO_CALLBACK_UNAVAILABLE,
+                -> RoomAccessFailure.Unauthenticated
+                MatrixClientError.FORBIDDEN,
+                MatrixClientError.NOT_FOUND,
+                -> RoomAccessFailure.Forbidden
+                MatrixClientError.RATE_LIMITED -> RoomAccessFailure.RateLimited(null)
+                MatrixClientError.TRANSPORT,
+                MatrixClientError.NETWORK,
+                -> RoomAccessFailure.Network
+                else -> RoomAccessFailure.Unavailable
+            }
+        )
+
+    private fun disconnectVoiceCallForSessionBoundary() {
+        activeVoiceGrantContext = null
+        voiceCallSession?.disconnectForSessionEnd()
+        runCatching { voiceRoomAccessClient?.close() }
+        voiceRoomAccessClient = null
+        val latest = voiceCallSession?.snapshot() ?: VoiceCallSnapshot()
+        if (latest.seq >= voiceCallAppliedSeq) {
+            voiceCallAppliedSeq = latest.seq
+        }
+        voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
     }
 
     /** Returns true when a channel is confidential or sticky-quarantined in this session. */
@@ -3350,7 +3733,16 @@ class SessionController internal constructor(
         if (activeMatrixSession?.let { it.serverName == ended.serverName && it.userId == ended.userId } == true) {
             activeMatrixSession = null
             reportSenderCache?.invalidated = true
-            runCatching { main.execute { if (!closed) clearReportSenderCache() } }
+            runCatching {
+                main.execute {
+                    if (!closed) {
+                        clearReportSenderCache()
+                        if (voiceCallSnapshot.target?.organisationId == binding.organisationId) {
+                            disconnectVoiceCallForSessionBoundary()
+                        }
+                    }
+                }
+            }
         }
         activeConversationMatrixSession?.second?.let { ref ->
             val current = ref.get()
@@ -3388,8 +3780,12 @@ class SessionController internal constructor(
             rotateSessionFence()
             clearReportSenderCache()
             closeChannel()
+            disconnectVoiceCallForSessionBoundary()
             stopWorkspaceMessages()
             activeMatrixSession = null
+        }
+        if (organisationId == null) {
+            disconnectVoiceCallForSessionBoundary()
         }
         if (organisationId != null && previousVaultOrg != organisationId) {
             activeVaultOrganisationId = organisationId
@@ -3417,6 +3813,7 @@ class SessionController internal constructor(
         voluntaryProximityController?.updateStatusNote("")
         loadedWorkspaceKey = null
         closeChannel()
+        disconnectVoiceCallForSessionBoundary()
         stopWorkspaceMessages()
         if (clearExchangeAccounts) {
             pendingWorkspaceSignOuts.clear()
@@ -3950,6 +4347,15 @@ class SessionController internal constructor(
             pendingSignOutOwners.filterValues { it }.keys.toList().also { pendingSignOutOwners.clear() }
         }
         detached.forEach { accepted -> workers.execute { accepted.signOut() } }
+        // Close voice call session cleanly before shutting down Core/background resources.
+        activeVoiceGrantContext = null
+        runCatching { voiceCallObserver?.close() }
+        voiceCallObserver = null
+        runCatching { voiceCallSession?.close() }
+        voiceCallSession = null
+        runCatching { voiceRoomAccessClient?.close() }
+        voiceRoomAccessClient = null
+        voiceCallSnapshot = VoiceCallSnapshot()
         finishBackgroundMaintenance()
         _isForeground.value = false
         generation = null
@@ -4078,6 +4484,8 @@ class SessionController internal constructor(
                 sessionStateDir = SessionStorage.sessionDirectory(context.filesDir),
                 matrixSessionExchange = exchange,
                 signOutIntents = intents,
+                voiceMediaEngine = LiveKitMediaEngine(context.applicationContext),
+                voiceSystemCallBridge = VoiceRoomTelecomBridge(context.applicationContext),
             ).also { controller ->
                 val connectivity = context.getSystemService(android.net.ConnectivityManager::class.java)
                 connectivity.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {

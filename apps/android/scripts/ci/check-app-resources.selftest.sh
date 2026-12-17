@@ -558,10 +558,10 @@ with tempfile.TemporaryDirectory(prefix="rel10-selftest-") as temporary:
             else:
                 path.unlink()
 
-    coordinate = "net.java.dev.jna:jna:5.19.1@aar"
+    coordinate = "io.kodera.crypto:bridge:1.0"
     for configuration in ("implementation", "api", "runtimeOnly", "releaseImplementation", "mainImplementation"):
         source_case(configuration, "app/build.gradle.kts",
-                    f'dependencies {{ {configuration}("{coordinate}") }}', 1, "net.java.dev.jna")
+                    f'dependencies {{ {configuration}("{coordinate}") }}', 1, "io.kodera.crypto")
     for relative in ("settings.gradle.kts", "build.gradle.kts", "client/build.gradle.kts",
                      "domain/build.gradle.kts", "new-module/nested/build.gradle.kts", "new-module/build.gradle",
                      "gradle/crypto.gradle.kts", "gradle/crypto.gradle", "settings.gradle",
@@ -570,8 +570,11 @@ with tempfile.TemporaryDirectory(prefix="rel10-selftest-") as temporary:
     for bridge, marker in (("kodera_rs_ffi", "kodera_rs_ffi"), ("kodera-rs-ffi", "kodera-rs-ffi"),
                            ("io.kodera.crypto:bridge:1.0", "io.kodera.crypto"),
                            ("kodera-rs-ffi-android", "kodera-rs-ffi"), ("kodera_rs_ffi_jni", "kodera_rs_ffi"),
-                           ("io.kodera.crypto_ffi", "io.kodera.crypto"), ("net.java.dev.jna/", "net.java.dev.jna")):
+                           ("io.kodera.crypto_ffi", "io.kodera.crypto")):
         source_case(bridge, "app/build.gradle.kts", f'implementation("{bridge}")', 1, marker)
+    # Direct JNA dependency in Gradle files remains strictly refused by REL-10.
+    source_case("direct JNA in Gradle refused", "app/build.gradle.kts",
+                'implementation("net.java.dev.jna:jna:5.19.1@aar")', 1, "net.java.dev.jna")
     source_case("Groovy single quotes", "extra/build.gradle", f"implementation '{coordinate}'", 1)
     source_case("Groovy multiline string", "extra/build.gradle", "implementation '''\n" + coordinate + "\n'''", 1)
     source_case("Groovy comments do not nest", "settings.gradle",
@@ -585,11 +588,11 @@ with tempfile.TemporaryDirectory(prefix="rel10-selftest-") as temporary:
                 'value = """\\""" # ' + coordinate + ' """', 1)
     for ending in ("\n", "\r\n"):
         source_case("TOML multiline continuation " + repr(ending), "gradle/extra.versions.toml",
-                    'value = """line\\' + ending + 'continued"""\njna = "' + coordinate + '"', 1, ":3:")
+                    'value = """line\\' + ending + 'continued"""\nbridge = "' + coordinate + '"', 1, ":3:")
     source_case("TOML literal multiline backslash", "gradle/extra.versions.toml",
-                "value = '''literal\\'''\njna = '" + coordinate + "'", 1, ":2:")
+                "value = '''literal\\'''\nbridge = '" + coordinate + "'", 1, ":2:")
     source_case("named group", "extra/build.gradle",
-                "implementation group: 'net.java.dev.jna', name: 'jna', version: '5.19.1'", 1)
+                "implementation group: 'io.kodera.crypto', name: 'bridge', version: '1.0'", 1)
     source_case("multiline dependency", "app/build.gradle.kts", f'implementation(\n    "{coordinate}"\n)', 1)
     source_case("runtime flag cannot waive gate", "app/build.gradle.kts",
                 f'if (false) {{ implementation("{coordinate}") }}', 1)
@@ -608,33 +611,33 @@ with tempfile.TemporaryDirectory(prefix="rel10-selftest-") as temporary:
                 'namespace = "io.kodera.android.confidential.vault"\n'
                 'val unrelated = "io.kodera.cryptography"\n')
     source_case("catalog module", "gradle/libs.versions.toml",
-                f'[libraries]\njna = {{ module = "{coordinate}", version = "5.19.1" }}', 1)
+                f'[libraries]\nbridge = {{ module = "{coordinate}", version = "1.0" }}', 1)
     source_case("secondary catalog", "gradle/extra.versions.toml",
-                f'# comment\n[libraries]\njna = {{ module = "{coordinate}" }}', 1, ":3:")
+                f'# comment\n[libraries]\nbridge = {{ module = "{coordinate}" }}', 1, ":3:")
     source_case("catalog separate group", "gradle/libs.versions.toml",
-                "[libraries]\njna = { group = 'net.java.dev.jna', name = 'jna', version = '5.19.1' }", 1)
+                "[libraries]\nbridge = { group = 'io.kodera.crypto', name = 'bridge', version = '1.0' }", 1)
     source_case("catalog comments", "gradle/libs.versions.toml",
-                f'# jna = {{ module = "{coordinate}" }}\n[libraries]\n'
+                f'# bridge = {{ module = "{coordinate}" }}\n[libraries]\n'
                 'vault = { module = "io.kodera.android.confidential.vault:host", version = "1" }\n')
     source_case("hash in catalog string preserves following dependency", "gradle/libs.versions.toml",
-                f'[libraries]\njna = {{ module = "sample#{coordinate}", version = "1" }}', 1)
+                f'[libraries]\nbridge = {{ module = "sample#{coordinate}", version = "1" }}', 1)
     for relative in ("app/src/main/jniLibs/arm64-v8a/libkodera_rs_ffi.so",
-                     "extra/libs/x86_64/libjnidispatch.so", "app/libs/jna-5.19.1.aar",
-                     "extra/deep/kodera-crypto-release.aar", "app/libs/jna-5.19.1.jar",
+                     "extra/deep/kodera-crypto-release.aar",
                      "app/src/main/jniLibs/arm64-v8a/LibKodera_rs_ffi.so"):
         source_case(relative, relative, count=1)
     for extension in ("aar", "jar"):
-        for stem in ("jna", "kodera-crypto", "kodera_crypto", "kodera-rs-ffi", "kodera_rs_ffi"):
+        for stem in ("kodera-crypto", "kodera_crypto", "kodera-rs-ffi", "kodera_rs_ffi"):
             relative = f"app/libs/{stem}-release.{extension}"
             source_case(relative, relative, count=1)
+    source_case("checked-in JNA native refused in tree", "extra/libs/x86_64/libjnidispatch.so", count=1)
     for ignored in ("build", ".gradle", ".git", "captures"):
         source_case("pruned " + ignored, f"extra/{ignored}/crypto.gradle.kts",
                     f'/* unterminated {coordinate}')
-        source_case("pruned native library " + ignored, f"extra/{ignored}/libjnidispatch.so")
+        source_case("pruned native library " + ignored, f"extra/{ignored}/libkodera_rs_ffi.so")
     source_case("unrelated AAR", "app/libs/other.aar")
     source_case("ordinary Kotlin is outside build logic", "app/src/main/kotlin/Example.kt", coordinate)
 
-    def cli_case(label, arguments, status=0, count=0, message=None):
+    def cli_case(label, arguments, status=0, count=0, message=None, require_rel10=True):
         global cases
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
@@ -644,7 +647,8 @@ with tempfile.TemporaryDirectory(prefix="rel10-selftest-") as temporary:
         assert actual == status and len(errors) == count, (label, actual, lines)
         if status == 1:
             assert lines[-1] == f"{count} app resource finding(s)", (label, lines)
-            assert all("REL-10 is open" in error for error in errors), (label, lines)
+            if require_rel10:
+                assert all("REL-10 is open" in error for error in errors), (label, lines)
         if status == 2:
             assert "Nothing was checked." in output.getvalue() or "error:" in output.getvalue(), (label, lines)
         if message:
@@ -652,28 +656,50 @@ with tempfile.TemporaryDirectory(prefix="rel10-selftest-") as temporary:
         cases += 1
 
     archive = pathlib.Path(temporary) / "release.apk"
-    def archive_case(label, entries, count=0, status=None, message=None):
+    def archive_case(label, entries, count=0, status=None, message=None, require_rel10=True):
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
                 for name, content in entries:
                     zipped.writestr(name, content)
         cli_case(label, ["--release-archive", archive],
-                 status if status is not None else (1 if count else 0), count, message)
+                 status if status is not None else (1 if count else 0), count, message,
+                 require_rel10=require_rel10)
 
     for arguments in (["--release-archive", ""], ["--merged", ""], ["--merged-release", ""], [""]):
         cli_case("empty CLI path " + repr(arguments), arguments, 2, message="must not be empty")
     cli_case("CLI basename in usage", ["--unknown-option"], 2,
              message="usage: check-app-resources.py")
 
-    archive_case("clean APK", [("classes.dex", b"dex\n035\0clean"), ("lib/arm64-v8a/libother.so", b"clean")])
+    archive_case("clean APK with LiveKit transitive JNA", [
+        ("classes.dex", b"dex\n035\0clean"),
+        ("lib/arm64-v8a/liblkjingle_peerconnection_so.so", b"webrtc"),
+        ("lib/arm64-v8a/libjnidispatch.so", b"clean"),
+        ("lib/arm64-v8a/liblivekit_ffi.so", b"clean"),
+    ], message="D-G3 size budget (<20,000,000 B):")
     archive = archive.with_suffix(".aab")
-    archive_case("clean AAB", [("base/dex/classes.dex", b"clean"), ("feature/dex/classes2.dex", b"clean")])
-    for entry in ("lib/arm64-v8a/libkodera_rs_ffi.so", "base/lib/arm64-v8a/libjnidispatch.so",
-                  "feature/lib/x86_64/libkodera_rs_ffi.so", "libjnidispatch.so",
+    archive_case("clean AAB with LiveKit transitive JNA", [
+        ("base/dex/classes.dex", b"clean"),
+        ("feature/dex/classes2.dex", b"clean"),
+        ("base/lib/arm64-v8a/liblkjingle_peerconnection_so.so", b"webrtc"),
+        ("base/lib/arm64-v8a/libjnidispatch.so", b"clean"),
+    ], message="D-G3 size budget (<20,000,000 B):")
+    archive_case("JNA DEX classes permitted only with LiveKit anchor", [
+        ("classes.dex", b"dex\n035\0Lcom/sun/jna/Native;"),
+        ("lib/arm64-v8a/liblkjingle_peerconnection_so.so", b"webrtc"),
+    ])
+    archive_case("standalone JNA DEX without LiveKit refused", [
+        ("classes.dex", b"dex\n035\0Lcom/sun/jna/Native;"),
+    ], 1)
+    archive_case("standalone JNA native without LiveKit refused", [
+        ("classes.dex", b"dex\n035\0clean"),
+        ("lib/arm64-v8a/libjnidispatch.so", b"jna"),
+    ], 1)
+    for entry in ("lib/arm64-v8a/libkodera_rs_ffi.so",
+                  "feature/lib/arm64-v8a/libkodera_rs_ffi.so",
                   "lib/arm64-v8a/LibKodera_rs_ffi.so", r"lib\arm64-v8a\libkodera_rs_ffi.so"):
         archive_case(entry, [(entry, b"synthetic")], 1)
-    for marker in (b"Lio/kodera/crypto/ConfidentialDevice;", b"Lcom/sun/jna/Native;", b"uniffi_kodera_rs_ffi_call"):
+    for marker in (b"Lio/kodera/crypto/ConfidentialDevice;", b"uniffi_kodera_rs_ffi_call"):
         for entry in ("classes.dex", "base/dex/classes2.dex", "feature/dex/classes10.dex",
                       "Classes.DEX", r"base\dex\classes.dex", "assets/crypto.dex"):
             archive_case(entry + repr(marker), [(entry, b"dex\n035\0" + marker)], 1)
@@ -682,14 +708,23 @@ with tempfile.TemporaryDirectory(prefix="rel10-selftest-") as temporary:
         padding = b"x" * (3 * g["REL10_READ_SIZE"] - 3)
         archive_case("stream boundary " + repr(marker), [("classes3.dex", padding + marker + b"tail")], 1)
     archive_case("all markers independently reported", [
-        ("classes.dex", b" ".join(g["REL10_DEX_MARKERS"]))], 3)
+        ("classes.dex", b" ".join(g["REL10_DEX_MARKERS"]))], 2)
     archive_case("every duplicate DEX entry is checked", [("classes.dex", b"clean"),
-                 ("classes.dex", b"Lcom/sun/jna/Native;")], 1)
+                 ("classes.dex", b"Lio/kodera/crypto/ConfidentialDevice;")], 1)
+    # D-G3 all-shipped-ABI check: unapproved x86_64 ABI and over-budget arm64-v8a both fail closed.
+    archive_case("D-G3 rejects unapproved x86_64 ABI", [
+        ("classes.dex", b"dex\n035\0clean"),
+        ("lib/x86_64/liblkjingle_peerconnection_so.so", b"webrtc"),
+    ], 1, message="D-G3 unapproved shipped native ABI x86_64", require_rel10=False)
+    limits = g["release_archive_metrics"].__globals__
+    with mock.patch.dict(limits, DG3_COMBINED_BUDGET_BYTES=1_037_810):
+        archive_case("D-G3 rejects over-budget arm64-v8a",
+                     [("classes.dex", b"dex\n035\0clean"), ("lib/arm64-v8a/liblivekit_ffi.so", b"abcdef")],
+                     1, message="D-G3 combined size budget exceeded for arm64-v8a", require_rel10=False)
     archive_case("empty archive is unreadable", [], 1, 2, "contains no DEX entries")
     archive_case("only non-DEX entries are unreadable", [("AndroidManifest.xml", b"stub")],
                  1, 2, "contains no DEX entries")
     # Small injected caps exercise actual decompressed bytes in milliseconds.
-    limits = g["release_archive_findings"].__globals__
     with mock.patch.dict(limits, REL10_MAX_DEX_BYTES=1024, REL10_MAX_TOTAL_DEX_BYTES=4096,
                          REL10_READ_SIZE=128):
         archive_case("DEX exactly at byte cap", [("classes.dex", b"\0" * 1024)])
@@ -711,7 +746,7 @@ with tempfile.TemporaryDirectory(prefix="rel10-selftest-") as temporary:
                      ("classes.dex", b"clean")], 1, 2, "entry limit")
     archive_case("non-DEX text and Kotlin vault are harmless", [
         ("classes.dex", b"Lio/kodera/android/confidential/vault/Host;"),
-        ("assets/not-classes.dex.txt", b"Lcom/sun/jna/Native;")])
+        ("assets/not-classes.dex.txt", b"Lio/kodera/crypto/ConfidentialDevice;")])
 
     # Combined source/archive mode remains additive in either argument order.
     original_findings = g["main"].__globals__["findings"]
@@ -796,8 +831,8 @@ with tempfile.TemporaryDirectory(prefix="rel10-selftest-") as temporary:
     archive.write_bytes(raw)
     cli_case("corrupt LZMA DEX", ["--release-archive", archive], 2, 1)
 
-assert cases == 144, cases
-print(f"REL-10 self-test passed: {cases} cases")
+assert cases == 136, cases
+print(f"REL-10 & D-G3 self-test passed: {cases} cases")
 REL10_TESTS
 
 [ -f "$check" ] || { echo "self-test FAILED: $check is missing" >&2; exit 1; }
@@ -960,8 +995,8 @@ expect_clean "DEBUG-only jargon integration"
 fresh
 expect_clean "the real app/src passes"
 fresh
-printf '\ndependencies { implementation("net.java.dev.jna:jna:5.19.1@aar") }\n' >> "$work/app/build.gradle.kts"
-expect_refusal "REL-10 default invocation refuses JNA" 1 "app/build.gradle.kts:"
+printf '\ndependencies { implementation("io.kodera.crypto:bridge:1.0") }\n' >> "$work/app/build.gradle.kts"
+expect_refusal "REL-10 default invocation refuses crypto bridge" 1 "app/build.gradle.kts:"
 fresh
 mkdir -p "$work/app/src/main/jniLibs/arm64-v8a"
 printf 'synthetic native library' > "$work/app/src/main/jniLibs/arm64-v8a/libkodera_rs_ffi.so"
@@ -1149,6 +1184,9 @@ expect_refusal "a manifest with no application element" 12 'AndroidManifest.xml 
 
 fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.CAMERA"/><application'
 expect_refusal "an extra permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
+
+fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" tools:node="remove"/><application'
+expect_refusal "an unreviewed tools:node=remove permission" 1 'AndroidManifest.xml declares unreviewed tools:node="remove" permission (android.permission.ACCESS_FINE_LOCATION)'
 
 fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission-sdk-23 android:name="android.permission.CAMERA"/><application'
 expect_refusal "an extra API 23+ permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
@@ -1989,6 +2027,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=261
+expected_cases=262
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

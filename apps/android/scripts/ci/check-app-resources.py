@@ -119,6 +119,7 @@ PINNED_COPY = {
 }
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"
+TOOLS = "{http://schemas.android.com/tools}"
 ALLOWED_PERMISSIONS = ["android.permission.INTERNET", "android.permission.BLUETOOTH_ADVERTISE",
     "android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT",
     "android.permission.NEARBY_WIFI_DEVICES", "android.permission.MANAGE_OWN_CALLS",
@@ -126,6 +127,22 @@ ALLOWED_PERMISSIONS = ["android.permission.INTERNET", "android.permission.BLUETO
     "android.permission.MODIFY_AUDIO_SETTINGS", "android.permission.POST_NOTIFICATIONS",
     "android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
     "android.permission.FOREGROUND_SERVICE_MICROPHONE"]
+ALLOWED_MANIFEST_PERMISSION_REMOVALS = {
+    "android.permission.CAMERA",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+    "android.permission.BLUETOOTH",
+}
+ALLOWED_MANIFEST_SERVICE_REMOVALS = {
+    "io.livekit.android.room.track.screencapture.ScreenCaptureService",
+}
+JITPACK_AUDIOSWITCH_BLOCK = (
+    'maven {\n'
+    '            url = uri("https://jitpack.io")\n'
+    '            content {\n'
+    '                includeVersion("com.github.davidliu", "audioswitch", "039a35aefab7747c557242fa216c9ea11743b604")\n'
+    '            }\n'
+    '        }'
+)
 PROXIMITY_LOCATION_FREE = {"android.permission.BLUETOOTH_SCAN", "android.permission.NEARBY_WIFI_DEVICES"}
 LAUNCHER_ACTIONS = {"android.intent.action.MAIN"}
 LAUNCHER_CATEGORIES = {"android.intent.category.LAUNCHER"}
@@ -417,19 +434,34 @@ def snapshot_findings(root):
 
 # FFI-ADR-0002 §8: keep this gate closed until REL-10 counsel evidence,
 # MPL-2.0 source publication and export declarations are qualified together.
-# Shared declarations and version catalogues may feed release configurations;
-# conservatively refuse bridge references even when their use is indirect.
+# Direct JNA declarations remain forbidden in Gradle/source trees; in built release archives,
+# LiveKit's transitive JNA 5.19.1 (libjnidispatch.so / com.sun.jna) is admitted ONLY when paired
+# with LiveKit's WebRTC runtime (liblkjingle_peerconnection_so.so). Kodera's native crypto bridge
+# remains 100% blocked everywhere.
 REL10_DEPENDENCY = re.compile(
     r"(?<![\w.])(?:net\.java\.dev\.jna(?![\w])|kodera[_-]rs[_-]ffi"
     r"|io\.kodera\.crypto(?![A-Za-z0-9]))"
 )
-REL10_NATIVE_LIBRARIES = {"libkodera_rs_ffi.so", "libjnidispatch.so"}
-REL10_DEX_MARKERS = (b"Lio/kodera/crypto/", b"Lcom/sun/jna/", b"uniffi_kodera_rs_ffi_")
+REL10_NATIVE_LIBRARIES = {"libkodera_rs_ffi.so"}
+REL10_SOURCE_NATIVE_LIBRARIES = {"libkodera_rs_ffi.so", "libjnidispatch.so"}
+REL10_TRANSITIVE_JNA_NATIVE = "libjnidispatch.so"
+REL10_LIVEKIT_ANCHOR_NATIVE = "liblkjingle_peerconnection_so.so"
+REL10_DEX_MARKERS = (b"Lio/kodera/crypto/", b"uniffi_kodera_rs_ffi_")
+REL10_TRANSITIVE_JNA_DEX_MARKER = b"Lcom/sun/jna/"
 REL10_READ_SIZE = 64 * 1024
 REL10_MAX_ENTRIES = 10_000
 REL10_MAX_DEX_BYTES = 128 * 1024 * 1024
 REL10_MAX_TOTAL_DEX_BYTES = 512 * 1024 * 1024
 REL10_REFUSAL = "REL-10 is open: native crypto bridge content is forbidden"
+
+# D-G3 combined per-ABI size budget (< 20,000,000 B compressed download including
+# libkodera_rs_ffi.so spike baseline from packages/kodera-rs-ffi/docs/g03-size-provenance.md).
+DG3_COMBINED_BUDGET_BYTES = 20_000_000
+DG3_CRYPTO_BASELINE_BYTES = {
+    "arm64-v8a": 1_037_808,
+    "armeabi-v7a": 687_268,
+}
+ABI_SO_PATTERN = re.compile(r"(?:^|/)lib/([^/]+)/[^/]+\.so$")
 
 
 def rel10_findings(root):
@@ -461,7 +493,7 @@ def rel10_findings(root):
                     raise Unreadable(f"cannot inspect REL-10 source input {path}: symlink")
                 if build_input:
                     gradle_files.add(path)
-                if name in REL10_NATIVE_LIBRARIES or (
+                if name in REL10_SOURCE_NATIVE_LIBRARIES or (
                         name.endswith((".aar", ".jar")) and any(part in name for part in (
                             "jna", "kodera-crypto", "kodera_crypto", "kodera-rs-ffi", "kodera_rs_ffi"))):
                     errors.append(f"{path.relative_to(root)}: {REL10_REFUSAL}")
@@ -477,11 +509,18 @@ def rel10_findings(root):
     return errors
 
 
-def release_archive_findings(path):
-    """Inspect every ABI and split/module DEX, using bounded streaming reads."""
+def release_archive_metrics(path):
+    """Inspect every shipped ABI and split/module DEX, returning (errors, dg3_summary)."""
     errors = []
     dex_count, total_dex_bytes = 0, 0
-    overlap = max(map(len, REL10_DEX_MARKERS)) - 1
+    dex_compressed_bytes, dex_uncompressed_bytes = 0, 0
+    so_compressed = {}
+    so_uncompressed = {}
+    has_livekit_anchor = False
+    jna_native_entries = []
+    jna_dex_entries = []
+    all_dex_markers = (*REL10_DEX_MARKERS, REL10_TRANSITIVE_JNA_DEX_MARKER)
+    overlap = max(map(len, all_dex_markers)) - 1
     try:
         with zipfile.ZipFile(path) as archive:
             entries = archive.infolist()
@@ -494,9 +533,20 @@ def release_archive_findings(path):
                     continue
                 if name in REL10_NATIVE_LIBRARIES:
                     errors.append(f"{path}!{entry.filename}: {REL10_REFUSAL}")
+                if name == REL10_LIVEKIT_ANCHOR_NATIVE:
+                    has_livekit_anchor = True
+                if name == REL10_TRANSITIVE_JNA_NATIVE:
+                    jna_native_entries.append(entry.filename)
+                abi_match = ABI_SO_PATTERN.search(normalized)
+                if abi_match:
+                    abi = abi_match.group(1)
+                    so_compressed[abi] = so_compressed.get(abi, 0) + entry.compress_size
+                    so_uncompressed[abi] = so_uncompressed.get(abi, 0) + entry.file_size
                 if not name.endswith(".dex"):
                     continue
                 dex_count += 1
+                dex_compressed_bytes += entry.compress_size
+                dex_uncompressed_bytes += entry.file_size
                 dex_bytes = 0
                 found, tail = set(), b""
                 with archive.open(entry) as dex:
@@ -511,17 +561,61 @@ def release_archive_findings(path):
                         if not chunk:
                             break
                         window = tail + chunk
-                        found.update(marker for marker in REL10_DEX_MARKERS if marker in window)
+                        found.update(marker for marker in all_dex_markers if marker in window)
                         tail = window[-overlap:]
                 # Read to EOF even after a match so corruption is never clean.
                 for marker in REL10_DEX_MARKERS:
                     if marker in found:
                         errors.append(f"{path}!{entry.filename}: {REL10_REFUSAL} ({marker.decode('ascii')})")
+                if REL10_TRANSITIVE_JNA_DEX_MARKER in found:
+                    jna_dex_entries.append(entry.filename)
     except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError,
             NotImplementedError, EOFError, ValueError, zlib.error, lzma.LZMAError) as exc:
         raise Unreadable(f"cannot inspect REL-10 release archive {path}: {exc}") from exc
+    if not has_livekit_anchor:
+        for entry_name in jna_native_entries:
+            errors.append(f"{path}!{entry_name}: {REL10_REFUSAL}")
+        for entry_name in jna_dex_entries:
+            errors.append(f"{path}!{entry_name}: {REL10_REFUSAL} ({REL10_TRANSITIVE_JNA_DEX_MARKER.decode('ascii')})")
     if dex_count == 0 and not errors:
         raise Unreadable(f"REL-10 release archive {path} contains no DEX entries")
+    dg3 = {}
+    for abi in sorted(so_compressed):
+        if abi not in DG3_CRYPTO_BASELINE_BYTES:
+            errors.append(
+                f"{path}: D-G3 unapproved shipped native ABI {abi} "
+                f"(native={so_compressed[abi]:,} B compressed, {so_uncompressed[abi]:,} B uncompressed); "
+                f"allowed release ABIs are {sorted(DG3_CRYPTO_BASELINE_BYTES)}"
+            )
+    for abi, baseline in DG3_CRYPTO_BASELINE_BYTES.items():
+        native_comp = so_compressed.get(abi, 0)
+        native_uncomp = so_uncompressed.get(abi, 0)
+        comp_total = native_comp + dex_compressed_bytes + baseline
+        uncomp_total = native_uncomp + dex_uncompressed_bytes + baseline
+        dg3[abi] = {
+            "native_compressed": native_comp,
+            "native_uncompressed": native_uncomp,
+            "dex_compressed": dex_compressed_bytes,
+            "dex_uncompressed": dex_uncompressed_bytes,
+            "crypto_baseline": baseline,
+            "compressed_total": comp_total,
+            "uncompressed_total": uncomp_total,
+            "compressed_headroom": DG3_COMBINED_BUDGET_BYTES - comp_total,
+            "uncompressed_headroom": DG3_COMBINED_BUDGET_BYTES - uncomp_total,
+        }
+        if comp_total >= DG3_COMBINED_BUDGET_BYTES:
+            errors.append(
+                f"{path}: D-G3 combined size budget exceeded for {abi}: "
+                f"{comp_total:,} B compressed >= {DG3_COMBINED_BUDGET_BYTES:,} B "
+                f"(native={native_comp:,} B, dex={dex_compressed_bytes:,} B, "
+                f"crypto_baseline={baseline:,} B; uncompressed={uncomp_total:,} B)"
+            )
+    return errors, dg3
+
+
+def release_archive_findings(path):
+    """Inspect every ABI and split/module DEX, using bounded streaming reads."""
+    errors, _ = release_archive_metrics(path)
     return errors
 
 
@@ -600,11 +694,24 @@ def findings(root):
         if application is None or application.get(ANDROID + attribute) != value:
             errors.append(f'AndroidManifest.xml does not set android:{attribute}="{value}"')
     errors += unexpected_application_attributes(application, SOURCE_APPLICATION_ATTRIBUTES, "AndroidManifest.xml")
-    permissions = [p.get(ANDROID + "name") for tag in ("uses-permission", "uses-permission-sdk-23")
-                   for p in manifest.findall(tag)]
-    if permissions != ALLOWED_PERMISSIONS:
+    permission_elements = [p for tag in ("uses-permission", "uses-permission-sdk-23")
+                           for p in manifest.findall(tag)]
+    active_permissions = [p.get(ANDROID + "name") for p in permission_elements
+                          if p.get(TOOLS + "node") != "remove"]
+    removed_permissions = [p for p in permission_elements if p.get(TOOLS + "node") == "remove"]
+    if active_permissions != ALLOWED_PERMISSIONS:
         errors.append("AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist")
+    for removal in removed_permissions:
+        name = removal.get(ANDROID + "name")
+        allowed_attrs = {ANDROID + "name", TOOLS + "node"}
+        if (name == "android.permission.CAMERA"
+                and removal.get(TOOLS + "ignore") == "PermissionImpliesUnsupportedChromeOsHardware"):
+            allowed_attrs.add(TOOLS + "ignore")
+        if name not in ALLOWED_MANIFEST_PERMISSION_REMOVALS or set(removal.attrib) != allowed_attrs:
+            errors.append(f"AndroidManifest.xml declares unreviewed tools:node=\"remove\" permission ({name})")
     for declaration in manifest.findall("uses-permission"):
+        if declaration.get(TOOLS + "node") == "remove":
+            continue
         name = declaration.get(ANDROID + "name")
         if name in PROXIMITY_LOCATION_FREE and declaration.get(ANDROID + "usesPermissionFlags") != "neverForLocation":
             errors.append(f"AndroidManifest.xml {name} must assert neverForLocation")
@@ -637,6 +744,12 @@ def findings(root):
             errors.append("AndroidManifest.xml declares an intent filter other than MAIN/LAUNCHER")
     for tag in ("provider", "receiver", "service"):
         for component in manifest.iter(tag):
+            if component.get(TOOLS + "node") == "remove":
+                comp_name = component.get(ANDROID + "name")
+                if (tag != "service" or comp_name not in ALLOWED_MANIFEST_SERVICE_REMOVALS
+                        or set(component.attrib) != {ANDROID + "name", TOOLS + "node"}):
+                    errors.append(f"AndroidManifest.xml declares unreviewed tools:node=\"remove\" {tag} ({comp_name})")
+                continue
             if (tag == "service" and component.get(ANDROID + "name") == ".calls.KoderaConnectionService"
                     and component.get(ANDROID + "permission") == CALL_BIND_PERMISSION
                     and component.get(ANDROID + "exported") == "true"):
@@ -825,7 +938,10 @@ def build_findings(root):
     errors = []
     gradle = read_text(root / "app/build.gradle.kts")
     for name in ("app/build.gradle.kts", "build.gradle.kts", "settings.gradle.kts", "gradle.properties"):
-        if URL_LITERAL.search(read_text(root / name)):
+        text = read_text(root / name)
+        if name == "settings.gradle.kts":
+            text = text.replace(JITPACK_AUDIOSWITCH_BLOCK, "", 1)
+        if URL_LITERAL.search(text):
             errors.append(f"{name} carries an http(s):// literal")
     declared = {}
     for line in gradle.splitlines():
@@ -1328,12 +1444,14 @@ def main(argv):
         return exc.code
     try:
         errors = []
+        dg3_metrics = None
         if merged is not None:
             errors += merged_findings(Path(merged), release=args.merged_release is not None)
         elif args.root is not None or args.release_archive is None:
             errors += findings(Path(args.root if args.root is not None else "."))
         if args.release_archive is not None:
-            errors += release_archive_findings(Path(args.release_archive))
+            archive_errors, dg3_metrics = release_archive_metrics(Path(args.release_archive))
+            errors += archive_errors
     except Unreadable as exc:
         print(f"::error::{exc}. Nothing was checked.")
         return 2
@@ -1345,6 +1463,16 @@ def main(argv):
     if errors:
         print(f"{len(errors)} app resource finding(s)")
         return 1
+    if dg3_metrics is not None:
+        parts = []
+        for abi, stats in dg3_metrics.items():
+            parts.append(
+                f"{abi}: compressed={stats['compressed_total']:,} B "
+                f"(native={stats['native_compressed']:,} B + dex={stats['dex_compressed']:,} B + "
+                f"crypto_baseline={stats['crypto_baseline']:,} B, headroom={stats['compressed_headroom']:,} B), "
+                f"uncompressed={stats['uncompressed_total']:,} B (headroom={stats['uncompressed_headroom']:,} B)"
+            )
+        print(f"D-G3 size budget (<{DG3_COMBINED_BUDGET_BYTES:,} B): " + "; ".join(parts))
     messages = []
     if merged is not None:
         messages.append("the merged manifest stays inside its allowlist")

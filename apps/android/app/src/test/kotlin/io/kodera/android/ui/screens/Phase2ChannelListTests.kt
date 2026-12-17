@@ -41,6 +41,9 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.text.TextLayoutResult
 import io.kodera.android.R
+import io.kodera.android.client.VoiceCallSnapshot
+import io.kodera.android.client.VoiceCallTarget
+import io.kodera.android.client.VoiceSessionPhase
 import io.kodera.android.client.WorkspaceCategory
 import io.kodera.android.client.WorkspaceChannel
 import io.kodera.android.client.WorkspaceChannelLifecycle
@@ -258,24 +261,39 @@ class Phase2ChannelListTests : DebugComposeTest() {
     }
 
     @Test
-    fun activeVoiceShowsItsOwnSheetWithoutAChannelCallback() {
+    fun activeVoiceChannelJoinsWhenTappedAndShowsConnectedBadgeWhenActive() {
         val voice = channel("Studio").copy(kind = ChannelKind.AUDIO)
-        val restoration = StateRestorationTester(compose)
-        restoration.setContent {
-            KoderaTheme { screen(loaded(listOf(channel("General"), voice)), actionsEnabled = false, onOpenChannel = null) }
+        var joined: Pair<WorkspaceChannel, String>? = null
+        var openedSheet = 0
+        var voiceCall by mutableStateOf(VoiceCallSnapshot())
+        render {
+            ChannelListScreen(
+                organisationName = WORKSPACE_NAME,
+                workspace = loaded(listOf(channel("General"), voice)),
+                actionsEnabled = true,
+                onRefresh = {},
+                onOpenProximity = null,
+                onOpenChannel = { _, _ -> },
+                voiceCall = voiceCall,
+                onEnterVoiceChannel = { ch, org -> joined = ch to org },
+                onOpenActiveVoiceCall = { openedSheet++ },
+                collapseStore = store,
+            )
         }
 
-        compose.onNodeWithText("General").assertIsNotEnabled().assert(!hasClickAction())
-        compose.onNodeWithText(text(R.string.channel_voice_soon_badge)).assertIsDisplayed()
         compose.onNodeWithText("Studio").performClick()
-        val title = compose.onNodeWithText(text(R.string.channel_voice_soon_title))
-        title.assertIsDisplayed()
-        restoration.emulateSavedInstanceStateRestore()
-        title.assertIsDisplayed()
-        compose.onNodeWithText(text(R.string.channel_voice_soon_message, "Studio")).assertIsDisplayed()
-        compose.onNodeWithText(text(R.string.kit_sheet_close)).performClick()
-        title.assertDoesNotExist()
-        compose.onNodeWithText("Studio").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(voice to "organisation", joined) }
+
+        // When already joined, tapping the row opens the active VoiceCallSheet and displays Connected badge.
+        compose.runOnIdle {
+            voiceCall = VoiceCallSnapshot(
+                phase = VoiceSessionPhase.CONNECTED,
+                target = VoiceCallTarget("organisation", voice.id, voice.name, "!studio:example.org"),
+            )
+        }
+        compose.onNodeWithText(text(R.string.voice_call_connected_badge)).assertIsDisplayed()
+        compose.onNodeWithText("Studio").performClick()
+        compose.runOnIdle { assertEquals(1, openedSheet) }
     }
 
     @Test

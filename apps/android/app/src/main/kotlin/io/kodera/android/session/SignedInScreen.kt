@@ -94,7 +94,10 @@ import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.client.ChannelPollSession
 import io.kodera.android.client.DocsWorkspaceSession
 import io.kodera.android.client.SoundPreferencesSession
+import io.kodera.android.client.VoiceAudioRoute
 import io.kodera.android.client.VoiceCallDockSession
+import io.kodera.android.client.VoiceCallSnapshot
+import io.kodera.android.client.VoiceSessionPhase
 import io.kodera.android.client.WorkspaceChannel
 import io.kodera.android.client.WorkspaceChannelLifecycle
 import io.kodera.android.client.WorkspacePreferencesSession
@@ -112,7 +115,11 @@ import io.kodera.android.ui.kit.KMarkTileSize
 import io.kodera.android.ui.kit.kHitTarget
 import io.kodera.android.ui.screens.ChannelListScreen
 import io.kodera.android.ui.screens.AppearanceSheet
+import io.kodera.android.ui.screens.VoiceCallBar
+import io.kodera.android.ui.screens.VoiceCallEndedBanner
+import io.kodera.android.ui.screens.VoiceCallSheet
 import io.kodera.android.ui.screens.YouScreen
+import io.kodera.android.ui.screens.nextVoiceAudioRoute
 import io.kodera.android.ui.theme.CielBadgePill
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
@@ -160,6 +167,12 @@ fun SignedInScreen(
     },
     onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
     onCloseChannel: (() -> Unit)? = null,
+    voiceCall: VoiceCallSnapshot = VoiceCallSnapshot(),
+    onEnterVoiceChannel: ((WorkspaceChannel, String) -> Unit)? = null,
+    onToggleVoiceMute: () -> Unit = {},
+    onSelectVoiceAudioRoute: (VoiceAudioRoute) -> Unit = {},
+    onLeaveVoiceChannel: () -> Unit = {},
+    onDismissVoiceEndedNotice: () -> Unit = {},
     onActivateProximity: (() -> Unit)? = null,
     onLeaveProximity: (() -> Unit)? = null,
     canActivateProximity: Boolean = true,
@@ -212,6 +225,19 @@ fun SignedInScreen(
     if (router.route == AppRoute.Appearance) {
         AppearanceSheet(onDismissRequest = { router.back(onCloseChannel ?: {}) })
     }
+    var voiceSheetOpen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(voiceCall.isActive) {
+        if (!voiceCall.isActive) voiceSheetOpen = false
+    }
+    if (voiceSheetOpen && voiceCall.isActive) {
+        VoiceCallSheet(
+            snapshot = voiceCall,
+            onToggleMute = onToggleVoiceMute,
+            onSelectAudioRoute = onSelectVoiceAudioRoute,
+            onLeave = onLeaveVoiceChannel,
+            onDismiss = { voiceSheetOpen = false },
+        )
+    }
     Column(Modifier.fillMaxSize()) {
         if (signOutFinishing) SignOutFinishingBanner(onSignOutRetry)
         if (router.otherWorkspaceNotice || router.unsupportedNotice) KBanner(
@@ -259,17 +285,36 @@ fun SignedInScreen(
                 label = "signedInSurfaceTransition",
             ) { targetConversation ->
                 if (targetConversation != null && onCloseChannel != null) {
-                    CompositionLocalProvider(
-                        LocalSafetyReportActions provides reportActions,
-                        LocalAbuseReportAttempts provides safetyController?.let { it::abuseReportAttempt },
-                    ) {
-                        ChannelConversationScreen(
-                            controller = targetConversation,
-                            onBack = navigateBack,
-                            confidentialController = activeConfidentialConversation?.takeIf {
-                                it.scope.key == targetConversation.scope.key
-                            },
-                        )
+                    Column(Modifier.fillMaxSize()) {
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            CompositionLocalProvider(
+                                LocalSafetyReportActions provides reportActions,
+                                LocalAbuseReportAttempts provides safetyController?.let { it::abuseReportAttempt },
+                            ) {
+                                ChannelConversationScreen(
+                                    controller = targetConversation,
+                                    onBack = navigateBack,
+                                    confidentialController = activeConfidentialConversation?.takeIf {
+                                        it.scope.key == targetConversation.scope.key
+                                    },
+                                )
+                            }
+                        }
+                        if (voiceCall.isActive) {
+                            VoiceCallBar(
+                                snapshot = voiceCall,
+                                onExpand = { voiceSheetOpen = true },
+                                onToggleMute = onToggleVoiceMute,
+                                onCycleAudioRoute = { onSelectVoiceAudioRoute(nextVoiceAudioRoute(voiceCall)) },
+                                onLeave = onLeaveVoiceChannel,
+                            )
+                        } else if (voiceCall.phase == VoiceSessionPhase.ENDED && voiceCall.problem != null) {
+                            VoiceCallEndedBanner(
+                                snapshot = voiceCall,
+                                onDismiss = onDismissVoiceEndedNotice,
+                                modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
+                            )
+                        }
                     }
                     return@AnimatedContent
                 }
@@ -307,6 +352,9 @@ fun SignedInScreen(
                                         onRefresh = onWorkspaceRetry,
                                         onOpenProximity = openProximity.takeIf { voluntaryProximityController != null },
                                         onOpenChannel = onOpenChannel,
+                                        voiceCall = voiceCall,
+                                        onEnterVoiceChannel = onEnterVoiceChannel,
+                                        onOpenActiveVoiceCall = { voiceSheetOpen = true },
                                         onSignOutWorkspace = onSignOutWorkspace?.let { signOutWorkspace ->
                                             { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
                                         },
@@ -363,6 +411,21 @@ fun SignedInScreen(
                                     }
                                 }
                             }
+                        }
+                        if (voiceCall.isActive) {
+                            VoiceCallBar(
+                                snapshot = voiceCall,
+                                onExpand = { voiceSheetOpen = true },
+                                onToggleMute = onToggleVoiceMute,
+                                onCycleAudioRoute = { onSelectVoiceAudioRoute(nextVoiceAudioRoute(voiceCall)) },
+                                onLeave = onLeaveVoiceChannel,
+                            )
+                        } else if (voiceCall.phase == VoiceSessionPhase.ENDED && voiceCall.problem != null) {
+                            VoiceCallEndedBanner(
+                                snapshot = voiceCall,
+                                onDismiss = onDismissVoiceEndedNotice,
+                                modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
+                            )
                         }
                         WorkspaceNavigationBar(selected = selectedTab, onSelect = ::selectTab)
                     }

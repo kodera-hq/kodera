@@ -70,6 +70,10 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            ndk {
+                // Ship only qualified mobile ABIs in Release APK/AAB (matches g03-size-provenance.md / D-G3).
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
         }
     }
     compileOptions {
@@ -93,6 +97,12 @@ android {
         compose = true
         buildConfig = true
     }
+    packaging {
+        jniLibs {
+            // Strip legacy ABIs bundled by transitive JNA that Android no longer targets.
+            excludes += setOf("lib/armeabi/**", "lib/mips/**", "lib/mips64/**")
+        }
+    }
 }
 
 kotlin {
@@ -101,6 +111,7 @@ kotlin {
 
 dependencies {
     implementation(project(":client"))
+    implementation("io.livekit:livekit-android:2.31.0")
     implementation("net.openid:appauth:0.11.1")
     // AppAuth's own Android dependencies, declared at current stable so Dependabot tracks them;
     // AppAuth 0.11.1 alone would resolve 1.3.0 of each.
