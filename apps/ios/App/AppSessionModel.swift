@@ -47,21 +47,46 @@ final class AppSessionModel: ObservableObject {
     /// Why the last attempt did not end signed in, as a catalogue key.
     @Published private(set) var noticeKey: String?
     @Published private(set) var signOutFinishing = false
-    @Published private(set) var workspaceSignOutNotice: String?
+    @Published var workspaceSignOutNotice: String?
+    @Published var knownSpaces: [KnownSpace] = []
+    @Published var activeSpaceKey: String?
+    @Published var pendingLeaveCallSwitch: PendingSpaceSwitch?
+    @Published var isPresentingAddSpaceSheet = false
+    @Published var pendingReauthSpace: KnownSpace?
+    @Published var isAddingSpace = false
+    @Published var addSpaceNoticeKey: String?
+    @Published var voiceCallTeardownUnresolved = false
+    var additionalSignInTask: Task<Void, Never>?
+    var additionalSignInAttempt: SignInAttempt?
+    var isCancellingAdditionalSignIn = false
+    var additionalSignInCancelTask: Task<Void, Never>?
+    var knownSpaceDirectoryCache = KnownSpaceDirectory()
+    var signedOutSpaceKeys: Set<String> = []
+    var pendingSpaceTransitions: Int = 0
+    var pendingVoiceTeardownTask: Task<Bool, Never>?
+    var isVoiceTeardownInFlight = false
+    var pendingFailedIssuerOidcCleanups: Set<String> = []
+    var pendingFailedIssuerVaultCleanups: Set<String> = []
+    var hasPendingSignOutReplay = false
     private var signOutReplayTask: Task<Void, Never>?
     private var signOutReplayFence: SessionFence?
-    private var signingOut = false
-    private var requestingAccountDeletion = false
+    var signingOut = false
+    var requestingAccountDeletion = false
     private var retiringRealm = false
     private var realmOnlySignOutID: UUID?
     private var detachedGrant: DetachedRealmGrant?
     private var retirementRequesterBasis: CoreRequester?
     private static let explicitRetirementKey = "io.kodera.app.session.explicit_retirement"
+    static let globalRetirementMarkerKey = "io.kodera.app.session.global_retirement_marker"
+    static let failedIssuerOidcCleanupsKey = "io.kodera.app.session.failed_issuer_oidc_cleanups"
+    static let failedIssuerVaultCleanupsKey = "io.kodera.app.session.failed_issuer_vault_cleanups"
 
     let configuration: AppConfiguration
-    private let service: (any SignInService)?
+    let service: (any SignInService)?
     private let store: any TokenStore
-    private let defaults: UserDefaults
+    let issuerStore: (any MultiIssuerTokenStore)?
+    let knownSpaceDirectoryQueue: KnownSpaceDirectoryPersistenceQueue?
+    let defaults: UserDefaults
     typealias RequesterFactory = @MainActor (String, LoopbackPolicy, any SignInService) throws -> CoreRequester
     private let fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)?
     private let requesterFactory: RequesterFactory
@@ -71,7 +96,7 @@ final class AppSessionModel: ObservableObject {
     let voiceVideoTrackRegistry: LiveKitVideoTrackRegistry?
     @Published var isPresentingVoiceCallSheet = false
     private let voiceGrantRouter: VoiceGrantRouter
-    private var voiceCallTask: Task<Void, Never>?
+    var voiceCallTask: Task<Void, Never>?
     @Published private(set) var isPreparingProximity = false
     @Published private(set) var proximityPreparationErrorKey: String?
     private var proximityTask: Task<UInt64?, Never>?
@@ -87,10 +112,10 @@ final class AppSessionModel: ObservableObject {
     /// Completion includes the coordinator reducer and synchronous App effects; actions remain Void.
     private static let vaultDeviceIdDefaultsKey = "io.kodera.app.session.vault_device_id"
     private static let pushDeviceIdDefaultsKey = "io.kodera.app.session.push_device_id"
-    private static let vaultUnwipedDefaultsKey = "io.kodera.app.session.vault_unwiped"
+    static let vaultUnwipedDefaultsKey = "io.kodera.app.session.vault_unwiped"
     /// Set when the confidential trust store wipe failed during sign-out or account deletion
     /// so `retryVaultWipe` retries it cleanly (even on an issuerless path) without stranding in `SessionNotWiped`.
-    private static let trustStoreUnwipedDefaultsKey = "io.kodera.app.session.confidential_trust_unwiped"
+    static let trustStoreUnwipedDefaultsKey = "io.kodera.app.session.confidential_trust_unwiped"
     /// This install's session vault was wiped (first launch) or has been written since: a cleared first-launch
     /// marker (`FirstLaunch.requireWipe`, an OIDC copy that must go) is then never read as a reinstall, and the
     /// whole vault, every issuer's sessions, keys and installation IDs included, is never wiped for it.
@@ -144,7 +169,7 @@ final class AppSessionModel: ObservableObject {
     typealias ConfidentialTrustStoreWipe = @Sendable () throws -> Void
     private let confidentialConversationControllerFactory: ConfidentialConversationControllerFactory?
     private let confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory?
-    private let confidentialTrustStoreWipe: ConfidentialTrustStoreWipe
+    let confidentialTrustStoreWipe: ConfidentialTrustStoreWipe
 #if DEBUG
     typealias KeyBackupServiceFactory = @MainActor () -> any KeyBackupService
     /// Injectable DEBUG seam so development builds and integration tests can wire a live
@@ -167,7 +192,7 @@ final class AppSessionModel: ObservableObject {
     private var maintenanceByWorkspace: [String: SessionFence] = [:]
     private var wasInBackground = false
     private let workspaceAuthority = SessionEpoch()
-    private let sessionVault: KeychainSessionVault
+    let sessionVault: KeychainSessionVault
     private var vaultUnwiped = false
     private var activeSessionFence: SessionFence
     /// The signed-in session's own fence, for account-wide outcomes (a `403`'s record and removal, a recovery
@@ -189,7 +214,7 @@ final class AppSessionModel: ObservableObject {
     private(set) var sessionEndObservation: Task<Void, Never>?
     private var sessionEndListenerRegistered = false
     private static let wipeIssuerKey = "io.kodera.app.session.vault_wipe_issuer"
-    private var vaultIssuer: String?
+    var vaultIssuer: String?
     private var vaultSubject: String?
     private var activeVaultOrganisationId: String?
     private var registeredPushDeviceId: String?
@@ -220,7 +245,7 @@ final class AppSessionModel: ObservableObject {
     private var pendingOrganisationSelection: (id: String?, slug: String?) = (nil, nil)
     /// The signed-in session's Core clients: one `CoreRequester`, bound to the configured Core origin and
     /// shared by every Core client of that session. Nil when signed out or when Core is not configured.
-    private var core: CoreClients? {
+    var core: CoreClients? {
         // A requester let go of, by leaving its session or by a replacement, is invalidated on the spot: a
         // client that still holds it sends nothing more, so no bearer outlives the session that owned it.
         didSet {
@@ -232,6 +257,7 @@ final class AppSessionModel: ObservableObject {
                 left.invalidate()
                 rotateSessionFence()
                 loadedWorkspaceKey = nil
+                coreChannelRoomRegistry.clear()
                 proximityRadioSession.statusNote = ""
                 resetProximity()
                 disconnectVoiceCallForAccountBoundary()
@@ -242,7 +268,7 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
-    private struct CoreClients: Sendable {
+    struct CoreClients: Sendable {
         let session: Session
         let requester: CoreRequester
         let me: CoreMeClient
@@ -252,10 +278,11 @@ final class AppSessionModel: ObservableObject {
 
     convenience init(configuration: AppConfiguration) {
         let store = KeychainTokenStore()
+        let issuerStore = KeychainMultiIssuerTokenStore(legacyStore: store, loopback: AppConfiguration.loopback)
         let service: KoderaSignInService?
         if let signIn = configuration.signIn {
             let backend = AppAuthBackend(presenter: { Self.presentingViewController() })
-            service = KoderaSignInService(configuration: signIn, store: store, backend: backend)
+            service = KoderaSignInService(configuration: signIn, issuerStore: issuerStore, backend: backend)
         } else {
             service = nil
         }
@@ -265,7 +292,8 @@ final class AppSessionModel: ObservableObject {
             try CoreRequester(coreApiOrigin: origin, loopback: policy, tokens: service)
         }, sessionVault: KeychainSessionVault(),
                   matrixSsoAuthorizerFactory: { fence in ssoBackend.makeAuthorizer(fence: fence) },
-                  matrixAccessEndedStore: Self.productionMatrixAccessEndedStore())
+                  matrixAccessEndedStore: Self.productionMatrixAccessEndedStore(),
+                  issuerStore: issuerStore)
     }
 
     /// The file under Application Support (where that directory cannot be had, a record that fails every read
@@ -301,7 +329,8 @@ final class AppSessionModel: ObservableObject {
          voiceCallSystemBridge: (any VoiceCallSystemBridge)? = nil,
          voiceGrantProvider: VoiceCallSession.GrantProvider? = nil,
          voiceCameraPermissionProvider: (@MainActor () async -> Bool)? = nil,
-         confidentialTrustStoreWipe: ConfidentialTrustStoreWipe? = nil) {
+         confidentialTrustStoreWipe: ConfidentialTrustStoreWipe? = nil,
+         issuerStore: (any MultiIssuerTokenStore)? = nil) {
         self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
             gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
         )
@@ -337,6 +366,9 @@ final class AppSessionModel: ObservableObject {
         self.configuration = configuration
         self.service = service
         self.store = store
+        let resolvedIssuerStore = issuerStore ?? (service as? KoderaSignInService)?.multiIssuerStore
+        self.issuerStore = resolvedIssuerStore
+        self.knownSpaceDirectoryQueue = resolvedIssuerStore.map { KnownSpaceDirectoryPersistenceQueue(store: $0) }
         self.defaults = defaults
         self.channels = channels
         self.requesterFactory = requesterFactory
@@ -365,6 +397,10 @@ final class AppSessionModel: ObservableObject {
         self.sessionEnds = sessionEnds
         self.vaultUnwiped = defaults.bool(forKey: Self.vaultUnwipedDefaultsKey)
         Self.markLaunchedInstall(defaults)
+        self.loadPendingFailedIssuerCleanups()
+        self.voiceCallSession.onTeardownStarted = { [weak self] verifiedTask in
+            self?.registerVoiceTeardownBarrier(verifiedTask)
+        }
         self.proximityRadioSession.onAuthenticatedRebootstrapRequired = { [weak self] deadline in
             self?.prepareProximity(renewUntil: deadline)
         }
@@ -497,6 +533,14 @@ final class AppSessionModel: ObservableObject {
                         self.proximityRadioSession.statusNote = ""
                     }
                     self.loadedWorkspaceKey = nextKey
+                    if case let .signedIn(activeSession) = self.phase,
+                       let profile = self.channels.loadedMemberProfile {
+                        self.syncKnownSpacesFromLoadedProfile(
+                            session: activeSession,
+                            profile: profile,
+                            activeOrganisation: self.channels.loadedOrganisation
+                        )
+                    }
                 }
                 if let scope = self.proximityScope {
                     guard case .loaded = state.member, case let .loaded(snapshot) = state.workspace,
@@ -576,6 +620,10 @@ final class AppSessionModel: ObservableObject {
     /// Cancels and drains all session, workspace, channel and foreground maintenance tasks for test teardown.
     func stopForTeardown() async {
         let resolutionTasks = Array(reportSenderResolution.tasks.values)
+        additionalSignInTask?.cancel()
+        additionalSignInTask = nil
+        additionalSignInCancelTask?.cancel()
+        additionalSignInCancelTask = nil
         voiceCallTask?.cancel()
         voiceCallTask = nil
         await voiceCallSession.disconnectForAccountBoundary()
@@ -643,6 +691,15 @@ final class AppSessionModel: ObservableObject {
         guard let service else { phase = .signedOut; return }
         await listenToSessionEnds(of: service)
         guard phase == .restoring, !requestingAccountDeletion, let context = channels.beginAuthentication() else { return }
+        if let marker = loadGlobalRetirementMarker() {
+            guard await recoverGlobalRetirement(marker: marker, service: service) else {
+                channels.completeAuthentication(context, failed: true) {
+                    phase = .signedOut
+                    noticeKey = "session.not_wiped"
+                }
+                return
+            }
+        }
         if let issuer = defaults.string(forKey: Self.explicitRetirementKey),
            let service = service as? KoderaSignInService {
             guard await recoverRetirement(issuer: issuer, service: service) else {
@@ -663,7 +720,7 @@ final class AppSessionModel: ObservableObject {
             defaults.set(true, forKey: Self.reinstallVaultWipePendingKey)
         }
         do throws(TokenStoreFailure) {
-            try FirstLaunch.wipeIfNewInstall(store: store, defaults: defaults)
+            try FirstLaunch.wipeIfNewInstall(store: store, issuerStore: issuerStore, defaults: defaults)
         } catch {
             channels.completeAuthentication(context, failed: true) {
                 phase = .signedOut
@@ -721,13 +778,21 @@ final class AppSessionModel: ObservableObject {
         let result: Result<Session?, SessionNotWiped>
         do throws(SessionNotWiped) { result = .success(try await service.resume()) }
         catch { result = .failure(error) }
+        await hydrateKnownSpacesFromStore()
         let subject: String?
         if case .success(.some) = result { subject = await service.authenticatedSubject() } else { subject = nil }
         let failed: Bool
         if case .failure = result { failed = true } else { failed = false }
         channels.completeAuthentication(context, failed: failed, notWiped: failed) {
             switch result {
-            case let .success(.some(session)): enter(session, subject: subject)
+            case let .success(.some(session)):
+                if let canonical = canonicalIssuerKey(session.issuer),
+                   knownSpaceDirectoryCache.activeIssuer == canonical,
+                   let restoredOrgId = knownSpaceDirectoryCache.activeOrganisationId,
+                   !isWorkspaceTombstoned(restoredOrgId, issuer: canonical) {
+                    pendingOrganisationSelection = (restoredOrgId, nil)
+                }
+                enter(session, subject: subject)
             case .success(.none): phase = .signedOut; retrySignOut()
             case .failure: break // The coordinator synchronously emitted the distinct wipe-required effect.
             }
@@ -736,6 +801,20 @@ final class AppSessionModel: ObservableObject {
 
     func signIn(issuer: String, organisationId: String? = nil, organisationSlug: String? = nil, prompt: AuthPrompt? = nil) {
         guard let service, !signingOut, !requestingAccountDeletion, phase == .signedOut else { return }
+        if let marker = loadGlobalRetirementMarker() {
+            let previous = signOutTask
+            signOutReplayFence?.invalidate()
+            signOutTask = Task {
+                await previous?.value
+                if await recoverGlobalRetirement(marker: marker, service: service) {
+                    signIn(issuer: issuer,
+                           organisationId: organisationId, organisationSlug: organisationSlug, prompt: prompt)
+                } else {
+                    noticeKey = "session.not_wiped"
+                }
+            }
+            return
+        }
         if realmOnlySignOutID == nil, let retiringIssuer = defaults.string(forKey: Self.explicitRetirementKey),
            let concrete = service as? KoderaSignInService {
             let previous = signOutTask
@@ -787,7 +866,7 @@ final class AppSessionModel: ObservableObject {
             if !defaults.bool(forKey: FirstLaunch.markerKey) {
                 // The launch's OIDC wipe failed too: the old installation's grant goes before its vault does.
                 do throws(TokenStoreFailure) {
-                    try FirstLaunch.wipeIfNewInstall(store: store, defaults: defaults)
+                    try FirstLaunch.wipeIfNewInstall(store: store, issuerStore: issuerStore, defaults: defaults)
                 } catch {
                     channels.completeAuthentication(context, failed: true) {
                         phase = .signedOut
@@ -946,6 +1025,7 @@ final class AppSessionModel: ObservableObject {
         resetReportSenderResolution()
         if let issuer = vaultIssuer, let subject = vaultSubject,
            let selected = id ?? channels.loadedMemberProfile?.organisations.first(where: { $0.slug == slug })?.id {
+            clearWorkspaceTombstone(organisationId: selected, issuer: issuer)
             try? sessionVault.reopenWorkspace(issuer: issuer, subject: subject, organisationId: selected)
         }
         workspaceSignOutNotice = nil
@@ -1068,6 +1148,27 @@ final class AppSessionModel: ObservableObject {
             guard !fence.isInvalidated, !Task.isCancelled else { return false }
             guard !workspaceIsSignedOut(organisationId, issuer: issuer, subject: subject),
                   maintenanceByWorkspace[organisationId] == nil else { continue }
+            // F7: Check local sealed metadata for `exchangeIsDue` BEFORE building any network
+            // transport or issuing preliminary Core tenant-resolution requests for inactive spaces!
+            let now = matrixSessionExchange.wallClock()
+            let orgBindings = bindings.filter {
+                $0.organisationId == organisationId
+                    && $0.account.userId == "@\(subject):\($0.account.serverName)"
+            }
+            var hasDueExchangedSession = false
+            for candidateBinding in orgBindings {
+                do {
+                    if let row = try sessionVault.existingSession(candidateBinding),
+                       MatrixSessionExchangeEndpoint.isExchangedDevice(row.deviceId),
+                       Self.exchangeIsDue(row, now: now) {
+                        hasDueExchangedSession = true
+                        break
+                    }
+                } catch {
+                    complete = false
+                }
+            }
+            guard hasDueExchangedSession else { continue }
             let workspaceFence = SessionFence()
             maintenanceByWorkspace[organisationId] = workspaceFence
             let registered = fence.registerCancellation { workspaceFence.invalidate() }
@@ -1671,6 +1772,10 @@ final class AppSessionModel: ObservableObject {
 
     func signOut() {
         guard !signingOut, !channels.isAuthenticating, case let .signedIn(session) = phase, let service else { return }
+        if service.supportsMultiIssuer {
+            signOutAllMultiIssuer(activeSession: session, service: service)
+            return
+        }
         signingOut = true
         workspaceSignOutNotice = nil
         resetProximity()
@@ -1813,11 +1918,102 @@ final class AppSessionModel: ObservableObject {
         retirementRequesterBasis = nil
     }
 
+    private func signOutAllMultiIssuer(activeSession session: Session, service: any SignInService) {
+        signingOut = true
+        workspaceSignOutNotice = nil
+        pendingLeaveCallSwitch = nil
+        isPresentingAddSpaceSheet = false
+        pendingReauthSpace = nil
+        additionalSignInAttempt = nil
+        isAddingSpace = false
+        additionalSignInTask?.cancel()
+        additionalSignInTask = nil
+
+        // Lock-free global retirement barrier + directory deletion barrier BEFORE any async work.
+        service.beginGlobalSignOut(retiringOwner: nil)
+        knownSpaceDirectoryQueue?.raiseSignOutDeletionBarrier()
+        persistGlobalRetirementMarker(activeIssuer: session.issuer)
+
+        resetProximity()
+        disconnectVoiceCallForAccountBoundary()
+        let departure = proximityDepartureTask
+        let pushDeviceId = registeredPushDeviceId ?? defaults.string(forKey: Self.pushDeviceIdDefaultsKey)
+        let retiringFence = rotateSessionFence()
+        rotateSignInFence()
+        closeChannel()
+        signOutReplayFence?.invalidate()
+        let fence = SessionFence()
+        signOutReplayFence = fence
+
+        // Wipe ALL issuers' vault slots + confidential trust store.
+        defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
+        registeredPushDeviceId = nil
+        var vaultWiped = true
+        do {
+            try sessionVault.retireSessions(issuer: nil) {
+                retiringFence.invalidate()
+            }
+            do {
+                try confidentialTrustStoreWipe()
+                defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+            } catch {
+                defaults.set(true, forKey: Self.trustStoreUnwipedDefaultsKey)
+                vaultWiped = false
+            }
+            if vaultWiped {
+                vaultUnwiped = false
+                defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+            }
+        } catch {
+            vaultWiped = false
+            vaultUnwiped = true
+            defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
+        }
+
+        let requester = configuration.coreApiOrigin.flatMap {
+            try? requesterFactory($0, AppConfiguration.loopback, service)
+        }
+        let context = channels.beginSignOut()
+        knownSpaces = []
+        activeSpaceKey = nil
+        signedOutSpaceKeys = []
+        knownSpaceDirectoryCache = KnownSpaceDirectory()
+        updateSignOutFinishing()
+
+        signOutTask = Task {
+            await departure?.value
+            await knownSpaceDirectoryQueue?.drainBarrier()
+            await replayRetirement(issuer: nil, requester: requester, fence: fence, detached: nil, liveService: service)
+            await revokePushWakeup(pushDeviceId, requester: requester)
+            requester?.invalidate()
+            let oidcWiped = await service.signOutAllStrict()
+            let remainingVaults = (try? sessionVault.hasAnyStoredSessions()) ?? true
+            let remainingGrants = issuerStore?.hasAnyStoredGrant() ?? false
+            let allWiped = vaultWiped && oidcWiped && !remainingVaults && !remainingGrants
+            if allWiped {
+                clearGlobalRetirementMarker()
+                pendingFailedIssuerOidcCleanups.removeAll()
+                pendingFailedIssuerVaultCleanups.removeAll()
+                savePendingFailedIssuerCleanups()
+                defaults.removeObject(forKey: Self.explicitRetirementKey)
+            }
+            signingOut = false
+            updateSignOutFinishing()
+            if let context { channels.completeSignOut(context, notWiped: !allWiped) }
+        }
+    }
+
     private func updateSignOutFinishing() {
-        signOutFinishing = vaultUnwiped || defaults.string(forKey: Self.explicitRetirementKey) != nil
+        let unfilteredPendingSignOuts = (try? sessionVault.pendingSignOuts().isEmpty) != true
+        hasPendingSignOutReplay = unfilteredPendingSignOuts
+        signOutFinishing = vaultUnwiped
+            || defaults.string(forKey: Self.explicitRetirementKey) != nil
+            || loadGlobalRetirementMarker() != nil
             || defaults.bool(forKey: Self.trustStoreUnwipedDefaultsKey)
             || ((try? sessionVault.hasPendingLocalRetirement()) != false)
-            || ((try? sessionVault.pendingSignOuts().isEmpty) != true)
+            || hasPendingSignOutReplay
+            || !pendingFailedIssuerOidcCleanups.isEmpty
+            || !pendingFailedIssuerVaultCleanups.isEmpty
     }
 
     private func replayRetirement(issuer: String?, requester: CoreRequester?, fence: SessionFence,
@@ -1868,10 +2064,17 @@ final class AppSessionModel: ObservableObject {
                 parent.unregisterCancellation(registration)
                 updateSignOutFinishing()
             }
+            if let marker = loadGlobalRetirementMarker(), let service {
+                _ = await recoverGlobalRetirement(marker: marker, service: service)
+                return
+            }
             if let issuer = defaults.string(forKey: AppSessionModel.explicitRetirementKey),
                let concrete = service as? KoderaSignInService {
                 _ = await recoverRetirement(issuer: issuer, service: concrete)
                 return
+            }
+            if !pendingFailedIssuerOidcCleanups.isEmpty || !pendingFailedIssuerVaultCleanups.isEmpty {
+                await retryPendingFailedIssuerCleanups()
             }
             if vaultUnwiped {
                 do {
@@ -1921,6 +2124,7 @@ final class AppSessionModel: ObservableObject {
         do {
             others = try profile.organisations.filter {
                 guard $0.id != organisation.id else { return false }
+                guard !isWorkspaceTombstoned($0.id, issuer: issuer) else { return false }
                 return try !sessionVault.workspaceIsRetired(issuer: issuer, subject: subject, organisationId: $0.id)
             }
         } catch {
@@ -1928,7 +2132,30 @@ final class AppSessionModel: ObservableObject {
             updateSignOutFinishing()
             return
         }
-        guard !others.isEmpty else { signOut(); return }
+        if others.isEmpty {
+            // Check if healthy sibling spaces on OTHER issuers exist in multi-issuer mode.
+            if let service, service.supportsMultiIssuer, let canonical = canonicalIssuerKey(issuer) {
+                let siblingCandidates = knownSpaces.filter { candidate in
+                    guard let candidateIssuer = candidate.canonicalIssuer(loopback: AppConfiguration.loopback) else { return false }
+                    return candidateIssuer != canonical
+                        && !candidate.needsReauth
+                        && !pendingFailedIssuerOidcCleanups.contains(candidateIssuer)
+                        && !pendingFailedIssuerVaultCleanups.contains(candidateIssuer)
+                        && !isWorkspaceTombstoned(candidate.organisationId, issuer: candidateIssuer)
+                }
+                if !siblingCandidates.isEmpty {
+                    signOutDedicatedIssuerWorkspace(
+                        issuer: canonical,
+                        organisation: organisation,
+                        siblingCandidates: siblingCandidates,
+                        service: service
+                    )
+                    return
+                }
+            }
+            signOut()
+            return
+        }
         guard let requester = core?.requester, let parts = vaultBindingParts() else {
             workspaceSignOutNotice = "session.workspace_sign_out_retry"
             return
@@ -1997,9 +2224,99 @@ final class AppSessionModel: ObservableObject {
                 return
             }
             workspaceSignOutNotice = nil
+            if let spaceKey = makeSpaceKey(issuer: binding.issuer, organisationId: organisation.id) {
+                signedOutSpaceKeys.insert(spaceKey)
+                knownSpaces.removeAll { $0.spaceKey(loopback: AppConfiguration.loopback) == spaceKey }
+                persistCurrentKnownSpaceDirectory()
+            }
             channels.selectOrganisation(id: others.first?.id)
             updateSignOutFinishing()
             retrySignOut()
+        }
+    }
+
+    private func signOutDedicatedIssuerWorkspace(
+        issuer canonicalIssuer: String,
+        organisation: MemberOrganisation,
+        siblingCandidates: [KnownSpace],
+        service: any SignInService
+    ) {
+        signingOut = true
+        workspaceSignOutNotice = nil
+        pendingSpaceTransitions += 1
+        let retiringFence = rotateSessionFence()
+        rotateSignInFence()
+        resetProximity()
+        disconnectVoiceCallForAccountBoundary()
+        closeChannel()
+        coreChannelRoomRegistry.clear()
+        resetParityControllers(clearPendingIncoming: true)
+
+        var vaultOk = true
+        do {
+            try sessionVault.retireSessions(issuer: canonicalIssuer) {
+                retiringFence.invalidate()
+            }
+            pendingFailedIssuerVaultCleanups.remove(canonicalIssuer)
+        } catch {
+            vaultOk = false
+            pendingFailedIssuerVaultCleanups.insert(canonicalIssuer)
+        }
+
+        // Remove all spaces belonging to the retired issuer from the local directory.
+        knownSpaces.removeAll { $0.canonicalIssuer(loopback: AppConfiguration.loopback) == canonicalIssuer }
+        knownSpaceDirectoryCache = knownSpaceDirectoryCache.updating(
+            spaces: knownSpaces,
+            knownIssuers: knownSpaceDirectoryCache.knownIssuers.subtracting([canonicalIssuer])
+        )
+        persistCurrentKnownSpaceDirectory()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.signingOut = false
+                self.pendingSpaceTransitions -= 1
+                self.savePendingFailedIssuerCleanups()
+                self.updateSignOutFinishing()
+            }
+
+            let oidcOk = await service.signOutIssuer(canonicalIssuer)
+            if oidcOk {
+                self.pendingFailedIssuerOidcCleanups.remove(canonicalIssuer)
+            } else {
+                self.pendingFailedIssuerOidcCleanups.insert(canonicalIssuer)
+            }
+            self.savePendingFailedIssuerCleanups()
+
+            // Iterate all distinct sibling issuer candidates and activate the first healthy sibling.
+            var seenIssuers = Set<String>()
+            for candidate in siblingCandidates {
+                guard let candidateIssuer = candidate.canonicalIssuer(loopback: AppConfiguration.loopback),
+                      seenIssuers.insert(candidateIssuer).inserted else { continue }
+                let outcome = await service.switchIssuer(to: candidateIssuer) { true }
+                if case let .switched(siblingSession, resolvedSubject) = outcome {
+                    self.clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
+                    self.activeSpaceKey = KnownSpace.makeSpaceKey(
+                        canonicalIssuer: candidateIssuer,
+                        organisationId: candidate.organisationId
+                    )
+                    self.knownSpaceDirectoryCache = self.knownSpaceDirectoryCache.updating(
+                        activeIssuer: .some(candidateIssuer),
+                        activeOrganisationId: .some(candidate.organisationId)
+                    )
+                    self.persistCurrentKnownSpaceDirectory()
+                    self.pendingOrganisationSelection = (candidate.organisationId, candidate.slug)
+                    self.enter(siblingSession, subject: resolvedSubject)
+                    if !oidcOk || !vaultOk {
+                        self.workspaceSignOutNotice = "session.sign_out_finishing"
+                    }
+                    return
+                }
+            }
+
+            // No sibling could be activated: land cleanly signed out.
+            self.phase = .signedOut
+            self.noticeKey = (oidcOk && vaultOk) ? nil : "session.not_wiped"
         }
     }
 
@@ -2173,6 +2490,10 @@ final class AppSessionModel: ObservableObject {
     /// Joins an ordinary voice channel (or opens the active voice sheet if already joined).
     /// Fails closed on confidential or unclassified channels (`D-G5`/`R2`). Survives channel & tab switches.
     func enterVoiceChannel(_ channel: WorkspaceChannel, organisationId: String) {
+        guard !voiceCallTeardownUnresolved,
+              !voiceCallSession.hasUnresolvedTeardownFailure,
+              !isVoiceTeardownInFlight,
+              pendingSpaceTransitions == 0 else { return }
         guard channel.kind == .audio, channel.lifecycle == .active else { return }
         guard case .signedIn = phase, !workspaceIsSignedOut(organisationId) else { return }
         // Resolve the authoritative channel from the current loaded workspace when present so a
@@ -2690,6 +3011,13 @@ final class AppSessionModel: ObservableObject {
     func confirmIncomingInvite() async {
         await invitationsController.confirmIncomingInvite(client: makeInvitationsClient()) { [weak self] organisationId in
             guard let self else { return }
+            if self.voiceCallSession.isActive,
+               self.channels.loadedOrganisation?.id != organisationId {
+                let label = self.knownSpaces.first(where: { $0.organisationId == organisationId })?.name
+                    ?? NSLocalizedString("workspace.title", comment: "")
+                self.pendingLeaveCallSwitch = .incomingInvite(organisationId: organisationId, label: label)
+                return
+            }
             self.selectOrganisation(id: organisationId)
         }
     }
@@ -3969,6 +4297,51 @@ final class AppSessionModel: ObservableObject {
         )
     }
 
+    var loadedOrganisationIdForMultiSpace: String? {
+        channels.loadedOrganisation?.id
+    }
+
+    func setPendingOrganisationSelection(id: String?, slug: String?) {
+        pendingOrganisationSelection = (id, slug)
+    }
+
+    func applyOrganisationSelection(id: String?, slug: String?) {
+        pendingOrganisationSelection = (id, slug)
+        channels.selectOrganisation(id: id, slug: slug)
+    }
+
+    func enterSession(_ session: Session, subject: String?) {
+        enter(session, subject: subject)
+    }
+
+    /// Synchronously invalidates workspace child fences & clears ALL issuer-bound in-memory state
+    /// BEFORE publishing a replacement owner.
+    func clearIssuerBoundStateBeforeOwnerPublish(
+        rotatingSignInFence: Bool,
+        preservingPendingDeepLink: Bool = false
+    ) {
+        if rotatingSignInFence { rotateSignInFence() }
+        _ = rotateSessionFence(preservingPendingDeepLink: preservingPendingDeepLink)
+        workspaceMatrixStart?.task.cancel()
+        workspaceMatrixStart = nil
+        workspaceMatrixTransport = nil
+        activeMatrixTransport = nil
+        activeMatrixSession = nil
+        resolvedTenantSlug = nil
+        activeVaultOrganisationId = nil
+        registeredPushDeviceId = nil
+        loadedWorkspaceKey = nil
+        coreChannelRoomRegistry.clear()
+        reportMembershipId = nil
+        resetReportSenderResolution()
+        closeChannel()
+        confidentialBoundaryTracker.clear()
+        proximityRadioSession.statusNote = ""
+        resetProximity()
+        resetParityControllers(clearPendingIncoming: !preservingPendingDeepLink)
+        router.reset(clearPending: !preservingPendingDeepLink)
+    }
+
     private func enter(_ session: Session, subject: String?) {
         workspaceSignOutNotice = nil
         if defaults.string(forKey: Self.explicitRetirementKey) != nil {
@@ -3984,26 +4357,33 @@ final class AppSessionModel: ObservableObject {
         vaultSubject = subject
         activeVaultOrganisationId = nil
         activeMatrixSession = nil
+        coreChannelRoomRegistry.clear()
         sessionEpoch.advance()
         // A new session never starts with failed sends, whatever path ended the previous one, and nothing of the
         // previous one can write into it: its fence rotates, which releases the previous store for good and
         // invalidates every conversation opened under it.
         rotateSessionFence()
         let clients = coreClients(for: session)
-        let selection = pendingOrganisationSelection
+        let rawSelection = pendingOrganisationSelection
+        let selectionId = rawSelection.id.flatMap { isWorkspaceTombstoned($0, issuer: session.issuer) ? nil : $0 }
+        let exclusionCheck: @MainActor (String) -> Bool = { [weak self] orgId in
+            self?.isWorkspaceTombstoned(orgId, issuer: session.issuer) ?? false
+        }
         core = clients
         if let clients {
             channels.enter(realm: session.realm,
                 requester: clients.requester,
-                preferredOrganisationId: selection.id,
-                preferredSlug: selection.slug,
+                preferredOrganisationId: selectionId,
+                preferredSlug: selectionId == nil && rawSelection.id != nil ? nil : rawSelection.slug,
                 fetchMember: { await clients.me.fetch() },
-                fetchWorkspace: fetchWorkspace ?? { await clients.workspace.fetch(organisationId: $0) })
+                fetchWorkspace: fetchWorkspace ?? { await clients.workspace.fetch(organisationId: $0) },
+                isOrganisationExcluded: exclusionCheck)
         } else {
             channels.enter(realm: session.realm,
                 requester: nil,
-                preferredOrganisationId: selection.id,
-                preferredSlug: selection.slug)
+                preferredOrganisationId: selectionId,
+                preferredSlug: selectionId == nil && rawSelection.id != nil ? nil : rawSelection.slug,
+                isOrganisationExcluded: exclusionCheck)
         }
         phase = .signedIn(session)
         noticeKey = nil

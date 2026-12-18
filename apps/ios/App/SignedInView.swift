@@ -10,6 +10,7 @@ struct SignedInView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.kodera) private var kodera
     @Environment(\.locale) private var locale
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var lastAnnouncement: String? = nil
     @State private var isShowingWorkspaceSearch = false
     @State private var activeInviteTarget: InviteTarget? = nil
@@ -237,9 +238,153 @@ struct SignedInView: View {
             }
             .kSheetChrome(detents: [.medium, .large])
         }
+        .sheet(item: $session.pendingLeaveCallSwitch) { pending in
+            LeaveCallGuardSheet(
+                pending: pending,
+                onConfirm: session.confirmLeaveCallAndContinue,
+                onCancel: session.cancelLeaveCallSwitch
+            )
+            .kSheetChrome()
+        }
+        .sheet(isPresented: $session.isPresentingAddSpaceSheet) {
+            AddSpaceSheet(session: session)
+                .kSheetChrome(detents: [.medium, .large])
+        }
+        .sheet(item: $session.pendingReauthSpace) { space in
+            SpaceReauthSheet(
+                space: space,
+                isBusy: session.isAddingSpace,
+                noticeKey: session.addSpaceNoticeKey,
+                onSignIn: {
+                    session.signInAdditionalSpace(
+                        issuer: space.issuer,
+                        organisationId: space.organisationId,
+                        organisationSlug: space.slug
+                    )
+                },
+                onCancel: {
+                    if session.isAddingSpace { session.cancelAdditionalSignIn() }
+                    session.pendingReauthSpace = nil
+                }
+            )
+            .kSheetChrome()
+        }
     }
 
+    @ViewBuilder
     private var workspaceShell: some View {
+        if horizontalSizeClass == .regular {
+            regularWorkspaceShell
+        } else {
+            compactWorkspaceShell
+        }
+    }
+
+    /// iPad 3-pane layout (`F7`): fixed 64pt Space Rail + `NavigationSplitView` (sidebar 280..380pt + detail).
+    private var regularWorkspaceShell: some View {
+        HStack(spacing: 0) {
+            SpaceRailView(
+                spaces: session.knownSpaces,
+                activeSpaceKey: session.activeSpaceKey,
+                onSelectSpace: { session.switchToSpace($0) },
+                onAddSpace: session.configuration.signIn != nil ? { session.requestAddSpace() } : nil
+            )
+            NavigationSplitView(columnVisibility: .constant(.all)) {
+                regularSidebar
+                    .toolbar(.hidden, for: .navigationBar)
+                    .navigationSplitViewColumnWidth(
+                        min: SpaceRailMetrics.sidebarMinWidth,
+                        ideal: SpaceRailMetrics.sidebarIdealWidth,
+                        max: SpaceRailMetrics.sidebarMaxWidth
+                    )
+            } detail: {
+                regularDetail
+                    .toolbar(.hidden, for: .navigationBar)
+            }
+            .navigationSplitViewStyle(.balanced)
+        }
+        .tint(palette.action)
+        .onAppear { announceStatus() }
+        .onChange(of: announcementKey) { _ in announceStatus() }
+        .onChange(of: router.tab) { tab in
+            if tab == .messages {
+                session.refreshDirectMessages(allowsSignInPrompt: false)
+            }
+        }
+    }
+
+    private var regularSidebar: some View {
+        VStack(spacing: 0) {
+            regularTabSelector
+            switch router.tab {
+            case .channels, .aroundMe, .you:
+                channelsTab
+            case .messages:
+                messagesTab
+            }
+        }
+        .background(palette.page.ignoresSafeArea())
+    }
+
+    private var regularTabSelector: some View {
+        HStack(spacing: KoderaTokens.Space.s1) {
+            regularTabButton(.channels, icon: .chat, labelKey: "workspace.tab_channels")
+            regularTabButton(.messages, icon: .chat, labelKey: "workspace.tab_messages")
+            regularTabButton(.aroundMe, icon: .aroundMe, labelKey: "workspace.tab_proximity")
+            regularTabButton(.you, icon: .person, labelKey: "workspace.tab_profile")
+        }
+        .padding(.horizontal, KoderaTokens.Space.s2)
+        .padding(.vertical, KoderaTokens.Space.s2)
+        .background(palette.surface)
+    }
+
+    private func regularTabButton(_ tab: AppTab, icon: KIconName, labelKey: LocalizedStringKey) -> some View {
+        let selected = router.tab == tab
+        return Button {
+            router.tab = tab
+        } label: {
+            VStack(spacing: KoderaTokens.Space.s1 / 2) {
+                KIcon(icon, size: .sm)
+                Text(labelKey)
+                    .koderaTextStyle(.caption)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .foregroundStyle(selected ? palette.accentInk : palette.ink2)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, KoderaTokens.Space.s1)
+            .background(
+                selected ? palette.accentSoft : Color.clear,
+                in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm, style: .continuous)
+            )
+            .kHitTarget()
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    @ViewBuilder
+    private var regularDetail: some View {
+        switch router.tab {
+        case .aroundMe:
+            proximityTab
+        case .you:
+            profileTab
+        case .channels, .messages:
+            if let route = router.activeDetailRoute {
+                switch route {
+                case .channel:
+                    channelDestination(route)
+                case .directMessage:
+                    directMessageDestination(route)
+                }
+            } else {
+                SplitViewEmptyDetailView()
+            }
+        }
+    }
+
+    private var compactWorkspaceShell: some View {
         TabView(selection: $router.tab) {
             NavigationStack(path: $router.channelsPath) {
                 channelsTab
@@ -405,7 +550,11 @@ struct SignedInView: View {
                     )
                 }
             },
-            onOpenWorkspaceSearch: { isShowingWorkspaceSearch = true }
+            onOpenWorkspaceSearch: { isShowingWorkspaceSearch = true },
+            knownSpaces: session.knownSpaces,
+            activeSpaceKey: session.activeSpaceKey,
+            onSelectSpace: { session.switchToSpace($0) },
+            onAddSpace: session.configuration.signIn != nil ? { session.requestAddSpace() } : nil
         )
         .id(snapshot?.organisationId)
     }

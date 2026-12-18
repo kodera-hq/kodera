@@ -41,6 +41,19 @@ final class AppRouter: ObservableObject {
 
     init(session: AppSessionModel) { self.session = session }
 
+    /// The active conversation route shared across compact `NavigationStack` and regular
+    /// `NavigationSplitView` layouts so size-class/rotation changes never drop the open conversation.
+    var activeDetailRoute: AppRoute? {
+        switch tab {
+        case .channels:
+            return channelsPath.last ?? messagesPath.last
+        case .messages:
+            return messagesPath.last ?? channelsPath.last
+        case .aroundMe, .you:
+            return nil
+        }
+    }
+
     static func allowedHosts(in bundle: Bundle = .main) -> Set<String> {
         Set((bundle.object(forInfoDictionaryKey: "KoderaUniversalLinkHosts") as? [String] ?? [])
             .map { $0.lowercased() }.filter(TrustPolicy.validDNSName))

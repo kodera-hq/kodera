@@ -6,11 +6,27 @@ import Foundation
 public enum FirstLaunch {
     public static let markerKey = "io.kodera.app.session.installed"
 
-    /// Run before `restore()`. Wipes the stored session unless this install has launched before, then sets
-    /// the marker. A wipe that fails throws and leaves the marker unset, so the next launch tries again; the
+    /// Run before `restore()`. Wipes the stored session (legacy single-issuer item and per-issuer
+    /// multi-space Keychain service) unless this install has launched before, then sets the marker.
+    /// A wipe that fails throws and leaves the marker unset, so the next launch tries again; the
     /// caller must not restore a session after a failure.
-    public static func wipeIfNewInstall(store: any TokenStore, defaults: UserDefaults) throws(TokenStoreFailure) {
+    public static func wipeIfNewInstall(
+        store: any TokenStore,
+        issuerStore: (any MultiIssuerTokenStore)? = nil,
+        defaults: UserDefaults
+    ) throws(TokenStoreFailure) {
         guard !defaults.bool(forKey: markerKey) else { return }
+        if let issuerStore {
+            do throws(MultiIssuerStoreFailure) {
+                try issuerStore.wipeAll()
+            } catch {
+                throw error.asTokenStoreFailure
+            }
+        } else if let keychain = store as? KeychainTokenStore,
+                  keychain.service == "io.kodera.app.session",
+                  keychain.account == "core" {
+            try KeychainTokenStore.wipeService(KeychainMultiIssuerTokenStore.service)
+        }
         try store.wipe()
         defaults.set(true, forKey: markerKey)
     }

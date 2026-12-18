@@ -1,0 +1,625 @@
+import Foundation
+import KoderaAuth
+import KoderaClient
+import KoderaDomain
+
+/// Pending workspace transition intercepted by `LeaveCallGuard` while a voice/video call is active.
+enum PendingSpaceSwitch: Equatable, Identifiable {
+    case switchSpace(KnownSpace)
+    case addSpace
+    case incomingInvite(organisationId: String, label: String)
+
+    var id: String {
+        switch self {
+        case let .switchSpace(space): "space:\(space.issuer)|\(space.organisationId)"
+        case .addSpace: "add-space"
+        case let .incomingInvite(organisationId, _): "invite:\(organisationId)"
+        }
+    }
+
+    var targetDisplayName: String {
+        switch self {
+        case let .switchSpace(space): space.name
+        case .addSpace: NSLocalizedString("space.join_action", comment: "")
+        case let .incomingInvite(_, label): label
+        }
+    }
+}
+
+/// Durable marker persisted across crashes/relaunches during global sign-out or account deletion
+/// so cold recovery retires every issuer, every KDV2/KDV1 vault slot, and refuses unmatched vaults fail-closed.
+struct GlobalRetirementMarker: Codable, Equatable, Sendable {
+    let issuers: [String]
+    let orgIssuers: [String: [String]]
+}
+
+extension AppSessionModel {
+    // MARK: - Canonical Keys & Tombstones
+
+    func canonicalIssuerKey(_ rawIssuer: String?) -> String? {
+        guard let rawIssuer else { return nil }
+        return try? OidcIssuerKey.canonicalize(rawIssuer, loopback: AppConfiguration.loopback)
+    }
+
+    func makeSpaceKey(issuer: String?, organisationId: String) -> String? {
+        guard let canonical = canonicalIssuerKey(issuer) else { return nil }
+        return KnownSpace.makeSpaceKey(canonicalIssuer: canonical, organisationId: organisationId)
+    }
+
+    func isWorkspaceTombstoned(_ organisationId: String, issuer: String? = nil) -> Bool {
+        guard let key = makeSpaceKey(issuer: issuer ?? core?.session.issuer ?? vaultIssuer, organisationId: organisationId) else {
+            return false
+        }
+        return signedOutSpaceKeys.contains(key)
+    }
+
+    func clearWorkspaceTombstone(organisationId: String, issuer: String?) {
+        guard let key = makeSpaceKey(issuer: issuer, organisationId: organisationId) else { return }
+        if signedOutSpaceKeys.remove(key) != nil {
+            persistCurrentKnownSpaceDirectory()
+        }
+    }
+
+    // MARK: - Failed Issuer Cleanup Persistence
+
+    func loadPendingFailedIssuerCleanups() {
+        let oidc = Set(defaults.stringArray(forKey: Self.failedIssuerOidcCleanupsKey) ?? [])
+        let vault = Set(defaults.stringArray(forKey: Self.failedIssuerVaultCleanupsKey) ?? [])
+        pendingFailedIssuerOidcCleanups = oidc
+        pendingFailedIssuerVaultCleanups = vault
+    }
+
+    func savePendingFailedIssuerCleanups() {
+        if pendingFailedIssuerOidcCleanups.isEmpty {
+            defaults.removeObject(forKey: Self.failedIssuerOidcCleanupsKey)
+        } else {
+            defaults.set(pendingFailedIssuerOidcCleanups.sorted(), forKey: Self.failedIssuerOidcCleanupsKey)
+        }
+        if pendingFailedIssuerVaultCleanups.isEmpty {
+            defaults.removeObject(forKey: Self.failedIssuerVaultCleanupsKey)
+        } else {
+            defaults.set(pendingFailedIssuerVaultCleanups.sorted(), forKey: Self.failedIssuerVaultCleanupsKey)
+        }
+    }
+
+    // MARK: - Known Space Directory Hydration & Ordered Persistence
+
+    func hydrateKnownSpacesFromStore() async {
+        guard let issuerStore else { return }
+        switch issuerStore.loadKnownSpacesChecked() {
+        case let .loaded(directory):
+            knownSpaceDirectoryCache = directory
+            signedOutSpaceKeys = directory.signedOutSpaceKeys
+            let stored = await service?.storedIssuers() ?? issuerStore.storedIssuers()
+            let updatedSpaces = directory.spaces.map { space -> KnownSpace in
+                let canonical = space.canonicalIssuer(loopback: AppConfiguration.loopback)
+                let needsReauth = canonical.map { !stored.contains($0) } ?? true
+                return space.with(needsReauth: needsReauth)
+            }
+            knownSpaces = orderKnownSpaces(updatedSpaces, loopback: AppConfiguration.loopback)
+            if let activeIssuer = directory.activeIssuer, let activeOrg = directory.activeOrganisationId {
+                activeSpaceKey = KnownSpace.makeSpaceKey(canonicalIssuer: activeIssuer, organisationId: activeOrg)
+            }
+        case .absent:
+            knownSpaceDirectoryCache = KnownSpaceDirectory()
+            signedOutSpaceKeys = []
+            knownSpaces = []
+        case .transientFailure:
+            // Preserve in-memory cache; never flatten tombstones on a transient storage outage.
+            break
+        }
+    }
+
+    func syncKnownSpacesFromLoadedProfile(
+        session: Session,
+        profile: MemberProfile,
+        activeOrganisation: MemberOrganisation?
+    ) {
+        guard let canonical = canonicalIssuerKey(session.issuer) else { return }
+        // Preserve spaces belonging to sibling issuers, refresh spaces on the active issuer.
+        var merged = knownSpaces.filter { $0.canonicalIssuer(loopback: AppConfiguration.loopback) != canonical }
+        var knownIssuers = knownSpaceDirectoryCache.knownIssuers
+        knownIssuers.insert(canonical)
+
+        let existingUnreadByKey = Dictionary(
+            uniqueKeysWithValues: knownSpaces.compactMap { space -> (String, Int)? in
+                guard let key = space.spaceKey(loopback: AppConfiguration.loopback) else { return nil }
+                return (key, space.lastKnownUnreadCount)
+            }
+        )
+
+        for org in profile.organisations where org.realm == session.realm {
+            let key = KnownSpace.makeSpaceKey(canonicalIssuer: canonical, organisationId: org.id)
+            if signedOutSpaceKeys.contains(key) { continue }
+            let isActive = org.id == activeOrganisation?.id
+            let unread = isActive ? 0 : (existingUnreadByKey[key] ?? 0)
+            merged.append(KnownSpace(
+                organisationId: org.id,
+                slug: org.slug,
+                name: org.name,
+                issuer: canonical,
+                realm: session.realm,
+                isDefaultCommunity: org.slug.lowercased() == "community",
+                lastKnownUnreadCount: unread,
+                needsReauth: false
+            ))
+        }
+
+        let ordered = orderKnownSpaces(merged, loopback: AppConfiguration.loopback)
+        knownSpaces = ordered
+        if let activeOrg = activeOrganisation {
+            activeSpaceKey = KnownSpace.makeSpaceKey(canonicalIssuer: canonical, organisationId: activeOrg.id)
+        } else {
+            activeSpaceKey = nil
+        }
+
+        knownSpaceDirectoryCache = KnownSpaceDirectory(
+            activeIssuer: canonical,
+            activeOrganisationId: activeOrganisation?.id,
+            spaces: ordered,
+            signedOutSpaceKeys: signedOutSpaceKeys,
+            knownIssuers: knownIssuers
+        )
+        persistCurrentKnownSpaceDirectory()
+    }
+
+    func persistCurrentKnownSpaceDirectory() {
+        guard let queue = knownSpaceDirectoryQueue else { return }
+        let snapshot = KnownSpaceDirectory(
+            activeIssuer: knownSpaceDirectoryCache.activeIssuer,
+            activeOrganisationId: knownSpaceDirectoryCache.activeOrganisationId,
+            spaces: knownSpaces,
+            signedOutSpaceKeys: signedOutSpaceKeys,
+            knownIssuers: knownSpaceDirectoryCache.knownIssuers
+        )
+        knownSpaceDirectoryCache = snapshot
+        queue.enqueue(snapshot)
+    }
+
+    // MARK: - Voice Call Teardown Barrier & LeaveCallGuard
+
+    func registerVoiceTeardownBarrier(_ verifiedTask: Task<Bool, Never>) {
+        let previous = pendingVoiceTeardownTask
+        isVoiceTeardownInFlight = true
+        let chained = Task<Bool, Never> { @MainActor [weak self] in
+            let priorOk = await previous?.value ?? true
+            let currentOk = await verifiedTask.value
+            let allOk = priorOk && currentOk
+            if let self {
+                if !allOk || self.voiceCallSession.hasUnresolvedTeardownFailure {
+                    self.voiceCallTeardownUnresolved = true
+                }
+            }
+            return allOk
+        }
+        pendingVoiceTeardownTask = chained
+        Task { @MainActor [weak self] in
+            _ = await chained.value
+            guard let self else { return }
+            if self.pendingVoiceTeardownTask == chained {
+                self.pendingVoiceTeardownTask = nil
+                self.isVoiceTeardownInFlight = false
+            }
+        }
+    }
+
+    /// Awaits verified mic + camera + LiveKit + CallKit teardown. Latches `voiceCallTeardownUnresolved`
+    /// fail-closed if any teardown step failed or remains unverified.
+    func awaitVerifiedVoiceCallTeardown() async -> Bool {
+        if voiceCallTeardownUnresolved || voiceCallSession.hasUnresolvedTeardownFailure {
+            voiceCallTeardownUnresolved = true
+            return false
+        }
+        voiceCallTask?.cancel()
+        voiceCallTask = nil
+        isPresentingVoiceCallSheet = false
+
+        var verified = true
+        if voiceCallSession.isActive || voiceCallSession.target != nil {
+            let boundaryOk = await voiceCallSession.disconnectForAccountBoundaryVerified()
+            verified = verified && boundaryOk
+        }
+        if let pending = pendingVoiceTeardownTask {
+            let barrierOk = await pending.value
+            verified = verified && barrierOk
+        }
+        if !verified || voiceCallSession.hasUnresolvedTeardownFailure {
+            voiceCallTeardownUnresolved = true
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Space Switching & LeaveCallGuard Entry Points
+
+    /// Switches to `space`. Intercepted by `LeaveCallGuard` if a voice/video call is active.
+    func switchToSpace(_ space: KnownSpace) {
+        guard !signingOut, !requestingAccountDeletion else { return }
+        let targetKey = space.spaceKey(loopback: AppConfiguration.loopback)
+        if targetKey != nil, targetKey == activeSpaceKey, !space.needsReauth {
+            return
+        }
+        if voiceCallSession.isActive {
+            pendingLeaveCallSwitch = .switchSpace(space)
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.performSpaceSwitch(space)
+        }
+    }
+
+    /// Opens the "Join / Add workspace" sheet while preserving the active workspace.
+    /// Intercepted by `LeaveCallGuard` if a voice/video call is active.
+    func requestAddSpace() {
+        guard case .signedIn = phase, !signingOut, !requestingAccountDeletion else { return }
+        if voiceCallSession.isActive {
+            pendingLeaveCallSwitch = .addSpace
+            return
+        }
+        addSpaceNoticeKey = nil
+        isPresentingAddSpaceSheet = true
+    }
+
+    /// Called when the user confirms leaving their active call in `LeaveCallGuard`.
+    /// Awaits verified mic+camera+LiveKit+CallKit teardown BEFORE committing any workspace switch.
+    func confirmLeaveCallAndContinue() {
+        guard let pending = pendingLeaveCallSwitch else { return }
+        pendingLeaveCallSwitch = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.pendingSpaceTransitions += 1
+            defer { self.pendingSpaceTransitions -= 1 }
+            let verified = await self.awaitVerifiedVoiceCallTeardown()
+            guard verified else {
+                // Fail-closed: do NOT commit the space switch when call teardown failed verification.
+                self.workspaceSignOutNotice = "voice.error_unavailable"
+                return
+            }
+            switch pending {
+            case let .switchSpace(space):
+                await self.performSpaceSwitch(space)
+            case .addSpace:
+                self.addSpaceNoticeKey = nil
+                self.isPresentingAddSpaceSheet = true
+            case let .incomingInvite(organisationId, _):
+                self.selectOrganisation(id: organisationId)
+            }
+        }
+    }
+
+    func cancelLeaveCallSwitch() {
+        pendingLeaveCallSwitch = nil
+    }
+
+    func performSpaceSwitch(_ space: KnownSpace) async {
+        guard case let .signedIn(currentSession) = phase,
+              !signingOut, !requestingAccountDeletion,
+              let targetCanonical = space.canonicalIssuer(loopback: AppConfiguration.loopback),
+              let currentCanonical = canonicalIssuerKey(currentSession.issuer) else { return }
+
+        pendingSpaceTransitions += 1
+        defer { pendingSpaceTransitions -= 1 }
+
+        // Explicit user switch clears any prior local sign-out tombstone for this workspace.
+        clearWorkspaceTombstone(organisationId: space.organisationId, issuer: targetCanonical)
+        if let subject = await service?.storedSubject(forIssuer: targetCanonical) {
+            try? sessionVault.reopenWorkspace(
+                issuer: targetCanonical,
+                subject: subject,
+                organisationId: space.organisationId
+            )
+        }
+
+        // Same-issuer workspace switch: clear all workspace-bound state synchronously, then switch org.
+        if targetCanonical == currentCanonical {
+            clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: false, preservingPendingDeepLink: false)
+            activeSpaceKey = KnownSpace.makeSpaceKey(canonicalIssuer: targetCanonical, organisationId: space.organisationId)
+            knownSpaceDirectoryCache = knownSpaceDirectoryCache.updating(
+                activeIssuer: .some(targetCanonical),
+                activeOrganisationId: .some(space.organisationId)
+            )
+            persistCurrentKnownSpaceDirectory()
+            applyOrganisationSelection(id: space.organisationId, slug: space.slug)
+            return
+        }
+
+        // Cross-issuer space switch via MultiIssuerTokenStore + KoderaSignInService.
+        guard let service, service.supportsMultiIssuer else {
+            pendingReauthSpace = space
+            return
+        }
+
+        let targetSpaceKey = KnownSpace.makeSpaceKey(canonicalIssuer: targetCanonical, organisationId: space.organisationId)
+        let outcome = await service.switchIssuer(to: targetCanonical) { true }
+        switch outcome {
+        case let .switched(newSession, resolvedSubject):
+            // Synchronously invalidate all child fences & clear ALL issuer-bound in-memory state
+            // BEFORE publishing the replacement owner!
+            clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
+            let updatedSpaces = knownSpaces.map { item -> KnownSpace in
+                guard item.canonicalIssuer(loopback: AppConfiguration.loopback) == targetCanonical else { return item }
+                return item.with(needsReauth: false)
+            }
+            knownSpaces = orderKnownSpaces(updatedSpaces, loopback: AppConfiguration.loopback)
+            activeSpaceKey = targetSpaceKey
+            knownSpaceDirectoryCache = knownSpaceDirectoryCache.updating(
+                activeIssuer: .some(targetCanonical),
+                activeOrganisationId: .some(space.organisationId),
+                spaces: knownSpaces,
+                knownIssuers: knownSpaceDirectoryCache.knownIssuers.union([targetCanonical])
+            )
+            persistCurrentKnownSpaceDirectory()
+            setPendingOrganisationSelection(id: space.organisationId, slug: space.slug)
+            enterSession(newSession, subject: resolvedSubject)
+        case .reauthRequired:
+            let updatedSpaces = knownSpaces.map { item -> KnownSpace in
+                guard item.canonicalIssuer(loopback: AppConfiguration.loopback) == targetCanonical else { return item }
+                return item.with(needsReauth: true)
+            }
+            knownSpaces = orderKnownSpaces(updatedSpaces, loopback: AppConfiguration.loopback)
+            persistCurrentKnownSpaceDirectory()
+            pendingReauthSpace = space.with(needsReauth: true)
+        case .transientStorageFailure:
+            workspaceSignOutNotice = "signin.storage"
+        }
+    }
+
+    // MARK: - Additional Space Sign-In (While Already Signed In)
+
+    /// Signs into an additional workspace (or re-authenticates an expired space) without clearing
+    /// the active owner/workspace unless and until the new sign-in commits. Cancelling cancels ONLY
+    /// this additional sign-in attempt.
+    func signInAdditionalSpace(
+        issuer: String,
+        organisationId: String? = nil,
+        organisationSlug: String? = nil,
+        prompt: AuthPrompt? = nil
+    ) {
+        guard case .signedIn = phase,
+              !signingOut, !requestingAccountDeletion, !isAddingSpace,
+              let service else { return }
+
+        addSpaceNoticeKey = nil
+        let attempt = SignInAttempt()
+        additionalSignInAttempt = attempt
+        isCancellingAdditionalSignIn = false
+        isAddingSpace = true
+
+        additionalSignInTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.pendingSpaceTransitions += 1
+            defer {
+                self.pendingSpaceTransitions -= 1
+                self.isAddingSpace = false
+                self.isCancellingAdditionalSignIn = false
+            }
+
+            let expectedGlobalGen = service.currentGlobalRetirementGeneration()
+            let result: Result<Session, SignInFailure>
+            do throws(SignInFailure) {
+                let session = try await service.signIn(
+                    issuer: issuer,
+                    prompt: prompt,
+                    attempt: attempt,
+                    expectedGlobalRetirementGeneration: expectedGlobalGen
+                )
+                result = .success(session)
+            } catch {
+                result = .failure(error)
+            }
+
+            if self.additionalSignInAttempt === attempt,
+               self.isCancellingAdditionalSignIn,
+               let pendingCancel = self.additionalSignInCancelTask {
+                await pendingCancel.value
+            }
+
+            let current = self.additionalSignInAttempt === attempt
+            if current {
+                self.additionalSignInAttempt = nil
+            }
+            guard current else { return }
+
+            switch result {
+            case let .success(newSession):
+                let currentGlobalGen = service.currentGlobalRetirementGeneration()
+                guard currentGlobalGen == expectedGlobalGen else { return }
+                let subject = await service.authenticatedSubject()
+
+                if self.voiceCallSession.isActive {
+                    let verified = await self.awaitVerifiedVoiceCallTeardown()
+                    guard verified else {
+                        self.workspaceSignOutNotice = "voice.error_unavailable"
+                        return
+                    }
+                }
+
+                if let orgId = organisationId {
+                    self.clearWorkspaceTombstone(organisationId: orgId, issuer: newSession.issuer)
+                    if let subject {
+                        try? self.sessionVault.reopenWorkspace(
+                            issuer: newSession.issuer,
+                            subject: subject,
+                            organisationId: orgId
+                        )
+                    }
+                }
+                if let canonical = self.canonicalIssuerKey(newSession.issuer) {
+                    self.pendingFailedIssuerOidcCleanups.remove(canonical)
+                    self.pendingFailedIssuerVaultCleanups.remove(canonical)
+                    self.savePendingFailedIssuerCleanups()
+                    self.knownSpaceDirectoryCache = self.knownSpaceDirectoryCache.updating(
+                        activeIssuer: .some(canonical),
+                        activeOrganisationId: .some(organisationId),
+                        knownIssuers: self.knownSpaceDirectoryCache.knownIssuers.union([canonical])
+                    )
+                    let updatedSpaces = self.knownSpaces.map { item -> KnownSpace in
+                        guard item.canonicalIssuer(loopback: AppConfiguration.loopback) == canonical else { return item }
+                        return item.with(needsReauth: false)
+                    }
+                    self.knownSpaces = orderKnownSpaces(updatedSpaces, loopback: AppConfiguration.loopback)
+                    self.persistCurrentKnownSpaceDirectory()
+                }
+                self.clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
+                self.isPresentingAddSpaceSheet = false
+                self.pendingReauthSpace = nil
+                self.addSpaceNoticeKey = nil
+                self.setPendingOrganisationSelection(id: organisationId, slug: organisationSlug)
+                self.enterSession(newSession, subject: subject)
+            case let .failure(failure):
+                // Preserve active signed-in owner/workspace completely untouched on cancel or failure!
+                switch failure {
+                case .cancelled:
+                    self.addSpaceNoticeKey = "signin.cancelled"
+                case .untrustedIssuer:
+                    self.addSpaceNoticeKey = "signin.untrusted"
+                case .identityUnavailable:
+                    self.addSpaceNoticeKey = "signin.unavailable"
+                case .refused:
+                    self.addSpaceNoticeKey = "signin.refused"
+                case .storage, .sessionNotWiped:
+                    self.addSpaceNoticeKey = "signin.storage"
+                case .notConfigured:
+                    self.addSpaceNoticeKey = "login.unavailable"
+                case .inProgress:
+                    break
+                }
+            }
+        }
+    }
+
+    /// Cancels ONLY the in-flight additional-space sign-in attempt, preserving the active owner/workspace.
+    func cancelAdditionalSignIn() {
+        guard isAddingSpace, !isCancellingAdditionalSignIn,
+              let service, let attempt = additionalSignInAttempt else { return }
+        isCancellingAdditionalSignIn = true
+        additionalSignInCancelTask = Task { @MainActor [weak self] in
+            let cancelled = await service.cancelSignIn(attempt)
+            guard let self, self.additionalSignInAttempt === attempt else { return }
+            self.isCancellingAdditionalSignIn = false
+            guard cancelled else { return }
+            self.additionalSignInAttempt = nil
+            self.isAddingSpace = false
+            self.addSpaceNoticeKey = "signin.cancelled"
+        }
+    }
+
+    // MARK: - Durable Global Retirement Marker & Fail-Closed Cold Recovery
+
+    func persistGlobalRetirementMarker(activeIssuer: String?) {
+        var issuers = Set<String>()
+        var orgIssuers: [String: Set<String>] = [:]
+
+        if let active = canonicalIssuerKey(activeIssuer) {
+            issuers.insert(active)
+            if let activeOrg = loadedOrganisationIdForMultiSpace {
+                orgIssuers[activeOrg, default: []].insert(active)
+            }
+        }
+        for known in knownSpaceDirectoryCache.knownIssuers {
+            if let canonical = canonicalIssuerKey(known) { issuers.insert(canonical) }
+        }
+        for space in knownSpaces {
+            if let canonical = space.canonicalIssuer(loopback: AppConfiguration.loopback) {
+                issuers.insert(canonical)
+                orgIssuers[space.organisationId, default: []].insert(canonical)
+            }
+        }
+        if let issuerStore {
+            for stored in issuerStore.storedIssuers() {
+                if let canonical = canonicalIssuerKey(stored) { issuers.insert(canonical) }
+            }
+        }
+        issuers.formUnion(pendingFailedIssuerOidcCleanups)
+        issuers.formUnion(pendingFailedIssuerVaultCleanups)
+
+        let marker = GlobalRetirementMarker(
+            issuers: issuers.sorted(),
+            orgIssuers: orgIssuers.mapValues { $0.sorted() }
+        )
+        if let data = try? JSONEncoder().encode(marker) {
+            defaults.set(data, forKey: Self.globalRetirementMarkerKey)
+        }
+    }
+
+    func loadGlobalRetirementMarker() -> GlobalRetirementMarker? {
+        guard let data = defaults.data(forKey: Self.globalRetirementMarkerKey) else { return nil }
+        return try? JSONDecoder().decode(GlobalRetirementMarker.self, from: data)
+    }
+
+    func clearGlobalRetirementMarker() {
+        defaults.removeObject(forKey: Self.globalRetirementMarkerKey)
+    }
+
+    /// Cold-launch fail-closed recovery for an interrupted global sign-out or account deletion.
+    /// Returns `true` ONLY when every issuer grant, every vault slot (KDV2 + KDV1), and the
+    /// confidential trust store are confirmed wiped.
+    func recoverGlobalRetirement(marker: GlobalRetirementMarker, service: any SignInService) async -> Bool {
+        service.beginGlobalSignOut(retiringOwner: nil)
+        knownSpaceDirectoryQueue?.raiseSignOutDeletionBarrier()
+        await knownSpaceDirectoryQueue?.drainBarrier()
+
+        let oidcWiped = await service.signOutAllStrict()
+        var vaultOk = true
+        do {
+            try sessionVault.retireSessions(issuer: nil) {}
+            try confidentialTrustStoreWipe()
+            defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+        } catch {
+            vaultOk = false
+        }
+
+        // Fail-closed check: refuse to clear global retirement marker if ANY unmatched vault remains!
+        let remainingVaults = (try? sessionVault.hasAnyStoredSessions()) ?? true
+        let remainingGrants = issuerStore?.hasAnyStoredGrant() ?? false
+        if oidcWiped && vaultOk && !remainingVaults && !remainingGrants {
+            clearGlobalRetirementMarker()
+            pendingFailedIssuerOidcCleanups.removeAll()
+            pendingFailedIssuerVaultCleanups.removeAll()
+            savePendingFailedIssuerCleanups()
+            knownSpaces = []
+            activeSpaceKey = nil
+            signedOutSpaceKeys = []
+            knownSpaceDirectoryCache = KnownSpaceDirectory()
+            defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+            defaults.set(true, forKey: FirstLaunch.markerKey)
+            return true
+        }
+        return false
+    }
+
+    /// Retries any independently tracked failed per-issuer OIDC and vault cleanups from scoped sign-outs.
+    func retryPendingFailedIssuerCleanups() async {
+        guard let service else { return }
+        let liveCanonical = canonicalIssuerKey(core?.session.issuer)
+
+        for issuer in pendingFailedIssuerOidcCleanups.sorted() {
+            // `retryPendingRetireIssuer` ONLY wipes issuers still queued in `pendingRetireIssuers`
+            // and NEVER deletes a freshly reauthenticated grant!
+            if await service.retryPendingRetireIssuer(issuer) {
+                pendingFailedIssuerOidcCleanups.remove(issuer)
+            }
+        }
+
+        for issuer in pendingFailedIssuerVaultCleanups.sorted() {
+            if issuer == liveCanonical {
+                // Reauthenticated and currently live: do not wipe the active replacement session's vault!
+                pendingFailedIssuerVaultCleanups.remove(issuer)
+                continue
+            }
+            if await service.hasStoredGrant(issuer: issuer) {
+                // Freshly reauthenticated sibling grant exists: do not wipe its vault.
+                pendingFailedIssuerVaultCleanups.remove(issuer)
+                continue
+            }
+            do {
+                try sessionVault.retireSessions(issuer: issuer) {}
+                pendingFailedIssuerVaultCleanups.remove(issuer)
+            } catch {
+                // Keep tracked until vault cleanup succeeds.
+            }
+        }
+
+        savePendingFailedIssuerCleanups()
+    }
+}

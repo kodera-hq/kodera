@@ -77,18 +77,35 @@ public final class SignInAttempt: Sendable {
     public init() {}
 }
 
+/// Outcome of switching the active OIDC issuer without opening a browser.
+public enum IssuerSwitchOutcome: Equatable, Sendable {
+    case switched(Session, subject: String?)
+    case reauthRequired
+    case transientStorageFailure
+}
+
 /// What the app asks of sign-in. The AppAuth implementation sits behind it, so the interface and the
 /// tests never touch AppAuth.
 public protocol SignInService: AccessTokenProvider {
+    var supportsMultiIssuer: Bool { get }
     func signIn(issuer: String) async throws(SignInFailure) -> Session
     func signIn(issuer: String, prompt: AuthPrompt?) async throws(SignInFailure) -> Session
     /// The sign-in `attempt` stands for. The app starts every sign-in with this one, so it can cancel it.
     func signIn(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt) async throws(SignInFailure) -> Session
+    /// Multi-issuer sign-in fenced by a captured `globalRetirementGeneration`.
+    func signIn(
+        issuer: String,
+        prompt: AuthPrompt?,
+        attempt: SignInAttempt,
+        expectedGlobalRetirementGeneration: UInt64?
+    ) async throws(SignInFailure) -> Session
     /// Stops `attempt`. True when it stores nothing and its browser never opens or is closed: it was
     /// running and had stored nothing, it already ended without storing, or it has not started yet (it is
     /// then refused when it starts). False when it had already stored its grant: nothing is marked, and the
     /// attempt ends signed in.
     func cancelSignIn(_ attempt: SignInAttempt) async -> Bool
+    /// Cancels whichever authorization attempt is currently running (if not yet stored).
+    func cancelRunningAuthorization() async
     /// The session left in the Keychain by a previous launch, if it is still admissible. No network.
     func restore() async -> Session?
     /// Launch: `restore()`, then one silent forced refresh. A refused refresh (revoked, member removed,
@@ -102,6 +119,22 @@ public protocol SignInService: AccessTokenProvider {
     /// a call that ended nothing. It must not block. The paths it covers, and the wipes it does not report,
     /// are listed on `KoderaSignInService.addSessionEndedListener(_:)`.
     func addSessionEndedListener(_ listener: @escaping @Sendable (SessionEnded) -> Void) async
+    /// Switches the active issuer to a stored per-issuer grant without opening a browser.
+    func switchIssuer(to issuer: String, shouldCommit: @escaping @Sendable () -> Bool) async -> IssuerSwitchOutcome
+    /// Signs out and revokes ONLY the given issuer without disturbing sibling stored issuers.
+    func signOutIssuer(_ issuer: String) async -> Bool
+    /// Retries wiping `issuer` ONLY if it is still queued in `pendingRetireIssuers` (never deletes a
+    /// freshly reauthenticated session).
+    func retryPendingRetireIssuer(_ issuer: String) async -> Bool
+    /// Signs out and wipes ALL stored issuers and returns true iff storage was confirmed wiped.
+    func signOutAllStrict() async -> Bool
+    /// Lock-free global retirement barrier: bumps `globalRetirementGeneration` so racing sign-ins,
+    /// refreshes, and issuer switches fail closed before publishing a replacement owner.
+    func beginGlobalSignOut(retiringOwner: UInt64?)
+    func currentGlobalRetirementGeneration() -> UInt64
+    func hasStoredGrant(issuer: String) async -> Bool
+    func storedIssuers() async -> Set<String>
+    func storedSubject(forIssuer issuer: String) async -> String?
 }
 
 /// Why the sign-in service ended a session. The names match Android's `SessionEndCause`.
@@ -135,6 +168,8 @@ public struct SessionEnded: Equatable, Sendable {
 }
 
 extension SignInService {
+    public var supportsMultiIssuer: Bool { false }
+
     public func signIn(issuer: String, prompt: AuthPrompt?) async throws(SignInFailure) -> Session {
         try await signIn(issuer: issuer)
     }
@@ -145,10 +180,21 @@ extension SignInService {
         try await signIn(issuer: issuer, prompt: prompt)
     }
 
+    public func signIn(
+        issuer: String,
+        prompt: AuthPrompt?,
+        attempt: SignInAttempt,
+        expectedGlobalRetirementGeneration: UInt64?
+    ) async throws(SignInFailure) -> Session {
+        try await signIn(issuer: issuer, prompt: prompt, attempt: attempt)
+    }
+
     /// For services that cannot cancel: nothing is marked.
     public func cancelSignIn(_ attempt: SignInAttempt) async -> Bool {
         false
     }
+
+    public func cancelRunningAuthorization() async {}
 
     public func freshAccessToken() async throws(AccessTokenFailure) -> String {
         try await accessToken(forceRefresh: false).value
@@ -157,4 +203,34 @@ extension SignInService {
     public func authenticatedSubject() async -> String? {
         nil
     }
+
+    public func switchIssuer(
+        to issuer: String,
+        shouldCommit: @escaping @Sendable () -> Bool = { true }
+    ) async -> IssuerSwitchOutcome {
+        .reauthRequired
+    }
+
+    public func signOutIssuer(_ issuer: String) async -> Bool { false }
+
+    public func retryPendingRetireIssuer(_ issuer: String) async -> Bool { true }
+
+    public func signOutAllStrict() async -> Bool {
+        do throws(SessionNotWiped) {
+            try await signOut()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public func beginGlobalSignOut(retiringOwner: UInt64?) {}
+
+    public func currentGlobalRetirementGeneration() -> UInt64 { 0 }
+
+    public func hasStoredGrant(issuer: String) async -> Bool { false }
+
+    public func storedIssuers() async -> Set<String> { [] }
+
+    public func storedSubject(forIssuer issuer: String) async -> String? { nil }
 }
