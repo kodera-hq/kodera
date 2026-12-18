@@ -29,9 +29,12 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
     private var lastReportedHeld: Bool?
     private var lastReportedHasVideo: Bool?
     private var isCameraAudioModeActive = false
+    internal private(set) var appliedAudioSessionMode: AVAudioSession.Mode = .voiceChat
     private var pendingSelfActionUUIDs: Set<UUID> = []
     private var userSelectedRoute: VoiceAudioRoute?
     private let requestTransaction: @MainActor (CXTransaction, @escaping @Sendable ((any Error)?) -> Void) -> Void
+    private let configureAudioSession: @MainActor (AVAudioSession.Mode) throws -> Void
+    private let overrideOutputPort: @MainActor (AVAudioSession.PortOverride) throws -> Void
 
     public convenience init(
         audioSession: AVAudioSession = .sharedInstance(),
@@ -48,7 +51,9 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         audioSession: AVAudioSession = .sharedInstance(),
         notificationCenter: NotificationCenter = .default,
         requestTransaction: (@MainActor (CXTransaction, @escaping @Sendable ((any Error)?) -> Void) -> Void)?,
-        registerProviderDelegate: Bool = true
+        registerProviderDelegate: Bool = true,
+        configureAudioSession: (@MainActor (AVAudioSession.Mode) throws -> Void)? = nil,
+        overrideOutputPort: (@MainActor (AVAudioSession.PortOverride) throws -> Void)? = nil
     ) {
         let configuration = CXProviderConfiguration()
         configuration.includesCallsInRecents = false
@@ -63,12 +68,35 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         self.requestTransaction = requestTransaction ?? { transaction, completion in
             controller.request(transaction, completion: completion)
         }
+        self.configureAudioSession = configureAudioSession ?? { mode in
+            try audioSession.setCategory(
+                .playAndRecord,
+                mode: mode,
+                options: [.allowBluetoothHFP, .allowBluetoothA2DP]
+            )
+        }
+        self.overrideOutputPort = overrideOutputPort ?? { port in
+            try audioSession.overrideOutputAudioPort(port)
+        }
         super.init()
         if registerProviderDelegate {
             self.provider.setDelegate(self, queue: .main)
         }
         refreshRouteState()
         installAudioSessionObservers(on: notificationCenter)
+    }
+
+    /// Route-aware AVAudioSession mode selection: `.videoChat` implicitly forces speaker output on
+    /// Apple platforms, so whenever the member explicitly chose earpiece/receiver we stay in `.voiceChat`
+    /// so enabling camera never blasts private call audio onto the loudspeaker.
+    public static func preferredAudioSessionMode(
+        isCameraActive: Bool,
+        effectiveRoute: VoiceAudioRoute
+    ) -> AVAudioSession.Mode {
+        if effectiveRoute == .earpiece {
+            return .voiceChat
+        }
+        return isCameraActive ? .videoChat : .voiceChat
     }
 
     deinit {
@@ -84,6 +112,7 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         lastReportedHeld = nil
         lastReportedHasVideo = false
         isCameraAudioModeActive = false
+        appliedAudioSessionMode = .voiceChat
         pendingSelfActionUUIDs.removeAll()
         userSelectedRoute = nil
         let handle = CXHandle(type: .generic, value: channelId)
@@ -170,6 +199,7 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
             lastReportedHeld = nil
             lastReportedHasVideo = nil
             isCameraAudioModeActive = false
+            appliedAudioSessionMode = .voiceChat
             userSelectedRoute = nil
             if reason != .localEnded {
                 activeCallUUID = nil
@@ -211,13 +241,13 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
             update.hasVideo = active
             provider.reportCall(with: callId, updated: update)
         }
-        if isCameraAudioModeActive != cameraActive {
-            isCameraAudioModeActive = cameraActive
-            configureAudioSessionForVoice()
-            if let explicitRoute = userSelectedRoute {
-                applyRouteInternal(explicitRoute)
-            } else {
-                applyRouteInternal(currentRoute)
+        let targetRoute = userSelectedRoute ?? currentRoute
+        let targetMode = Self.preferredAudioSessionMode(isCameraActive: cameraActive, effectiveRoute: targetRoute)
+        isCameraAudioModeActive = cameraActive
+        if appliedAudioSessionMode != targetMode {
+            // Only apply route override after mode reconfiguration succeeds; never falsely cache on failure.
+            if configureAudioSessionForVoice(targetRoute: targetRoute) {
+                applyRouteOverrideOnly(targetRoute)
             }
         }
     }
@@ -225,7 +255,6 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
     // MARK: - R7 Audio Routing
 
     public func applyDefaultVoiceRoute() {
-        configureAudioSessionForVoice()
         if let explicitRoute = userSelectedRoute {
             applyRouteInternal(explicitRoute)
             return
@@ -242,18 +271,23 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
     }
 
     private func applyRouteInternal(_ route: VoiceAudioRoute) {
-        configureAudioSessionForVoice()
+        _ = configureAudioSessionForVoice(targetRoute: route)
+        applyRouteOverrideOnly(route)
+        refreshRouteState(fallbackRoute: route)
+    }
+
+    private func applyRouteOverrideOnly(_ route: VoiceAudioRoute) {
         switch route {
         case .speaker:
             try? audioSession.setPreferredInput(nil)
-            try? audioSession.overrideOutputAudioPort(.speaker)
+            try? overrideOutputPort(.speaker)
             currentRoute = .speaker
         case .earpiece:
             try? audioSession.setPreferredInput(nil)
-            try? audioSession.overrideOutputAudioPort(.none)
+            try? overrideOutputPort(.none)
             currentRoute = .earpiece
         case let .bluetooth(preferredName):
-            try? audioSession.overrideOutputAudioPort(.none)
+            try? overrideOutputPort(.none)
             if let matchingInput = (audioSession.availableInputs ?? []).first(where: { port in
                 let kind = Self.portKind(for: port.portType)
                 let isBT = kind == .bluetoothHFP || kind == .bluetoothA2DP || kind == .bluetoothLE
@@ -265,7 +299,7 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
             }
             currentRoute = route
         case let .wiredHeadset(preferredName):
-            try? audioSession.overrideOutputAudioPort(.none)
+            try? overrideOutputPort(.none)
             if let matchingInput = (audioSession.availableInputs ?? []).first(where: { port in
                 let kind = Self.portKind(for: port.portType)
                 let isWired = kind == .headphones || kind == .headsetMic
@@ -277,7 +311,6 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
             }
             currentRoute = route
         }
-        refreshRouteState(fallbackRoute: route)
     }
 
     // MARK: - CXProviderDelegate
@@ -290,6 +323,7 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         lastReportedHeld = nil
         lastReportedHasVideo = nil
         isCameraAudioModeActive = false
+        appliedAudioSessionMode = .voiceChat
         pendingSelfActionUUIDs.removeAll()
         userSelectedRoute = nil
         if hadActiveCall {
@@ -318,6 +352,7 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
             lastReportedHeld = nil
             lastReportedHasVideo = nil
             isCameraAudioModeActive = false
+            appliedAudioSessionMode = .voiceChat
             pendingSelfActionUUIDs.removeAll()
             userSelectedRoute = nil
         }
@@ -367,16 +402,25 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
 
     // MARK: - AVAudioSession Configuration & Observers
 
-    private func configureAudioSessionForVoice() {
+    @discardableResult
+    private func configureAudioSessionForVoice(targetRoute: VoiceAudioRoute? = nil) -> Bool {
         // R7: omit `.defaultToSpeaker` so earpiece selection (`overrideOutputAudioPort(.none)`) works
         // reliably; speakerphone default is applied explicitly via `overrideOutputAudioPort(.speaker)`
         // when no headset/Bluetooth accessory is connected and the user has not chosen earpiece.
-        // Switch mode to `.videoChat` while local camera capture is active (`.voiceChat` otherwise).
-        try? audioSession.setCategory(
-            .playAndRecord,
-            mode: isCameraAudioModeActive ? .videoChat : .voiceChat,
-            options: [.allowBluetoothHFP, .allowBluetoothA2DP]
+        // Route-aware mode: keep `.voiceChat` on earpiece so `.videoChat` never overrides to speaker.
+        let effectiveRoute = targetRoute ?? userSelectedRoute ?? currentRoute
+        let desiredMode = Self.preferredAudioSessionMode(
+            isCameraActive: isCameraAudioModeActive,
+            effectiveRoute: effectiveRoute
         )
+        do {
+            try configureAudioSession(desiredMode)
+            appliedAudioSessionMode = desiredMode
+            return true
+        } catch {
+            // Never silently cache an intended mode when AVAudioSession configuration throws.
+            return false
+        }
     }
 
     private func installAudioSessionObservers(on notificationCenter: NotificationCenter) {

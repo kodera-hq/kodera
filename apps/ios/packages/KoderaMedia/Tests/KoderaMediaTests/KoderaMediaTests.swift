@@ -86,6 +86,8 @@ final class KoderaMediaTests: XCTestCase {
         registry.update(handle: handleA, tracks: [:])
         XCTAssertEqual(registry.bindingId, 1)
         XCTAssertEqual(registry.activeHandle, handleA)
+        // Non-nil handle lookup enforces exact match (stale handle returns nil).
+        XCTAssertNil(registry.track(forKey: "any", expectedHandle: handleB))
 
         // Clearing with a stale handle never clobbers the active handle.
         registry.clear(forHandle: handleB)
@@ -95,5 +97,13 @@ final class KoderaMediaTests: XCTestCase {
         registry.clear(forHandle: handleA)
         XCTAssertNil(registry.activeHandle)
         XCTAssertEqual(registry.bindingId, 2)
+    }
+
+    func testRoomOptionsDisablesAutomaticBackgroundVideoSuspension() {
+        let options = LiveKitMediaEngine.makeRoomOptions(captureOptions: CameraCaptureOptions())
+        XCTAssertFalse(options.suspendLocalVideoTracksInBackground, "Kodera must own 100% of camera lifecycle across background/foreground")
+        XCTAssertTrue(options.adaptiveStream)
+        XCTAssertTrue(options.dynacast)
+        XCTAssertTrue(options.stopLocalTrackOnUnpublish)
     }
 }

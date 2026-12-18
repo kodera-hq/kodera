@@ -10,6 +10,12 @@ enum VoiceCallPiPPolicy {
     /// Never reveals channel names, workspace names, or local self-preview.
     static let neutralPlaceholderKey = "voice.pip_placeholder"
 
+    /// 16:9 tokenized PiP content size (`192 x 108`).
+    static let preferredContentSize = CGSize(
+        width: KoderaTokens.Space.s12 * 4,
+        height: KoderaTokens.Space.s12 * 2 + KoderaTokens.Space.s3
+    )
+
     /// PiP auto-starts on background ONLY when a call is active and a qualifying remote video feed exists.
     static func qualifyingFeed(
         isCallActive: Bool,
@@ -40,11 +46,12 @@ final class VoiceCallPiPController: NSObject, @preconcurrency AVPictureInPicture
     private let placeholderLabel: UILabel
     private var pipController: AVPictureInPictureController?
     private weak var callSession: VoiceCallSession?
+    private var attachedCallId: UUID?
     private var onRestoreCallSheet: (() -> Void)?
 
     override init() {
         let vc = AVPictureInPictureVideoCallViewController()
-        vc.preferredContentSize = CGSize(width: 192, height: 108)
+        vc.preferredContentSize = VoiceCallPiPPolicy.preferredContentSize
         let videoView = LiveKitSampleBufferPiPView()
         videoView.translatesAutoresizingMaskIntoConstraints = false
 
@@ -84,6 +91,7 @@ final class VoiceCallPiPController: NSObject, @preconcurrency AVPictureInPicture
         onRestoreCallSheet: @escaping () -> Void
     ) {
         self.callSession = callSession
+        self.attachedCallId = callSession.activeCallId
         self.onRestoreCallSheet = onRestoreCallSheet
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
@@ -104,13 +112,16 @@ final class VoiceCallPiPController: NSObject, @preconcurrency AVPictureInPicture
         registry: LiveKitVideoTrackRegistry?
     ) {
         self.callSession = callSession
+        self.attachedCallId = callSession.activeCallId
         let feed = VoiceCallPiPPolicy.qualifyingFeed(
             isCallActive: callSession.isActive,
             feeds: callSession.videoFeeds,
             pinnedFeedKey: callSession.pinnedFeedKey
         )
-        let hasQualifyingRemote = feed != nil && registry != nil
+        let hasQualifyingRemote = feed != nil && registry != nil && callSession.activeConnectionHandle != nil
+        let isPiPSupported = pipController != nil
         pipController?.canStartPictureInPictureAutomaticallyFromInline = hasQualifyingRemote
+        callSession.setPiPAutoStartReady(hasQualifyingRemote && isPiPSupported, forCallId: attachedCallId)
 
         if let feed, let registry {
             sampleBufferView.bind(
@@ -131,6 +142,9 @@ final class VoiceCallPiPController: NSObject, @preconcurrency AVPictureInPicture
     }
 
     func stopIfActive() {
+        let callId = attachedCallId
+        callSession?.setPiPAutoStartReady(false, forCallId: callId)
+        callSession?.setPiPActiveSync(false, forCallId: callId)
         sampleBufferView.detach()
         pipController?.canStartPictureInPictureAutomaticallyFromInline = false
         if pipController?.isPictureInPictureActive == true {
@@ -140,19 +154,34 @@ final class VoiceCallPiPController: NSObject, @preconcurrency AVPictureInPicture
 
     // MARK: - AVPictureInPictureControllerDelegate
 
+    func pictureInPictureControllerWillStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        let callId = attachedCallId
+        // Synchronously mark PiP active before background subscription pause runs so PiP never
+        // briefly opens on the neutral placeholder.
+        callSession?.setPiPActiveSync(true, forCallId: callId)
+        Task { @MainActor [weak self] in
+            await self?.callSession?.setPiPActive(true, forCallId: callId)
+        }
+    }
+
     func pictureInPictureControllerDidStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
+        let callId = attachedCallId
+        callSession?.setPiPActiveSync(true, forCallId: callId)
         Task { @MainActor [weak self] in
-            await self?.callSession?.setPiPActive(true)
+            await self?.callSession?.setPiPActive(true, forCallId: callId)
         }
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
+        let callId = attachedCallId
         Task { @MainActor [weak self] in
-            await self?.callSession?.setPiPActive(false)
+            await self?.callSession?.setPiPActive(false, forCallId: callId)
         }
     }
 
@@ -160,8 +189,9 @@ final class VoiceCallPiPController: NSObject, @preconcurrency AVPictureInPicture
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: any Error
     ) {
+        let callId = attachedCallId
         Task { @MainActor [weak self] in
-            await self?.callSession?.setPiPActive(false)
+            await self?.callSession?.setPiPActive(false, forCallId: callId)
         }
     }
 
@@ -169,7 +199,9 @@ final class VoiceCallPiPController: NSObject, @preconcurrency AVPictureInPicture
         _ pictureInPictureController: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
-        onRestoreCallSheet?()
+        if let attachedCallId, callSession?.activeCallId == attachedCallId {
+            onRestoreCallSheet?()
+        }
         completionHandler(true)
     }
 }

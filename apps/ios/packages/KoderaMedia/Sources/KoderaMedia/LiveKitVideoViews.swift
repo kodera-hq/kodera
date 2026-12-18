@@ -7,8 +7,9 @@ import UIKit
 
 /// Handle-fenced registry of active LiveKit video tracks for SwiftUI tiles and PiP views.
 ///
-/// Monotonic `bindingId` and `activeHandle` ensure an old connection can never inject or
-/// overwrite video tracks in a replacement connection.
+/// Monotonic `bindingId` and non-nil `expectedHandle` lookups ensure an old connection can
+/// never inject or overwrite video tracks in a replacement connection, and external callers
+/// cannot bypass handle fencing or mutate bindings.
 @MainActor
 public final class LiveKitVideoTrackRegistry: ObservableObject {
     @Published public private(set) var bindingId: UInt64 = 0
@@ -17,20 +18,20 @@ public final class LiveKitVideoTrackRegistry: ObservableObject {
 
     public init() {}
 
-    public func track(forKey key: String, expectedHandle: UUID?) -> (any VideoTrack)? {
-        if let expectedHandle, activeHandle != expectedHandle {
+    public func track(forKey key: String, expectedHandle: UUID) -> (any VideoTrack)? {
+        guard activeHandle == expectedHandle else {
             return nil
         }
         return tracksByKey[key]
     }
 
-    public func update(handle: UUID?, tracks: [String: any VideoTrack]) {
+    internal func update(handle: UUID?, tracks: [String: any VideoTrack]) {
         bindingId &+= 1
         activeHandle = handle
         tracksByKey = tracks
     }
 
-    public func clear(forHandle expectedHandle: UUID? = nil) {
+    internal func clear(forHandle expectedHandle: UUID? = nil) {
         if let expectedHandle, activeHandle != expectedHandle {
             return
         }
@@ -64,7 +65,8 @@ public struct LiveKitVideoStageTileView: View {
 
     public var body: some View {
         let _ = registry.bindingId
-        if let track = registry.track(forKey: feedKey, expectedHandle: expectedHandle) {
+        if let expectedHandle,
+           let track = registry.track(forKey: feedKey, expectedHandle: expectedHandle) {
             SwiftUIVideoView(
                 track,
                 layoutMode: isFill ? .fill : .fit,
@@ -81,7 +83,7 @@ public struct LiveKitVideoStageTileView: View {
 /// UIKit `AVSampleBufferDisplayLayer`-backed LiveKit video view for Picture-in-Picture.
 ///
 /// Always renders un-mirrored (`mirrorMode = .off`) and accepts only remote tracks passed by
-/// `VoiceCallPiPController`.
+/// `VoiceCallPiPController` with a non-nil active connection handle.
 @MainActor
 public final class LiveKitSampleBufferPiPView: UIView {
     private let videoView: VideoView
@@ -116,6 +118,7 @@ public final class LiveKitSampleBufferPiPView: UIView {
         isScreenShare: Bool
     ) {
         guard let feedKey,
+              let expectedHandle,
               let track = registry.track(forKey: feedKey, expectedHandle: expectedHandle) else {
             videoView.track = nil
             videoView.isHidden = true

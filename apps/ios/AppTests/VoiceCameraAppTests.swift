@@ -1,3 +1,4 @@
+import AVFAudio
 import CallKit
 import Foundation
 import SwiftUI
@@ -64,15 +65,20 @@ final class VoiceCameraAppTests: XCTestCase {
             isLocal: false,
             isMirrored: false
         )
-        XCTAssertTrue(VideoStageLayout.shouldMirror(localFront, inSpotlight: false))
-        XCTAssertFalse(VideoStageLayout.shouldMirror(localFront, inSpotlight: true))
-        XCTAssertFalse(VideoStageLayout.shouldMirror(localBack, inSpotlight: false))
-        XCTAssertFalse(VideoStageLayout.shouldMirror(remoteCam, inSpotlight: false))
+        XCTAssertTrue(VideoStageLayout.shouldMirror(localFront, context: .grid))
+        XCTAssertFalse(VideoStageLayout.shouldMirror(localFront, context: .spotlightMain))
+        XCTAssertFalse(VideoStageLayout.shouldMirror(localFront, context: .spotlightThumbnail))
+        XCTAssertFalse(VideoStageLayout.shouldMirror(localBack, context: .grid))
+        XCTAssertFalse(VideoStageLayout.shouldMirror(remoteCam, context: .grid))
 
-        // Bounded pinch-to-zoom (1x..4x) and pan offset clamping.
+        // Bounded & accumulated pinch-to-zoom (1x..4x) and pan offset clamping.
         XCTAssertEqual(VideoStageLayout.clampedZoomScale(0.5), 1.0)
         XCTAssertEqual(VideoStageLayout.clampedZoomScale(2.5), 2.5)
         XCTAssertEqual(VideoStageLayout.clampedZoomScale(9.0), 4.0)
+        // Second pinch accumulates from settled scale rather than snapping back to 1x.
+        XCTAssertEqual(VideoStageLayout.accumulatedZoomScale(settled: 2.0, gestureValue: 1.5), 3.0)
+        XCTAssertEqual(VideoStageLayout.accumulatedZoomScale(settled: 3.0, gestureValue: 2.0), 4.0)
+        XCTAssertEqual(VideoStageLayout.accumulatedZoomScale(settled: 2.0, gestureValue: 0.4), 1.0)
 
         let container = CGSize(width: 320, height: 180)
         XCTAssertEqual(
@@ -137,20 +143,68 @@ final class VoiceCameraAppTests: XCTestCase {
         XCTAssertEqual(VoiceCallSheet.videoProblemKey(for: .cameraInUse), "voice.error_camera_in_use")
     }
 
-    func testCallKitBridgeSupportsVideoAndIgnoresStaleVideoUpdates() async throws {
+    func testCallKitBridgePreservesEarpieceAcrossCameraModeTransitionsAndDoesNotCacheOnError() async throws {
+        var appliedModes: [AVAudioSession.Mode] = []
+        var appliedOverrides: [AVAudioSession.PortOverride] = []
+        var failModeConfig = false
+
         let bridge = VoiceCallKitSystemBridge(
             requestTransaction: { _, completion in completion(nil) },
-            registerProviderDelegate: false
+            registerProviderDelegate: false,
+            configureAudioSession: { mode in
+                if failModeConfig {
+                    throw NSError(domain: NSOSStatusErrorDomain, code: -1)
+                }
+                appliedModes.append(mode)
+            },
+            overrideOutputPort: { port in
+                appliedOverrides.append(port)
+            }
         )
         let activeUUID = UUID()
         let staleUUID = UUID()
         try await bridge.startOutgoingCall(callUUID: activeUUID, channelId: voiceChannelId, channelName: "video-standup")
 
-        // Stale UUID video updates are safely ignored; active UUID transitions cleanly.
+        // Stale UUID video updates are ignored.
+        appliedModes.removeAll()
+        appliedOverrides.removeAll()
         bridge.setVoiceRoomVideoActive(callId: staleUUID, active: true, cameraActive: true)
+        XCTAssertTrue(appliedModes.isEmpty)
+
+        // Default speaker + camera ON -> switches to .videoChat + speaker override.
+        bridge.applyPreferredRoute(.speaker)
         bridge.setVoiceRoomVideoActive(callId: activeUUID, active: true, cameraActive: true)
-        bridge.setVoiceRoomVideoActive(callId: activeUUID, active: true, cameraActive: false)
+        XCTAssertEqual(bridge.appliedAudioSessionMode, .videoChat)
+        XCTAssertEqual(appliedModes.last, .videoChat)
+        XCTAssertEqual(appliedOverrides.last, .speaker)
+
+        // User explicitly selects earpiece while camera is ON -> MUST stay in .voiceChat + .none (never blast speaker!).
+        bridge.applyPreferredRoute(.earpiece)
+        XCTAssertEqual(bridge.appliedAudioSessionMode, .voiceChat)
+        XCTAssertEqual(appliedModes.last, .voiceChat)
+        XCTAssertEqual(appliedOverrides.last, AVAudioSession.PortOverride.none)
+
+        // Toggling camera OFF then ON while earpiece is selected MUST keep .voiceChat!
         bridge.setVoiceRoomVideoActive(callId: activeUUID, active: false, cameraActive: false)
+        bridge.setVoiceRoomVideoActive(callId: activeUUID, active: true, cameraActive: true)
+        XCTAssertEqual(bridge.appliedAudioSessionMode, .voiceChat)
+        XCTAssertEqual(appliedModes.last, .voiceChat)
+
+        // Switching back to speaker while camera is ON transitions cleanly to .videoChat.
+        bridge.applyPreferredRoute(.speaker)
+        XCTAssertEqual(bridge.appliedAudioSessionMode, .videoChat)
+        XCTAssertEqual(appliedModes.last, .videoChat)
+
+        // If AVAudioSession configuration throws on camera OFF, do NOT falsely cache .voiceChat.
+        failModeConfig = true
+        bridge.setVoiceRoomVideoActive(callId: activeUUID, active: false, cameraActive: false)
+        XCTAssertEqual(bridge.appliedAudioSessionMode, .videoChat)
+
+        // Once configuration succeeds again, transitions cleanly.
+        failModeConfig = false
+        bridge.setVoiceRoomVideoActive(callId: activeUUID, active: false, cameraActive: false)
+        XCTAssertEqual(bridge.appliedAudioSessionMode, .voiceChat)
+
         bridge.reportEnded(callUUID: activeUUID, reason: .localEnded)
     }
 

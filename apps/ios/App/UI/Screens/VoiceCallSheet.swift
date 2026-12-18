@@ -12,6 +12,7 @@ struct VoiceCallSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.kodera) private var kodera
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @ObservedObject var callSession: VoiceCallSession
@@ -254,7 +255,10 @@ struct VoiceCallSheet: View {
                     }
 
                     if callSession.cameraState == .on {
-                        cameraFlipButton(palette: palette) {
+                        cameraFlipButton(
+                            isEnabled: !callSession.isFlippingCamera,
+                            palette: palette
+                        ) {
                             Task { await callSession.flipCamera() }
                         }
                     }
@@ -328,20 +332,22 @@ struct VoiceCallSheet: View {
             .background(colors.background, in: shape)
             .overlay {
                 if let border = colors.border {
-                    shape.strokeBorder(border, lineWidth: 1)
+                    shape.strokeBorder(border, lineWidth: kodera.metrics.hairline(displayScale: displayScale))
                 }
             }
         }
         .buttonStyle(.plain)
-        .disabled(!isEnabled || isLoading)
+        // Keep tappable while `.starting` (isActive == true) so the user can cancel an in-flight camera start.
+        .disabled(!isEnabled)
         .accessibilityLabel(Text(titleKey))
     }
 
     private func cameraFlipButton(
+        isEnabled: Bool,
         palette: KoderaTokens.Palette,
         action: @escaping () -> Void
     ) -> some View {
-        let colors = KButtonColors.resolve(variant: .secondary, isEnabled: true, palette: palette)
+        let colors = KButtonColors.resolve(variant: .secondary, isEnabled: isEnabled, palette: palette)
         let shape = RoundedRectangle(cornerRadius: KoderaTokens.Radius.md, style: .continuous)
 
         return Button(action: action) {
@@ -354,11 +360,12 @@ struct VoiceCallSheet: View {
                 .background(colors.background, in: shape)
                 .overlay {
                     if let border = colors.border {
-                        shape.strokeBorder(border, lineWidth: 1)
+                        shape.strokeBorder(border, lineWidth: kodera.metrics.hairline(displayScale: displayScale))
                     }
                 }
         }
         .buttonStyle(.plain)
+        .disabled(!isEnabled)
         .accessibilityLabel(Text("voice.action_camera_flip"))
     }
 

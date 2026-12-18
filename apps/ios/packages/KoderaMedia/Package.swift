@@ -12,15 +12,11 @@ let package = Package(
         .package(path: "../KoderaClient"),
     ],
     targets: [
-        .target(
-            name: "KoderaMedia",
-            dependencies: [
-                .product(name: "LiveKit", package: "client-sdk-swift"),
-                "KoderaDomain",
-                "KoderaClient",
-            ],
-            swiftSettings: [.unsafeFlags(["-Osize"], .when(configuration: .release))]
-        ),
+        .target(name: "KoderaMedia", dependencies: [
+            .product(name: "LiveKit", package: "client-sdk-swift"),
+            "KoderaDomain",
+            "KoderaClient",
+        ]),
         .testTarget(name: "KoderaMediaTests", dependencies: ["KoderaMedia", "KoderaClient", "KoderaDomain"]),
     ]
 )

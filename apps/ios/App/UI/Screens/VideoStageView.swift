@@ -2,11 +2,21 @@ import SwiftUI
 import KoderaClient
 import KoderaMedia
 
+/// Explicit rendering context so local front-camera mirroring is applied strictly in `.grid`.
+enum VideoTileContext: Equatable, Sendable {
+    case grid
+    case spotlightMain
+    case spotlightThumbnail
+}
+
 /// Pure layout and gesture bounds for the adaptive video stage (unit-tested on simulator).
 enum VideoStageLayout {
     static let maxGridTiles = 6
     static let minZoomScale: CGFloat = 1.0
     static let maxZoomScale: CGFloat = 4.0
+
+    static let spotlightThumbnailWidth: CGFloat = KoderaTokens.Space.s12 * 2 + KoderaTokens.Space.s8
+    static let spotlightThumbnailHeight: CGFloat = KoderaTokens.Space.s12 + KoderaTokens.Space.s8
 
     /// Adaptive column count for 1, 2, 4, and 6 video tiles across portrait and landscape.
     static func columns(feedCount: Int, isLandscape: Bool) -> Int {
@@ -22,13 +32,17 @@ enum VideoStageLayout {
         }
     }
 
-    /// Grid-only mirroring for local front camera; spotlight and PiP are NEVER mirrored.
-    static func shouldMirror(_ feed: VoiceVideoFeed, inSpotlight: Bool) -> Bool {
-        !inSpotlight && feed.isLocal && feed.isMirrored
+    /// Grid-only mirroring for local front camera; spotlight main, spotlight thumbnails, and PiP are NEVER mirrored.
+    static func shouldMirror(_ feed: VoiceVideoFeed, context: VideoTileContext) -> Bool {
+        context == .grid && feed.isLocal && feed.isMirrored
     }
 
     static func clampedZoomScale(_ proposed: CGFloat) -> CGFloat {
         min(maxZoomScale, max(minZoomScale, proposed))
+    }
+
+    static func accumulatedZoomScale(settled: CGFloat, gestureValue: CGFloat) -> CGFloat {
+        clampedZoomScale(settled * gestureValue)
     }
 
     static func clampedPanOffset(
@@ -53,12 +67,14 @@ enum VideoStageLayout {
 struct VideoStageView: View {
     @Environment(\.kodera) private var kodera
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @ObservedObject var callSession: VoiceCallSession
     let videoTrackRegistry: LiveKitVideoTrackRegistry?
 
-    @State private var screenZoomScale: CGFloat = 1.0
+    @State private var settledZoomScale: CGFloat = VideoStageLayout.minZoomScale
+    @State private var screenZoomScale: CGFloat = VideoStageLayout.minZoomScale
     @State private var screenZoomOffset: CGSize = .zero
     @State private var lastDragOffset: CGSize = .zero
 
@@ -100,21 +116,21 @@ struct VideoStageView: View {
                 } else {
                     videoTile(
                         feed: spotlight,
-                        inSpotlight: true,
+                        context: .spotlightMain,
                         palette: palette
                     )
                     .aspectRatio(16 / 9, contentMode: .fit)
                 }
 
                 HStack(spacing: KoderaTokens.Space.s1) {
-                    if isScreenShare && screenZoomScale > 1.01 {
+                    if isScreenShare && screenZoomScale > VideoStageLayout.minZoomScale + 0.01 {
                         Button(action: resetZoom) {
                             Text("voice.video_reset_zoom")
                                 .koderaTextStyle(.caption)
                                 .foregroundStyle(palette.onInverse)
                                 .padding(.horizontal, KoderaTokens.Space.s2)
                                 .padding(.vertical, KoderaTokens.Space.s1)
-                                .background(palette.inverse, in: Capsule())
+                                .background(palette.scrim, in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .kHitTarget()
@@ -128,17 +144,20 @@ struct VideoStageView: View {
 
             if !others.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: KoderaTokens.Space.s2) {
+                    LazyHStack(spacing: KoderaTokens.Space.s2) {
                         ForEach(others) { feed in
                             Button {
                                 callSession.togglePin(for: feed.key)
                             } label: {
                                 videoTile(
                                     feed: feed,
-                                    inSpotlight: false,
+                                    context: .spotlightThumbnail,
                                     palette: palette
                                 )
-                                .frame(width: 132, height: 84)
+                                .frame(
+                                    width: VideoStageLayout.spotlightThumbnailWidth,
+                                    height: VideoStageLayout.spotlightThumbnailHeight
+                                )
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(Text(verbatim: tileAccessibilityLabel(for: feed)))
@@ -157,13 +176,16 @@ struct VideoStageView: View {
     ) -> some View {
         GeometryReader { geometry in
             let containerSize = geometry.size
-            videoTile(feed: feed, inSpotlight: true, palette: palette)
+            videoTile(feed: feed, context: .spotlightMain, palette: palette)
                 .scaleEffect(screenZoomScale)
                 .offset(screenZoomOffset)
                 .gesture(
                     MagnificationGesture()
                         .onChanged { value in
-                            let nextScale = VideoStageLayout.clampedZoomScale(value)
+                            let nextScale = VideoStageLayout.accumulatedZoomScale(
+                                settled: settledZoomScale,
+                                gestureValue: value
+                            )
                             screenZoomScale = nextScale
                             screenZoomOffset = VideoStageLayout.clampedPanOffset(
                                 screenZoomOffset,
@@ -172,7 +194,11 @@ struct VideoStageView: View {
                             )
                         }
                         .onEnded { value in
-                            let settled = VideoStageLayout.clampedZoomScale(value)
+                            let settled = VideoStageLayout.accumulatedZoomScale(
+                                settled: settledZoomScale,
+                                gestureValue: value
+                            )
+                            settledZoomScale = settled
                             screenZoomScale = settled
                             if settled <= VideoStageLayout.minZoomScale + 0.01 {
                                 resetZoom()
@@ -231,7 +257,7 @@ struct VideoStageView: View {
                     Button {
                         callSession.togglePin(for: feed.key)
                     } label: {
-                        videoTile(feed: feed, inSpotlight: false, palette: palette)
+                        videoTile(feed: feed, context: .grid, palette: palette)
                             .aspectRatio(visibleFeeds.count == 1 ? 16 / 9 : 4 / 3, contentMode: .fit)
                     }
                     .buttonStyle(.plain)
@@ -254,11 +280,14 @@ struct VideoStageView: View {
     @ViewBuilder
     private func videoTile(
         feed: VoiceVideoFeed,
-        inSpotlight: Bool,
+        context: VideoTileContext,
         palette: KoderaTokens.Palette
     ) -> some View {
         let speaking = callSession.activeSpeakerIds.contains(feed.userId)
-        let shouldMirror = VideoStageLayout.shouldMirror(feed, inSpotlight: inSpotlight)
+        let shouldMirror = VideoStageLayout.shouldMirror(feed, context: context)
+        let borderWidth = speaking
+            ? KoderaTokens.Mobile.Presence.ringWidth
+            : kodera.metrics.hairline(displayScale: displayScale)
 
         ZStack(alignment: .bottomLeading) {
             palette.inverse2
@@ -292,13 +321,13 @@ struct VideoStageView: View {
             .foregroundStyle(palette.onInverse)
             .padding(.horizontal, KoderaTokens.Space.s2)
             .padding(.vertical, KoderaTokens.Space.s1 / 2)
-            .background(palette.inverse.opacity(0.85), in: Capsule())
+            .background(palette.scrim, in: Capsule())
             .padding(KoderaTokens.Space.s2)
         }
         .clipShape(RoundedRectangle(cornerRadius: KoderaTokens.Radius.md, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: KoderaTokens.Radius.md, style: .continuous)
-                .stroke(speaking ? palette.ok : palette.border, lineWidth: speaking ? 2 : 1)
+                .stroke(speaking ? palette.ok : palette.border, lineWidth: borderWidth)
         }
     }
 
@@ -317,7 +346,7 @@ struct VideoStageView: View {
                 .frame(width: KoderaTokens.Mobile.Icon.sm, height: KoderaTokens.Mobile.Icon.sm)
                 .foregroundStyle(palette.onInverse)
                 .padding(KoderaTokens.Space.s2)
-                .background(palette.inverse.opacity(0.85), in: Circle())
+                .background(palette.scrim, in: Circle())
         }
         .buttonStyle(.plain)
         .kHitTarget()
@@ -342,6 +371,7 @@ struct VideoStageView: View {
     }
 
     private func resetZoom() {
+        settledZoomScale = VideoStageLayout.minZoomScale
         screenZoomScale = VideoStageLayout.minZoomScale
         screenZoomOffset = .zero
         lastDragOffset = .zero
