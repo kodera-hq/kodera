@@ -27,11 +27,21 @@ final class ConfidentialConversationModel: ObservableObject {
     @Published private(set) var stagedAttachments: [ConfidentialStagedAttachment] = []
     @Published private(set) var validationErrorKey: String?
     @Published private(set) var unsupportedActionReason: ConfidentialUnsupportedReason?
+    @Published private(set) var canManageDevices: Bool = false
+    @Published private(set) var trustSnapshot: ConfidentialRoomTrustSnapshot?
+    @Published private(set) var hasTrustWarning: Bool = false
+    @Published private(set) var isDeviceActionBusy: Bool = false
+    @Published private(set) var deviceActionFailure: ConfidentialRoomFailure?
 
     private var controller: (any ConfidentialConversationController)?
     private let attachmentSealer: any ConfidentialAttachmentSealer
     private var generation: UInt64 = 0
+    /// Separate generation counter for mutating device actions, decoupled from message retry/load generation.
+    private var deviceActionGeneration: UInt64 = 0
+    private var deviceActionGateBusy = false
+    private var deviceActionWaiters: [CheckedContinuation<Void, Never>] = []
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    private var deviceActionTasks: [UUID: Task<Void, Never>] = [:]
     private var hasLoadedOnce = false
 
     init(
@@ -279,8 +289,10 @@ final class ConfidentialConversationModel: ObservableObject {
     /// decrypted content, and cleanly closes the underlying controller.
     func applyQuarantine(_ reason: ConfidentialQuarantineReason) {
         generation &+= 1
+        deviceActionGeneration &+= 1
         fence.invalidate()
         cancelActiveTasks()
+        cancelDeviceActionTasks()
         wipeInMemoryDecryptedContent()
         surfaceState = .quarantined(reason: reason)
         let closingController = controller
@@ -301,8 +313,10 @@ final class ConfidentialConversationModel: ObservableObject {
     /// invalidates the fence, and closes the underlying controller.
     func wipeAndClose() {
         generation &+= 1
+        deviceActionGeneration &+= 1
         fence.invalidate()
         cancelActiveTasks()
+        cancelDeviceActionTasks()
         wipeInMemoryDecryptedContent()
         let closingController = controller
         controller = nil
@@ -310,6 +324,241 @@ final class ConfidentialConversationModel: ObservableObject {
             Task.detached {
                 await closingController.close()
             }
+        }
+    }
+
+    // MARK: - Device Management & Verification Actions (G-08 / G-09)
+
+    /// Refreshes room discovery and local Ed25519 trust evaluation, propagating `rekeyRequired`
+    /// and peer `.keyChanged` / `.invalid` warnings immediately into `surfaceState`.
+    @discardableResult
+    func refreshDevices() async -> Result<ConfidentialRoomTrustSnapshot, ConfidentialRoomFailure> {
+        guard !fence.isInvalidated,
+              featureGate.isEnabled,
+              !isLockedTerminalOrQuarantined,
+              controller != nil else {
+            return .failure(.notReady)
+        }
+        return await withSerializedDeviceAction(fallback: .failure(.notReady)) { [weak self] activeController, capturedDeviceGen in
+            guard let self else { return .failure(.notReady) }
+            let result = await activeController.refreshDevices()
+            guard self.isCurrentDeviceAction(generation: capturedDeviceGen) else {
+                return .failure(.notReady)
+            }
+            switch result {
+            case let .success(trust):
+                self.applyTrustSnapshot(trust)
+                return .success(trust)
+            case let .failure(failure):
+                self.deviceActionFailure = failure
+                return .failure(failure)
+            }
+        }
+    }
+
+    @discardableResult
+    func addDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        let normalized = targetDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard TrustPolicy.canonicalNonNilUUID(normalized) else {
+            deviceActionFailure = .generic
+            return .failed(.generic, snapshot: nil)
+        }
+        return await runDeviceMutation { controller in
+            await controller.addDevice(targetDeviceId: normalized)
+        }
+    }
+
+    @discardableResult
+    func removeDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        guard TrustPolicy.canonicalNonNilUUID(targetDeviceId) else {
+            deviceActionFailure = .generic
+            return .failed(.generic, snapshot: nil)
+        }
+        return await runDeviceMutation { controller in
+            await controller.removeDevice(targetDeviceId: targetDeviceId)
+        }
+    }
+
+    @discardableResult
+    func retireParticipant(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        guard TrustPolicy.canonicalNonNilUUID(targetDeviceId) else {
+            deviceActionFailure = .generic
+            return .failed(.generic, snapshot: nil)
+        }
+        return await runDeviceMutation { controller in
+            await controller.retireParticipant(targetDeviceId: targetDeviceId)
+        }
+    }
+
+    @discardableResult
+    func rekeyRoom() async -> ConfidentialDeviceActionResult {
+        await runDeviceMutation { controller in
+            await controller.rekeyRoom()
+        }
+    }
+
+    @discardableResult
+    func revokeDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        guard TrustPolicy.canonicalNonNilUUID(targetDeviceId) else {
+            deviceActionFailure = .generic
+            return .failed(.generic, snapshot: nil)
+        }
+        return await runDeviceMutation { controller in
+            await controller.revokeDevice(targetDeviceId: targetDeviceId)
+        }
+    }
+
+    @discardableResult
+    func publishOwnVerificationBundle() async -> ConfidentialDeviceActionResult {
+        await runDeviceMutation { controller in
+            await controller.publishOwnVerificationBundle()
+        }
+    }
+
+    @discardableResult
+    func pinDevice(
+        targetDeviceId: String,
+        expectedMasterKeyBase64: String
+    ) async -> ConfidentialDeviceActionResult {
+        guard TrustPolicy.canonicalNonNilUUID(targetDeviceId),
+              ConfidentialDiscoveryVerifier.decodeCanonicalBase64(expectedMasterKeyBase64, exactBytes: 32) != nil else {
+            deviceActionFailure = .generic
+            return .failed(.generic, snapshot: nil)
+        }
+        return await runDeviceMutation { controller in
+            await controller.pinDevice(
+                targetDeviceId: targetDeviceId,
+                expectedMasterKeyBase64: expectedMasterKeyBase64
+            )
+        }
+    }
+
+    @discardableResult
+    func unpinDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        guard TrustPolicy.canonicalNonNilUUID(targetDeviceId) else {
+            deviceActionFailure = .generic
+            return .failed(.generic, snapshot: nil)
+        }
+        return await runDeviceMutation { controller in
+            await controller.unpinDevice(targetDeviceId: targetDeviceId)
+        }
+    }
+
+    func launchDeviceActionTask(_ operation: @escaping @MainActor () async -> Void) {
+        guard !fence.isInvalidated, featureGate.isEnabled else { return }
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.deviceActionTasks.removeValue(forKey: id) }
+            guard let self, !self.fence.isInvalidated, !Task.isCancelled else { return }
+            await operation()
+        }
+        deviceActionTasks[id] = task
+    }
+
+    private func runDeviceMutation(
+        _ action: @escaping @Sendable (any ConfidentialConversationController) async -> ConfidentialDeviceActionResult
+    ) async -> ConfidentialDeviceActionResult {
+        guard !fence.isInvalidated,
+              featureGate.isEnabled,
+              !isLockedTerminalOrQuarantined,
+              controller != nil else {
+            return .failed(.notReady, snapshot: nil)
+        }
+        return await withSerializedDeviceAction(fallback: .failed(.notReady, snapshot: nil)) { [weak self] activeController, capturedDeviceGen in
+            guard let self else { return .failed(.notReady, snapshot: nil) }
+            let outcome = await action(activeController)
+            guard self.isCurrentDeviceAction(generation: capturedDeviceGen) else {
+                return .failed(.notReady, snapshot: nil)
+            }
+            self.applyDeviceActionOutcome(outcome)
+            return outcome
+        }
+    }
+
+    private func withSerializedDeviceAction<T>(
+        fallback: T,
+        _ operation: @MainActor (any ConfidentialConversationController, UInt64) async -> T
+    ) async -> T {
+        // Capture generation BEFORE waiting on the FIFO gate so any wipe/quarantine while queued aborts dispatch.
+        let capturedDeviceGen = deviceActionGeneration
+        if deviceActionGateBusy {
+            await withCheckedContinuation { continuation in
+                deviceActionWaiters.append(continuation)
+            }
+        } else {
+            deviceActionGateBusy = true
+        }
+        defer {
+            if deviceActionWaiters.isEmpty {
+                deviceActionGateBusy = false
+                isDeviceActionBusy = false
+            } else {
+                let next = deviceActionWaiters.removeFirst()
+                next.resume()
+            }
+        }
+        guard !fence.isInvalidated,
+              !Task.isCancelled,
+              deviceActionGeneration == capturedDeviceGen,
+              featureGate.isEnabled,
+              !isLockedTerminalOrQuarantined,
+              let activeController = controller else {
+            return fallback
+        }
+        deviceActionFailure = nil
+        isDeviceActionBusy = true
+        return await operation(activeController, capturedDeviceGen)
+    }
+
+    private func isCurrentDeviceAction(generation capturedDeviceGen: UInt64) -> Bool {
+        !fence.isInvalidated && !Task.isCancelled && deviceActionGeneration == capturedDeviceGen
+    }
+
+    private func applyDeviceActionOutcome(_ outcome: ConfidentialDeviceActionResult) {
+        switch outcome {
+        case let .succeeded(snapshot, trust):
+            apply(snapshot)
+            if let trust {
+                applyTrustSnapshot(trust)
+            }
+        case .selfRevoked:
+            wipeAndClose()
+            surfaceState = .deviceSetupRequired
+        case let .selfRevokedWithWipeFailure(failure):
+            wipeAndClose()
+            surfaceState = .deviceSetupRequired
+            deviceActionFailure = failure
+        case let .failed(failure, snapshot):
+            if let snapshot {
+                apply(snapshot)
+            }
+            deviceActionFailure = failure
+        }
+    }
+
+    private func applyTrustSnapshot(_ trust: ConfidentialRoomTrustSnapshot) {
+        guard featureGate.isEnabled else { return }
+        if case .quarantined = surfaceState { return }
+        if case .terminalStop = surfaceState { return }
+        trustSnapshot = trust
+        hasTrustWarning = trust.hasTrustWarning
+        if case let .ready(currentVerification, currentRekeyRequired) = surfaceState {
+            // Device refresh may ONLY downgrade `.verified -> .unverified` and latch `rekeyRequired`;
+            // NEVER promote `.unverified -> .verified` or clear an active `rekeyRequired` flag.
+            let nextVerification: ConfidentialVerificationLevel =
+                (currentVerification == .verified && trust.verificationLevel == .verified && !trust.hasTrustWarning)
+                    ? .verified
+                    : .unverified
+            let nextRekeyRequired = currentRekeyRequired || trust.rekeyRequired
+            surfaceState = .ready(
+                verification: nextVerification,
+                rekeyRequired: nextRekeyRequired
+            )
+        }
+        if let currentEpoch = epoch {
+            epoch = max(currentEpoch, trust.epoch)
+        } else {
+            epoch = trust.epoch
         }
     }
 
@@ -329,6 +578,10 @@ final class ConfidentialConversationModel: ObservableObject {
         while let entry = activeTasks.first {
             await entry.value.value
             activeTasks.removeValue(forKey: entry.key)
+        }
+        while let entry = deviceActionTasks.first {
+            await entry.value.value
+            deviceActionTasks.removeValue(forKey: entry.key)
         }
     }
 
@@ -352,6 +605,13 @@ final class ConfidentialConversationModel: ObservableObject {
         activeTasks.removeAll()
     }
 
+    private func cancelDeviceActionTasks() {
+        for (_, task) in deviceActionTasks {
+            task.cancel()
+        }
+        deviceActionTasks.removeAll()
+    }
+
     private func wipeInMemoryDecryptedContent() {
         items = []
         composerText = ""
@@ -362,6 +622,11 @@ final class ConfidentialConversationModel: ObservableObject {
         roomId = nil
         ownDeviceId = nil
         isBusy = false
+        canManageDevices = false
+        trustSnapshot = nil
+        hasTrustWarning = false
+        isDeviceActionBusy = false
+        deviceActionFailure = nil
     }
 
     /// Advances the operation generation so any earlier overlapping in-flight load/retry/create
@@ -406,6 +671,22 @@ final class ConfidentialConversationModel: ObservableObject {
         roomId = snapshot.roomId
         ownDeviceId = snapshot.ownDeviceId
         isBusy = snapshot.isBusy
+        canManageDevices = snapshot.canManageDevices
+        hasTrustWarning = snapshot.hasTrustWarning
+        if let trust = snapshot.trustSnapshot {
+            trustSnapshot = trust
+            if case let .ready(currentVerification, currentRekeyRequired) = surfaceState {
+                let nextVerification: ConfidentialVerificationLevel =
+                    (currentVerification == .verified && trust.verificationLevel == .verified && !trust.hasTrustWarning)
+                        ? .verified
+                        : .unverified
+                let nextRekeyRequired = currentRekeyRequired || trust.rekeyRequired
+                surfaceState = .ready(
+                    verification: nextVerification,
+                    rekeyRequired: nextRekeyRequired
+                )
+            }
+        }
 
         if snapshot.surfaceState.preservesReadOnlyHistory {
             if !snapshot.items.isEmpty || items.isEmpty {
@@ -515,6 +796,9 @@ struct ConfidentialConversationView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var copiedToastID: UUID?
+#if DEBUG
+    @State private var showsDevicesSheet = false
+#endif
 
     private var palette: KoderaTokens.Palette {
         kodera.resolvedPalette(for: colorScheme)
@@ -557,6 +841,14 @@ struct ConfidentialConversationView: View {
                     .kSheetChrome()
             }
         }
+#if DEBUG
+        .sheet(isPresented: $showsDevicesSheet) {
+            if model.featureGate.isEnabled {
+                ConfidentialDevicesSheet(model: model)
+                    .kSheetChrome()
+            }
+        }
+#endif
         .onAppear {
             model.startIfNeeded()
         }
@@ -576,6 +868,17 @@ struct ConfidentialConversationView: View {
                         .accessibilityAddTraits(.isHeader)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+#if DEBUG
+                if model.featureGate.isEnabled, case .ready = model.surfaceState {
+                    KButton(
+                        Text("confidential.devices_open_action"),
+                        variant: .secondary,
+                        size: .sm
+                    ) {
+                        showsDevicesSheet = true
+                    }
+                }
+#endif
             }
 
             HStack(spacing: KoderaTokens.Space.s2) {
@@ -626,6 +929,12 @@ struct ConfidentialConversationView: View {
     private var contentSection: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s4) {
+                if let actionFailure = model.deviceActionFailure {
+                    KBanner(
+                        Text(LocalizedStringKey(ConfidentialConversationModel.failureMessageKey(for: actionFailure))),
+                        tone: .error
+                    )
+                }
                 switch model.surfaceState {
                 case .releaseDisabled:
                     KEmptyState(
@@ -710,8 +1019,43 @@ struct ConfidentialConversationView: View {
 
                 case let .ready(verification, rekeyRequired):
                     if rekeyRequired {
-                        KBanner(Text("confidential.rekey_banner"), tone: .warn)
-                    } else if verification == .unverified {
+                        #if DEBUG
+                        if model.featureGate.isEnabled && model.canManageDevices {
+                            KBanner(
+                                Text("confidential.rekey_banner"),
+                                tone: .warn,
+                                actionLabel: Text("confidential.rekey_action"),
+                                isActionEnabled: !model.isDeviceActionBusy && !model.isBusy
+                            ) {
+                                model.launchDeviceActionTask {
+                                    _ = await model.rekeyRoom()
+                                }
+                            }
+                        } else {
+                            KBanner(Text("confidential.rekey_waiting_banner"), tone: .warn)
+                        }
+                        #else
+                        KBanner(Text("confidential.rekey_waiting_banner"), tone: .warn)
+                        #endif
+                    }
+                    if model.hasTrustWarning {
+                        #if DEBUG
+                        if model.featureGate.isEnabled {
+                            KBanner(
+                                Text("confidential.trust_warning_banner"),
+                                tone: .error,
+                                actionLabel: Text("confidential.devices_open_action"),
+                                isActionEnabled: !model.isDeviceActionBusy
+                            ) {
+                                showsDevicesSheet = true
+                            }
+                        } else {
+                            KBanner(Text("confidential.trust_warning_banner"), tone: .error)
+                        }
+                        #else
+                        KBanner(Text("confidential.trust_warning_banner"), tone: .error)
+                        #endif
+                    } else if !rekeyRequired && verification == .unverified {
                         KBanner(Text("confidential.unverified_banner"), tone: .warn)
                     }
                     timelineList

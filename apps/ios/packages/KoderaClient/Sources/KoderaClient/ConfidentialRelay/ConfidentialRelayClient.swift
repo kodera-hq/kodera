@@ -256,13 +256,28 @@ public struct ConfidentialRelayClient: Sendable {
             idempotencyKey: idempotencyKey,
             expectedStatus: 200
         )
-        let obj = try parseObject(data, required: ["epoch", "rekeyRequired"])
+        let obj = try parseObject(data, required: ["epoch", "rekeyRequired"], optional: ["deviceId", "roomId"])
         let epoch = try requireSafeUInt(obj["epoch"])
         let rekeyRequired = try requireBool(obj["rekeyRequired"])
         guard rekeyRequired else { throw .protocolViolation }
+        let retiredDeviceId: String? = if let rawDeviceId = obj["deviceId"] {
+            try requireUUID(rawDeviceId)
+        } else {
+            nil
+        }
+        let retiredRoomId: String? = if let rawRoomId = obj["roomId"] {
+            try requireUUID(rawRoomId)
+        } else {
+            nil
+        }
+        if let retiredRoomId, retiredRoomId != roomId {
+            throw .protocolViolation
+        }
         return ConfidentialRetiredDevice(
             epoch: epoch,
             rekeyRequired: rekeyRequired,
+            deviceId: retiredDeviceId,
+            roomId: retiredRoomId,
             idempotencyReplayed: try parseIdempotencyReplayed(headers.idempotencyReplayed)
         )
     }

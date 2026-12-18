@@ -374,7 +374,7 @@ public struct ConfidentialTimelineItem: Equatable, Identifiable, Sendable {
 }
 
 /// Transient or actionable confidential room failures mapped to user-facing copy.
-public enum ConfidentialRoomFailure: Equatable, Sendable {
+public enum ConfidentialRoomFailure: Error, Equatable, Sendable {
     case network
     case conflict
     case operationCap
@@ -395,11 +395,12 @@ public enum ConfidentialRoomFailure: Equatable, Sendable {
         case .conflict: .conflict
         case .operationCap: .operationCap
         case .forbidden: .forbidden
+        case .unauthorised: .unauthorised
         case .deviceUnavailable: .deviceUnavailable
         case .notReady: .notReady
         case .rekeyRequired: .rekeyRequired
         case .channelMismatch: .channelMismatch
-        case .storage: .storage
+        case .storage, .selfRevokedWipeFailed: .storage
         case .invalidInput, .protocolViolation, .authorityInvalidated: .generic
         case .relayDisabled, .serviceUnavailable, .signedOut, .signedOutNotWiped, .terminal:
             nil
@@ -525,6 +526,33 @@ public enum ConfidentialSurfaceState: Equatable, Sendable {
     }
 }
 
+/// Typed outcome of a mutating device management or verification action on a confidential conversation.
+/// Preserves exact failures (`.forbidden`, `.rekeyRequired`, `.unauthorised`, `.conflict`, `.storage`, `.network`)
+/// without stale error bleed across actions.
+public enum ConfidentialDeviceActionResult: Equatable, Sendable {
+    case succeeded(snapshot: ConfidentialConversationSnapshot, trustSnapshot: ConfidentialRoomTrustSnapshot?)
+    /// Own device was revoked and local vault/trust state was torn down cleanly.
+    case selfRevoked
+    /// Own device was revoked on the server, coordinator is permanently locked, and local wipe failed.
+    /// UI MUST still wipe in-memory decrypted messages, close the screen, and display the preserved failure.
+    case selfRevokedWithWipeFailure(ConfidentialRoomFailure)
+    case failed(ConfidentialRoomFailure, snapshot: ConfidentialConversationSnapshot?)
+
+    /// Maps a `ConfidentialRelayCoordinator.revokeDevice` error into the exact UI action outcome,
+    /// preserving `.selfRevokedWithWipeFailure(.storage)` when local vault/trust teardown failed
+    /// after server-side self-revocation.
+    public static func fromRevokeError(
+        _ error: ConfidentialCoordinatorError
+    ) -> ConfidentialDeviceActionResult {
+        switch error {
+        case .selfRevokedWipeFailed:
+            return .selfRevokedWithWipeFailure(.storage)
+        default:
+            return .failed(ConfidentialRoomFailure.from(error) ?? .generic, snapshot: nil)
+        }
+    }
+}
+
 /// Immutable UI snapshot produced by a `ConfidentialConversationController`.
 public struct ConfidentialConversationSnapshot: Equatable, Sendable {
     public let surfaceState: ConfidentialSurfaceState
@@ -533,6 +561,11 @@ public struct ConfidentialConversationSnapshot: Equatable, Sendable {
     public let ownDeviceId: String?
     public let items: [ConfidentialTimelineItem]
     public let isBusy: Bool
+    /// Courtesy admin affordance flag (server always re-enforces authorization).
+    public let canManageDevices: Bool
+    /// `true` when any device in the room has `.keyChanged` or `.invalid` trust status.
+    public let hasTrustWarning: Bool
+    public let trustSnapshot: ConfidentialRoomTrustSnapshot?
 
     public init(
         surfaceState: ConfidentialSurfaceState,
@@ -540,7 +573,10 @@ public struct ConfidentialConversationSnapshot: Equatable, Sendable {
         roomId: String? = nil,
         ownDeviceId: String? = nil,
         items: [ConfidentialTimelineItem] = [],
-        isBusy: Bool = false
+        isBusy: Bool = false,
+        canManageDevices: Bool = false,
+        hasTrustWarning: Bool = false,
+        trustSnapshot: ConfidentialRoomTrustSnapshot? = nil
     ) {
         self.surfaceState = surfaceState
         self.epoch = epoch
@@ -552,6 +588,9 @@ public struct ConfidentialConversationSnapshot: Equatable, Sendable {
             self.items = items
         }
         self.isBusy = isBusy
+        self.canManageDevices = canManageDevices
+        self.hasTrustWarning = hasTrustWarning || (trustSnapshot?.hasTrustWarning ?? false)
+        self.trustSnapshot = trustSnapshot
     }
 }
 
@@ -566,5 +605,58 @@ public protocol ConfidentialConversationController: Sendable {
         text: String,
         attachments: [ConfidentialSealedAttachment]
     ) async -> ConfidentialConversationSnapshot
+    func refreshDevices() async -> Result<ConfidentialRoomTrustSnapshot, ConfidentialRoomFailure>
+    func addDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult
+    func removeDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult
+    func retireParticipant(targetDeviceId: String) async -> ConfidentialDeviceActionResult
+    func rekeyRoom() async -> ConfidentialDeviceActionResult
+    func revokeDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult
+    func publishOwnVerificationBundle() async -> ConfidentialDeviceActionResult
+    func pinDevice(targetDeviceId: String, expectedMasterKeyBase64: String) async -> ConfidentialDeviceActionResult
+    func unpinDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult
     func close() async
+}
+
+public extension ConfidentialConversationController {
+    func refreshDevices() async -> Result<ConfidentialRoomTrustSnapshot, ConfidentialRoomFailure> {
+        .failure(.notReady)
+    }
+
+    func addDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        _ = targetDeviceId
+        return .failed(.notReady, snapshot: nil)
+    }
+
+    func removeDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        _ = targetDeviceId
+        return .failed(.notReady, snapshot: nil)
+    }
+
+    func retireParticipant(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        _ = targetDeviceId
+        return .failed(.notReady, snapshot: nil)
+    }
+
+    func rekeyRoom() async -> ConfidentialDeviceActionResult {
+        .failed(.notReady, snapshot: nil)
+    }
+
+    func revokeDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        _ = targetDeviceId
+        return .failed(.notReady, snapshot: nil)
+    }
+
+    func publishOwnVerificationBundle() async -> ConfidentialDeviceActionResult {
+        .failed(.notReady, snapshot: nil)
+    }
+
+    func pinDevice(targetDeviceId: String, expectedMasterKeyBase64: String) async -> ConfidentialDeviceActionResult {
+        _ = (targetDeviceId, expectedMasterKeyBase64)
+        return .failed(.notReady, snapshot: nil)
+    }
+
+    func unpinDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        _ = targetDeviceId
+        return .failed(.notReady, snapshot: nil)
+    }
 }
