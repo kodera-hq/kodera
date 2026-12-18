@@ -684,18 +684,42 @@ public struct PersistedPushOwnership: Equatable, Sendable {
         }
     }
 
+    public struct PendingNotificationLogout: Equatable, Sendable {
+        public let homeserverOrigin: String
+        public let accessToken: String
+        public let deviceId: String
+        public let canonicalIssuer: String
+        public let organisationId: String?
+        public init(
+            homeserverOrigin: String,
+            accessToken: String,
+            deviceId: String,
+            canonicalIssuer: String,
+            organisationId: String? = nil
+        ) {
+            self.homeserverOrigin = homeserverOrigin
+            self.accessToken = accessToken
+            self.deviceId = deviceId
+            self.canonicalIssuer = canonicalIssuer
+            self.organisationId = organisationId
+        }
+    }
+
     public var apnsDeviceToken: String?
     public var coreRegistration: CoreRegistration?
     public var matrixPusher: MatrixPusher?
+    public var pendingNotificationLogouts: [PendingNotificationLogout]
 
     public init(
         apnsDeviceToken: String? = nil,
         coreRegistration: CoreRegistration? = nil,
-        matrixPusher: MatrixPusher? = nil
+        matrixPusher: MatrixPusher? = nil,
+        pendingNotificationLogouts: [PendingNotificationLogout] = []
     ) {
         self.apnsDeviceToken = apnsDeviceToken
         self.coreRegistration = coreRegistration
         self.matrixPusher = matrixPusher
+        self.pendingNotificationLogouts = pendingNotificationLogouts
     }
 }
 
@@ -750,7 +774,28 @@ public final class PushOwnershipStore: @unchecked Sendable {
                 canonicalIssuer: issuer
             )
         }
-        return PersistedPushOwnership(apnsDeviceToken: token, coreRegistration: core, matrixPusher: matrix)
+        var pendingLogouts: [PersistedPushOwnership.PendingNotificationLogout] = []
+        if let arr = dict["pendingNotificationLogouts"] as? [[String: Any]] {
+            for item in arr {
+                guard let origin = item["homeserverOrigin"] as? String,
+                      let access = item["accessToken"] as? String,
+                      let deviceId = item["deviceId"] as? String,
+                      let issuer = item["canonicalIssuer"] as? String else { continue }
+                pendingLogouts.append(.init(
+                    homeserverOrigin: origin,
+                    accessToken: access,
+                    deviceId: deviceId,
+                    canonicalIssuer: issuer,
+                    organisationId: item["organisationId"] as? String
+                ))
+            }
+        }
+        return PersistedPushOwnership(
+            apnsDeviceToken: token,
+            coreRegistration: core,
+            matrixPusher: matrix,
+            pendingNotificationLogouts: pendingLogouts
+        )
     }
 
     public func save(_ ownership: PersistedPushOwnership) throws(PushCleanupStorageFailure) {
@@ -776,6 +821,20 @@ public final class PushOwnershipStore: @unchecked Sendable {
                 "organisationId": m.organisationId,
                 "canonicalIssuer": m.canonicalIssuer,
             ]
+        }
+        if !ownership.pendingNotificationLogouts.isEmpty {
+            dict["pendingNotificationLogouts"] = ownership.pendingNotificationLogouts.map { item -> [String: Any] in
+                var entry: [String: Any] = [
+                    "homeserverOrigin": item.homeserverOrigin,
+                    "accessToken": item.accessToken,
+                    "deviceId": item.deviceId,
+                    "canonicalIssuer": item.canonicalIssuer,
+                ]
+                if let orgId = item.organisationId {
+                    entry["organisationId"] = orgId
+                }
+                return entry
+            }
         }
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else {
             throw .invalidEntry

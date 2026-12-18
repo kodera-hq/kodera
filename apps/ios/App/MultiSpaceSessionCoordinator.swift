@@ -2,6 +2,7 @@ import Foundation
 import KoderaAuth
 import KoderaClient
 import KoderaDomain
+import KoderaNotificationSession
 
 /// Lock-protected gate shared between `AppSessionModel` and `KoderaSignInService.switchIssuer(to:shouldCommit:)`
 /// so global sign-out / account deletion or a newer space transition synchronously vetoes stale commits.
@@ -111,9 +112,11 @@ extension AppSessionModel {
         let oidc = Set(defaults.stringArray(forKey: Self.failedIssuerOidcCleanupsKey) ?? [])
         let vault = Set(defaults.stringArray(forKey: Self.failedIssuerVaultCleanupsKey) ?? [])
         let notif = Set(defaults.stringArray(forKey: Self.failedIssuerNotificationCleanupsKey) ?? [])
+        let recordKeys = Set(defaults.stringArray(forKey: Self.failedRecordKeyNotificationCleanupsKey) ?? [])
         pendingFailedIssuerOidcCleanups = oidc
         pendingFailedIssuerVaultCleanups = vault
         pendingFailedIssuerNotificationCleanups = notif
+        pendingFailedRecordKeyNotificationCleanups = recordKeys
     }
 
     func savePendingFailedIssuerCleanups() {
@@ -131,6 +134,11 @@ extension AppSessionModel {
             defaults.removeObject(forKey: Self.failedIssuerNotificationCleanupsKey)
         } else {
             defaults.set(pendingFailedIssuerNotificationCleanups.sorted(), forKey: Self.failedIssuerNotificationCleanupsKey)
+        }
+        if pendingFailedRecordKeyNotificationCleanups.isEmpty {
+            defaults.removeObject(forKey: Self.failedRecordKeyNotificationCleanupsKey)
+        } else {
+            defaults.set(pendingFailedRecordKeyNotificationCleanups.sorted(), forKey: Self.failedRecordKeyNotificationCleanupsKey)
         }
     }
 
@@ -885,8 +893,32 @@ extension AppSessionModel {
 
     /// Retries any independently tracked failed per-issuer OIDC and vault cleanups from scoped sign-outs.
     func retryPendingFailedIssuerCleanups() async {
-        guard let service else { return }
         let liveCanonical = canonicalIssuerKey(core?.session.issuer)
+        let liveRecordKey: String? = {
+            guard let liveCanonical, let liveSubject = vaultSubject,
+                  let liveOrigin = activeMatrixSession?.homeserverOrigin else { return nil }
+            return NotificationSessionRecord.makeRecordKey(
+                canonicalIssuer: liveCanonical,
+                subject: liveSubject,
+                homeserverOrigin: liveOrigin
+            )
+        }()
+
+        for recordKey in pendingFailedRecordKeyNotificationCleanups.sorted() {
+            if recordKey == liveRecordKey {
+                pendingFailedRecordKeyNotificationCleanups.remove(recordKey)
+                continue
+            }
+            let cleared = await pushCoordinator.retireNotificationRecordKey(recordKey)
+            if cleared {
+                pendingFailedRecordKeyNotificationCleanups.remove(recordKey)
+            }
+        }
+
+        guard let service else {
+            savePendingFailedIssuerCleanups()
+            return
+        }
 
         for issuer in pendingFailedIssuerOidcCleanups.sorted() {
             // `retryPendingRetireIssuer` ONLY wipes issuers still queued in `pendingRetireIssuers`

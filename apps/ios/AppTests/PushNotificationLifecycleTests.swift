@@ -1,5 +1,5 @@
 import Foundation
-import KoderaAuth
+@testable import KoderaAuth
 @testable import KoderaClient
 import KoderaDomain
 import KoderaNotificationSession
@@ -590,5 +590,320 @@ final class PushNotificationLifecycleTests: XCTestCase {
         )
         XCTAssertFalse(scopedOk)
         notifStore.setInjectedClearFailure(nil)
+    }
+
+    func testFailedEnqueueAndDirectLogoutRetainsPendingNotificationLogoutAcrossColdRestart() async throws {
+        let issuer = "https://auth.kodera.io/realms/acme-corp"
+        let subject = "user-sub-p104"
+        let orgId = "11111111-1111-4111-8111-111111111111"
+        let hsOrigin = "https://acme.kodera.io"
+
+        let notifStore = InMemoryNotificationSessionStore(loopback: .refuse)
+        let record = try NotificationSessionRecord(
+            role: .notifications,
+            homeserverOrigin: hsOrigin,
+            subject: subject,
+            accessToken: "syt_notif_survives_double_fail",
+            refreshToken: "syr_notif_refresh",
+            deviceId: "KDRNOTIFP104AAAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuer,
+            organisationId: orgId,
+            roomHints: [:]
+        )
+        try notifStore.save(record)
+
+        // Both cleanupStore.enqueue AND direct /_matrix/client/v3/logout fail!
+        let cleanupStorage = InMemoryPushCleanupStorage()
+        cleanupStorage.setInjectedFailure(.keychain(errSecInteractionNotAllowed))
+        let cleanupStore = PushCleanupStore(storage: cleanupStorage, loopback: .refuse)
+        let ownershipStorage = InMemoryPushCleanupStorage()
+        let ownershipStore = PushOwnershipStore(storage: ownershipStorage)
+
+        PushAppMockURLProtocol.handler = { req in
+            let url = req.url!
+            return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let coordinator = AppPushCoordinator(
+            defaults: defaults,
+            deviceIdDefaultsKey: "test.push.device_id",
+            notificationSessionStore: notifStore,
+            cleanupStore: cleanupStore,
+            ownershipStore: ownershipStore,
+            bridge: RecordingPushBridge(),
+            apnsEnvironment: .production,
+            loopback: .refuse,
+            matrixProtocolClass: PushAppMockURLProtocol.self
+        )
+
+        let retired = await coordinator.retirePushForBoundary(
+            issuer: issuer,
+            requester: nil,
+            isGlobalBoundary: true
+        )
+        XCTAssertFalse(retired)
+        XCTAssertTrue(coordinator.hasPendingCleanups())
+        XCTAssertEqual(ownershipStore.load().pendingNotificationLogouts.count, 1)
+        XCTAssertEqual(ownershipStore.load().pendingNotificationLogouts[0].accessToken, "syt_notif_survives_double_fail")
+
+        // Simulate cold restart into a brand-new coordinator sharing the persisted ownership & cleanup stores.
+        cleanupStorage.setInjectedFailure(nil)
+        PushAppMockURLProtocol.reset()
+        PushAppMockURLProtocol.handler = { req in
+            let url = req.url!
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let recoveredCoordinator = AppPushCoordinator(
+            defaults: defaults,
+            deviceIdDefaultsKey: "test.push.device_id",
+            notificationSessionStore: notifStore,
+            cleanupStore: PushCleanupStore(storage: cleanupStorage, loopback: .refuse),
+            ownershipStore: PushOwnershipStore(storage: ownershipStorage),
+            bridge: RecordingPushBridge(),
+            apnsEnvironment: .production,
+            loopback: .refuse,
+            matrixProtocolClass: PushAppMockURLProtocol.self
+        )
+        XCTAssertTrue(recoveredCoordinator.hasPendingCleanups())
+        let replayed = await recoveredCoordinator.replayPendingCleanupsNow(requester: nil, activeIssuer: nil)
+        XCTAssertTrue(replayed)
+        XCTAssertFalse(recoveredCoordinator.hasPendingCleanups())
+        XCTAssertTrue(ownershipStore.load().pendingNotificationLogouts.isEmpty)
+        XCTAssertTrue(PushAppMockURLProtocol.recordedRequests.contains { $0.url.contains("/_matrix/client/v3/logout") })
+    }
+
+    func testAccountDeletionForwardsInitialClaimedNotificationLogout() async throws {
+        let issuer = "https://auth.kodera.test/realms/acme-corp"
+        let subject = "sub-acme"
+        let orgId = "11111111-1111-4111-8111-111111111111"
+        let hsOrigin = "https://acme-corp.kodera.test"
+        let deletionId = UUID().uuidString.lowercased()
+
+        let notifStore = InMemoryNotificationSessionStore(loopback: .refuse)
+        let record = try NotificationSessionRecord(
+            role: .notifications,
+            homeserverOrigin: hsOrigin,
+            subject: subject,
+            accessToken: "syt_acct_del_notif_token",
+            refreshToken: "syr_acct_del",
+            deviceId: "KDRACCTDELAAAAAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuer,
+            organisationId: orgId,
+            roomHints: [:]
+        )
+        try notifStore.save(record)
+
+        let cleanupStorage = InMemoryPushCleanupStorage()
+        let cleanupStore = PushCleanupStore(storage: cleanupStorage, loopback: .refuse)
+        let signInConfig = try SignInConfiguration(
+            clientID: "kodera-ios",
+            admittedIssuerOrigins: ["https://auth.kodera.test"],
+            loopback: .refuse
+        )
+        let appConfig = AppConfiguration(
+            discoveryConfiguration: nil,
+            signIn: signInConfig,
+            coreApiOrigin: "https://core.kodera.test",
+            developmentIssuer: nil,
+            consoleOrigin: nil
+        )
+        let issuerStore = InMemoryMultiIssuerTokenStore()
+
+        actor StaticAuthBackend: AuthorizationBackend {
+            func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure) -> StoredGrant {
+                StoredGrant(issuer: issuer.issuer, archive: Data("g".utf8), subject: "sub-acme")
+            }
+            func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
+                FreshToken(accessToken: "core-tok", grant: grant, idToken: "id-tok")
+            }
+            func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {}
+        }
+
+        let service = KoderaSignInService(configuration: signInConfig, issuerStore: issuerStore, backend: StaticAuthBackend())
+        _ = try await service.signIn(issuer: issuer)
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+
+        PushAppMockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path == "/api/v1/me/privacy/deletions" {
+                let body = """
+                {"id":"\(deletionId)","scope":"account","kind":"deletion","status":"queued"}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(body.utf8))
+            }
+            if url.path == "/_matrix/client/v3/logout" {
+                return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if url.path.hasSuffix("/me") {
+                let me = """
+                {"id":"11111111-2222-4333-8444-555555555555","email":"a@kodera.test","display_name":"Ada","organisations":[{"organisation":{"id":"\(orgId)","slug":"acme-corp","name":"Acme","realm":"acme-corp"},"role":"member","state":"active"}]}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(me.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let model = AppSessionModel(
+            configuration: appConfig,
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokens in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: tokens,
+                    protocolClass: PushAppMockURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            matrixProtocolClass: PushAppMockURLProtocol.self,
+            confidentialTrustStoreWipe: {},
+            issuerStore: issuerStore,
+            notificationSessionStore: notifStore,
+            pushCleanupStore: cleanupStore,
+            pushOwnershipStore: PushOwnershipStore(storage: InMemoryPushCleanupStorage()),
+            pushBridge: RecordingPushBridge()
+        )
+        await model.start()
+        guard case .signedIn = model.phase else {
+            return XCTFail("Expected signedIn phase, got \(model.phase)")
+        }
+
+        let result = await model.requestAccountDeletion(reason: nil, idempotencyKey: UUID())
+        guard case .success = result else {
+            return XCTFail("Expected successful account deletion receipt")
+        }
+        // Wait for async sign-out task & push coordinator queue to drain.
+        for _ in 0..<50 where model.signingOut || cleanupStore.pending().isEmpty {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        await model.pushCoordinator.awaitPendingQueue()
+
+        let pending = cleanupStore.pending()
+        XCTAssertTrue(
+            pending.contains { $0.matrixLogoutPending && $0.matrixAccessToken == "syt_acct_del_notif_token" },
+            "Account deletion MUST forward its initial claimed .notifications credential into signOut logout cleanup"
+        )
+    }
+
+    func testSameIssuerScopedNotificationCleanupRetriesByRecordKeyPreservingLiveSibling() async throws {
+        let issuer = "https://auth.kodera.test/realms/shared-realm"
+        let subject = "sub-shared"
+        let outgoingOrgId = "11111111-1111-4111-8111-111111111111"
+        let siblingOrgId = "22222222-2222-4222-8222-222222222222"
+        let outgoingOrigin = "https://ws-a.kodera.test"
+        let siblingOrigin = "https://ws-b.kodera.test"
+
+        let notifStore = InMemoryNotificationSessionStore(loopback: .refuse)
+        let outgoingRecord = try NotificationSessionRecord(
+            role: .notifications,
+            homeserverOrigin: outgoingOrigin,
+            subject: subject,
+            accessToken: "syt_ws_a_outgoing",
+            refreshToken: "syr_a",
+            deviceId: "KDRWSAOUTGOINGAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuer,
+            organisationId: outgoingOrgId,
+            roomHints: [:]
+        )
+        let siblingRecord = try NotificationSessionRecord(
+            role: .notifications,
+            homeserverOrigin: siblingOrigin,
+            subject: subject,
+            accessToken: "syt_ws_b_live",
+            refreshToken: "syr_b",
+            deviceId: "KDRWSBLIVEAAAAAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuer,
+            organisationId: siblingOrgId,
+            roomHints: [:]
+        )
+        try notifStore.save(outgoingRecord)
+        try notifStore.save(siblingRecord)
+
+        let signInConfig = try SignInConfiguration(
+            clientID: "kodera-ios",
+            admittedIssuerOrigins: ["https://auth.kodera.test"],
+            loopback: .refuse
+        )
+        let appConfig = AppConfiguration(
+            discoveryConfiguration: nil,
+            signIn: signInConfig,
+            coreApiOrigin: "https://core.kodera.test",
+            developmentIssuer: nil,
+            consoleOrigin: nil
+        )
+        let issuerStore = InMemoryMultiIssuerTokenStore()
+
+        actor StaticAuthBackend: AuthorizationBackend {
+            func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure) -> StoredGrant {
+                StoredGrant(issuer: issuer.issuer, archive: Data("g".utf8), subject: "sub-shared")
+            }
+            func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
+                FreshToken(accessToken: "core-tok", grant: grant, idToken: "id-tok")
+            }
+            func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {}
+        }
+
+        let service = KoderaSignInService(configuration: signInConfig, issuerStore: issuerStore, backend: StaticAuthBackend())
+        _ = try await service.signIn(issuer: issuer)
+
+        PushAppMockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path.hasSuffix("/me") {
+                let me = """
+                {"id":"11111111-2222-4333-8444-555555555555","email":"a@kodera.test","display_name":"Ada","organisations":[{"organisation":{"id":"\(siblingOrgId)","slug":"ws-b","name":"WS B","realm":"shared-realm"},"role":"member","state":"active"}]}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(me.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+        let model = AppSessionModel(
+            configuration: appConfig,
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokens in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: tokens,
+                    protocolClass: PushAppMockURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            matrixProtocolClass: PushAppMockURLProtocol.self,
+            confidentialTrustStoreWipe: {},
+            issuerStore: issuerStore,
+            notificationSessionStore: notifStore,
+            pushCleanupStore: PushCleanupStore(storage: InMemoryPushCleanupStorage(), loopback: .refuse),
+            pushOwnershipStore: PushOwnershipStore(storage: InMemoryPushCleanupStorage()),
+            pushBridge: RecordingPushBridge()
+        )
+        await model.start()
+        guard case .signedIn = model.phase else {
+            return XCTFail("Expected signedIn phase on live sibling issuer")
+        }
+
+        // Simulate failed same-issuer workspace sign-out for outgoing WS A while sibling WS B remains active on the SAME issuer!
+        let outgoingKey = outgoingRecord.recordKey
+        model.pendingFailedRecordKeyNotificationCleanups.insert(outgoingKey)
+        model.savePendingFailedIssuerCleanups()
+        // Verify UserDefaults persistence round-trip of recordKey containing NUL separator!
+        model.pendingFailedRecordKeyNotificationCleanups.removeAll()
+        model.loadPendingFailedIssuerCleanups()
+        XCTAssertTrue(model.pendingFailedRecordKeyNotificationCleanups.contains(outgoingKey))
+
+        await model.retryPendingFailedIssuerCleanups()
+
+        XCTAssertTrue(model.pendingFailedRecordKeyNotificationCleanups.isEmpty)
+        XCTAssertNil(try notifStore.load(recordKey: outgoingKey), "Outgoing workspace A record MUST be retired on retry")
+        let survivingSibling = try notifStore.load(recordKey: siblingRecord.recordKey)
+        XCTAssertEqual(survivingSibling?.accessToken, "syt_ws_b_live", "Live same-issuer sibling workspace B record MUST remain untouched")
     }
 }

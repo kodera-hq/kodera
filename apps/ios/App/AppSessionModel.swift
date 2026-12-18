@@ -76,6 +76,7 @@ final class AppSessionModel: ObservableObject {
     var pendingFailedIssuerOidcCleanups: Set<String> = []
     var pendingFailedIssuerVaultCleanups: Set<String> = []
     var pendingFailedIssuerNotificationCleanups: Set<String> = []
+    var pendingFailedRecordKeyNotificationCleanups: Set<String> = []
     var hasPendingSignOutReplay = false
     private var signOutReplayTask: Task<Void, Never>?
     private var signOutReplayFence: SessionFence?
@@ -90,6 +91,7 @@ final class AppSessionModel: ObservableObject {
     static let failedIssuerOidcCleanupsKey = "io.kodera.app.session.failed_issuer_oidc_cleanups"
     static let failedIssuerVaultCleanupsKey = "io.kodera.app.session.failed_issuer_vault_cleanups"
     static let failedIssuerNotificationCleanupsKey = "io.kodera.app.session.failed_issuer_notification_cleanups"
+    static let failedRecordKeyNotificationCleanupsKey = "io.kodera.app.session.failed_record_key_notification_cleanups"
 
     let configuration: AppConfiguration
     let service: (any SignInService)?
@@ -1691,11 +1693,11 @@ final class AppSessionModel: ObservableObject {
             guard receipt.status != .failed else { return .failure(.rejected) }
             // No authentication can start while this request owns the deletion fence. Close the
             // requester immediately; signOut rotates the workspace fences and cancels their work.
-            _ = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
+            let initialClaim = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
             requester.invalidate()
             workspaceMatrixStart?.task.cancel()
             try? confidentialTrustStoreWipe()
-            signOut()
+            signOut(initialClaimedSessions: initialClaim.claimed, initialClaimOk: initialClaim.ok)
         case let .failure(error): applySafetySessionEnd(error)
         }
         return result
@@ -1970,9 +1972,21 @@ final class AppSessionModel: ObservableObject {
     }
 
     func signOut() {
+        signOut(initialClaimedSessions: [], initialClaimOk: true)
+    }
+
+    private func signOut(
+        initialClaimedSessions: [ClaimedNotificationSession],
+        initialClaimOk: Bool
+    ) {
         guard !signingOut, !channels.isAuthenticating, case let .signedIn(session) = phase, let service else { return }
         if service.supportsMultiIssuer {
-            signOutAllMultiIssuer(activeSession: session, service: service)
+            signOutAllMultiIssuer(
+                activeSession: session,
+                service: service,
+                initialClaimedSessions: initialClaimedSessions,
+                initialClaimOk: initialClaimOk
+            )
             return
         }
         signingOut = true
@@ -1981,6 +1995,8 @@ final class AppSessionModel: ObservableObject {
         let singleCanonical = canonicalIssuerKey(session.issuer)
         if let singleCanonical { retiringIssuers.insert(singleCanonical) }
         let singleInitialClaim = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
+        let combinedInitialClaimed = initialClaimedSessions + singleInitialClaim.claimed
+        let combinedInitialClaimOk = initialClaimOk && singleInitialClaim.ok
         resetProximity()
         disconnectVoiceCallForAccountBoundary()
         let departure = proximityDepartureTask
@@ -2024,9 +2040,9 @@ final class AppSessionModel: ObservableObject {
                     issuer: singleCanonical,
                     requester: retiredRequester,
                     isGlobalBoundary: true,
-                    initialClaimedSessions: singleInitialClaim.claimed,
+                    initialClaimedSessions: combinedInitialClaimed,
                     hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
-                )
+                ) && combinedInitialClaimOk
                 if let singleCanonical { retiringIssuers.remove(singleCanonical) }
                 await revokePushWakeup(pushDeviceId, requester: retiredRequester)
                 retiredRequester?.invalidate()
@@ -2050,9 +2066,9 @@ final class AppSessionModel: ObservableObject {
                     issuer: singleCanonical,
                     requester: requester,
                     isGlobalBoundary: true,
-                    initialClaimedSessions: singleInitialClaim.claimed,
+                    initialClaimedSessions: combinedInitialClaimed,
                     hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
-                )
+                ) && combinedInitialClaimOk
                 if let singleCanonical { retiringIssuers.remove(singleCanonical) }
                 await revokePushWakeup(pushDeviceId, requester: requester)
                 requester?.invalidate()
@@ -2137,7 +2153,12 @@ final class AppSessionModel: ObservableObject {
         retirementRequesterBasis = nil
     }
 
-    private func signOutAllMultiIssuer(activeSession session: Session, service: any SignInService) {
+    private func signOutAllMultiIssuer(
+        activeSession session: Session,
+        service: any SignInService,
+        initialClaimedSessions: [ClaimedNotificationSession] = [],
+        initialClaimOk: Bool = true
+    ) {
         signingOut = true
         workspaceSignOutNotice = nil
         pendingLeaveCallSwitch = nil
@@ -2159,6 +2180,8 @@ final class AppSessionModel: ObservableObject {
         pendingPushTap = nil
         if let retiringCanonical { retiringIssuers.insert(retiringCanonical) }
         let initialSharedClaim = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
+        let combinedInitialClaimed = initialClaimedSessions + initialSharedClaim.claimed
+        let combinedInitialClaimOk = initialClaimOk && initialSharedClaim.ok
         switchCommitGate.beginGlobalRetirement()
         service.beginGlobalSignOut(retiringOwner: retiringOwner)
         knownSpaceDirectoryQueue?.raiseSignOutDeletionBarrier()
@@ -2235,7 +2258,7 @@ final class AppSessionModel: ObservableObject {
                 issuer: retiringCanonical,
                 requester: requester,
                 isGlobalBoundary: true,
-                initialClaimedSessions: initialSharedClaim.claimed,
+                initialClaimedSessions: combinedInitialClaimed,
                 hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
             )
             if let retiringCanonical { retiringIssuers.remove(retiringCanonical) }
@@ -2245,7 +2268,7 @@ final class AppSessionModel: ObservableObject {
             let remainingVaults = (try? sessionVault.hasAnyStoredSessions()) ?? true
             let remainingGrants = issuerStore?.hasAnyStoredGrant() ?? false
             let remainingSharedNotifications = pushCoordinator.hasSurvivingSharedNotificationRecords()
-            let allWiped = vaultWiped && oidcWiped && initialSharedClaim.ok && sharedCleared
+            let allWiped = vaultWiped && oidcWiped && combinedInitialClaimOk && sharedCleared
                 && !remainingVaults && !remainingGrants && !remainingSharedNotifications
             if allWiped {
                 finalizeGlobalRetirementSuccess()
@@ -2262,6 +2285,7 @@ final class AppSessionModel: ObservableObject {
         pendingFailedIssuerOidcCleanups.removeAll()
         pendingFailedIssuerVaultCleanups.removeAll()
         pendingFailedIssuerNotificationCleanups.removeAll()
+        pendingFailedRecordKeyNotificationCleanups.removeAll()
         savePendingFailedIssuerCleanups()
         knownSpaces = []
         activeSpaceKey = nil
@@ -2288,6 +2312,7 @@ final class AppSessionModel: ObservableObject {
             || !pendingFailedIssuerOidcCleanups.isEmpty
             || !pendingFailedIssuerVaultCleanups.isEmpty
             || !pendingFailedIssuerNotificationCleanups.isEmpty
+            || !pendingFailedRecordKeyNotificationCleanups.isEmpty
             || pushCoordinator.hasPendingCleanups()
     }
 
@@ -2350,7 +2375,8 @@ final class AppSessionModel: ObservableObject {
             }
             if !pendingFailedIssuerOidcCleanups.isEmpty
                 || !pendingFailedIssuerVaultCleanups.isEmpty
-                || !pendingFailedIssuerNotificationCleanups.isEmpty {
+                || !pendingFailedIssuerNotificationCleanups.isEmpty
+                || !pendingFailedRecordKeyNotificationCleanups.isEmpty {
                 await retryPendingFailedIssuerCleanups()
             }
             if vaultUnwiped {
@@ -2495,6 +2521,8 @@ final class AppSessionModel: ObservableObject {
             maintenanceByWorkspace.removeValue(forKey: organisation.id)?.invalidate()
             let outgoingIssuer = canonicalIssuerKey(binding.issuer)
             let outgoingOrigin = activeMatrixSession?.homeserverOrigin
+                ?? (pushCoordinator.activeMatrixPusher?.organisationId.lowercased() == organisation.id.lowercased()
+                    ? pushCoordinator.activeMatrixPusher?.homeserverOrigin : nil)
             let outgoingSubject = vaultSubject
             let workspacePushOk = await pushCoordinator.retireMatrixOwnershipForWorkspace(
                 issuer: outgoingIssuer,
@@ -2502,8 +2530,17 @@ final class AppSessionModel: ObservableObject {
                 homeserverOrigin: outgoingOrigin,
                 subject: outgoingSubject
             )
-            if !workspacePushOk, let outgoingIssuer {
-                pendingFailedIssuerNotificationCleanups.insert(outgoingIssuer)
+            if !workspacePushOk {
+                if let outgoingIssuer, let outgoingSubject, let outgoingOrigin {
+                    let recordKey = NotificationSessionRecord.makeRecordKey(
+                        canonicalIssuer: outgoingIssuer,
+                        subject: outgoingSubject,
+                        homeserverOrigin: outgoingOrigin
+                    )
+                    pendingFailedRecordKeyNotificationCleanups.insert(recordKey)
+                } else if let outgoingIssuer {
+                    pendingFailedIssuerNotificationCleanups.insert(outgoingIssuer)
+                }
                 savePendingFailedIssuerCleanups()
             }
             disconnectVoiceCallForAccountBoundary()

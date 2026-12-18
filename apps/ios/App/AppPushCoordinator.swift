@@ -180,6 +180,7 @@ final class AppPushCoordinator {
     private(set) var apnsDeviceToken: String?
     private(set) var activeMatrixPusher: ActiveMatrixPusherState?
     private(set) var activeCoreRegistration: PersistedPushOwnership.CoreRegistration?
+    private(set) var pendingNotificationLogouts: [PersistedPushOwnership.PendingNotificationLogout] = []
     private(set) var lifecycleGeneration: UInt64 = 0
     private var promptInFlight = false
     private var serialQueueTail: Task<Void, Never>?
@@ -212,15 +213,66 @@ final class AppPushCoordinator {
         self.apnsDeviceToken = persisted.apnsDeviceToken
         self.activeCoreRegistration = persisted.coreRegistration
         self.activeMatrixPusher = persisted.matrixPusher
+        self.pendingNotificationLogouts = persisted.pendingNotificationLogouts
     }
 
     private func persistOwnership() {
         let snapshot = PersistedPushOwnership(
             apnsDeviceToken: apnsDeviceToken,
             coreRegistration: activeCoreRegistration,
-            matrixPusher: activeMatrixPusher
+            matrixPusher: activeMatrixPusher,
+            pendingNotificationLogouts: pendingNotificationLogouts
         )
         try? ownershipStore.save(snapshot)
+    }
+
+    private func recordPendingNotificationLogout(_ item: PersistedPushOwnership.PendingNotificationLogout) {
+        let key = "\(item.homeserverOrigin)|\(item.accessToken)"
+        if !pendingNotificationLogouts.contains(where: { "\($0.homeserverOrigin)|\($0.accessToken)" == key }) {
+            pendingNotificationLogouts.append(item)
+        }
+        persistOwnership()
+    }
+
+    private func drainPendingNotificationLogoutsLocked() async -> Bool {
+        for item in ownershipStore.load().pendingNotificationLogouts {
+            let key = "\(item.homeserverOrigin)|\(item.accessToken)"
+            if !pendingNotificationLogouts.contains(where: { "\($0.homeserverOrigin)|\($0.accessToken)" == key }) {
+                pendingNotificationLogouts.append(item)
+            }
+        }
+        guard !pendingNotificationLogouts.isEmpty else { return true }
+        var remaining: [PersistedPushOwnership.PendingNotificationLogout] = []
+        for item in pendingNotificationLogouts {
+            let logoutCleanup = PendingPushCleanup(
+                appId: ApnsPushSubscriptionPayload.defaultAppId,
+                pushkey: item.deviceId,
+                coreDeviceId: nil,
+                issuer: item.canonicalIssuer,
+                organisationId: item.organisationId,
+                matrixHomeserverOrigin: item.homeserverOrigin,
+                matrixAccessToken: item.accessToken,
+                corePending: false,
+                matrixPending: false,
+                matrixLogoutPending: true
+            )
+            do {
+                try cleanupStore.enqueue(logoutCleanup)
+            } catch {
+                let confirmed = await MatrixRoomClient.logoutConfirmed(
+                    homeserverOrigin: item.homeserverOrigin,
+                    matrixAccessToken: item.accessToken,
+                    loopback: loopback,
+                    protocolClass: matrixProtocolClass
+                )
+                if !confirmed {
+                    remaining.append(item)
+                }
+            }
+        }
+        pendingNotificationLogouts = remaining
+        persistOwnership()
+        return remaining.isEmpty
     }
 
     /// Stable canonical non-nil UUID device ID reserved and persisted BEFORE Core `PUT`.
@@ -743,18 +795,19 @@ final class AppPushCoordinator {
                 }
             }
 
-            // Persist durable `.notifications` Matrix logout obligations for every claimed session (P1-02)
+            // Persist durable `.notifications` Matrix logout obligations for every claimed session (P1-02/P1-04)
             // so dedicated `.notifications` devices are logged out even if installation sign-out is unavailable.
-            var notifLogoutsCapturedOrConfirmed = true
+            var notifLogoutsCapturedOrConfirmed = await self.drainPendingNotificationLogoutsLocked()
             var seenNotifTokens: Set<String> = []
             for session in detachedNotifSessions {
                 guard let notifToken = session.previousAccessToken,
                       seenNotifTokens.insert("\(session.record.homeserverOrigin)|\(notifToken)").inserted else {
                     continue
                 }
+                let deviceId = session.previousDeviceId ?? session.record.deviceId ?? "notifications"
                 let logoutCleanup = PendingPushCleanup(
                     appId: ApnsPushSubscriptionPayload.defaultAppId,
-                    pushkey: session.previousDeviceId ?? session.record.deviceId ?? "notifications",
+                    pushkey: deviceId,
                     coreDeviceId: nil,
                     issuer: session.record.canonicalIssuer,
                     organisationId: session.record.organisationId,
@@ -774,6 +827,13 @@ final class AppPushCoordinator {
                         protocolClass: self.matrixProtocolClass
                     )
                     if !confirmed {
+                        self.recordPendingNotificationLogout(.init(
+                            homeserverOrigin: session.record.homeserverOrigin,
+                            accessToken: notifToken,
+                            deviceId: deviceId,
+                            canonicalIssuer: session.record.canonicalIssuer,
+                            organisationId: session.record.organisationId
+                        ))
                         notifLogoutsCapturedOrConfirmed = false
                     }
                 }
@@ -804,20 +864,24 @@ final class AppPushCoordinator {
             )
 
             var sharedCleared = preQueueClaim.ok && postQueueClaim.ok
-            do {
-                if isGlobalBoundary || issuer == nil {
-                    try self.notificationSessionStore.clearAll()
-                    if coreCapturedOrConfirmed {
-                        self.defaults.removeObject(forKey: self.deviceIdDefaultsKey)
+            if notifLogoutsCapturedOrConfirmed {
+                do {
+                    if isGlobalBoundary || issuer == nil {
+                        try self.notificationSessionStore.clearAll()
+                        if coreCapturedOrConfirmed {
+                            self.defaults.removeObject(forKey: self.deviceIdDefaultsKey)
+                        }
+                        self.bridge.clearDeliveredNotificationsAndBadge()
+                        let remaining = (try? self.notificationSessionStore.hasAnyRecords()) ?? true
+                        sharedCleared = !remaining
+                    } else if let issuer {
+                        try self.notificationSessionStore.clear(issuer: issuer)
+                        sharedCleared = true
                     }
-                    self.bridge.clearDeliveredNotificationsAndBadge()
-                    let remaining = (try? self.notificationSessionStore.hasAnyRecords()) ?? true
-                    sharedCleared = !remaining
-                } else if let issuer {
-                    try self.notificationSessionStore.clear(issuer: issuer)
-                    sharedCleared = true
+                } catch {
+                    sharedCleared = false
                 }
-            } catch {
+            } else {
                 sharedCleared = false
             }
             return allObligationsCaptured && sharedCleared
@@ -888,13 +952,19 @@ final class AppPushCoordinator {
                     subject: subject,
                     homeserverOrigin: homeserverOrigin
                 )
+                _ = await self.drainPendingNotificationLogoutsLocked()
+                var logoutCapturedOrConfirmed = !self.pendingNotificationLogouts.contains(where: {
+                    $0.homeserverOrigin == homeserverOrigin && $0.canonicalIssuer == issuer
+                })
+                if !logoutCapturedOrConfirmed { ok = false }
                 let nonce = UUID().uuidString.lowercased()
                 do {
                     let claimed = try self.notificationSessionStore.claimForSignOut(recordKey: key, nonce: nonce)
                     if let notifToken = claimed?.previousAccessToken {
+                        let deviceId = claimed?.previousDeviceId ?? claimed?.record.deviceId ?? "notifications"
                         let logoutCleanup = PendingPushCleanup(
                             appId: ApnsPushSubscriptionPayload.defaultAppId,
-                            pushkey: claimed?.previousDeviceId ?? claimed?.record.deviceId ?? "notifications",
+                            pushkey: deviceId,
                             coreDeviceId: nil,
                             issuer: issuer,
                             organisationId: organisationId,
@@ -913,15 +983,31 @@ final class AppPushCoordinator {
                                 loopback: self.loopback,
                                 protocolClass: self.matrixProtocolClass
                             )
-                            if !confirmed { ok = false }
+                            if !confirmed {
+                                self.recordPendingNotificationLogout(.init(
+                                    homeserverOrigin: homeserverOrigin,
+                                    accessToken: notifToken,
+                                    deviceId: deviceId,
+                                    canonicalIssuer: issuer,
+                                    organisationId: organisationId
+                                ))
+                                logoutCapturedOrConfirmed = false
+                                ok = false
+                            }
                         }
                     }
-                    try self.notificationSessionStore.clear(recordKey: key)
-                } catch {
-                    // Fallback to direct clear if claim failed; propagate failure if clear also fails!
-                    do {
+                    if logoutCapturedOrConfirmed {
                         try self.notificationSessionStore.clear(recordKey: key)
-                    } catch {
+                    }
+                } catch {
+                    if logoutCapturedOrConfirmed {
+                        // Fallback to direct clear if claim failed; propagate failure if clear also fails!
+                        do {
+                            try self.notificationSessionStore.clear(recordKey: key)
+                        } catch {
+                            ok = false
+                        }
+                    } else {
                         ok = false
                     }
                 }
@@ -930,6 +1016,18 @@ final class AppPushCoordinator {
             _ = await self.replayPendingCleanupsLocked(requester: nil, activeIssuer: issuer, hasGrantForIssuer: nil)
             return ok
         }
+    }
+
+    @discardableResult
+    func retireNotificationRecordKey(_ recordKey: String) async -> Bool {
+        let parts = recordKey.split(separator: "\u{0000}", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return true }
+        return await retireMatrixOwnershipForWorkspace(
+            issuer: String(parts[0]),
+            organisationId: nil,
+            homeserverOrigin: String(parts[2]),
+            subject: String(parts[1])
+        )
     }
 
     private func performDirectCoreDelete(
@@ -983,10 +1081,11 @@ final class AppPushCoordinator {
         activeIssuer: String?,
         hasGrantForIssuer: (@Sendable (String) async -> Bool)?
     ) async -> Bool {
-        guard cleanupStore.hasPending() else { return true }
+        let logoutsDrained = await drainPendingNotificationLogoutsLocked()
+        guard cleanupStore.hasPending() else { return logoutsDrained }
         let loopback = self.loopback
         let protocolClass = self.matrixProtocolClass
-        return await cleanupStore.replay(
+        let storeDrained = await cleanupStore.replay(
             deleteCore: { entry in
                 guard let deviceId = entry.coreDeviceId else { return true }
                 if let entryIssuer = entry.issuer {
@@ -1033,14 +1132,17 @@ final class AppPushCoordinator {
                 )
             }
         )
+        return logoutsDrained && storeDrained
     }
 
     func hasPersistedOrSharedPushState() -> Bool {
         let persisted = ownershipStore.load()
         return activeCoreRegistration != nil
             || activeMatrixPusher != nil
+            || !pendingNotificationLogouts.isEmpty
             || persisted.coreRegistration != nil
             || persisted.matrixPusher != nil
+            || !persisted.pendingNotificationLogouts.isEmpty
             || existingDeviceId() != nil
             || cleanupStore.hasPending()
             || hasSurvivingSharedNotificationRecords()
@@ -1054,6 +1156,7 @@ final class AppPushCoordinator {
         activeCoreRegistration = nil
         activeMatrixPusher = nil
         apnsDeviceToken = nil
+        pendingNotificationLogouts.removeAll()
         try notificationSessionStore.clearAll()
         try cleanupStore.wipeAll()
         try ownershipStore.wipeAll()
@@ -1063,6 +1166,8 @@ final class AppPushCoordinator {
 
     func hasPendingCleanups() -> Bool {
         cleanupStore.hasPending()
+            || !pendingNotificationLogouts.isEmpty
+            || !ownershipStore.load().pendingNotificationLogouts.isEmpty
     }
 
     func hasSurvivingSharedNotificationRecords() -> Bool {
