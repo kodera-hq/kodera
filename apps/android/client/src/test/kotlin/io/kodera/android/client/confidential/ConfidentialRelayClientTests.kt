@@ -483,6 +483,14 @@ class ConfidentialRelayClientTests {
         assertFalse(absentParsed.problem.nextBackupEpochMalformed)
     }
 
+    @Test fun parseParticipantRetiredRejectsRekeyRequiredFalseFailClosed() {
+        assertFailsParse {
+            ConfidentialRelayClient.parseParticipantRetired("""{"epoch":1,"rekeyRequired":false}""".toByteArray())
+        }
+        val valid = ConfidentialRelayClient.parseParticipantRetired("""{"epoch":1,"rekeyRequired":true}""".toByteArray())
+        assertEquals(ConfidentialParticipantRetired(epoch = 1L, rekeyRequired = true), valid)
+    }
+
     private fun assertFailsParse(block: () -> Unit) {
         try {
             block()

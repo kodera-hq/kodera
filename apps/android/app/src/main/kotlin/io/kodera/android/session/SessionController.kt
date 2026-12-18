@@ -141,6 +141,7 @@ import io.kodera.android.client.confidential.ConfidentialChannelObservation
 import io.kodera.android.client.confidential.ConfidentialRequestedFeature
 import io.kodera.android.client.confidential.ConfidentialUnsupportedReason
 import io.kodera.android.confidential.ConfidentialConversationController
+import io.kodera.android.confidential.vault.FileConfidentialTrustStore
 import io.kodera.android.domain.DocsWorkspaceScope
 import io.kodera.android.domain.ChannelRoomState
 import io.kodera.android.domain.MatrixSessionRecord
@@ -4181,6 +4182,11 @@ class SessionController internal constructor(
             if (clearPushDeviceId && (globalWipe || unchangedSinceEnd)) {
                 val pushFile = SessionStorage.pushDeviceIdFile(dir)
                 if (!deleteFileStrict(pushFile)) {
+                    identifiersCleared = false
+                }
+            }
+            if (globalWipe || unchangedSinceEnd) {
+                if (!FileConfidentialTrustStore.wipeAllUnderBaseDir(dir.parentFile)) {
                     identifiersCleared = false
                 }
             }

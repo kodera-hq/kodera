@@ -71,9 +71,10 @@ interface ConfidentialEngineTransactionProvider {
 }
 
 /**
- * Bridges [ConfidentialRelayCoordinator] persistence, two-phase history pin handoff, and halt
- * obligations to G-05's [AtomicConfidentialVaultStore], [FileConfidentialClaimKeyStore], and
- * [ConfidentialRelayAppFeatureGate].
+ * Bridges [ConfidentialRelayCoordinator] persistence, two-phase history pin handoff, halt
+ * obligations, trust-store wipe, and self-device-revocation vault teardown to G-05's
+ * [AtomicConfidentialVaultStore], [FileConfidentialClaimKeyStore], [FileConfidentialTrustStore],
+ * [ConfidentialHostSecretCustody], and [ConfidentialRelayAppFeatureGate].
  *
  * Production construction unconditionally binds [featureGate] to [BuildConfig.DEBUG].
  */
@@ -83,6 +84,8 @@ class ConfidentialRelayVaultBridge internal constructor(
     private val authority: ConfidentialAuthorityToken,
     private val transactions: ConfidentialEngineTransactionProvider,
     featureGate: ConfidentialRelayFeatureGate,
+    val trustStore: FileConfidentialTrustStore? = null,
+    private val custody: ConfidentialHostSecretCustody? = null,
 ) : ConfidentialRoomPersistence {
 
     /**
@@ -99,7 +102,69 @@ class ConfidentialRelayVaultBridge internal constructor(
         authority: ConfidentialAuthorityToken,
         transactions: ConfidentialEngineTransactionProvider,
         flagValue: String? = null,
-    ) : this(store, claimStore, authority, transactions, ConfidentialRelayAppFeatureGate.create(flagValue))
+        trustStore: FileConfidentialTrustStore? = null,
+        custody: ConfidentialHostSecretCustody? = null,
+    ) : this(store, claimStore, authority, transactions, ConfidentialRelayAppFeatureGate.create(flagValue), trustStore, custody)
+
+    /** Wipes all persisted peer trust pins for this vault (called on sign-out, erasure, or self-revocation). */
+    fun wipeTrustStore() {
+        trustStore?.wipeAll()
+    }
+
+    /**
+     * Self-device revocation teardown wired to [ConfidentialRelayCoordinator.onSelfDeviceRevoked]:
+     * irreversibly invalidates [authority], wipes persisted peer trust pins, and tears down & wipes
+     * [store] and [custody] (including vault manifests, blobs, claim slots, and trust store files).
+     *
+     * Fails loudly with [IllegalStateException] if no [ConfidentialHostSecretCustody] is provided
+     * so callers never treat an un-wiped vault as a successful teardown.
+     */
+    fun teardownOnSelfDeviceRevoked(
+        custodyOverride: ConfidentialHostSecretCustody? = null,
+        beforeVaultWipe: () -> Unit = {},
+    ) {
+        authority.invalidate()
+        var primaryError: Throwable? = null
+        fun recordError(error: Throwable) {
+            val existing = primaryError
+            if (existing == null) {
+                primaryError = error
+            } else {
+                existing.addSuppressed(error)
+            }
+        }
+        try {
+            beforeVaultWipe()
+        } catch (error: Throwable) {
+            recordError(error)
+        }
+        try {
+            trustStore?.wipeAll()
+        } catch (error: Throwable) {
+            recordError(error)
+        }
+        val activeCustody = custodyOverride ?: custody
+        if (activeCustody == null) {
+            recordError(
+                IllegalStateException("ConfidentialHostSecretCustody is required for self-device revocation vault teardown")
+            )
+        } else {
+            try {
+                store.teardownAndWipe(authority, activeCustody)
+            } catch (error: Throwable) {
+                recordError(error)
+            }
+        }
+        primaryError?.let { throw it }
+    }
+
+    /** Returns an `onSelfDeviceRevoked` callback ready to pass into [ConfidentialRelayCoordinator]. */
+    fun createSelfDeviceRevokedHandler(
+        custodyOverride: ConfidentialHostSecretCustody? = null,
+        beforeVaultWipe: () -> Unit = {},
+    ): () -> Unit = {
+        teardownOnSelfDeviceRevoked(custodyOverride, beforeVaultWipe)
+    }
 
     /**
      * Reads the persisted cursor for [roomId] to seed coordinator `initialCursor` after restart.

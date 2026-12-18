@@ -33,6 +33,8 @@ import io.kodera.android.client.confidential.ConfidentialRoomPhase
 import io.kodera.android.client.confidential.ConfidentialRoomStop
 import io.kodera.android.client.confidential.ConfidentialRosterEntry
 import io.kodera.android.client.confidential.ConfidentialRelayEnvelope
+import io.kodera.android.client.confidential.ConfidentialRevokedDevice
+import io.kodera.android.client.confidential.ConfidentialTrustScope
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -837,6 +839,175 @@ class ConfidentialRelayVaultBridgeTests {
             fail("Expected ConfidentialVaultException on corrupted vault manifest")
         } catch (error: ConfidentialVaultException) {
             assertEquals(ConfidentialVaultError.RestoreRequired, error.error)
+        }
+    }
+
+    @Test fun selfDeviceRevocationTearsDownAndWipesVaultCustodyAndTrustStoreOnDisk() {
+        val authority = ConfidentialAuthorityToken()
+        val store = openStore()
+
+        val keys = LinkedHashMap<String, javax.crypto.SecretKey>()
+        val backend = object : ConfidentialKeystoreBackend {
+            override fun create(alias: String, strongBox: Boolean): javax.crypto.SecretKey =
+                javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also { keys[alias] = it }
+            override fun existing(alias: String): javax.crypto.SecretKey? = keys[alias]
+            override fun aliases(): List<String> = keys.keys.toList()
+            override fun delete(alias: String) { keys.remove(alias) }
+        }
+        val custody = ConfidentialHostSecretCustody(
+            store.vaultDir,
+            "vault",
+            backend,
+            FileConfidentialWrapStore(File(store.vaultDir, ".custody")),
+            { true },
+            {},
+        )
+        custody.loadOrCreateHostSecret().close()
+        assertTrue(keys.isNotEmpty())
+        seedInitialRoom(store, authority, epoch = 1uL, cursor = 1uL)
+
+        val claimStore = FileConfidentialClaimKeyStore(store.vaultDir, authority, checkNotMainThread = {})
+        val trustStore = FileConfidentialTrustStore(store.vaultDir, authority, checkNotMainThread = {})
+        val trustScope = ConfidentialTrustScope(orgId, memberId, deviceId)
+        trustStore.pin(trustScope, targetId, Base64.getEncoder().encodeToString(ByteArray(32) { 0x66 }))
+        val pinsFile = File(File(store.vaultDir, FileConfidentialTrustStore.DIRECTORY_NAME), FileConfidentialTrustStore.FILE_NAME)
+        val manifestFile = File(store.vaultDir, "manifest.json")
+        assertTrue(pinsFile.exists())
+        assertTrue(manifestFile.exists())
+
+        val provider = object : ConfidentialEngineTransactionProvider {
+            override fun nextRoomTransaction(roomId: String, current: ConfidentialRoomRecord, epoch: ULong, effectiveCursor: ULong) = null
+            override fun terminalStopTransaction(roomId: String, current: ConfidentialRoomRecord, stop: ConfidentialRoomStop) = null
+        }
+        val bridge = ConfidentialRelayVaultBridge(store, claimStore, authority, provider, enabledGate, trustStore, custody)
+
+        val relay = object : ConfidentialRelayApi {
+            override fun revokeDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) =
+                ConfidentialRelayResult.Success(ConfidentialRevokedDevice(deviceId, revoked = true))
+            override fun registerDevice(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun publishKeyPackage(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun createRoom(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun claimKeyPackage(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun commitEpoch(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun retireRoomDevice(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun sendEnvelope(organisationId: String, roomId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun listEnvelopes(organisationId: String, roomId: String, deviceId: String, after: Long) = throw UnsupportedOperationException()
+            override fun readOperation(organisationId: String, roomId: String, operationId: String, operation: ConfidentialRecordedOperation, signedBody: ByteArray) = throw UnsupportedOperationException()
+            override fun discoverRoom(organisationId: String, roomId: String, deviceId: String) = throw UnsupportedOperationException()
+            override fun publishVerificationBundle(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun getKeyBackup(organisationId: String) = throw UnsupportedOperationException()
+            override fun publishKeyBackup(organisationId: String, signedBody: ByteArray, idempotencyKey: String) = throw UnsupportedOperationException()
+            override fun discardKeyBackup(organisationId: String) = throw UnsupportedOperationException()
+        }
+        val engine = object : ConfidentialRoomEngine {
+            override fun restore(roomId: String, roster: List<ConfidentialRosterEntry>) = ConfidentialRestoreResult.Absent
+            override fun create(roomId: String) = 0L
+            override fun join(roomId: String, welcome: ConfidentialRelayEnvelope, roster: List<ConfidentialRosterEntry>) = 0L
+            override fun ingest(roomId: String, envelope: ConfidentialRelayEnvelope, roster: List<ConfidentialRosterEntry>) = ConfidentialIngestResult.Skipped
+            override fun stageAdd(roomId: String, target: ConfidentialKeyPackageClaim, roster: List<ConfidentialRosterEntry>) = throw UnsupportedOperationException()
+            override fun stageRotate(roomId: String, roster: List<ConfidentialRosterEntry>) = throw UnsupportedOperationException()
+            override fun confirmPendingCommit(roomId: String, pendingCommitId: String, sequence: Long) = 0L
+            override fun abortPendingCommit(roomId: String, pendingCommitId: String, roster: List<ConfidentialRosterEntry>) = 0L
+            override fun prepareApplicationMessage(roomId: String, plaintext: ByteArray) = throw UnsupportedOperationException()
+            override fun signClaimKeyPackage(roomId: String, targetDeviceId: String, epoch: Long) = throw UnsupportedOperationException()
+            override fun signRevokeDevice(targetDeviceId: String) = """{"deviceId":"$deviceId","targetDeviceId":"$targetDeviceId"}""".toByteArray()
+            override fun halt(roomId: String, stop: ConfidentialRoomStop) = true
+            override fun readStop(roomId: String) = null
+        }
+
+        val coordinator = ConfidentialRelayCoordinator(
+            organisationId = orgId,
+            roomId = roomId,
+            channelId = channelId,
+            deviceId = deviceId,
+            signingKey = ownSigningKey,
+            relay = relay,
+            engine = engine,
+            claimStore = claimStore,
+            persistence = bridge,
+            featureGate = enabledGate,
+            membershipId = memberId,
+            trustStore = trustStore,
+            onSelfDeviceRevoked = bridge.createSelfDeviceRevokedHandler(),
+        )
+
+        assertTrue(coordinator.revokeDevice(deviceId))
+        assertFalse("Authority must be invalidated after self-revocation", authority.isCurrent())
+        assertFalse("Vault manifest must be wiped on disk", manifestFile.exists())
+        assertFalse("Trust store pins file must be wiped on disk", pinsFile.exists())
+        assertTrue("Host keystore custody must be wiped", keys.isEmpty())
+        assertTrue("Vault directory must contain no surviving files", store.vaultDir.listFiles().orEmpty().isEmpty())
+
+        // Misconfigured bridge without custody MUST fail loudly with IllegalStateException rather than silently succeeding!
+        val authority2 = ConfidentialAuthorityToken()
+        val store2 = AtomicConfidentialVaultStore(base, "vault-no-custody", {})
+        val claimStore2 = FileConfidentialClaimKeyStore(store2.vaultDir, authority2, checkNotMainThread = {})
+        val bridgeNoCustody = ConfidentialRelayVaultBridge(store2, claimStore2, authority2, provider, enabledGate, trustStore = null, custody = null)
+        try {
+            bridgeNoCustody.teardownOnSelfDeviceRevoked()
+            fail("Expected IllegalStateException when custody is missing")
+        } catch (_: IllegalStateException) {
+            assertFalse("Authority must still be invalidated before failing", authority2.isCurrent())
+        }
+    }
+
+    @Test fun teardownOnSelfDeviceRevokedRethrowsBeforeVaultWipeErrorAfterCompletingWipe() {
+        val base = temporary.root.canonicalFile
+        val authority = ConfidentialAuthorityToken()
+        val store = AtomicConfidentialVaultStore(base, "vault-before-error", {})
+        val claimStore = FileConfidentialClaimKeyStore(store.vaultDir, authority, checkNotMainThread = {})
+        val trustStore = FileConfidentialTrustStore(store.vaultDir, authority, checkNotMainThread = {})
+        val keys = LinkedHashMap<String, javax.crypto.SecretKey>()
+        val backend = object : ConfidentialKeystoreBackend {
+            override fun create(alias: String, strongBox: Boolean): javax.crypto.SecretKey =
+                javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also { keys[alias] = it }
+            override fun existing(alias: String): javax.crypto.SecretKey? = keys[alias]
+            override fun aliases(): List<String> = keys.keys.toList()
+            override fun delete(alias: String) { keys.remove(alias) }
+        }
+        val custody = ConfidentialHostSecretCustody(
+            store.vaultDir,
+            "vault-before-error",
+            backend,
+            FileConfidentialWrapStore(File(store.vaultDir, ".custody")),
+            { true },
+            {},
+        )
+        custody.loadOrCreateHostSecret().close()
+        val scope = ConfidentialTrustScope(orgId, memberId, deviceId)
+        trustStore.pin(scope, "01950000-0000-7000-8000-0000000000c2", Base64.getEncoder().encodeToString(ByteArray(32) { 0x22 }))
+        val pinsFile = File(File(store.vaultDir, FileConfidentialTrustStore.DIRECTORY_NAME), FileConfidentialTrustStore.FILE_NAME)
+        assertTrue(pinsFile.exists())
+
+        val provider = object : ConfidentialEngineTransactionProvider {
+            override fun nextRoomTransaction(roomId: String, current: ConfidentialRoomRecord, epoch: ULong, effectiveCursor: ULong) = null
+            override fun terminalStopTransaction(roomId: String, current: ConfidentialRoomRecord, stop: ConfidentialRoomStop) = null
+        }
+        val bridge = ConfidentialRelayVaultBridge(store, claimStore, authority, provider, enabledGate, trustStore, custody)
+        val beforeFailure = IllegalStateException("engine close failed")
+        try {
+            bridge.teardownOnSelfDeviceRevoked(beforeVaultWipe = { throw beforeFailure })
+            fail("Expected beforeVaultWipe failure to propagate loudly")
+        } catch (thrown: IllegalStateException) {
+            assertEquals("engine close failed", thrown.message)
+        }
+        assertFalse("Authority must be invalidated", authority.isCurrent())
+        assertFalse("Trust store pins file must still be wiped even when beforeVaultWipe throws", pinsFile.exists())
+        assertTrue("Host keystore custody must still be wiped", keys.isEmpty())
+        assertTrue("Vault directory must contain no surviving files", store.vaultDir.listFiles().orEmpty().isEmpty())
+
+        // When both beforeVaultWipe and missing custody fail, secondary error is attached via addSuppressed!
+        val authority2 = ConfidentialAuthorityToken()
+        val store2 = AtomicConfidentialVaultStore(base, "vault-both-errors", {})
+        val claimStore2 = FileConfidentialClaimKeyStore(store2.vaultDir, authority2, checkNotMainThread = {})
+        val bridgeNoCustody = ConfidentialRelayVaultBridge(store2, claimStore2, authority2, provider, enabledGate, null, null)
+        try {
+            bridgeNoCustody.teardownOnSelfDeviceRevoked(beforeVaultWipe = { throw IllegalArgumentException("hook failed") })
+            fail("Expected primary error")
+        } catch (thrown: IllegalArgumentException) {
+            assertEquals("hook failed", thrown.message)
+            assertEquals(1, thrown.suppressed.size)
+            assertTrue(thrown.suppressed[0] is IllegalStateException)
         }
     }
 }
