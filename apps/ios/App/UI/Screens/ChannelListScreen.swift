@@ -1,3 +1,4 @@
+import KoderaAuth
 import SwiftUI
 import KoderaClient
 
@@ -28,6 +29,10 @@ struct ChannelListScreen: View {
     var canInviteWorkspace: Bool = false
     var onOpenWorkspaceInvite: (() -> Void)? = nil
     var onOpenWorkspaceSearch: (() -> Void)? = nil
+    var knownSpaces: [KnownSpace] = []
+    var activeSpaceKey: String? = nil
+    var onSelectSpace: ((KnownSpace) -> Void)? = nil
+    var onAddSpace: (() -> Void)? = nil
     var collapseStore = ChannelSectionCollapseStore()
 
     private enum Sheet: Hashable, Identifiable {
@@ -117,7 +122,11 @@ struct ChannelListScreen: View {
                         onSignOutWorkspace: onSignOutWorkspace,
                         canInvite: canInviteWorkspace,
                         onOpenInvite: onOpenWorkspaceInvite,
-                        onOpenSearch: onOpenWorkspaceSearch
+                        onOpenSearch: onOpenWorkspaceSearch,
+                        knownSpaces: knownSpaces,
+                        activeSpaceKey: activeSpaceKey,
+                        onSelectSpace: onSelectSpace,
+                        onAddSpace: onAddSpace
                     )
                 case let .confidentialCallsRefused(channelName):
                     ConfidentialUnsupportedSheet(reason: .confidentialCalls, channelName: channelName)

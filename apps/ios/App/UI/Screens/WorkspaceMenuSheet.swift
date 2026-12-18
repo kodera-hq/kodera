@@ -1,3 +1,4 @@
+import KoderaAuth
 import SwiftUI
 
 struct WorkspaceMenuSheet: View {
@@ -15,11 +16,26 @@ struct WorkspaceMenuSheet: View {
     var canInvite: Bool = false
     var onOpenInvite: (() -> Void)? = nil
     var onOpenSearch: (() -> Void)? = nil
+    var knownSpaces: [KnownSpace] = []
+    var activeSpaceKey: String? = nil
+    var onSelectSpace: ((KnownSpace) -> Void)? = nil
+    var onAddSpace: (() -> Void)? = nil
+    @State private var isShowingSpaceSwitcher = false
 
     var body: some View {
         KSheetContainer(title: NSLocalizedString("workspace.menu_title", comment: ""), onDismiss: { dismiss() }) {
             workspaceCard
             KListGroup {
+                if onSelectSpace != nil || onAddSpace != nil {
+                    KSettingsRow(
+                        title: NSLocalizedString("space.switcher_heading", comment: ""),
+                        icon: .chat,
+                        accessory: .chevron
+                    ) {
+                        isShowingSpaceSwitcher = true
+                    }
+                    KListDivider()
+                }
                 if let onOpenSearch {
                     KSettingsRow(
                         title: NSLocalizedString("search.workspace_title", comment: ""),
@@ -70,6 +86,23 @@ struct WorkspaceMenuSheet: View {
                     }
                 }
             }
+        }
+        .sheet(isPresented: $isShowingSpaceSwitcher) {
+            SpaceSwitcherSheet(
+                spaces: knownSpaces,
+                activeSpaceKey: activeSpaceKey,
+                onSelectSpace: { space in
+                    dismiss()
+                    onSelectSpace?(space)
+                },
+                onAddSpace: onAddSpace.map { add in
+                    {
+                        dismiss()
+                        add()
+                    }
+                }
+            )
+            .kSheetChrome()
         }
     }
 

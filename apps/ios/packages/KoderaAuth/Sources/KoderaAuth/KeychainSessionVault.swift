@@ -252,6 +252,19 @@ public struct KeychainSessionVault: Sendable {
         try Self.gate.withLock { try !retirement.read().workspaceWipes.isEmpty }
     }
 
+    /// True if ANY per-issuer KDV2 vault entry or legacy KDV1 sealed item remains in storage.
+    /// Used by fail-closed cold recovery of global sign-out / account deletion.
+    public func hasAnyStoredSessions() throws -> Bool {
+        try Self.gate.withLock {
+            if try sealedStore.load() != nil { return true }
+            let accounts = try issuerItems()
+            for account in accounts {
+                if try item(account).load() != nil { return true }
+            }
+            return false
+        }
+    }
+
     public func workspaceIsRetired(issuer: String, subject: String, organisationId: String) throws -> Bool {
         try Self.gate.withLock {
             let journal = try retirement.read()

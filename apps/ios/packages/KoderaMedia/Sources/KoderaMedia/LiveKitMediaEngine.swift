@@ -33,6 +33,9 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
     /// Tracks every in-flight retiring room disconnect so process-wide `AudioManager.shared`
     /// `.default` availability is NEVER restored while another disconnect is still suspended!
     private var retiringAudioSuppressionTokens: Set<UUID> = []
+    /// Retired per-handle teardown tasks (e.g. `.roomMoved`) awaited by `disconnectVerified(handle:)`
+    /// so complete camera + transport + audio/mic teardown verification is never bypassed.
+    private var retiredHandleTeardowns: [UUID: Task<Bool, Never>] = [:]
 
     internal var activeRetiringAudioSuppressionCountForTesting: Int {
         retiringAudioSuppressionTokens.count
@@ -547,6 +550,141 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         }
     }
 
+    internal func registerRetiredHandleTeardown(handle: UUID, task: Task<Bool, Never>) {
+        retiredHandleTeardowns[handle] = task
+    }
+
+    internal static func verifyMicrophoneShutdown(
+        _ shutdown: () async throws -> Void,
+        isMicrophoneEnabled: () -> Bool
+    ) async -> Bool {
+        do {
+            try await shutdown()
+            return !isMicrophoneEnabled()
+        } catch {
+            // Never convert a thrown microphone shutdown error into `true`, even if `isMicrophoneEnabled()` reads `false`.
+            return false
+        }
+    }
+
+    /// Codex P1-04: Real verified teardown for `LeaveCallGuard` and account boundaries.
+    /// Awaits LiveKit room disconnect, local microphone shutdown, audio engine availability
+    /// reconciliation, and camera cleanup (including handles retired by `.roomMoved`),
+    /// returning `false` if any component fails or throws.
+    public func disconnectVerified(handle: UUID?) async -> Bool {
+        if let handle, activeHandle != handle {
+            var verified = true
+            if let retiredTask = retiredHandleTeardowns.removeValue(forKey: handle) {
+                let retiredOk = await retiredTask.value
+                verified = verified && retiredOk
+            }
+            let stopped = await cameraCoordinator.stopForTeardown(handle: handle, explicitRoom: nil)
+            if !stopped {
+                onEvent?(.cameraShutdownFailed(handle: handle))
+                verified = false
+            }
+            return verified
+        }
+
+        var verified = true
+        if handle == nil, !retiredHandleTeardowns.isEmpty {
+            let pendingRetired = retiredHandleTeardowns
+            retiredHandleTeardowns.removeAll()
+            for (_, retiredTask) in pendingRetired {
+                let retiredOk = await retiredTask.value
+                verified = verified && retiredOk
+            }
+        }
+        let currentRoom = room
+        let currentDriver = roomDriver
+        let currentProxy = delegateProxy
+        let clearingHandle = activeHandle
+
+        let stopCameraTask: Task<Bool, Never>? = clearingHandle.map { handle in
+            cameraCoordinator.beginRetiringStop(handle: handle, explicitRoom: currentDriver)
+        }
+
+        let audioToken: UUID?
+        let micStopTask: Task<Bool, Never>?
+        if let currentRoom {
+            let token = UUID()
+            retiringAudioSuppressionTokens.insert(token)
+            audioToken = token
+            do {
+                try reconcileAudioEngineAvailability(throwing: true)
+            } catch {
+                verified = false
+            }
+            micStopTask = Task<Bool, Never> { @MainActor in
+                await Self.verifyMicrophoneShutdown(
+                    { _ = try await currentRoom.localParticipant.setMicrophone(enabled: false) },
+                    isMicrophoneEnabled: { currentRoom.localParticipant.isMicrophoneEnabled() }
+                )
+            }
+        } else {
+            audioToken = nil
+            micStopTask = nil
+        }
+
+        resetCallStateForTermination(clearingHandle: clearingHandle)
+        do {
+            try reconcileAudioEngineAvailability(throwing: true)
+        } catch {
+            verified = false
+        }
+        _ = cameraCoordinator.detachActiveConnection(expectedHandle: clearingHandle)
+
+        if let currentRoom {
+            if let currentProxy {
+                currentRoom.remove(delegate: currentProxy)
+            }
+            let cleanupProxy: RoomDelegateProxy? = if let clearingHandle, let currentDriver {
+                installCleanupDelegate(on: currentRoom, handle: clearingHandle, driver: currentDriver)
+            } else {
+                nil
+            }
+
+            await currentRoom.disconnect()
+            if currentRoom.connectionState != .disconnected {
+                verified = false
+            }
+            if let micStopTask {
+                let micStopped = await micStopTask.value
+                if !micStopped || currentRoom.localParticipant.isMicrophoneEnabled() {
+                    verified = false
+                }
+            }
+            if let audioToken {
+                retiringAudioSuppressionTokens.remove(audioToken)
+                do {
+                    try reconcileAudioEngineAvailability(throwing: true)
+                } catch {
+                    verified = false
+                }
+            }
+            if let stopCameraTask {
+                let stopped = await stopCameraTask.value
+                if let cleanupProxy {
+                    currentRoom.remove(delegate: cleanupProxy)
+                }
+                if !stopped {
+                    onEvent?(.cameraShutdownFailed(handle: clearingHandle))
+                    verified = false
+                }
+            } else if let cleanupProxy {
+                currentRoom.remove(delegate: cleanupProxy)
+            }
+        } else if let stopCameraTask {
+            let stopped = await stopCameraTask.value
+            if !stopped {
+                onEvent?(.cameraShutdownFailed(handle: clearingHandle))
+                verified = false
+            }
+        }
+
+        return verified
+    }
+
     /// Single centralized source of truth for process-wide audio engine availability:
     /// enables `.default` ONLY when ALL retiring transport disconnects have completed AND the call is not held.
     private func reconcileAudioEngineAvailability(throwing: Bool) throws {
@@ -769,19 +907,48 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         case .roomMoved:
             // Hard authorization boundary: acquire retiring audio-suppression token BEFORE resetting
             // call state so `.default` is never restored early, swap to a lightweight cleanup-only
-            // delegate for late camera republication, and disconnect transport independently of the
-            // serialized camera queue!
+            // delegate for late camera republication, disconnect transport independently of the
+            // serialized camera queue, and retain the complete teardown task under `retiredHandleTeardowns`
+            // so `disconnectVerified(handle:)` awaits full camera + transport + audio/mic verification!
             let movedProxy = delegateProxy
-            let audioToken = beginRetiringAudioSuppression(for: room)
+            let audioToken = UUID()
+            retiringAudioSuppressionTokens.insert(audioToken)
+            var audioSuppressOk = true
+            do {
+                try reconcileAudioEngineAvailability(throwing: true)
+            } catch {
+                audioSuppressOk = false
+            }
+            let micStopTask = Task<Bool, Never> { @MainActor in
+                await Self.verifyMicrophoneShutdown(
+                    { _ = try await room.localParticipant.setMicrophone(enabled: false) },
+                    isMicrophoneEnabled: { room.localParticipant.isMicrophoneEnabled() }
+                )
+            }
             resetCallStateForTermination(clearingHandle: eventHandle)
             if let movedProxy {
                 room.remove(delegate: movedProxy)
             }
             let cleanupProxy = installCleanupDelegate(on: room, handle: eventHandle, driver: driver)
-            cameraCoordinator.handleRoomMoved(handle: eventHandle, room: driver) { [weak self] in
+            let coordinatorTask = cameraCoordinator.handleRoomMoved(handle: eventHandle, room: driver) {
                 room.remove(delegate: cleanupProxy)
-                self?.endRetiringAudioSuppression(audioToken)
             }
+            let retiredTask = Task<Bool, Never> { @MainActor [weak self] in
+                let camAndDisconnectOk = await coordinatorTask.value
+                let micOk = await micStopTask.value
+                let roomDisconnected = (room.connectionState == .disconnected)
+                var audioRestoreOk = true
+                if let self {
+                    self.retiringAudioSuppressionTokens.remove(audioToken)
+                    do {
+                        try self.reconcileAudioEngineAvailability(throwing: true)
+                    } catch {
+                        audioRestoreOk = false
+                    }
+                }
+                return audioSuppressOk && camAndDisconnectOk && micOk && roomDisconnected && audioRestoreOk
+            }
+            retiredHandleTeardowns[eventHandle] = retiredTask
         case let .localCameraPublishedOrUnmuted(trackBox):
             let observedTrack = trackBox.track.map { driver.wrapTrack($0) }
             cameraCoordinator.handleUnexpectedLocalCameraActivity(

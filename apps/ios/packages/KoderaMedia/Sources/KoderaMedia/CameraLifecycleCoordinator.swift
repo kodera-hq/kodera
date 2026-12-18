@@ -272,11 +272,12 @@ internal final class CameraLifecycleCoordinator {
     /// independently of the serialized camera FIFO queue, revokes active handle & emits `.roomMovedUnexpectedly`,
     /// runs serialized camera shutdown (emitting `.cameraShutdownFailed` if unverified), and invokes
     /// `onCleanupComplete` only once BOTH disconnect and camera cleanup finish.
+    @discardableResult
     func handleRoomMoved(
         handle: UUID,
         room: any CameraDriverRoom,
         onCleanupComplete: (@MainActor () -> Void)? = nil
-    ) {
+    ) -> Task<Bool, Never> {
         let wasActive = (activeHandle == handle)
         // Synchronously capture any live camera track on `room` and register the single shared
         // retiring stop task BEFORE clearing activeHandle or starting `room.disconnectRoom()`!
@@ -302,13 +303,14 @@ internal final class CameraLifecycleCoordinator {
         }
 
         // Independently observe both stop verification and disconnect completion.
-        Task { @MainActor [weak self] in
+        return Task<Bool, Never> { @MainActor [weak self] in
             let stopped = await stopTask.value
             await disconnectTask.value
             onCleanupComplete?()
             if !stopped {
                 self?.onEvent?(.cameraShutdownFailed(handle: handle))
             }
+            return stopped
         }
     }
 

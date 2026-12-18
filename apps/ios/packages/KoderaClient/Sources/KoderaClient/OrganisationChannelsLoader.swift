@@ -51,16 +51,19 @@ public final class OrganisationChannelsLoader {
         let requester: CoreRequester?
         let fetchMember: (@Sendable () async -> MeOutcome)?
         let fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)?
+        let isOrganisationExcluded: (@MainActor (String) -> Bool)?
         var terminal: TerminalStrength = .none
         var ended = false
         var warned = false
         init(realm: String, preferredOrganisationId: String? = nil, preferredSlug: String? = nil,
              requester: CoreRequester?, accepted: Bool = true, fetchMember: (@Sendable () async -> MeOutcome)?,
-             fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)?) {
+             fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)?,
+             isOrganisationExcluded: (@MainActor (String) -> Bool)? = nil) {
             self.accepted = accepted; self.realm = realm
             self.preferredOrganisationId = preferredOrganisationId; self.preferredSlug = preferredSlug
             self.requester = requester
             self.fetchMember = fetchMember; self.fetchWorkspace = fetchWorkspace
+            self.isOrganisationExcluded = isOrganisationExcluded
         }
         var context: SignOutContext { SignOutContext(owner: id, requester: requester) }
     }
@@ -127,14 +130,16 @@ public final class OrganisationChannelsLoader {
                       preferredOrganisationId: String? = nil,
                       preferredSlug: String? = nil,
                       fetchMember: (@Sendable () async -> MeOutcome)? = nil,
-                      fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil) {
+                      fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil,
+                      isOrganisationExcluded: (@MainActor (String) -> Bool)? = nil) {
         clearPresentation()
         invalidateRead()
         owner?.requester?.invalidate()
         authentication = nil
         owner = Owner(realm: realm, preferredOrganisationId: preferredOrganisationId,
                       preferredSlug: preferredSlug, requester: requester,
-                      fetchMember: fetchMember, fetchWorkspace: fetchWorkspace)
+                      fetchMember: fetchMember, fetchWorkspace: fetchWorkspace,
+                      isOrganisationExcluded: isOrganisationExcluded)
         readsClosed = false
         loadMember()
     }
@@ -238,10 +243,39 @@ public final class OrganisationChannelsLoader {
         loading = false
         switch outcome {
         case let .member(profile):
-            let organisation = profile.organisation(
+            let selectionProfile: MemberProfile
+            let effectivePreferredId: String?
+            let effectivePreferredSlug: String?
+            if let isExcluded = owner.isOrganisationExcluded {
+                let eligible = profile.organisations.filter { !isExcluded($0.id) }
+                selectionProfile = MemberProfile(
+                    id: profile.id,
+                    email: profile.email,
+                    displayName: profile.displayName,
+                    organisations: eligible
+                )
+                if let prefId = owner.preferredOrganisationId, isExcluded(prefId) {
+                    owner.preferredOrganisationId = nil
+                    effectivePreferredId = nil
+                } else {
+                    effectivePreferredId = owner.preferredOrganisationId
+                }
+                if let prefSlug = owner.preferredSlug,
+                   !eligible.contains(where: { $0.slug == prefSlug }) {
+                    owner.preferredSlug = nil
+                    effectivePreferredSlug = nil
+                } else {
+                    effectivePreferredSlug = owner.preferredSlug
+                }
+            } else {
+                selectionProfile = profile
+                effectivePreferredId = owner.preferredOrganisationId
+                effectivePreferredSlug = owner.preferredSlug
+            }
+            let organisation = selectionProfile.organisation(
                 realm: owner.realm,
-                preferredOrganisationId: owner.preferredOrganisationId,
-                preferredSlug: owner.preferredSlug
+                preferredOrganisationId: effectivePreferredId,
+                preferredSlug: effectivePreferredSlug
             )
             if let previous = state.presentationWorkspace, previous.organisationId != organisation?.id {
                 clearPresentation()

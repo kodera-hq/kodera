@@ -165,6 +165,7 @@ enum CoreReply: Equatable, Sendable {
 public actor CoreRequester {
     private let origin: String
     private let tokens: any AccessTokenProvider
+    private let tokenBinding = TokenBindingBox()
     private let protocolClass: URLProtocol.Type?
     private let timeout: TimeInterval
     private let observeBody: (@Sendable (CoreBodyObservation) -> Void)?
@@ -194,6 +195,16 @@ public actor CoreRequester {
     public nonisolated func replacingTokens(_ tokens: any AccessTokenProvider, loopback: LoopbackPolicy) throws -> CoreRequester {
         try CoreRequester(coreApiOrigin: origin, loopback: loopback, tokens: tokens, protocolClass: protocolClass,
                           timeout: timeout)
+    }
+
+    /// Binds this requester in place to a scoped `AccessTokenProvider` (for example, an owner-generation
+    /// bound wrapper) without replacing the `CoreRequester` instance identity.
+    public nonisolated func bindTokens(_ scopedTokens: any AccessTokenProvider) {
+        tokenBinding.set(scopedTokens)
+    }
+
+    private nonisolated var effectiveTokens: any AccessTokenProvider {
+        tokenBinding.get() ?? tokens
     }
 
     /// Closes the requester for good, once its session is left. Every later `get(path:)` asks for no token
@@ -250,8 +261,9 @@ public actor CoreRequester {
               Self.admitsIdempotencyKey(idempotencyKey),
               let url = URL(string: origin + path + encodedQuery) else { return .pathRefused }
         guard !closed.isClosed else { return .transport(.other) }
+        let tokenSource = effectiveTokens
         let first: AccessToken
-        do { first = try await tokens.accessToken(forceRefresh: false) }
+        do { first = try await tokenSource.accessToken(forceRefresh: false) }
         catch { return Self.confidentialReply(error) }
         switch await attemptConfidential(
             url, method: method.rawValue, token: first.value, jsonBody: jsonBody, idempotencyKey: idempotencyKey
@@ -261,7 +273,7 @@ public actor CoreRequester {
         }
         guard !closed.isClosed else { return .transport(.other) }
         let second: AccessToken
-        do { second = try await tokens.accessToken(forceRefresh: true) }
+        do { second = try await tokenSource.accessToken(forceRefresh: true) }
         catch { return Self.confidentialReply(error) }
         switch await attemptConfidential(
             url, method: method.rawValue, token: second.value, jsonBody: jsonBody, idempotencyKey: idempotencyKey
@@ -288,8 +300,9 @@ public actor CoreRequester {
               Self.admitsIdempotencyKey(idempotencyKey),
               let url = URL(string: origin + path + encodedQuery) else { return .pathRefused }
         guard !closed.isClosed else { return .transport(.other) }
+        let tokenSource = effectiveTokens
         let first: AccessToken
-        do { first = try await tokens.accessToken(forceRefresh: false) }
+        do { first = try await tokenSource.accessToken(forceRefresh: false) }
         catch { return Self.reply(error) }
         switch await attempt(url, method: method, token: first.value, jsonBody: jsonBody, idempotencyKey: idempotencyKey) {
         case let .done(reply): return reply
@@ -299,7 +312,7 @@ public actor CoreRequester {
         // for nothing more.
         guard !closed.isClosed else { return .transport(.other) }
         let second: AccessToken
-        do { second = try await tokens.accessToken(forceRefresh: true) }
+        do { second = try await tokenSource.accessToken(forceRefresh: true) }
         catch { return Self.reply(error) }
         switch await attempt(url, method: method, token: second.value, jsonBody: jsonBody, idempotencyKey: idempotencyKey) {
         case let .done(reply): return reply
@@ -313,7 +326,7 @@ public actor CoreRequester {
     /// end would otherwise wipe, without revoking, a session the member is signing out of.
     func endSession(servedBy session: UInt64) async -> CoreReply {
         guard !Task.isCancelled, !closed.isClosed else { return .transport(.other) }
-        do throws(SessionNotWiped) { try await tokens.endSessionLocally(servedBy: session) }
+        do throws(SessionNotWiped) { try await effectiveTokens.endSessionLocally(servedBy: session) }
         catch { return .signedOutNotWiped }
         return .signedOut
     }
@@ -736,4 +749,11 @@ private final class ClosedFlag: @unchecked Sendable {
     private var value = false
     var isClosed: Bool { lock.withLock { value } }
     func close() { lock.withLock { value = true } }
+}
+
+private final class TokenBindingBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var scoped: (any AccessTokenProvider)?
+    func get() -> (any AccessTokenProvider)? { lock.withLock { scoped } }
+    func set(_ value: any AccessTokenProvider) { lock.withLock { scoped = value } }
 }

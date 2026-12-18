@@ -850,6 +850,57 @@ final class KoderaMediaTests: XCTestCase {
         XCTAssertFalse(trackB.isCapturerStopped, "Stale handle A disable must NEVER stop handle B's active camera")
         XCTAssertEqual(trackB.stopCaptureCallCount, 0)
     }
+
+    @MainActor
+    func testDisconnectVerifiedReturnsFalseWhenAudioEngineAvailabilityThrows() async {
+        // Codex P1-04: Production LiveKitMediaEngine.disconnectVerified(handle:) must surface audio
+        // availability errors rather than silently swallowing them with `try?` and returning `true`!
+        struct AudioError: Error {}
+        final class FailBox { var shouldFail = true }
+        let box = FailBox()
+        let engine = LiveKitMediaEngine(applyAudioEngineAvailability: { _ in
+            if box.shouldFail { throw AudioError() }
+        })
+
+        let failedResult = await engine.disconnectVerified(handle: nil)
+        XCTAssertFalse(failedResult, "disconnectVerified must fail closed when audio engine availability throws")
+
+        box.shouldFail = false
+        let cleanResult = await engine.disconnectVerified(handle: nil)
+        XCTAssertTrue(cleanResult, "disconnectVerified must return true once audio teardown verifies cleanly")
+    }
+
+    @MainActor
+    func testDisconnectVerifiedAwaitsRetiredHandleTeardownAndPropagatesThrownMicShutdownError() async {
+        // Codex P1-04:
+        // 1. A handle retired by `.roomMoved` must have its complete teardown task awaited by
+        //    `disconnectVerified(handle:)` so a failing transport/audio/mic stop returns `false`
+        //    even after `activeHandle` was cleared.
+        let engine = LiveKitMediaEngine(applyAudioEngineAvailability: { _ in })
+        let retiredHandle = UUID()
+        let gate = AsyncStream<Bool>.makeStream()
+        let retiredTask = Task<Bool, Never> { @MainActor in
+            for await result in gate.stream { return result }
+            return false
+        }
+        engine.registerRetiredHandleTeardown(handle: retiredHandle, task: retiredTask)
+
+        let verifyTask = Task<Bool, Never> { @MainActor in
+            await engine.disconnectVerified(handle: retiredHandle)
+        }
+        gate.continuation.yield(false)
+        gate.continuation.finish()
+        let retiredVerified = await verifyTask.value
+        XCTAssertFalse(retiredVerified, "disconnectVerified(handle:) must propagate retired handle teardown failure")
+
+        // 2. Thrown microphone shutdown error MUST return `false` even when `isMicrophoneEnabled()` reads `false`!
+        struct MicError: Error {}
+        let micOk = await LiveKitMediaEngine.verifyMicrophoneShutdown(
+            { throw MicError() },
+            isMicrophoneEnabled: { false }
+        )
+        XCTAssertFalse(micOk, "Thrown microphone shutdown error must NEVER be converted into true")
+    }
 }
 
 // MARK: - Deterministic Camera Driver Fakes
