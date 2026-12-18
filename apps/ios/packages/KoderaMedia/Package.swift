@@ -15,6 +15,7 @@ let package = Package(
         .target(name: "KoderaMedia", dependencies: [
             .product(name: "LiveKit", package: "client-sdk-swift"),
             "KoderaDomain",
+            .product(name: "KoderaDomainCore", package: "KoderaDomain"),
             "KoderaClient",
         ]),
         .testTarget(name: "KoderaMediaTests", dependencies: ["KoderaMedia", "KoderaClient", "KoderaDomain"]),
