@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -29,10 +30,16 @@ struct VerifiedAttachmentDocument: FileDocument {
 ///
 /// - Resolves short-lived download URL from Core and downloads bounded bytes (`<= 25 MiB`)
 ///   with exact byte-length + SHA-256 verification before rendering or exporting.
-/// - Cancels any in-flight download task immediately on sheet dismiss.
-/// - Decodes raster images off the main actor (`Task.detached`).
+/// - Decides preview/export MIME strictly from server-confirmed `resolution.contentType`.
+/// - Inspects pixel dimensions via `ImageIO` before decoding and bounds raster previews to
+///   `2048` px max dimension (`CGImageSourceCreateThumbnailAtIndex`) to defeat decompression bombs.
+/// - Cancels any in-flight download or decode task immediately on sheet dismiss.
 @MainActor
 struct AttachmentPreviewSheet: View {
+    nonisolated static let maxPreviewPixelDimension: Int = 2_048
+    nonisolated static let maxSourcePixelDimension: Int = 16_384
+    nonisolated static let maxSourcePixelArea: Int64 = 64_000_000
+
     let attachment: AttachmentMetadataRef
     let resolve: () async throws -> AttachmentDownloadResolution
     let download: (AttachmentDownloadResolution) async throws -> Data
@@ -55,7 +62,25 @@ struct AttachmentPreviewSheet: View {
         kodera.resolvedPalette(for: colorScheme)
     }
 
-    private static let safeRasterMimes: Set<AttachmentMimeType> = [.png, .jpeg, .gif, .webp]
+    private nonisolated static let safeRasterMimes: Set<AttachmentMimeType> = [.png, .jpeg, .gif, .webp]
+
+    nonisolated static func shouldPreviewAsRaster(serverContentType: AttachmentMimeType) -> Bool {
+        safeRasterMimes.contains(serverContentType)
+    }
+
+    private var displayedContentType: AttachmentMimeType {
+        if case let .ready(resolution, _, _) = phase {
+            return resolution.contentType
+        }
+        return attachment.contentType
+    }
+
+    private var displayedSizeBytes: Int {
+        if case let .ready(resolution, _, _) = phase {
+            return resolution.sizeBytes
+        }
+        return attachment.sizeBytes
+    }
 
     var body: some View {
         KSheetContainer(
@@ -88,13 +113,13 @@ struct AttachmentPreviewSheet: View {
                     .foregroundStyle(palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: KoderaTokens.Space.s2) {
-                    Text(verbatim: Self.formattedSize(attachment.sizeBytes))
+                    Text(verbatim: Self.formattedSize(displayedSizeBytes))
                         .koderaTextStyle(.caption)
                         .foregroundStyle(palette.ink2)
                         .padding(.horizontal, KoderaTokens.Space.s2)
                         .padding(.vertical, KoderaTokens.Space.s1)
                         .background(palette.muted, in: Capsule())
-                    Text(verbatim: Self.friendlyFileType(for: attachment.contentType))
+                    Text(verbatim: Self.friendlyFileType(for: displayedContentType))
                         .koderaTextStyle(.caption)
                         .foregroundStyle(palette.ink2)
                         .padding(.horizontal, KoderaTokens.Space.s2)
@@ -162,7 +187,6 @@ struct AttachmentPreviewSheet: View {
     private func startLoad() {
         downloadTask?.cancel()
         phase = .loading
-        let mime = attachment.contentType
         downloadTask = Task { @MainActor in
             do {
                 let resolution = try await resolve()
@@ -170,7 +194,8 @@ struct AttachmentPreviewSheet: View {
                 let verifiedBytes = try await download(resolution)
                 try Task.checkCancellation()
                 let decodedImage: UIImage?
-                if Self.safeRasterMimes.contains(mime) {
+                // Trust server-confirmed `resolution.contentType`, never the untrusted message-claimed MIME type.
+                if Self.shouldPreviewAsRaster(serverContentType: resolution.contentType) {
                     decodedImage = await Self.decodeBoundedImageOffMainActor(verifiedBytes)
                 } else {
                     decodedImage = nil
@@ -191,15 +216,53 @@ struct AttachmentPreviewSheet: View {
         onDismiss()
     }
 
-    /// Decodes bounded raster image bytes off the main actor so large images never hitch scrolling/presentation.
-    private nonisolated static func decodeBoundedImageOffMainActor(_ data: Data) async -> UIImage? {
-        await Task.detached(priority: .userInitiated) {
-            guard data.count <= AttachmentMetadataRef.maxSizeBytes,
-                  let image = UIImage(data: data) else {
+    /// Inspects image pixel bounds via `ImageIO` and decodes a bounded `<= 2048 px` thumbnail off the main actor.
+    /// Rejects excessive pixel dimensions / decompression bombs, returning `nil` so the sheet falls back to export-only.
+    nonisolated static func decodeBoundedImageOffMainActor(
+        _ data: Data,
+        maxSourceDimension: Int = maxSourcePixelDimension,
+        maxSourceArea: Int64 = maxSourcePixelArea,
+        maxPreviewDimension: Int = maxPreviewPixelDimension
+    ) async -> UIImage? {
+        let decodeTask = Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard !Task.isCancelled,
+                  !data.isEmpty,
+                  data.count <= AttachmentMetadataRef.maxSizeBytes else {
                 return nil
             }
-            return image.preparingForDisplay() ?? image
-        }.value
+            let sourceOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+            ]
+            guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
+                  CGImageSourceGetCount(source) > 0,
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+                  let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+                  width > 0, height > 0,
+                  width <= maxSourceDimension,
+                  height <= maxSourceDimension,
+                  Int64(width) * Int64(height) <= maxSourceArea else {
+                return nil
+            }
+            guard !Task.isCancelled else { return nil }
+            let targetDimension = max(1, min(maxPreviewDimension, max(width, height)))
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: targetDimension,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
+                  !Task.isCancelled else {
+                return nil
+            }
+            return UIImage(cgImage: cgImage)
+        }
+        return await withTaskCancellationHandler {
+            await decodeTask.value
+        } onCancel: {
+            decodeTask.cancel()
+        }
     }
 
     static func formattedSize(_ sizeBytes: Int) -> String {

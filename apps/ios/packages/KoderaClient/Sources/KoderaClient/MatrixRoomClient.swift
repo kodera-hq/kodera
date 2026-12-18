@@ -1909,12 +1909,15 @@ public actor MatrixRoomClient {
     }
 
     /// Binds a direct-message room as ordinary until Matrix `/sync` confirms or observes encryption.
-    /// Sticky `blocked == true` is never cleared.
-    public func bindDirectRoomSecurity(origin: String, roomId: String) {
+    /// Refuses rooms already bound to a Core channel and preserves existing `corePublic` and sticky `blocked`.
+    public func bindDirectRoomSecurity(origin: String, roomId: String) throws(MatrixClientFailure) {
         let key = securityKey(origin, roomId)
+        guard !channelRooms.values.contains(key) else {
+            throw .invalidInput
+        }
         let previous = security[key]
         security[key] = RoomSecurity(
-            corePublic: true,
+            corePublic: previous?.corePublic ?? true,
             matrixKnown: previous?.matrixKnown == true,
             blocked: previous?.blocked == true
         )
@@ -3162,16 +3165,19 @@ public actor MatrixRoomClient {
         homeserverOrigin: String,
         matrixAccessToken: String,
         userId: String,
+        beforeRequest: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil,
         transform: @Sendable ([String: [String]]) -> [String: [String]]
     ) async throws(MatrixClientFailure) -> [String: [String]] {
         await acquireDirectAccountData()
         defer { releaseDirectAccountData() }
+        try beforeRequest?()
         let current = try await getDirectAccountData(
             homeserverOrigin: homeserverOrigin,
             matrixAccessToken: matrixAccessToken,
             userId: userId
         )
         let updated = DirectConversations.sanitizeDirectMap(transform(current))
+        try beforeRequest?()
         try await putDirectAccountData(
             homeserverOrigin: homeserverOrigin,
             matrixAccessToken: matrixAccessToken,
@@ -3182,8 +3188,10 @@ public actor MatrixRoomClient {
     }
 
     /// Creates a Synapse-policy-compliant direct message room (`private_chat`, `private`, `is_direct: true`,
-    /// no `initial_state` per `kodera_synapse_policy._is_direct_message`), then immediately sets
-    /// `m.room.history_visibility` to `"invited"` as the first state event.
+    /// no `initial_state` per `kodera_synapse_policy._is_direct_message`).
+    ///
+    /// Callers MUST follow up with `setRoomHistoryVisibility(..., visibility: "invited")` as a separate
+    /// retryable step so an auth retry on history visibility never calls `POST /createRoom` twice.
     public func createDirectRoom(
         homeserverOrigin: String,
         matrixAccessToken: String,
@@ -3221,19 +3229,34 @@ public actor MatrixRoomClient {
         guard let roomId = createRoot["room_id"]?.string, DirectConversations.isMatrixRoomId(roomId) else {
             throw .protocolViolation
         }
-        // Set history visibility as the first state event (matching Web store.ts & kodera_synapse_policy).
+        return roomId
+    }
+
+    /// Sets `m.room.history_visibility` on a room (idempotent state PUT, safely retryable on auth refresh).
+    public func setRoomHistoryVisibility(
+        homeserverOrigin: String,
+        matrixAccessToken: String,
+        roomId: String,
+        visibility: String = "invited"
+    ) async throws(MatrixClientFailure) {
+        try validateHomeserverOriginAndToken(homeserverOrigin: homeserverOrigin, matrixAccessToken: matrixAccessToken)
+        guard DirectConversations.isMatrixRoomId(roomId),
+              ["invited", "joined", "shared", "world_readable"].contains(visibility) else {
+            throw .invalidInput
+        }
         let encodedRoom = Self.percentEncodePathSegment(roomId)
         guard let stateURL = URL(string: "\(homeserverOrigin)/_matrix/client/v3/rooms/\(encodedRoom)/state/m.room.history_visibility/") else {
             throw .invalidInput
         }
-        let historyBody = Data(#"{"history_visibility":"invited"}"#.utf8)
+        guard let historyBody = try? JSONSerialization.data(withJSONObject: ["history_visibility": visibility], options: [.sortedKeys]) else {
+            throw .invalidInput
+        }
         _ = try await matrixJSONRequest(
             url: stateURL,
             method: "PUT",
             matrixAccessToken: matrixAccessToken,
             jsonBody: historyBody
         )
-        return roomId
     }
 
     /// Leaves a Matrix room or declines a pending room invitation (`POST /_matrix/client/v3/rooms/{roomId}/leave`).
@@ -4179,9 +4202,19 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     private let matrixDomain: String
     private var matrixServerName: String
     private let authStrategy: AuthStrategy
+    private struct AuthRecoveryKey: Hashable, Sendable {
+        let failedToken: String
+        let allowsSignInPrompt: Bool
+        let armed: Bool
+        let epoch: UInt64?
+        let generation: UInt64?
+    }
+
     private var cachedHomeserverOrigin: String?
     private var cachedSession: PersistedMatrixSession?
     private var voiceRefreshTask: Task<RoomAccessRenewalOutcome, Never>?
+    private var inFlightDirectCreations: [String: Task<String, Error>] = [:]
+    private var inFlightAuthRecoveries: [AuthRecoveryKey: Task<(PersistedMatrixSession, MatrixAccountAdmission?), Error>] = [:]
     /// The account generation `cachedSession` was stored or restored under (`nil` without an account gate): a
     /// cached session is reused only while the account is still at it and was not ended since.
     private var cachedSessionGeneration: UInt64?
@@ -4888,109 +4921,67 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             return try await operation(origin, token, startAdmission, epoch)
         } catch let failure as MatrixClientFailure {
             guard failure == .unauthorized || failure == .deviceDeleted,
-                  case let .ssoVault(
-                      organisationId,
-                      vaultDeviceId,
-                      expectedSubjectProvider,
-                      ssoAuthorizer,
-                      _,
-                      saveVault,
-                      onSessionEstablished
-                  ) = authStrategy else {
+                  case .ssoVault = authStrategy else {
                 throw failure
             }
-            let current = cachedSession
-            // Gated, a session dropped while the operation ran (a sibling's `403`, the app's forget) still gets
-            // its retry: a fresh exchange, as for a removed session. Ungated, there is nothing to refresh.
-            guard current != nil || startAdmission != nil else { throw failure }
-            let homeserverOrigin = current?.homeserverOrigin ?? origin
-            let expectedSubject = try await expectedSubjectProvider()
-            // Another operation may have heard a `403` while this one waited.
-            let admission = try checkAdmitted(armed)
-            // A `403` recorded since this operation started (its stored session removed, perhaps only by the
-            // admission just above): `current` is gone, and its refresh token is never spent. A fresh exchange.
-            // An account admitted as ended had its stored session removed too.
-            let canRefresh: Bool
-            if let current, let revalidateRecovery { canRefresh = try await revalidateRecovery(current) }
-            else { canRefresh = true }
-            try ensureAuthorityHolds(epoch)
-            try ensureAdmissionHolds(admission)
-            let currentRemoved = current == nil || (startAdmission != nil
-                && (admission?.generation != startAdmission?.generation || admission?.wasEnded == true))
-            if currentRemoved {
-                dropCachedSession()
-            }
-            let deviceWasDeleted: Bool
-            if failure == .deviceDeleted, case .some = revalidateRecovery, case .some = sessionExchanger {
-                deviceWasDeleted = true
-            } else { deviceWasDeleted = false }
-            let recovered: PersistedMatrixSession
-            var issued = true
-            if currentRemoved {
-                if let exchanged = try await exchangedSession(.noSession, expectedSubject: expectedSubject,
-                                                              allowsSignInPrompt: allowsSignInPrompt, armed: armed,
-                                                              admission: admission, organisationId: organisationId,
-                                                              vaultDeviceId: vaultDeviceId, expectedEpoch: epoch) {
-                    recovered = exchanged
-                } else {
-                    guard allowsSignInPrompt else { throw .unauthorized }
-                    recovered = try await ssoLogin(homeserverOrigin: homeserverOrigin, expectedSubject: expectedSubject,
-                        vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
-                        admission: admission, expectedEpoch: epoch)
-                }
-            } else if canRefresh, !deviceWasDeleted,
-                      let current, let refreshToken = current.refreshToken {
+            // If another concurrent call already rotated/recovered the cached session under the same
+            // authority & admission generation, reuse it immediately rather than re-spending the old refresh token.
+            if let alreadyFresh = cachedSession,
+               alreadyFresh.accessToken != token,
+               authorityHolds(epoch),
+               admissionHolds(startAdmission),
+               (startAdmission == nil || (startAdmission?.wasEnded == false && cachedSessionGeneration == startAdmission?.generation)) {
+                try ensureAuthorityHolds(epoch)
+                try ensureAdmissionHolds(startAdmission)
                 do {
-                    let refreshed = try await roomClient.refreshSession(
-                        homeserverOrigin: current.homeserverOrigin,
-                        refreshToken: refreshToken
+                    return try await operation(alreadyFresh.homeserverOrigin, alreadyFresh.accessToken, startAdmission, epoch)
+                } catch let retryFailure as MatrixClientFailure {
+                    throw retryFailure
+                } catch {
+                    throw .protocolViolation
+                }
+            }
+            let recoveryKey = AuthRecoveryKey(
+                failedToken: token,
+                allowsSignInPrompt: allowsSignInPrompt,
+                armed: armed,
+                epoch: epoch,
+                generation: startAdmission?.generation
+            )
+            let (recovered, held): (PersistedMatrixSession, MatrixAccountAdmission?)
+            if let existingRecovery = inFlightAuthRecoveries[recoveryKey] {
+                do {
+                    (recovered, held) = try await existingRecovery.value
+                } catch let recoveryFailure as MatrixClientFailure {
+                    throw recoveryFailure
+                } catch {
+                    throw .protocolViolation
+                }
+            } else {
+                let recoveryTask = Task<(PersistedMatrixSession, MatrixAccountAdmission?), Error> { [self] in
+                    try await self.performAuthenticatedRecovery(
+                        failure: failure,
+                        origin: origin,
+                        allowsSignInPrompt: allowsSignInPrompt,
+                        armed: armed,
+                        startAdmission: startAdmission,
+                        epoch: epoch
                     )
-                    recovered = try PersistedMatrixSession(
-                        homeserverOrigin: current.homeserverOrigin,
-                        serverName: current.serverName,
-                        userId: current.userId,
-                        deviceId: current.deviceId,
-                        accessToken: refreshed.accessToken,
-                        refreshToken: refreshed.refreshToken ?? refreshToken
-                    )
-                    issued = false
-                } catch let refreshFailure where refreshFailure == .unauthorized || refreshFailure == .deviceDeleted || refreshFailure == .forbidden {
-                    if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
-                                                                  allowsSignInPrompt: allowsSignInPrompt, armed: armed,
-                                                                  admission: admission, organisationId: organisationId,
-                                                                  vaultDeviceId: vaultDeviceId, replacing: current,
-                                                                  expectedEpoch: epoch) {
-                        recovered = exchanged
-                    } else {
-                        guard allowsSignInPrompt else { throw .unauthorized }
-                        recovered = try await ssoLogin(homeserverOrigin: current.homeserverOrigin, expectedSubject: expectedSubject,
-                            vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
-                            admission: admission, expectedEpoch: epoch)
+                }
+                inFlightAuthRecoveries[recoveryKey] = recoveryTask
+                defer {
+                    if inFlightAuthRecoveries[recoveryKey] == recoveryTask {
+                        inFlightAuthRecoveries.removeValue(forKey: recoveryKey)
                     }
                 }
-            } else if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
-                                                                 allowsSignInPrompt: allowsSignInPrompt, armed: armed,
-                                                                 admission: admission, organisationId: organisationId,
-                                                                 vaultDeviceId: vaultDeviceId, replacing: current,
-                                                                 expectedEpoch: epoch) {
-                recovered = exchanged
-            } else {
-                guard allowsSignInPrompt else { throw .unauthorized }
-                recovered = try await ssoLogin(homeserverOrigin: homeserverOrigin, expectedSubject: expectedSubject,
-                    vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
-                    admission: admission, expectedEpoch: epoch)
+                do {
+                    (recovered, held) = try await recoveryTask.value
+                } catch let recoveryFailure as MatrixClientFailure {
+                    throw recoveryFailure
+                } catch {
+                    throw .protocolViolation
+                }
             }
-            try ensureAuthorityHolds(epoch)
-            let held = try await store(recovered, issued: issued, admission: admission,
-                                       organisationId: organisationId, vaultDeviceId: vaultDeviceId,
-                                       saveVault: saveVault, expectedEpoch: epoch)
-            try ensureAuthorityHolds(epoch)
-            try await prepareSession?(recovered)
-            try ensureAdmissionHolds(held)
-            try ensureAuthorityHolds(epoch)
-            lastAuthorityEpoch = epoch
-            cache(recovered, admission: held)
-            onSessionEstablished?(recovered)
             guard admissionHolds(held) else {
                 dropCachedSession()
                 throw .accessEnded
@@ -5006,6 +4997,120 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         } catch {
             throw .protocolViolation
         }
+    }
+
+    private func performAuthenticatedRecovery(
+        failure: MatrixClientFailure,
+        origin: String,
+        allowsSignInPrompt: Bool,
+        armed: Bool,
+        startAdmission: MatrixAccountAdmission?,
+        epoch: UInt64?
+    ) async throws(MatrixClientFailure) -> (PersistedMatrixSession, MatrixAccountAdmission?) {
+        guard case let .ssoVault(
+            organisationId,
+            vaultDeviceId,
+            expectedSubjectProvider,
+            ssoAuthorizer,
+            _,
+            saveVault,
+            onSessionEstablished
+        ) = authStrategy else {
+            throw failure
+        }
+        let current = cachedSession
+        // Gated, a session dropped while the operation ran (a sibling's `403`, the app's forget) still gets
+        // its retry: a fresh exchange, as for a removed session. Ungated, there is nothing to refresh.
+        guard current != nil || startAdmission != nil else { throw failure }
+        let homeserverOrigin = current?.homeserverOrigin ?? origin
+        let expectedSubject = try await expectedSubjectProvider()
+        // Another operation may have heard a `403` while this one waited.
+        let admission = try checkAdmitted(armed)
+        // A `403` recorded since this operation started (its stored session removed, perhaps only by the
+        // admission just above): `current` is gone, and its refresh token is never spent. A fresh exchange.
+        // An account admitted as ended had its stored session removed too.
+        let canRefresh: Bool
+        if let current, let revalidateRecovery { canRefresh = try await revalidateRecovery(current) }
+        else { canRefresh = true }
+        try ensureAuthorityHolds(epoch)
+        try ensureAdmissionHolds(admission)
+        let currentRemoved = current == nil || (startAdmission != nil
+            && (admission?.generation != startAdmission?.generation || admission?.wasEnded == true))
+        if currentRemoved {
+            dropCachedSession()
+        }
+        let deviceWasDeleted: Bool
+        if failure == .deviceDeleted, case .some = revalidateRecovery, case .some = sessionExchanger {
+            deviceWasDeleted = true
+        } else { deviceWasDeleted = false }
+        let recovered: PersistedMatrixSession
+        var issued = true
+        if currentRemoved {
+            if let exchanged = try await exchangedSession(.noSession, expectedSubject: expectedSubject,
+                                                          allowsSignInPrompt: allowsSignInPrompt, armed: armed,
+                                                          admission: admission, organisationId: organisationId,
+                                                          vaultDeviceId: vaultDeviceId, expectedEpoch: epoch) {
+                recovered = exchanged
+            } else {
+                guard allowsSignInPrompt else { throw .unauthorized }
+                recovered = try await ssoLogin(homeserverOrigin: homeserverOrigin, expectedSubject: expectedSubject,
+                    vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
+                    admission: admission, expectedEpoch: epoch)
+            }
+        } else if canRefresh, !deviceWasDeleted,
+                  let current, let refreshToken = current.refreshToken {
+            do {
+                let refreshed = try await roomClient.refreshSession(
+                    homeserverOrigin: current.homeserverOrigin,
+                    refreshToken: refreshToken
+                )
+                recovered = try PersistedMatrixSession(
+                    homeserverOrigin: current.homeserverOrigin,
+                    serverName: current.serverName,
+                    userId: current.userId,
+                    deviceId: current.deviceId,
+                    accessToken: refreshed.accessToken,
+                    refreshToken: refreshed.refreshToken ?? refreshToken
+                )
+                issued = false
+            } catch let refreshFailure where refreshFailure == .unauthorized || refreshFailure == .deviceDeleted || refreshFailure == .forbidden {
+                if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
+                                                              allowsSignInPrompt: allowsSignInPrompt, armed: armed,
+                                                              admission: admission, organisationId: organisationId,
+                                                              vaultDeviceId: vaultDeviceId, replacing: current,
+                                                              expectedEpoch: epoch) {
+                    recovered = exchanged
+                } else {
+                    guard allowsSignInPrompt else { throw .unauthorized }
+                    recovered = try await ssoLogin(homeserverOrigin: current.homeserverOrigin, expectedSubject: expectedSubject,
+                        vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
+                        admission: admission, expectedEpoch: epoch)
+                }
+            }
+        } else if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
+                                                             allowsSignInPrompt: allowsSignInPrompt, armed: armed,
+                                                             admission: admission, organisationId: organisationId,
+                                                             vaultDeviceId: vaultDeviceId, replacing: current,
+                                                             expectedEpoch: epoch) {
+            recovered = exchanged
+        } else {
+            guard allowsSignInPrompt else { throw .unauthorized }
+            recovered = try await ssoLogin(homeserverOrigin: homeserverOrigin, expectedSubject: expectedSubject,
+                vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
+                admission: admission, expectedEpoch: epoch)
+        }
+        try ensureAuthorityHolds(epoch)
+        let held = try await store(recovered, issued: issued, admission: admission,
+                                   organisationId: organisationId, vaultDeviceId: vaultDeviceId,
+                                   saveVault: saveVault, expectedEpoch: epoch)
+        try ensureAuthorityHolds(epoch)
+        try await prepareSession?(recovered)
+        try ensureAdmissionHolds(held)
+        try ensureAuthorityHolds(epoch)
+        lastAuthorityEpoch = epoch
+        cache(recovered, admission: held)
+        onSessionEstablished?(recovered)
+        return (recovered, held)
     }
 
     public func updateChannelSecurity(organisationId: String, channelId: String, isConfidential: Bool?) async {
@@ -5060,8 +5165,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         return try await withAuthenticatedRetry(allowsInteractiveFallback: allowsInteractiveFallback) { origin, token, admission, expectedEpoch in
             try ensureAuthorityHolds(expectedEpoch)
             try ensureAdmissionHolds(admission)
-            await roomClient.bindDirectRoomSecurity(origin: origin, roomId: roomId)
+            try await roomClient.bindDirectRoomSecurity(origin: origin, roomId: roomId)
             try await roomClient.joinRoom(homeserverOrigin: origin, matrixAccessToken: token, roomId: roomId)
+            try ensureAuthorityHolds(expectedEpoch)
             try ensureAdmissionHolds(admission)
             let batch = try await gatedSync(origin: origin, token: token, roomId: roomId, since: nil,
                                             admission: admission, expectedEpoch: expectedEpoch)
@@ -5306,11 +5412,30 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         )
     }
 
+    private func makeRequestGate(
+        admission: MatrixAccountAdmission?,
+        expectedEpoch: UInt64?
+    ) -> @Sendable () throws(MatrixClientFailure) -> Void {
+        let current = admissionCurrent
+        let epochCheck = authorityEpoch
+        return { () throws(MatrixClientFailure) in
+            if let expectedEpoch, let epochCheck, epochCheck() != expectedEpoch {
+                throw MatrixClientFailure.serviceUnavailable
+            }
+            guard let admission, let current else { return }
+            guard current(admission) else {
+                throw MatrixClientFailure.accessEnded
+            }
+        }
+    }
+
     public func inviteToRoom(
         roomId: String,
         userId: String
     ) async throws(MatrixClientFailure) {
-        try await withAuthenticatedRetry { origin, token, _, _ in
+        try await withAuthenticatedRetry { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
             try await roomClient.inviteToRoom(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -5321,16 +5446,20 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     }
 
     public func fetchCapabilities() async throws(MatrixClientFailure) -> MatrixCapabilities {
-        try await withAuthenticatedRetry(allowsSignInPrompt: false) { origin, token, _, _ in
-            try await roomClient.fetchCapabilities(homeserverOrigin: origin, matrixAccessToken: token)
+        try await withAuthenticatedRetry(allowsSignInPrompt: false) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
+            return try await roomClient.fetchCapabilities(homeserverOrigin: origin, matrixAccessToken: token)
         }
     }
 
     // MARK: - Direct Messages Transport (reusing the single authenticated session/token transport)
 
     public func getDirectAccountData(allowsSignInPrompt: Bool = false) async throws(MatrixClientFailure) -> [String: [String]] {
-        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token, _, _ in
-            try await roomClient.getDirectAccountData(
+        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
+            return try await roomClient.getDirectAccountData(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
                 userId: self.ownUserId
@@ -5343,11 +5472,15 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         allowsSignInPrompt: Bool = true,
         transform: @escaping @Sendable ([String: [String]]) -> [String: [String]]
     ) async throws(MatrixClientFailure) -> [String: [String]] {
-        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token, _, _ in
-            try await roomClient.updateDirectAccountData(
+        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
+            let gate = makeRequestGate(admission: admission, expectedEpoch: expectedEpoch)
+            return try await roomClient.updateDirectAccountData(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
                 userId: self.ownUserId,
+                beforeRequest: gate,
                 transform: transform
             )
         }
@@ -5363,66 +5496,121 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         } catch {
             throw .invalidInput
         }
-        return try await withAuthenticatedRetry(allowsSignInPrompt: true) { origin, token, _, _ in
+        // Coalesce concurrent creation attempts for the exact same sorted participant set.
+        let participantKey = people.joined(separator: "\n")
+        if let existingTask = inFlightDirectCreations[participantKey] {
+            do {
+                return try await existingTask.value
+            } catch let failure as MatrixClientFailure {
+                throw failure
+            } catch {
+                throw .protocolViolation
+            }
+        }
+        let creationTask = Task<String, Error> { [self] in
+            try await self.performOpenOrCreateDirectRoom(
+                people: people,
+                knownJoinedRoomIds: knownJoinedRoomIds
+            )
+        }
+        inFlightDirectCreations[participantKey] = creationTask
+        defer {
+            if inFlightDirectCreations[participantKey] == creationTask {
+                inFlightDirectCreations.removeValue(forKey: participantKey)
+            }
+        }
+        do {
+            return try await creationTask.value
+        } catch let failure as MatrixClientFailure {
+            throw failure
+        } catch {
+            throw .protocolViolation
+        }
+    }
+
+    private func performOpenOrCreateDirectRoom(
+        people: [String],
+        knownJoinedRoomIds: Set<String>
+    ) async throws(MatrixClientFailure) -> String {
+        // Step 1: Check `m.direct` for an existing *joined* room; only create if absent.
+        // Kept in its own `withAuthenticatedRetry` so a 401 on step 2 or 3 never re-runs `POST /createRoom`.
+        let (roomId, created): (String, Bool) = try await withAuthenticatedRetry(allowsSignInPrompt: true) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
             let currentMap = try await roomClient.getDirectAccountData(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
                 userId: self.ownUserId
             )
             let rooms = DirectConversations.directRooms(from: currentMap)
+            // Only reuse rooms confirmed joined (never treat an empty joined set as "all rooms joined").
             if let existing = DirectConversations.existingDirect(
                 rooms: rooms,
                 people: people,
-                isJoined: { knownJoinedRoomIds.isEmpty ? true : knownJoinedRoomIds.contains($0) }
+                isJoined: { knownJoinedRoomIds.contains($0) }
             ) {
-                return existing
+                return (existing, false)
             }
-            let roomId = try await roomClient.createDirectRoom(
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
+            let createdRoomId = try await roomClient.createDirectRoom(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
                 ownUserId: self.ownUserId,
                 invitees: people
             )
-            _ = try await roomClient.updateDirectAccountData(
+            return (createdRoomId, true)
+        }
+
+        guard created else { return roomId }
+
+        // Step 2: Set `m.room.history_visibility = "invited"` in its own retryable request.
+        try await withAuthenticatedRetry(allowsSignInPrompt: true) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
+            try await roomClient.setRoomHistoryVisibility(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
-                userId: self.ownUserId
-            ) { latest in
-                DirectConversations.withDirect(latest, roomId: roomId, people: people)
-            }
-            return roomId
+                roomId: roomId,
+                visibility: "invited"
+            )
         }
+
+        // Step 3: Register in `m.direct` via serialized RMW in its own retryable request.
+        _ = try await updateDirectAccountData(allowsSignInPrompt: true) { latest in
+            DirectConversations.withDirect(latest, roomId: roomId, people: people)
+        }
+        return roomId
     }
 
     public func acceptDirectInvite(roomId: String, inviterUserId: String) async throws(MatrixClientFailure) {
-        try await withAuthenticatedRetry(allowsSignInPrompt: true) { origin, token, _, _ in
+        try await withAuthenticatedRetry(allowsSignInPrompt: true) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
             try await roomClient.joinRoom(homeserverOrigin: origin, matrixAccessToken: token, roomId: roomId)
-            _ = try await roomClient.updateDirectAccountData(
-                homeserverOrigin: origin,
-                matrixAccessToken: token,
-                userId: self.ownUserId
-            ) { latest in
-                DirectConversations.withDirect(latest, roomId: roomId, people: [inviterUserId])
-            }
+        }
+        _ = try await updateDirectAccountData(allowsSignInPrompt: true) { latest in
+            DirectConversations.withDirect(latest, roomId: roomId, people: [inviterUserId])
         }
     }
 
     public func declineOrLeaveDirectRoom(roomId: String) async throws(MatrixClientFailure) {
-        try await withAuthenticatedRetry(allowsSignInPrompt: true) { origin, token, _, _ in
+        try await withAuthenticatedRetry(allowsSignInPrompt: true) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
             try await roomClient.leaveRoom(homeserverOrigin: origin, matrixAccessToken: token, roomId: roomId)
-            _ = try? await roomClient.updateDirectAccountData(
-                homeserverOrigin: origin,
-                matrixAccessToken: token,
-                userId: self.ownUserId
-            ) { latest in
-                DirectConversations.withoutDirect(latest, roomId: roomId)
-            }
+        }
+        // Propagate `m.direct` cleanup failure so callers know whether the map update succeeded.
+        _ = try await updateDirectAccountData(allowsSignInPrompt: true) { latest in
+            DirectConversations.withoutDirect(latest, roomId: roomId)
         }
     }
 
     public func searchUserDirectory(query: String, limit: Int = 30) async throws(MatrixClientFailure) -> [MatrixDirectoryUser] {
-        try await withAuthenticatedRetry(allowsSignInPrompt: false) { origin, token, _, _ in
-            try await roomClient.searchUserDirectory(
+        try await withAuthenticatedRetry(allowsSignInPrompt: false) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
+            return try await roomClient.searchUserDirectory(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
                 ownUserId: self.ownUserId,
@@ -5433,8 +5621,10 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     }
 
     public func fetchJoinedMembers(roomId: String) async throws(MatrixClientFailure) -> [MatrixDirectoryUser] {
-        try await withAuthenticatedRetry(allowsSignInPrompt: false) { origin, token, _, _ in
-            try await roomClient.fetchJoinedMembers(
+        try await withAuthenticatedRetry(allowsSignInPrompt: false) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
+            return try await roomClient.fetchJoinedMembers(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
                 roomId: roomId,
@@ -5448,8 +5638,10 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         since: String?,
         allowsSignInPrompt: Bool = false
     ) async throws(MatrixClientFailure) -> MatrixDirectSyncResult {
-        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token, _, _ in
-            try await roomClient.syncDirectRooms(
+        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
+            return try await roomClient.syncDirectRooms(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
                 directRoomIds: directRoomIds,
@@ -5463,8 +5655,10 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         since: String?,
         allowsSignInPrompt: Bool = false
     ) async throws(MatrixClientFailure) -> MatrixDirectSyncResult {
-        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token, _, _ in
-            try await roomClient.syncDirectInvites(
+        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token, admission, expectedEpoch in
+            try ensureAuthorityHolds(expectedEpoch)
+            try ensureAdmissionHolds(admission)
+            return try await roomClient.syncDirectInvites(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
                 ownUserId: self.ownUserId,

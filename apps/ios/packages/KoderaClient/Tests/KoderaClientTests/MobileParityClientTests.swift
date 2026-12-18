@@ -370,10 +370,161 @@ final class MobileParityClientTests: XCTestCase {
             invitees: ["@bob:atelier.kodera.test"]
         )
         XCTAssertEqual(created, roomId)
+        try await client.setRoomHistoryVisibility(
+            homeserverOrigin: hsOrigin,
+            matrixAccessToken: matrixToken,
+            roomId: created,
+            visibility: "invited"
+        )
         let urls = ParityMockURLProtocol.requests().map(\.url.absoluteString)
         XCTAssertEqual(urls.count, 2)
         XCTAssertTrue(urls[0].hasSuffix("/_matrix/client/v3/createRoom"))
         XCTAssertTrue(urls[1].hasSuffix("/state/m.room.history_visibility/"))
+    }
+
+    func testOpenOrCreateDirectRoomNeverRepeatsCreateRoomOnAuthRetryAndRejectsEmptyKnownJoinedReuse() async throws {
+        final class RetryCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var createCalls = 0
+            var historyVisibilityCalls = 0
+            var refreshCalls = 0
+            func incCreate() -> Int { lock.withLock { createCalls += 1; return createCalls } }
+            func incHistory() -> Int { lock.withLock { historyVisibilityCalls += 1; return historyVisibilityCalls } }
+            func incRefresh() -> Int { lock.withLock { refreshCalls += 1; return refreshCalls } }
+            func snapshot() -> (Int, Int, Int) { lock.withLock { (createCalls, historyVisibilityCalls, refreshCalls) } }
+        }
+        let counter = RetryCounter()
+        let existingUnjoinedRoom = "!staleUnjoined:atelier.kodera.test"
+        let newlyCreatedRoom = "!freshDm:atelier.kodera.test"
+
+        ParityMockURLProtocol.install { req in
+            let path = req.url?.path ?? ""
+            let auth = req.value(forHTTPHeaderField: "Authorization")
+            if path == "/.well-known/matrix/client" {
+                return (404, [:], Data())
+            }
+            if path.hasSuffix("/account_data/m.direct") && req.httpMethod == "GET" {
+                // `m.direct` lists a stale room that is NOT in `knownJoinedRoomIds` -> MUST NOT be reused when knownJoinedRoomIds is empty!
+                let body = #"{"@bob:atelier.kodera.test":["\#(existingUnjoinedRoom)"]}"#
+                return (200, ["Content-Type": "application/json"], Data(body.utf8))
+            }
+            if path == "/_matrix/client/v3/createRoom" {
+                _ = counter.incCreate()
+                return (200, ["Content-Type": "application/json"], Data(#"{"room_id":"\#(newlyCreatedRoom)"}"#.utf8))
+            }
+            if req.url?.absoluteString.hasSuffix("/state/m.room.history_visibility/") == true {
+                let attempt = counter.incHistory()
+                if attempt == 1 {
+                    XCTAssertEqual(auth, "Bearer tok_old")
+                    return (401, ["Content-Type": "application/json"], Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8))
+                }
+                XCTAssertEqual(auth, "Bearer tok_new")
+                return (200, ["Content-Type": "application/json"], Data(#"{"event_id":"$hv2"}"#.utf8))
+            }
+            if path == "/_matrix/client/v3/refresh" {
+                _ = counter.incRefresh()
+                return (200, ["Content-Type": "application/json"], Data(#"{"access_token":"tok_new","refresh_token":"ref_new"}"#.utf8))
+            }
+            if path.hasSuffix("/account_data/m.direct") && req.httpMethod == "PUT" {
+                XCTAssertEqual(auth, "Bearer tok_new")
+                return (200, ["Content-Type": "application/json"], Data("{}".utf8))
+            }
+            return (404, [:], Data())
+        }
+
+        let initialSession = try PersistedMatrixSession(
+            homeserverOrigin: hsOrigin,
+            serverName: "atelier.kodera.test",
+            userId: ownUserId,
+            deviceId: "DEV01",
+            accessToken: "tok_old",
+            refreshToken: "ref_old"
+        )
+        let vaultData = try initialSession.encodeVaultData()
+        let roomClient = MatrixRoomClient(
+            coreRequester: try makeRequester(),
+            loopback: .refuse,
+            protocolClass: ParityMockURLProtocol.self
+        )
+        let transport = MatrixChannelConversationTransport(
+            roomClient: roomClient,
+            organisationId: orgId,
+            organisationSlug: "atelier",
+            matrixDomain: "kodera.test",
+            vaultDeviceId: "DEV01",
+            initialExpectedSubject: "me",
+            expectedSubjectProvider: { "me" },
+            ssoAuthorizer: { _ throws(MatrixClientFailure) in throw .interactionRequired },
+            loadVault: { _, _ in vaultData },
+            saveVault: { _, _, _, _, _ in true }
+        )
+
+        // Fire two concurrent creation attempts for the same participant set -> must coalesce to ONE createRoom!
+        async let r1 = transport.openOrCreateDirectRoom(invitees: ["@bob:atelier.kodera.test"], knownJoinedRoomIds: [])
+        async let r2 = transport.openOrCreateDirectRoom(invitees: ["@bob:atelier.kodera.test"], knownJoinedRoomIds: [])
+        let (room1, room2) = try await (r1, r2)
+
+        XCTAssertEqual(room1, newlyCreatedRoom)
+        XCTAssertEqual(room2, newlyCreatedRoom)
+        let (creates, histories, refreshes) = counter.snapshot()
+        XCTAssertEqual(creates, 1, "Auth retry on history_visibility and concurrent calls MUST NEVER call createRoom twice")
+        XCTAssertEqual(histories, 2)
+        XCTAssertEqual(refreshes, 1)
+    }
+
+    func testBindDirectRoomSecurityRefusesCoreChannelAndPreservesExistingState() async throws {
+        let client = MatrixRoomClient(
+            coreRequester: try makeRequester(),
+            loopback: .refuse,
+            protocolClass: ParityMockURLProtocol.self
+        )
+        let coreChannelRoom = "!coreChan:atelier.kodera.test"
+        await client.bindChannelSecurity(
+            organisationId: orgId,
+            channelId: channelId,
+            origin: hsOrigin,
+            roomId: coreChannelRoom,
+            isConfidential: true
+        )
+        do {
+            try await client.bindDirectRoomSecurity(origin: hsOrigin, roomId: coreChannelRoom)
+            XCTFail("Expected invalidInput when attempting to bind a Core channel room as a DM")
+        } catch let failure {
+            XCTAssertEqual(failure, .invalidInput)
+        }
+        let stillBlocked = await client.isRoomEncryptionBlocked(origin: hsOrigin, roomId: coreChannelRoom)
+        XCTAssertTrue(stillBlocked)
+    }
+
+    func testDeclineOrLeaveDirectRoomPropagatesDirectMapCleanupFailure() async throws {
+        ParityMockURLProtocol.install { req in
+            let path = req.url?.path ?? ""
+            if path == "/.well-known/matrix/client" { return (404, [:], Data()) }
+            if path.hasSuffix("/leave") { return (200, ["Content-Type": "application/json"], Data("{}".utf8)) }
+            if path.hasSuffix("/account_data/m.direct") && req.httpMethod == "GET" {
+                return (503, ["Content-Type": "application/json"], Data(#"{"errcode":"M_UNKNOWN"}"#.utf8))
+            }
+            return (404, [:], Data())
+        }
+        let roomClient = MatrixRoomClient(
+            coreRequester: try makeRequester(),
+            loopback: .refuse,
+            protocolClass: ParityMockURLProtocol.self
+        )
+        let transport = MatrixChannelConversationTransport(
+            ownUserId: ownUserId,
+            roomClient: roomClient,
+            organisationSlug: "atelier",
+            matrixDomain: "kodera.test",
+            matrixServerName: "atelier.kodera.test",
+            matrixAccessToken: matrixToken
+        )
+        do {
+            try await transport.declineOrLeaveDirectRoom(roomId: "!dmLeave:atelier.kodera.test")
+            XCTFail("Expected declineOrLeaveDirectRoom to propagate m.direct cleanup failure")
+        } catch let failure {
+            XCTAssertEqual(failure, .serviceUnavailable)
+        }
     }
 
     func testDirectAccountDataAbortsWriteOnNon404GetErrorAndOnlyTreats404AsEmpty() async throws {

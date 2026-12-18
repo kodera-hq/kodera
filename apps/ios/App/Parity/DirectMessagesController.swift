@@ -5,12 +5,15 @@ import KoderaDomain
 /// Session-fenced Direct Messages controller for the Messages tab (`B6`).
 ///
 /// Reuses the workspace's single `MatrixChannelConversationTransport` so refresh-token rotations
-/// never race, filters rooms strictly to `m.direct`, preserves unchanged pending invites across
-/// incremental syncs, prunes rooms removed from `m.direct` or `rooms.leave`, enforces
-/// `ConfidentialBoundaryTracker` on DM overview previews, and wipes cleanly on every account
-/// or workspace boundary.
+/// never race, chunks `m.direct` overview syncs to 50 rooms per request, preserves unchanged
+/// pending invites across incremental syncs, prunes rooms removed from `m.direct` or `rooms.leave`,
+/// enforces `ConfidentialBoundaryTracker` read-only on DM overview previews (never calling
+/// `observeChannel(..., isConfidential: false)` on DMs), and wipes cleanly on every account or
+/// workspace boundary.
 @MainActor
 final class DirectMessagesController: ObservableObject {
+    static let maxRoomsPerSyncChunk = 50
+
     @Published private(set) var summaries: [DirectSummary] = []
     @Published private(set) var pendingInvites: [PendingDirectInvite] = []
     @Published private(set) var knownRoster: [MatrixDirectoryUser] = []
@@ -23,17 +26,27 @@ final class DirectMessagesController: ObservableObject {
     private var activeOrganisationId: String?
     private var directMap: [String: [String]] = [:]
     private var roomSnapshots: [String: MatrixDirectRoomSnapshot] = [:]
+    private var syncedDirectRoomIds: Set<String> = []
     private var invitesByRoomId: [String: PendingDirectInvite] = [:]
     private var invitesSince: String?
     private var roomsSince: String?
     private var rosterByUserId: [String: MatrixDirectoryUser] = [:]
     private var syncTask: Task<Void, Never>?
+    private var activeSyncTaskId: UUID?
     private var directoryTask: Task<Void, Never>?
+    private var activeDirectoryTaskId: UUID?
     private var generation: UInt64 = 0
+
+    /// Currently active joined direct room IDs for search-cache membership reconciliation.
+    var activeDirectRoomIds: Set<String> {
+        Set(DirectConversations.directRooms(from: directMap).keys)
+    }
 
     /// Resets all direct-message state, invites, roster caches, and cancels in-flight work.
     func resetAll() {
         generation &+= 1
+        activeSyncTaskId = nil
+        activeDirectoryTaskId = nil
         syncTask?.cancel()
         syncTask = nil
         directoryTask?.cancel()
@@ -41,6 +54,7 @@ final class DirectMessagesController: ObservableObject {
         activeOrganisationId = nil
         directMap.removeAll()
         roomSnapshots.removeAll()
+        syncedDirectRoomIds.removeAll()
         invitesByRoomId.removeAll()
         invitesSince = nil
         roomsSince = nil
@@ -56,33 +70,46 @@ final class DirectMessagesController: ObservableObject {
     }
 
     /// Synchronizes direct conversations and pending `is_direct == true` invites for `organisationId`.
+    ///
+    /// - Parameters:
+    ///   - onObserveEncryptedRoom: Called ONLY when Matrix evidence confirms encryption/confidentiality
+    ///     on a DM room (`(organisationId, roomId, algorithm)`). Never called for unencrypted DMs.
+    ///   - isRoomConfidential: Pure read-only lookup (`isProtected || quarantineReason != nil || unsupportedReason != nil`).
+    ///   - onDirectRoomsChanged: Called after sync with `(organisationId, activeDirectRoomIds, leftRoomIds)`
+    ///     so the workspace search cache reconciles membership immediately.
+    @discardableResult
     func refresh(
         organisationId: String,
         transport: MatrixChannelConversationTransport?,
         allowsSignInPrompt: Bool = false,
-        onObserveConfidentialRoom: @escaping @MainActor (String, String, Bool, String?) -> Bool
-    ) {
+        onObserveEncryptedRoom: @escaping @MainActor (String, String, String?) -> Void,
+        isRoomConfidential: @escaping @MainActor (String, String) -> Bool,
+        onDirectRoomsChanged: (@MainActor (String, Set<String>, Set<String>) -> Void)? = nil
+    ) -> Task<Void, Never>? {
         if activeOrganisationId != organisationId {
             resetAll()
             activeOrganisationId = organisationId
         }
-        guard let transport else { return }
+        guard let transport else { return nil }
         syncTask?.cancel()
         let currentGen = generation
+        let taskId = UUID()
+        activeSyncTaskId = taskId
         isRefreshing = true
         errorKey = nil
-        syncTask = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.generation == currentGen {
+                if self.generation == currentGen && self.activeSyncTaskId == taskId {
                     self.isRefreshing = false
+                    self.activeSyncTaskId = nil
                 }
             }
             do throws(MatrixClientFailure) {
                 // Step 1: On initial sync, read authoritative `m.direct` account data first.
                 if self.invitesSince == nil {
                     let fetched = try await transport.getDirectAccountData(allowsSignInPrompt: allowsSignInPrompt)
-                    guard self.generation == currentGen, !Task.isCancelled else { return }
+                    guard self.generation == currentGen, self.activeSyncTaskId == taskId, !Task.isCancelled else { return }
                     self.directMap = DirectConversations.sanitizeDirectMap(fetched)
                 }
 
@@ -91,64 +118,71 @@ final class DirectMessagesController: ObservableObject {
                     since: self.invitesSince,
                     allowsSignInPrompt: allowsSignInPrompt
                 )
-                guard self.generation == currentGen, !Task.isCancelled else { return }
+                guard self.generation == currentGen, self.activeSyncTaskId == taskId, !Task.isCancelled else { return }
                 let wasInitialInvites = (self.invitesSince == nil)
                 self.invitesSince = inviteSync.nextBatch
-                if let updatedMap = inviteSync.directMap {
-                    self.directMap = DirectConversations.sanitizeDirectMap(updatedMap)
-                }
-                self.mergeInvites(
-                    inviteSync.pendingInvites,
-                    leftRoomIds: inviteSync.leftRoomIds,
-                    replaceAll: wasInitialInvites
-                )
-                for leftRoom in inviteSync.leftRoomIds {
-                    self.roomSnapshots.removeValue(forKey: leftRoom)
-                    self.directMap = DirectConversations.withoutDirect(self.directMap, roomId: leftRoom)
-                }
-
-                // Step 3: Sync ONLY rooms currently listed in `m.direct` (bounded `lazy_load_members` + `limit: 1`).
-                let listedRooms = Array(DirectConversations.directRooms(from: self.directMap).keys).sorted()
-                let listedSet = Set(listedRooms)
-                // Prune any cached room removed from `m.direct`.
-                self.roomSnapshots = self.roomSnapshots.filter { listedSet.contains($0.key) }
-                if !listedRooms.isEmpty {
-                    let roomSync = try await transport.syncDirectRooms(
-                        directRoomIds: listedRooms,
-                        since: self.roomsSince,
-                        allowsSignInPrompt: allowsSignInPrompt
-                    )
-                    guard self.generation == currentGen, !Task.isCancelled else { return }
-                    self.roomsSince = roomSync.nextBatch
-                    if let updatedMap = roomSync.directMap {
-                        self.directMap = DirectConversations.sanitizeDirectMap(updatedMap)
-                    }
-                    for leftRoom in roomSync.leftRoomIds {
-                        self.roomSnapshots.removeValue(forKey: leftRoom)
-                        self.invitesByRoomId.removeValue(forKey: leftRoom)
-                    }
-                    for (roomId, snap) in roomSync.joinedRooms {
-                        let protected = onObserveConfidentialRoom(
-                            organisationId,
-                            roomId,
-                            snap.isConfidential,
-                            snap.encryptionAlgorithm
-                        )
-                        self.mergeRoomSnapshot(snap, forceConfidential: protected)
-                    }
-                }
-                self.rebuildPublishedState(
+                var allLeftRooms = inviteSync.leftRoomIds
+                self.applyDirectSyncDelta(
                     organisationId: organisationId,
                     ownUserId: transport.ownUserId,
-                    isConfidential: { roomId in
-                        onObserveConfidentialRoom(organisationId, roomId, false, nil)
-                    }
+                    updatedDirectMap: inviteSync.directMap,
+                    pendingInvites: inviteSync.pendingInvites,
+                    replaceAllInvites: wasInitialInvites,
+                    leftRoomIds: inviteSync.leftRoomIds,
+                    joinedRooms: [:],
+                    onObserveEncryptedRoom: onObserveEncryptedRoom,
+                    isRoomConfidential: isRoomConfidential
                 )
+
+                // Step 3: Sync ONLY rooms currently listed in `m.direct`, chunked to 50 rooms per request.
+                let listedRooms = Array(DirectConversations.directRooms(from: self.directMap).keys).sorted()
+                let listedSet = Set(listedRooms)
+                // Reset `roomsSince` whenever newly added DM rooms appear so they receive initial state/timeline.
+                if !listedSet.isSubset(of: self.syncedDirectRoomIds) {
+                    self.roomsSince = nil
+                }
+                let chunkSince = self.roomsSince
+                var latestRoomsBatch = self.roomsSince
+                if !listedRooms.isEmpty {
+                    var offset = 0
+                    while offset < listedRooms.count {
+                        let end = min(offset + Self.maxRoomsPerSyncChunk, listedRooms.count)
+                        let chunk = Array(listedRooms[offset..<end])
+                        offset = end
+                        let roomSync = try await transport.syncDirectRooms(
+                            directRoomIds: chunk,
+                            since: chunkSince,
+                            allowsSignInPrompt: allowsSignInPrompt
+                        )
+                        guard self.generation == currentGen, self.activeSyncTaskId == taskId, !Task.isCancelled else { return }
+                        latestRoomsBatch = roomSync.nextBatch
+                        allLeftRooms.formUnion(roomSync.leftRoomIds)
+                        // Apply each chunk immediately so encryption signals and leaves take effect at once.
+                        self.applyDirectSyncDelta(
+                            organisationId: organisationId,
+                            ownUserId: transport.ownUserId,
+                            updatedDirectMap: roomSync.directMap,
+                            pendingInvites: roomSync.pendingInvites,
+                            replaceAllInvites: false,
+                            leftRoomIds: roomSync.leftRoomIds,
+                            joinedRooms: roomSync.joinedRooms,
+                            onObserveEncryptedRoom: onObserveEncryptedRoom,
+                            isRoomConfidential: isRoomConfidential
+                        )
+                    }
+                    self.roomsSince = latestRoomsBatch
+                    self.syncedDirectRoomIds = Set(DirectConversations.directRooms(from: self.directMap).keys)
+                } else {
+                    self.syncedDirectRoomIds.removeAll()
+                }
+                onDirectRoomsChanged?(organisationId, self.activeDirectRoomIds, allLeftRooms)
             } catch {
-                guard self.generation == currentGen, !Task.isCancelled else { return }
+                guard self.generation == currentGen, self.activeSyncTaskId == taskId, !Task.isCancelled else { return }
                 self.errorKey = "directs.error_load"
             }
         }
+        syncTask = task
+        return task
     }
 
     /// Enriches the member picker roster from a joined room's member list.
@@ -168,34 +202,40 @@ final class DirectMessagesController: ObservableObject {
         directoryTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2, let transport else {
+            activeDirectoryTaskId = nil
             directoryResults = []
             isSearchingDirectory = false
             return
         }
         let currentGen = generation
+        let taskId = UUID()
+        activeDirectoryTaskId = taskId
         isSearchingDirectory = true
         directoryTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            try? await Task.sleep(for: .milliseconds(250))
-            guard self.generation == currentGen, !Task.isCancelled else { return }
             defer {
-                if self.generation == currentGen {
+                if self.generation == currentGen && self.activeDirectoryTaskId == taskId {
                     self.isSearchingDirectory = false
+                    self.activeDirectoryTaskId = nil
                 }
             }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard self.generation == currentGen, self.activeDirectoryTaskId == taskId, !Task.isCancelled else { return }
             do {
                 let users = try await transport.searchUserDirectory(query: trimmed, limit: 30)
-                guard self.generation == currentGen, !Task.isCancelled else { return }
+                guard self.generation == currentGen, self.activeDirectoryTaskId == taskId, !Task.isCancelled else { return }
                 self.directoryResults = users
             } catch {
-                guard self.generation == currentGen, !Task.isCancelled else { return }
+                guard self.generation == currentGen, self.activeDirectoryTaskId == taskId, !Task.isCancelled else { return }
                 self.directoryResults = []
             }
         }
     }
 
     func clearDirectorySearch() {
+        activeDirectoryTaskId = nil
         directoryTask?.cancel()
+        directoryTask = nil
         directoryResults = []
         isSearchingDirectory = false
     }
@@ -204,7 +244,8 @@ final class DirectMessagesController: ObservableObject {
     func startDirectConversation(
         organisationId: String,
         invitees: [String],
-        transport: MatrixChannelConversationTransport?
+        transport: MatrixChannelConversationTransport?,
+        isRoomConfidential: @escaping @MainActor (String, String) -> Bool = { _, _ in false }
     ) async -> Result<(roomId: String, title: String), MatrixClientFailure> {
         guard let transport else { return .failure(.serviceUnavailable) }
         let currentGen = generation
@@ -223,7 +264,11 @@ final class DirectMessagesController: ObservableObject {
             let people = (try? DirectConversations.directPeople(invitees, ownUserId: transport.ownUserId)) ?? invitees
             directMap = DirectConversations.withDirect(directMap, roomId: roomId, people: people)
             let title = displayTitle(for: people, roomSnapshot: roomSnapshots[roomId])
-            rebuildPublishedState(organisationId: organisationId, ownUserId: transport.ownUserId, isConfidential: { _ in false })
+            rebuildPublishedState(
+                organisationId: organisationId,
+                ownUserId: transport.ownUserId,
+                isConfidential: { isRoomConfidential(organisationId, $0) }
+            )
             return .success((roomId, title))
         } catch {
             if generation == currentGen { errorKey = "directs.error_open" }
@@ -235,7 +280,8 @@ final class DirectMessagesController: ObservableObject {
     func acceptInvite(
         _ invite: PendingDirectInvite,
         organisationId: String,
-        transport: MatrixChannelConversationTransport?
+        transport: MatrixChannelConversationTransport?,
+        isRoomConfidential: @escaping @MainActor (String, String) -> Bool = { _, _ in false }
     ) async -> Result<String, MatrixClientFailure> {
         guard let transport else { return .failure(.serviceUnavailable) }
         let currentGen = generation
@@ -249,7 +295,11 @@ final class DirectMessagesController: ObservableObject {
             guard generation == currentGen else { return .failure(.signedOut) }
             invitesByRoomId.removeValue(forKey: invite.roomId)
             directMap = DirectConversations.withDirect(directMap, roomId: invite.roomId, people: [invite.inviterUserId])
-            rebuildPublishedState(organisationId: organisationId, ownUserId: transport.ownUserId, isConfidential: { _ in false })
+            rebuildPublishedState(
+                organisationId: organisationId,
+                ownUserId: transport.ownUserId,
+                isConfidential: { isRoomConfidential(organisationId, $0) }
+            )
             return .success(invite.roomId)
         } catch {
             if generation == currentGen { errorKey = "directs.error_invite_action" }
@@ -261,7 +311,9 @@ final class DirectMessagesController: ObservableObject {
     func declineInvite(
         _ invite: PendingDirectInvite,
         organisationId: String,
-        transport: MatrixChannelConversationTransport?
+        transport: MatrixChannelConversationTransport?,
+        isRoomConfidential: @escaping @MainActor (String, String) -> Bool = { _, _ in false },
+        onDirectRoomsChanged: (@MainActor (String, Set<String>, Set<String>) -> Void)? = nil
     ) async {
         guard let transport else { return }
         let currentGen = generation
@@ -275,14 +327,66 @@ final class DirectMessagesController: ObservableObject {
             guard generation == currentGen else { return }
             invitesByRoomId.removeValue(forKey: invite.roomId)
             roomSnapshots.removeValue(forKey: invite.roomId)
+            syncedDirectRoomIds.remove(invite.roomId)
             directMap = DirectConversations.withoutDirect(directMap, roomId: invite.roomId)
-            rebuildPublishedState(organisationId: organisationId, ownUserId: transport.ownUserId, isConfidential: { _ in false })
+            rebuildPublishedState(
+                organisationId: organisationId,
+                ownUserId: transport.ownUserId,
+                isConfidential: { isRoomConfidential(organisationId, $0) }
+            )
+            onDirectRoomsChanged?(organisationId, activeDirectRoomIds, [invite.roomId])
         } catch {
             if generation == currentGen { errorKey = "directs.error_invite_action" }
         }
     }
 
-    /// Test & local injection seam for seeding deterministic direct state.
+    /// Shared reducer used by BOTH production sync chunks and unit tests.
+    ///
+    /// - Preserves unchanged pending invites on incremental updates (`replaceAllInvites == false`).
+    /// - Prunes every `rooms.leave` entry from `directMap`, `roomSnapshots`, `syncedDirectRoomIds`, and `invitesByRoomId`.
+    /// - Prunes any snapshot no longer listed in `m.direct`.
+    /// - Reports ONLY positive encryption evidence via `onObserveEncryptedRoom` and performs PURE read-only
+    ///   confidential lookups via `isRoomConfidential` when rebuilding published summaries.
+    func applyDirectSyncDelta(
+        organisationId: String,
+        ownUserId: String,
+        updatedDirectMap: [String: [String]]?,
+        pendingInvites incomingInvites: [PendingDirectInvite],
+        replaceAllInvites: Bool,
+        leftRoomIds: Set<String>,
+        joinedRooms: [String: MatrixDirectRoomSnapshot],
+        onObserveEncryptedRoom: @MainActor (String, String, String?) -> Void = { _, _, _ in },
+        isRoomConfidential: @MainActor (String, String) -> Bool = { _, _ in false }
+    ) {
+        activeOrganisationId = organisationId
+        if let updatedDirectMap {
+            directMap = DirectConversations.sanitizeDirectMap(updatedDirectMap)
+        }
+        mergeInvites(incomingInvites, leftRoomIds: leftRoomIds, replaceAll: replaceAllInvites)
+        for leftRoom in leftRoomIds {
+            roomSnapshots.removeValue(forKey: leftRoom)
+            syncedDirectRoomIds.remove(leftRoom)
+            invitesByRoomId.removeValue(forKey: leftRoom)
+            directMap = DirectConversations.withoutDirect(directMap, roomId: leftRoom)
+        }
+        let listedSet = Set(DirectConversations.directRooms(from: directMap).keys)
+        roomSnapshots = roomSnapshots.filter { listedSet.contains($0.key) }
+        syncedDirectRoomIds = syncedDirectRoomIds.intersection(listedSet)
+        for (roomId, snap) in joinedRooms where listedSet.contains(roomId) {
+            if snap.isConfidential {
+                onObserveEncryptedRoom(organisationId, roomId, snap.encryptionAlgorithm)
+            }
+            let protected = snap.isConfidential || isRoomConfidential(organisationId, roomId)
+            mergeRoomSnapshot(snap, forceConfidential: protected)
+        }
+        rebuildPublishedState(
+            organisationId: organisationId,
+            ownUserId: ownUserId,
+            isConfidential: { isRoomConfidential(organisationId, $0) }
+        )
+    }
+
+    /// Test & local injection seam for seeding deterministic direct state through the shared reducer.
     func applySyncSnapshotForTesting(
         organisationId: String,
         directMap: [String: [String]],
@@ -291,14 +395,20 @@ final class DirectMessagesController: ObservableObject {
         ownUserId: String,
         isConfidential: (String) -> Bool = { _ in false }
     ) {
-        activeOrganisationId = organisationId
-        self.directMap = DirectConversations.sanitizeDirectMap(directMap)
-        self.roomSnapshots = roomSnapshots
-        self.invitesByRoomId = Dictionary(uniqueKeysWithValues: pendingInvites.filter(\.isDirect).map { ($0.roomId, $0) })
-        rebuildPublishedState(organisationId: organisationId, ownUserId: ownUserId, isConfidential: isConfidential)
+        applyDirectSyncDelta(
+            organisationId: organisationId,
+            ownUserId: ownUserId,
+            updatedDirectMap: directMap,
+            pendingInvites: pendingInvites,
+            replaceAllInvites: true,
+            leftRoomIds: [],
+            joinedRooms: roomSnapshots,
+            onObserveEncryptedRoom: { _, _, _ in },
+            isRoomConfidential: { _, roomId in isConfidential(roomId) }
+        )
     }
 
-    /// Incremental merge helper exposed for unit testing incremental invite preservation and pruning.
+    /// Incremental merge helper delegating directly to the shared production reducer.
     func applyIncrementalDirectUpdate(
         organisationId: String,
         ownUserId: String,
@@ -308,21 +418,17 @@ final class DirectMessagesController: ObservableObject {
         joinedRooms: [String: MatrixDirectRoomSnapshot],
         isConfidential: (String) -> Bool = { _ in false }
     ) {
-        activeOrganisationId = organisationId
-        if let updatedDirectMap {
-            directMap = DirectConversations.sanitizeDirectMap(updatedDirectMap)
-        }
-        mergeInvites(newPendingInvites, leftRoomIds: leftRoomIds, replaceAll: false)
-        for left in leftRoomIds {
-            roomSnapshots.removeValue(forKey: left)
-            directMap = DirectConversations.withoutDirect(directMap, roomId: left)
-        }
-        let listedSet = Set(DirectConversations.directRooms(from: directMap).keys)
-        roomSnapshots = roomSnapshots.filter { listedSet.contains($0.key) }
-        for (_, snap) in joinedRooms where listedSet.contains(snap.roomId) {
-            mergeRoomSnapshot(snap, forceConfidential: isConfidential(snap.roomId))
-        }
-        rebuildPublishedState(organisationId: organisationId, ownUserId: ownUserId, isConfidential: isConfidential)
+        applyDirectSyncDelta(
+            organisationId: organisationId,
+            ownUserId: ownUserId,
+            updatedDirectMap: updatedDirectMap,
+            pendingInvites: newPendingInvites,
+            replaceAllInvites: false,
+            leftRoomIds: leftRoomIds,
+            joinedRooms: joinedRooms,
+            onObserveEncryptedRoom: { _, _, _ in },
+            isRoomConfidential: { _, roomId in isConfidential(roomId) }
+        )
     }
 
     // MARK: - Private Merging

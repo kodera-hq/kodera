@@ -101,11 +101,14 @@ struct SignedInView: View {
                 onConfirm: { await session.confirmIncomingInvite() },
                 onDismiss: { invitationsController.dismissIncomingInvite() }
             )
+            .onAppear {
+                invitationsController.loadIncomingPreviewIfNeeded(client: session.makeInvitationsClient())
+            }
             .kSheetChrome(detents: [.medium, .large])
         }
         .sheet(isPresented: $isShowingWorkspaceSearch) {
             WorkspaceSearchSheet(
-                search: { query in session.searchWorkspace(query: query) },
+                search: { query in await session.searchWorkspaceAsync(query: query) },
                 onSelectChannel: { channel in
                     if case let .loaded(snapshot) = session.workspace {
                         router.openChannel(channel, organisationId: snapshot.organisationId)
@@ -138,7 +141,9 @@ struct SignedInView: View {
             )
             .kSheetChrome(detents: [.medium, .large])
         }
-        .sheet(item: $activeInviteTarget) { target in
+        .sheet(item: $activeInviteTarget, onDismiss: {
+            invitationsController.clearLastCreatedLink()
+        }) { target in
             let liveCanInvite = target.channelId.map {
                 session.liveCanInvite(organisationId: target.organisationId, channelId: $0)
             } ?? session.liveWorkspaceCanInvite(organisationId: target.organisationId)
@@ -200,11 +205,17 @@ struct SignedInView: View {
                     await invitationsController.inviteMemberToChannel(
                         roomId: target.roomId,
                         userId: userId,
-                        transport: session.sharedDirectMessagesTransport(organisationId: target.organisationId)
+                        transport: await session.resolveSharedDirectMessagesTransport(organisationId: target.organisationId)
                     )
                 },
-                onDismiss: { activeInviteTarget = nil }
+                onDismiss: {
+                    invitationsController.clearLastCreatedLink()
+                    activeInviteTarget = nil
+                }
             )
+            .onChange(of: target.id) { _ in
+                invitationsController.clearLastCreatedLink()
+            }
             .kSheetChrome(detents: [.medium, .large])
         }
     }

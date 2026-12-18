@@ -3,10 +3,11 @@ import KoderaClient
 import KoderaDomain
 
 /// On-device workspace search sheet (`B7`) searching channels, direct messages, and cached ordinary timelines.
-/// Never queries any server search endpoint and re-checks confidential/quarantine boundaries on every read.
+/// Never queries any server search endpoint, runs matching off the MainActor per query revision,
+/// and re-checks confidential/quarantine and active-membership boundaries on every read.
 @MainActor
 struct WorkspaceSearchSheet: View {
-    let search: (String) -> WorkspaceSearchResults
+    let search: @MainActor (String) async -> WorkspaceSearchResults
     let onSelectChannel: (WorkspaceChannel) -> Void
     let onSelectDirect: (DirectSummary) -> Void
     let onSelectMessageHit: (WorkspaceMessageSearchHit) -> Void
@@ -15,13 +16,10 @@ struct WorkspaceSearchSheet: View {
     @Environment(\.kodera) private var kodera
     @Environment(\.colorScheme) private var colorScheme
     @State private var query = ""
+    @State private var results: WorkspaceSearchResults = .empty
 
     private var palette: KoderaTokens.Palette {
         kodera.resolvedPalette(for: colorScheme)
-    }
-
-    private var results: WorkspaceSearchResults {
-        search(query)
     }
 
     private var trimmedLength: Int {
@@ -39,7 +37,10 @@ struct WorkspaceSearchSheet: View {
                     accessibilityLabel: Text("search.workspace_placeholder"),
                     prompt: Text("search.workspace_placeholder"),
                     clearLabel: Text("input.clear"),
-                    onClear: { query = "" },
+                    onClear: {
+                        query = ""
+                        results = .empty
+                    },
                     submitLabel: .search,
                     focusOnAppear: true
                 )
@@ -145,6 +146,15 @@ struct WorkspaceSearchSheet: View {
                     }
                 }
             }
+        }
+        .task(id: query) {
+            if trimmedLength < MessageSearchMatcher.minQueryLength {
+                results = .empty
+                return
+            }
+            let computed = await search(query)
+            guard !Task.isCancelled else { return }
+            results = computed
         }
     }
 }

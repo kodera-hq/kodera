@@ -21,7 +21,8 @@ enum PendingIncomingInvite: Equatable, Identifiable, Sendable {
 /// - Workspace invite links (`list`, `create`, `revoke`, `preview`, `redeem`)
 /// - Organisation email invitations (`list`, `create`, `revoke`, `resend`, `preview`, `accept`)
 /// - Direct channel member invites (`POST /_matrix/client/v3/rooms/{roomId}/invite`)
-/// - In-memory incoming invite redemption sheet (works even when the member has no organisation yet).
+/// - In-memory incoming invite redemption sheet with dedicated operation identity & owned confirm task
+///   (works even when the member has no organisation yet).
 @MainActor
 final class InvitationsController: ObservableObject {
     enum IncomingPhase: Equatable {
@@ -47,8 +48,15 @@ final class InvitationsController: ObservableObject {
     @Published private(set) var pendingIncomingInvite: PendingIncomingInvite?
     @Published private(set) var incomingPhase: IncomingPhase = .idle
 
+    var isRedeemingIncomingInvite: Bool {
+        incomingPhase == .redeeming || confirmIncomingTask != nil
+    }
+
     private var activeTask: Task<Void, Never>?
-    private var incomingTask: Task<Void, Never>?
+    private var activeLoadTaskId: UUID?
+    private var incomingPreviewTask: Task<Void, Never>?
+    private var confirmIncomingTask: Task<Void, Never>?
+    private var incomingOperationId = UUID()
     private var generation: UInt64 = 0
 
     /// Copies an invite secret (link or code) to the local-only pasteboard with a 5-minute expiry
@@ -63,9 +71,12 @@ final class InvitationsController: ObservableObject {
         )
     }
 
-    /// Resets all invitation state and cancels any in-flight tasks.
+    /// Resets workspace-scoped invitation state and cancels management tasks.
+    /// When `clearPendingIncoming == false` (e.g. org switch while an incoming invite is pending),
+    /// the incoming invite and its dedicated operation identity remain intact.
     func resetAll(clearPendingIncoming: Bool = true) {
         generation &+= 1
+        activeLoadTaskId = nil
         activeTask?.cancel()
         activeTask = nil
         workspaceLinks = []
@@ -78,6 +89,11 @@ final class InvitationsController: ObservableObject {
         if clearPendingIncoming {
             dismissIncomingInvite()
         }
+    }
+
+    /// Clears the freshly created invite link secret from memory (on sheet dismiss or target change).
+    func clearLastCreatedLink() {
+        lastCreatedLink = nil
     }
 
     func clearTransientFeedback() {
@@ -93,16 +109,21 @@ final class InvitationsController: ObservableObject {
         guard let client else { return }
         activeTask?.cancel()
         let currentGen = generation
+        let taskId = UUID()
+        activeLoadTaskId = taskId
         isLoading = true
         errorKey = nil
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.generation == currentGen { self.isLoading = false }
+                if self.generation == currentGen && self.activeLoadTaskId == taskId {
+                    self.isLoading = false
+                    self.activeLoadTaskId = nil
+                }
             }
             async let linksResult = client.listWorkspaceInviteLinks(organisationId: organisationId)
             let links = await linksResult
-            guard self.generation == currentGen, !Task.isCancelled else { return }
+            guard self.generation == currentGen, self.activeLoadTaskId == taskId, !Task.isCancelled else { return }
             switch links {
             case let .success(page):
                 self.workspaceLinks = page.items.filter { $0.isActive() }
@@ -114,7 +135,7 @@ final class InvitationsController: ObservableObject {
 
             if includeOrganisationInvitations {
                 let orgResult = await client.listOrganisationInvitations(organisationId: organisationId)
-                guard self.generation == currentGen, !Task.isCancelled else { return }
+                guard self.generation == currentGen, self.activeLoadTaskId == taskId, !Task.isCancelled else { return }
                 switch orgResult {
                 case let .success(page):
                     self.organisationInvitations = page.items.filter { $0.state == "pending" }
@@ -320,10 +341,14 @@ final class InvitationsController: ObservableObject {
         }
     }
 
-    // MARK: - Incoming Deep-Link Invitation (In-Memory Only)
+    // MARK: - Incoming Deep-Link Invitation (In-Memory Only, Dedicated Operation Identity)
 
     func queueIncomingInvite(_ invite: PendingIncomingInvite, client: CoreInvitationsClient?) {
-        incomingTask?.cancel()
+        incomingPreviewTask?.cancel()
+        incomingPreviewTask = nil
+        confirmIncomingTask?.cancel()
+        confirmIncomingTask = nil
+        incomingOperationId = UUID()
         pendingIncomingInvite = invite
         guard let client else {
             incomingPhase = .loading
@@ -336,7 +361,9 @@ final class InvitationsController: ObservableObject {
         guard pendingIncomingInvite != nil, let client else { return }
         switch incomingPhase {
         case .idle, .loading:
-            loadIncomingPreview(client: client)
+            if incomingPreviewTask == nil {
+                loadIncomingPreview(client: client)
+            }
         default:
             break
         }
@@ -344,19 +371,24 @@ final class InvitationsController: ObservableObject {
 
     private func loadIncomingPreview(client: CoreInvitationsClient) {
         guard let invite = pendingIncomingInvite else { return }
-        incomingTask?.cancel()
-        let currentGen = generation
+        incomingPreviewTask?.cancel()
+        let opId = incomingOperationId
         incomingPhase = .loading
-        incomingTask = Task { @MainActor [weak self] in
+        incomingPreviewTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.incomingOperationId == opId {
+                    self.incomingPreviewTask = nil
+                }
+            }
             switch invite {
             case let .workspace(code):
                 guard let key = (try? UuidV7Identifier.mint())?.description else {
-                    self.incomingPhase = .failed
+                    if self.incomingOperationId == opId { self.incomingPhase = .failed }
                     return
                 }
                 let result = await client.previewWorkspaceInvite(code: code, idempotencyKey: key)
-                guard self.generation == currentGen, !Task.isCancelled else { return }
+                guard self.incomingOperationId == opId, !Task.isCancelled else { return }
                 switch result {
                 case let .success(preview):
                     self.incomingPhase = .readyWorkspace(preview)
@@ -367,7 +399,7 @@ final class InvitationsController: ObservableObject {
                 }
             case let .organisation(_, _, token):
                 let result = await client.previewOrganisationInvitation(token: token)
-                guard self.generation == currentGen, !Task.isCancelled else { return }
+                guard self.incomingOperationId == opId, !Task.isCancelled else { return }
                 switch result {
                 case let .success(preview):
                     self.incomingPhase = .readyOrganisation(preview)
@@ -380,48 +412,65 @@ final class InvitationsController: ObservableObject {
         }
     }
 
+    /// Confirms the pending incoming invitation inside an owned Task tied to `incomingOperationId`.
+    /// Ignores duplicate taps while a redemption is already in flight and aborts cleanly on dismiss/replacement.
     func confirmIncomingInvite(
         client: CoreInvitationsClient?,
         onJoined: @escaping @MainActor (String) -> Void
     ) async {
+        // Double-tap guard: never start a second redemption with a fresh idempotency key while one is active.
+        guard incomingPhase != .redeeming, confirmIncomingTask == nil else { return }
         guard let invite = pendingIncomingInvite, let client,
               let key = (try? UuidV7Identifier.mint())?.description else {
             incomingPhase = .failed
             return
         }
-        let currentGen = generation
+        let opId = incomingOperationId
         incomingPhase = .redeeming
-        switch invite {
-        case let .workspace(code):
-            let result = await client.redeemWorkspaceInvite(code: code, idempotencyKey: key)
-            guard generation == currentGen else { return }
-            switch result {
-            case let .success(redeemed):
-                incomingPhase = .joined(organisationId: redeemed.organisationId)
-                onJoined(redeemed.organisationId)
-            case .failure(.notFound), .failure(.expired), .failure(.revoked):
-                incomingPhase = .gone
-            case .failure:
-                incomingPhase = .failed
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.incomingOperationId == opId {
+                    self.confirmIncomingTask = nil
+                }
             }
-        case let .organisation(_, _, token):
-            let result = await client.acceptOrganisationInvitation(token: token, idempotencyKey: key)
-            guard generation == currentGen else { return }
-            switch result {
-            case let .success(accepted):
-                incomingPhase = .joined(organisationId: accepted.organisationId)
-                onJoined(accepted.organisationId)
-            case .failure(.notFound), .failure(.expired), .failure(.revoked):
-                incomingPhase = .gone
-            case .failure:
-                incomingPhase = .failed
+            switch invite {
+            case let .workspace(code):
+                let result = await client.redeemWorkspaceInvite(code: code, idempotencyKey: key)
+                guard self.incomingOperationId == opId, !Task.isCancelled else { return }
+                switch result {
+                case let .success(redeemed):
+                    self.incomingPhase = .joined(organisationId: redeemed.organisationId)
+                    onJoined(redeemed.organisationId)
+                case .failure(.notFound), .failure(.expired), .failure(.revoked):
+                    self.incomingPhase = .gone
+                case .failure:
+                    self.incomingPhase = .failed
+                }
+            case let .organisation(_, _, token):
+                let result = await client.acceptOrganisationInvitation(token: token, idempotencyKey: key)
+                guard self.incomingOperationId == opId, !Task.isCancelled else { return }
+                switch result {
+                case let .success(accepted):
+                    self.incomingPhase = .joined(organisationId: accepted.organisationId)
+                    onJoined(accepted.organisationId)
+                case .failure(.notFound), .failure(.expired), .failure(.revoked):
+                    self.incomingPhase = .gone
+                case .failure:
+                    self.incomingPhase = .failed
+                }
             }
         }
+        confirmIncomingTask = task
+        await task.value
     }
 
     func dismissIncomingInvite() {
-        incomingTask?.cancel()
-        incomingTask = nil
+        incomingOperationId = UUID()
+        incomingPreviewTask?.cancel()
+        incomingPreviewTask = nil
+        confirmIncomingTask?.cancel()
+        confirmIncomingTask = nil
         pendingIncomingInvite = nil
         incomingPhase = .idle
     }

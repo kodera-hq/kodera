@@ -83,9 +83,55 @@ final class ChannelConversationModel: ObservableObject {
     private var reducer: MatrixTimelineReducer
     @Published private var roomId: String?
     var loadedRoomId: String? { roomId }
-    @Published private(set) var inFlightUploadAttachmentId: String?
-    private var activeUploadTask: Task<Void, Never>?
-    var canCancelInFlightUpload: Bool { inFlightUploadAttachmentId != nil && !fence.isInvalidated }
+    private final class UploadTicketState: @unchecked Sendable {
+        enum TicketOutcome {
+            case recorded
+            case cancelImmediately(String)
+            case alreadyClosed
+        }
+
+        private let lock = NSLock()
+        private var ticketId: String?
+        private var closed = false
+        private var cancelled = false
+
+        func recordTicket(_ id: String) -> TicketOutcome {
+            lock.withLock {
+                if closed { return .alreadyClosed }
+                if cancelled { return .cancelImmediately(id) }
+                ticketId = id
+                return .recorded
+            }
+        }
+
+        func markCancelled() -> String? {
+            lock.withLock {
+                cancelled = true
+                let id = ticketId
+                ticketId = nil
+                return id
+            }
+        }
+
+        func closeIfNotCancelled() -> Bool {
+            lock.withLock {
+                if cancelled { return false }
+                closed = true
+                ticketId = nil
+                return true
+            }
+        }
+    }
+
+    @Published private(set) var activeUploadTransactionIds: [String] = []
+    private var activeUploadCancels: [String: () -> Void] = [:]
+    private var activeUploadTickets: [String: String] = [:]
+    private var activeUploadStepBoxes: [String: UploadTicketState] = [:]
+    private var cancelledUploadTransactions: Set<String> = []
+    var inFlightUploadAttachmentId: String? {
+        activeUploadTransactionIds.last.flatMap { activeUploadTickets[$0] }
+    }
+    var canCancelInFlightUpload: Bool { !activeUploadTransactionIds.isEmpty && !fence.isInvalidated }
     private var requiresFullSync = false
     private var sinceToken: String?
     /// Every send not confirmed yet (sending or failed), with what Try again needs.
@@ -631,13 +677,31 @@ final class ChannelConversationModel: ObservableObject {
         stagedAttachments.remove(at: index)
     }
 
-    /// Cancels strictly an in-flight, uncompleted upload ticket (never calling DELETE on a completed attachment).
-    func cancelInFlightUpload() {
-        guard !fence.isInvalidated, let ticketId = inFlightUploadAttachmentId, let transport else { return }
-        inFlightUploadAttachmentId = nil
-        let orgId = scope.organisationId
-        launchFencedTask {
-            try? await transport.cancelAttachmentUpload(organisationId: orgId, attachmentId: ticketId)
+    /// Cancels strictly an in-flight, uncompleted upload transaction on the MainActor.
+    /// Marks the transaction cancelled synchronously, cancels its task, removes active tracking,
+    /// clears its optimistic sending row, and fires best-effort DELETE for its uncompleted ticket.
+    func cancelInFlightUpload(transactionId: String? = nil) {
+        guard !fence.isInvalidated,
+              let targetTxn = transactionId ?? activeUploadTransactionIds.last else { return }
+        cancelledUploadTransactions.insert(targetTxn)
+        let boxTicket = activeUploadStepBoxes.removeValue(forKey: targetTxn)?.markCancelled()
+        let mapTicket = activeUploadTickets.removeValue(forKey: targetTxn)
+        let cancelUpload = activeUploadCancels.removeValue(forKey: targetTxn)
+        activeUploadTransactionIds.removeAll { $0 == targetTxn }
+        cancelUpload?()
+
+        // Remove the cancelled optimistic sending entry cleanly so it neither sends nor lingers.
+        reducer.markOptimisticFailed(transactionId: targetTxn)
+        _ = reducer.removeFailedOptimistic(transactionId: targetTxn)
+        outbounds.removeValue(forKey: targetTxn)
+        failedSends.remove(transactionId: targetTxn, organisationId: scope.organisationId, channelId: scope.channelId)
+        messages = reducer.messages
+
+        if let ticketId = boxTicket ?? mapTicket, let transport {
+            let orgId = scope.organisationId
+            launchFencedTask {
+                try? await transport.cancelAttachmentUpload(organisationId: orgId, attachmentId: ticketId)
+            }
         }
     }
 
@@ -746,6 +810,7 @@ final class ChannelConversationModel: ObservableObject {
         }
         // Tried again, it moves to the end of the timeline, after what arrived since it was written, with the
         // same key.
+        cancelledUploadTransactions.remove(transactionId)
         putBack(failed, as: .sending)
         messages = reducer.messages
         localSendScrollRevision &+= 1
@@ -886,9 +951,17 @@ final class ChannelConversationModel: ObservableObject {
         composerText = ""
         activeReplyTarget = nil
         stagedAttachments = []
-        activeUploadTask?.cancel()
-        activeUploadTask = nil
-        inFlightUploadAttachmentId = nil
+        for (_, cancelUpload) in activeUploadCancels {
+            cancelUpload()
+        }
+        activeUploadCancels.removeAll()
+        for (_, box) in activeUploadStepBoxes {
+            _ = box.markCancelled()
+        }
+        activeUploadStepBoxes.removeAll()
+        activeUploadTickets.removeAll()
+        activeUploadTransactionIds = []
+        cancelledUploadTransactions.removeAll()
         outbounds.removeAll()
         roomId = nil
         sinceToken = nil
@@ -928,41 +1001,128 @@ final class ChannelConversationModel: ObservableObject {
 
         var completedRefs = uploadedRefs
         var remainingPayloads = stagedPayloads
-        do {
-            while !remainingPayloads.isEmpty {
-                guard !fence.isInvalidated, !Task.isCancelled else { return }
-                let nextPayload = remainingPayloads[0]
-                let onTicket: @Sendable (String) -> Void = { [weak self] ticketId in
-                    Task { @MainActor [weak self] in
-                        guard let self, !self.fence.isInvalidated else { return }
-                        self.inFlightUploadAttachmentId = ticketId
+
+        if !remainingPayloads.isEmpty {
+            let uploadTask = Task<Result<([AttachmentMetadataRef], [AttachmentUploadPayload]), MatrixClientFailure>, Never> { @MainActor [weak self] in
+                guard let self else { return .failure(.signedOut) }
+                var localCompleted = completedRefs
+                var localRemaining = remainingPayloads
+                do throws(MatrixClientFailure) {
+                    while !localRemaining.isEmpty {
+                        guard !self.fence.isInvalidated,
+                              !Task.isCancelled,
+                              !self.cancelledUploadTransactions.contains(transactionId) else {
+                            return .failure(.signedOut)
+                        }
+                        let nextPayload = localRemaining[0]
+                        let stepBox = UploadTicketState()
+                        self.activeUploadStepBoxes[transactionId] = stepBox
+                        let orgId = self.scope.organisationId
+                        let onTicket: @Sendable (String) -> Void = { [weak self] ticketId in
+                            switch stepBox.recordTicket(ticketId) {
+                            case .alreadyClosed:
+                                return
+                            case let .cancelImmediately(cancelledTicketId):
+                                Task { @MainActor [weak self] in
+                                    guard let self, !self.fence.isInvalidated else { return }
+                                    self.launchFencedTask {
+                                        try? await transport.cancelAttachmentUpload(
+                                            organisationId: orgId,
+                                            attachmentId: cancelledTicketId
+                                        )
+                                    }
+                                }
+                            case .recorded:
+                                Task { @MainActor [weak self] in
+                                    guard let self,
+                                          !self.fence.isInvalidated,
+                                          !self.cancelledUploadTransactions.contains(transactionId),
+                                          self.activeUploadStepBoxes[transactionId] === stepBox else { return }
+                                    self.activeUploadTickets[transactionId] = ticketId
+                                }
+                            }
+                        }
+                        let ref: AttachmentMetadataRef
+                        if let dmRoomId = self.scope.directRoomId {
+                            ref = try await transport.uploadRoomAttachment(
+                                organisationId: orgId,
+                                roomId: dmRoomId,
+                                payload: nextPayload,
+                                onTicketCreated: onTicket
+                            )
+                        } else {
+                            ref = try await transport.uploadAttachment(
+                                organisationId: orgId,
+                                channelId: self.scope.channelId,
+                                payload: nextPayload,
+                                onTicketCreated: onTicket
+                            )
+                        }
+                        let stillEligible = stepBox.closeIfNotCancelled()
+                        if self.activeUploadStepBoxes[transactionId] === stepBox {
+                            self.activeUploadStepBoxes.removeValue(forKey: transactionId)
+                        }
+                        self.activeUploadTickets.removeValue(forKey: transactionId)
+                        guard stillEligible,
+                              !self.cancelledUploadTransactions.contains(transactionId),
+                              !Task.isCancelled,
+                              !self.fence.isInvalidated else {
+                            return .failure(.signedOut)
+                        }
+                        localCompleted.append(ref)
+                        localRemaining.removeFirst()
+                        // Kept as it goes: if the channel closes before the send ends, Try again does not upload it again.
+                        self.updateOutbound(transactionId, stagedPayloads: localRemaining, uploadedRefs: localCompleted)
                     }
+                    return .success((localCompleted, localRemaining))
+                } catch {
+                    if let box = self.activeUploadStepBoxes.removeValue(forKey: transactionId) {
+                        _ = box.closeIfNotCancelled()
+                    }
+                    self.activeUploadTickets.removeValue(forKey: transactionId)
+                    return .failure(error)
                 }
-                defer { inFlightUploadAttachmentId = nil }
-                let ref: AttachmentMetadataRef
-                if let dmRoomId = scope.directRoomId {
-                    ref = try await transport.uploadRoomAttachment(
-                        organisationId: scope.organisationId,
-                        roomId: dmRoomId,
-                        payload: nextPayload,
-                        onTicketCreated: onTicket
-                    )
-                } else {
-                    ref = try await transport.uploadAttachment(
-                        organisationId: scope.organisationId,
-                        channelId: scope.channelId,
-                        payload: nextPayload,
-                        onTicketCreated: onTicket
-                    )
-                }
-                inFlightUploadAttachmentId = nil
-                guard !fence.isInvalidated, !Task.isCancelled else { return }
-                completedRefs.append(ref)
-                remainingPayloads.removeFirst()
-                // Kept as it goes: if the channel closes before the send ends, Try again does not upload it again.
-                updateOutbound(transactionId, stagedPayloads: remainingPayloads, uploadedRefs: completedRefs)
             }
-            guard !fence.isInvalidated, !Task.isCancelled else { return }
+            activeUploadCancels[transactionId] = { uploadTask.cancel() }
+            if !activeUploadTransactionIds.contains(transactionId) {
+                activeUploadTransactionIds.append(transactionId)
+            }
+            let uploadOutcome = await withTaskCancellationHandler {
+                await uploadTask.value
+            } onCancel: {
+                uploadTask.cancel()
+            }
+            // Atomically close cancellation eligibility on MainActor BEFORE calling `sendMessage`.
+            activeUploadCancels.removeValue(forKey: transactionId)
+            activeUploadStepBoxes.removeValue(forKey: transactionId)
+            activeUploadTickets.removeValue(forKey: transactionId)
+            activeUploadTransactionIds.removeAll { $0 == transactionId }
+
+            guard !fence.isInvalidated,
+                  !Task.isCancelled,
+                  !cancelledUploadTransactions.contains(transactionId) else {
+                return
+            }
+            switch uploadOutcome {
+            case let .success((doneRefs, doneRemaining)):
+                completedRefs = doneRefs
+                remainingPayloads = doneRemaining
+            case let .failure(uploadError):
+                guard !fence.isInvalidated,
+                      !Task.isCancelled,
+                      !cancelledUploadTransactions.contains(transactionId) else { return }
+                onTransportFailure(uploadError)
+                recordFailedSend(transactionId: transactionId, stagedPayloads: remainingPayloads, uploadedRefs: completedRefs)
+                reducer.markOptimisticFailed(transactionId: transactionId)
+                messages = reducer.messages
+                return
+            }
+        }
+
+        do {
+            guard !fence.isInvalidated,
+                  !Task.isCancelled,
+                  !cancelledUploadTransactions.contains(transactionId) else { return }
             let eventId = try await transport.sendMessage(
                 roomId: currentRoomId,
                 transactionId: transactionId,
@@ -982,7 +1142,9 @@ final class ChannelConversationModel: ObservableObject {
             // Sent, it joins the channel's history; messages still unsent stay after it.
             applyFromServer([]) {}
         } catch {
-            guard !fence.isInvalidated, !Task.isCancelled else { return }
+            guard !fence.isInvalidated,
+                  !Task.isCancelled,
+                  !cancelledUploadTransactions.contains(transactionId) else { return }
             onTransportFailure(error)
             recordFailedSend(transactionId: transactionId, stagedPayloads: remainingPayloads, uploadedRefs: completedRefs)
             // The failure shows on the message row ("Not sent", Try again, Delete), never as a channel status.

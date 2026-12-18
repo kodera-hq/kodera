@@ -38,7 +38,7 @@ struct IncomingInviteSheet: View {
                     organisationName: preview.organisationName,
                     inviterName: nil,
                     expiresAt: preview.expiresAt,
-                    isJoining: false
+                    isJoining: controller.isRedeemingIncomingInvite
                 )
 
             case let .readyOrganisation(preview):
@@ -46,7 +46,7 @@ struct IncomingInviteSheet: View {
                     organisationName: preview.organisationName,
                     inviterName: preview.inviterDisplayName,
                     expiresAt: preview.expiresAt,
-                    isJoining: false
+                    isJoining: controller.isRedeemingIncomingInvite
                 )
 
             case .redeeming:
