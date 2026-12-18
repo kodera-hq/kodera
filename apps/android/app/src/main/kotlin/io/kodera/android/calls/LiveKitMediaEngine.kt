@@ -106,6 +106,7 @@ class LiveKitMediaEngine(
         val callbacks: VoiceMediaCallbacks,
     ) {
         val released = AtomicBoolean(false)
+        @Volatile var releaseFailure: Throwable? = null
         @Volatile var eventJob: Job? = null
         @Volatile var policyMonitor: AutoCloseable? = null
         @Volatile var remoteAudioPaused = false
@@ -238,11 +239,11 @@ class LiveKitMediaEngine(
 
     override fun setCameraEnabled(handle: Any, enabled: Boolean, facing: VoiceCameraFacing): Boolean {
         val typed = handle as? ConnectionHandle ?: return !enabled
-        if (typed.released.get()) return !enabled
+        if (typed.released.get()) return !enabled && typed.releaseFailure == null
         if (!enabled) {
             return runCatching {
                 runBlocking(Dispatchers.IO) {
-                    if (typed.released.get()) return@runBlocking true
+                    if (typed.released.get()) return@runBlocking typed.releaseFailure == null
                     val verifiedOff = stopAndUnpublishLocalCamera(typed)
                     emitVideoFeeds(typed, typed.callbacks)
                     verifiedOff
@@ -359,23 +360,31 @@ class LiveKitMediaEngine(
     }
 
     private fun releaseHandle(handle: ConnectionHandle) {
-        if (!handle.released.compareAndSet(false, true)) return
+        if (!handle.released.compareAndSet(false, true)) {
+            handle.releaseFailure?.let { throw it }
+            return
+        }
         val policyMonitor = handle.policyMonitor
         handle.policyMonitor = null
         val eventJob = handle.eventJob
         handle.eventJob = null
-        teardownRoomConnection(
-            closePolicy = { policyMonitor?.close() },
-            cancelEvents = { eventJob?.cancel() },
-            clearBindings = { clearBindingsIfOwned(handle) },
-            stopCamera = {
-                runBlocking(Dispatchers.IO) {
-                    stopAndUnpublishLocalCamera(handle)
-                }
-            },
-            disconnectRoom = { handle.room.disconnect() },
-            releaseRoom = { handle.room.release() },
-        )
+        try {
+            teardownRoomConnection(
+                closePolicy = { policyMonitor?.close() },
+                cancelEvents = { eventJob?.cancel() },
+                clearBindings = { clearBindingsIfOwned(handle) },
+                stopCamera = {
+                    runBlocking(Dispatchers.IO) {
+                        stopAndUnpublishLocalCamera(handle)
+                    }
+                },
+                disconnectRoom = { handle.room.disconnect() },
+                releaseRoom = { handle.room.release() },
+            )
+        } catch (failure: Throwable) {
+            handle.releaseFailure = failure
+            throw failure
+        }
     }
 
     private fun clearBindingsIfOwned(handle: ConnectionHandle) {

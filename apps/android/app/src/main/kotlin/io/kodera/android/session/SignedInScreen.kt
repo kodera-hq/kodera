@@ -331,6 +331,7 @@ fun SignedInScreen(
             onDismiss = onDismissSpaceReauth,
         )
     }
+    val standaloneSpaceNotice = if (pendingSpaceReauth == null) spaceReauthNotice else null
     Column(Modifier.fillMaxSize()) {
         if (signOutFinishing) SignOutFinishingBanner(onSignOutRetry)
         if (directoryPersistenceError) KBanner(
@@ -343,12 +344,22 @@ fun SignedInScreen(
                 .then(if (!signOutFinishing) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
                 .semantics { liveRegion = LiveRegionMode.Polite },
         )
+        if (standaloneSpaceNotice != null) KBanner(
+            message = stringResource(standaloneSpaceNotice),
+            tone = KBannerTone.Warn,
+            actionLabel = stringResource(R.string.kit_toast_dismiss),
+            onAction = onDismissSpaceReauth,
+            modifier = Modifier.fillMaxWidth()
+                .testTag("space_notice_banner")
+                .then(if (!signOutFinishing && !directoryPersistenceError) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+        )
         if (router.otherWorkspaceNotice || router.unsupportedNotice) KBanner(
             message = stringResource(if (router.otherWorkspaceNotice) R.string.deeplink_other_workspace else R.string.deeplink_unsupported),
             tone = KBannerTone.Info,
             actionLabel = stringResource(R.string.kit_toast_dismiss), onAction = router::dismissDeepLinkNotice,
             modifier = Modifier.fillMaxWidth()
-                .then(if (!signOutFinishing && !directoryPersistenceError) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
+                .then(if (!signOutFinishing && !directoryPersistenceError && standaloneSpaceNotice == null) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
                 .semantics { liveRegion = LiveRegionMode.Polite },
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {

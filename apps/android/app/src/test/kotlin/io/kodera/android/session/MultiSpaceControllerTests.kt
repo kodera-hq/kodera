@@ -4152,4 +4152,128 @@ class MultiSpaceControllerTests {
             controller.close()
         }
     }
+
+    @Test fun timeoutRacingCleanCompletionOnQueuedMainNeverStrandsFallbackInRestoring() {
+        val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val immediate = Executor { it.run() }
+
+        val disconnectEntered = java.util.concurrent.CountDownLatch(1)
+        val allowDisconnect = java.util.concurrent.CountDownLatch(1)
+        val disconnectFinished = java.util.concurrent.CountDownLatch(1)
+        var refuseCommunityRefresh = false
+        val backend = object : AuthorizationBackend {
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                StoredGrant(issuer.issuer, "grant-${issuer.realm}", subject = "sub-${issuer.realm}")
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken {
+                if (refuseCommunityRefresh && grant.issuer == issuerCommunity) {
+                    throw io.kodera.android.client.BackendException(io.kodera.android.client.BackendFailure.REFUSED)
+                }
+                return FreshToken("tok-${grant.state}", grant)
+            }
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+            override fun authenticatedSubject(grant: StoredGrant): String = "sub-${grant.state}"
+        }
+        val mediaEngine = object : VoiceMediaEngine {
+            override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks) =
+                VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+            override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+            override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+            override fun disconnect(handle: Any) {
+                disconnectEntered.countDown()
+                allowDisconnect.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                disconnectFinished.countDown()
+            }
+        }
+        val mainTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+        val mainArrived = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+        val timerPosted = java.util.concurrent.CountDownLatch(1)
+        val completionPosted = java.util.concurrent.CountDownLatch(1)
+        val watchingRace = java.util.concurrent.atomic.AtomicBoolean(false)
+        val mainExec = Executor {
+            mainTasks.add(it)
+            if (watchingRace.get()) {
+                if (Thread.currentThread().name == "voice-teardown-timeout") {
+                    timerPosted.countDown()
+                } else if (disconnectFinished.count == 0L) {
+                    completionPosted.countDown()
+                }
+            }
+            mainArrived.get()?.countDown()
+        }
+        fun drainMain() { while (true) { (mainTasks.poll() ?: break).run() } }
+        fun awaitMain(desc: String, cond: () -> Boolean) {
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                mainArrived.set(latch)
+                drainMain()
+                if (cond()) { mainArrived.set(null); return }
+                latch.await((deadline - System.nanoTime()).coerceAtLeast(1L), java.util.concurrent.TimeUnit.NANOSECONDS)
+            }
+            mainArrived.set(null)
+            org.junit.Assert.fail("Timed out waiting for $desc")
+        }
+        val store = InMemoryOidcSessionStore()
+        val service = KoderaSignInService(config, store, backend)
+        val testMainThread = Thread.currentThread()
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = mainExec,
+            onMainThread = { Thread.currentThread() === testMainThread },
+            workers = immediate,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            voiceMediaEngine = mediaEngine,
+            voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+        )
+        controller.voiceCallTeardownTimeoutMillis = 25L
+        try {
+            controller.onForeground()
+            controller.start(); drainMain()
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug); drainMain()
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug); drainMain()
+            val commSpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+            controller.requestSwitchSpace(commSpace); drainMain()
+
+            controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+            awaitMain("call connected") {
+                controller.voiceCallSnapshot.isActive && controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+            }
+
+            // Trigger refused-refresh -> enters Restoring and starts 25ms timeout on Timer thread!
+            watchingRace.set(true)
+            refuseCommunityRefresh = true
+            try {
+                checkNotNull(service.captureAcceptedOwner()).refresh()
+            } catch (_: io.kodera.android.client.AccessTokenException) { }
+            drainMain()
+            assertEquals(SessionPhase.Restoring, controller.phase)
+            assertTrue(disconnectEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+            // Wait until the Timer thread has queued its timeout runnable onto mainTasks, WITHOUT draining main!
+            assertTrue("Timer thread queued timeout task on main", timerPosted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // Now let media disconnect finish cleanly BEFORE main drains the queued timeout task!
+            allowDisconnect.countDown()
+            assertTrue("Disconnect finished", disconnectFinished.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Completion task queued on main", completionPosted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+            // Drain main: timeout task runs first (sees barrier.isDone == true -> no-op), then completion
+            // task runs and MUST activate Beta rather than stranding SessionController in Restoring!
+            awaitMain("Beta activates instead of stranding in Restoring") {
+                (controller.phase as? SessionPhase.SignedIn)?.session?.issuer == issuerBeta
+            }
+            assertEquals(orgBeta.id, (controller.workspace as WorkspaceViewState.Loaded).snapshot.organisationId)
+        } finally {
+            allowDisconnect.countDown()
+            controller.close()
+        }
+    }
 }

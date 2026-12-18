@@ -381,6 +381,8 @@ class VoiceCallSession private constructor(
     private val failedStaleConnectGenerations = HashSet<Long>()
     /** Non-terminal handle cleanups (reconnect / room switch) whose outcome must feed into subsequent hang-up teardown. */
     private val pendingHandleCleanups = ArrayList<java.util.concurrent.CompletableFuture<Boolean>>()
+    /** In-flight terminal teardown futures so overlapping teardowns compose with them instead of completing early. */
+    private val activeTerminalTeardowns = ArrayList<java.util.concurrent.CompletableFuture<Boolean>>()
     /** Latched if any non-terminal handle cleanup failed (camera-off false, disconnect threw, or executor rejected). */
     private var backgroundCleanupFailed = false
 
@@ -1675,10 +1677,9 @@ class VoiceCallSession private constructor(
         target: VoiceCallTarget,
         handle: Any,
     ) {
-        // Disconnect and release the handle synchronously on the serial media thread so hardware
-        // capture cannot stay active while UI reports camera OFF.
+        // Let centralized endWithProblem -> executeTeardownAsync own handle release on the serial
+        // media executor so any disconnect failure propagates to the teardown barrier (never swallowed).
         runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
-        runCatching { mediaEngine.disconnect(handle) }
         endWithProblem(
             gen = gen,
             callId = callId,
@@ -1695,10 +1696,9 @@ class VoiceCallSession private constructor(
         target: VoiceCallTarget,
         handle: Any,
     ) {
-        // Disconnect handle synchronously on the serial media thread first so capture stops immediately!
-        runCatching { mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT) }
+        // Let centralized endWithProblem -> executeTeardownAsync own handle release on the serial
+        // media executor so any disconnect failure propagates to the teardown barrier (never swallowed).
         runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
-        runCatching { mediaEngine.disconnect(handle) }
         endWithProblem(gen, callId, target, VoiceCallProblem.UNAVAILABLE, explicitHandle = handle)
     }
 
@@ -1906,7 +1906,14 @@ class VoiceCallSession private constructor(
             add(leftGen)
         }
         val hadInFlightConnect = inFlight.isNotEmpty()
-        val priorCleanups = pendingHandleCleanups.toList()
+        val priorCleanups = ArrayList<java.util.concurrent.CompletableFuture<Boolean>>(
+            pendingHandleCleanups.size + activeTerminalTeardowns.size
+        ).apply {
+            addAll(pendingHandleCleanups)
+            for (inFlightTeardown in activeTerminalTeardowns) {
+                if (!inFlightTeardown.isDone) add(inFlightTeardown)
+            }
+        }
         val priorBackgroundFailed = backgroundCleanupFailed
         backgroundCleanupFailed = false
         val priorFailedStaleConnects = failedStaleConnectGenerations.isNotEmpty()
@@ -1947,6 +1954,9 @@ class VoiceCallSession private constructor(
         val listener = if (departing.needsMediaTeardown) onTeardownStarted else null
         val completion = if (departing.needsMediaTeardown || onComplete != null) {
             java.util.concurrent.CompletableFuture<Boolean>().also { future ->
+                if (departing.needsMediaTeardown) {
+                    activeTerminalTeardowns += future
+                }
                 if (onComplete != null) {
                     future.whenComplete { ok, _ ->
                         runCatching { onComplete(ok == true) }
@@ -2018,8 +2028,12 @@ class VoiceCallSession private constructor(
             runCatching { systemBridge.endVoiceRoomCall(departing.callId) }
         }
         if (completion == null) return
+        fun finishCompletion(ok: Boolean) {
+            synchronized(lock) { activeTerminalTeardowns.remove(completion) }
+            completion.complete(ok)
+        }
         if (!departing.needsMediaTeardown) {
-            completion.complete(true)
+            finishCompletion(true)
             return
         }
         val handle = departing.handle
@@ -2070,7 +2084,7 @@ class VoiceCallSession private constructor(
         }
         if (priorCleanups.isEmpty()) {
             directOkFuture.whenComplete { ok, _ ->
-                completion.complete(ok == true)
+                finishCompletion(ok == true)
             }
         } else {
             val allFutures = (priorCleanups + directOkFuture).toTypedArray()
@@ -2080,7 +2094,7 @@ class VoiceCallSession private constructor(
                     priorCleanups.all { it.getNow(false) == true } &&
                     !departing.priorBackgroundFailed &&
                     !departing.priorFailedStaleConnects
-                completion.complete(allOk)
+                finishCompletion(allOk)
             }
         }
     }

@@ -870,6 +870,17 @@ class SessionController internal constructor(
     private var voiceCallTeardownUnresolved = false
     /** True once [voiceCallTeardownBarrier]'s completion result has been applied on the main thread. */
     private var voiceCallTeardownResultApplied = true
+    /** Main-thread-only waiters settled strictly once on timeout or barrier completion. */
+    private val voiceCallTeardownWaiters = ArrayList<(Boolean) -> Unit>()
+
+    private fun settleVoiceCallTeardownWaitersOnMain(ok: Boolean) {
+        if (voiceCallTeardownWaiters.isEmpty()) return
+        val callbacks = voiceCallTeardownWaiters.toList()
+        voiceCallTeardownWaiters.clear()
+        for (callback in callbacks) {
+            callback(ok)
+        }
+    }
     /** True while [startVoiceCallTeardownBarrier] is itself registering a managed teardown barrier. */
     private var registeringManagedVoiceTeardown = false
     /** Latest system-originated teardown future captured synchronously (including off-main Telecom callbacks). */
@@ -5110,6 +5121,7 @@ class SessionController internal constructor(
                                     if (!closed && voiceCallTeardownBarrier === teardownFuture && !teardownFuture.isDone) {
                                         voiceCallTeardownUnresolved = true
                                         spaceReauthNotice = R.string.voice_call_error_unavailable
+                                        settleVoiceCallTeardownWaitersOnMain(false)
                                     }
                                 }
                             }
@@ -5140,6 +5152,9 @@ class SessionController internal constructor(
                     }
                     if (!closed && !ok) {
                         spaceReauthNotice = R.string.voice_call_error_unavailable
+                    }
+                    if (!closed) {
+                        settleVoiceCallTeardownWaitersOnMain(ok)
                     }
                 }
             }
@@ -5195,7 +5210,9 @@ class SessionController internal constructor(
             return
         }
         val barrier = CompletableFuture<Boolean>()
-        val callerSettled = java.util.concurrent.atomic.AtomicBoolean(false)
+        if (onComplete != null) {
+            voiceCallTeardownWaiters += onComplete
+        }
         voiceCallTeardownInProgress = true
         voiceCallTeardownResultApplied = false
         voiceCallTeardownBarrier = barrier
@@ -5205,16 +5222,16 @@ class SessionController internal constructor(
             voiceCallTeardownTimeout = Timer("voice-teardown-timeout", true).apply {
                 schedule(object : TimerTask() {
                     override fun run() {
-                        // Do NOT complete [barrier] or clear [voiceCallTeardownInProgress] on timeout:
-                        // surface failure for this attempt while keeping the guard CLOSED until the
-                        // actual media disconnect callback finishes cleanly!
-                        if (!barrier.isDone && callerSettled.compareAndSet(false, true)) {
+                        // Arbitrate timeout vs normal completion strictly on the main thread
+                        // (never claim settlement on the timer thread) so callers receive
+                        // guaranteed exactly-once delivery and can never strand in Restoring.
+                        if (!barrier.isDone) {
                             runCatching {
                                 main.execute {
                                     if (!closed && voiceCallTeardownBarrier === barrier && !barrier.isDone) {
                                         voiceCallTeardownUnresolved = true
                                         spaceReauthNotice = R.string.voice_call_error_unavailable
-                                        onComplete?.invoke(false)
+                                        settleVoiceCallTeardownWaitersOnMain(false)
                                     }
                                 }
                             }
@@ -5252,9 +5269,7 @@ class SessionController internal constructor(
                     }
                     if (!closed) {
                         if (!ok) spaceReauthNotice = R.string.voice_call_error_unavailable
-                        if (callerSettled.compareAndSet(false, true)) {
-                            onComplete?.invoke(ok)
-                        }
+                        settleVoiceCallTeardownWaitersOnMain(ok)
                     }
                 }
             }
@@ -5275,9 +5290,7 @@ class SessionController internal constructor(
                 voiceCallTeardownResultApplied = true
                 voiceCallTeardownInProgress = voiceCallTeardownUnresolved
             }
-            if (callerSettled.compareAndSet(false, true)) {
-                onComplete?.invoke(!voiceCallTeardownUnresolved)
-            }
+            settleVoiceCallTeardownWaitersOnMain(!voiceCallTeardownUnresolved)
             return
         }
         if (!barrier.isDone) {
@@ -5303,13 +5316,7 @@ class SessionController internal constructor(
             onComplete(barrier.getNow(false) == true && !voiceCallTeardownUnresolved)
             return
         }
-        barrier.whenComplete { succeeded, _ ->
-            runCatching {
-                main.execute {
-                    if (!closed) onComplete(succeeded == true)
-                }
-            }
-        }
+        voiceCallTeardownWaiters += onComplete
     }
 
     /** Returns true when a channel is confidential or sticky-quarantined in this session. */
@@ -6983,6 +6990,7 @@ class SessionController internal constructor(
         voiceCallTeardownInProgress = false
         voiceCallTeardownUnresolved = false
         voiceCallTeardownResultApplied = true
+        voiceCallTeardownWaiters.clear()
         pendingExternalVoiceTeardown = null
         registeringManagedVoiceTeardown = false
         directoryHydrationBlocked = false

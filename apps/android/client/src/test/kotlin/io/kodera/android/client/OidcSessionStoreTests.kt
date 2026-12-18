@@ -1034,4 +1034,66 @@ class OidcSessionStoreTests {
             assertEquals("Active pointer stays Gamma", issuerGamma, store.activeIssuer())
         }
     }
+
+    @Test
+    fun transientSetActiveAndRollbackFailurePreservesTargetGrantAndRecoversPointer() {
+        val delegate = InMemoryOidcSessionStore()
+        var failSetActiveBeta = false
+        var failRestorePointer = false
+        val wipeCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val restorePointerCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val store = object : OidcSessionStore by delegate {
+            override fun setActiveIssuer(issuer: String?) {
+                // Simulate post-rename failure (disk mutated before fsync threw transiently).
+                delegate.setActiveIssuer(issuer)
+                if (failSetActiveBeta && issuer == issuerBeta) {
+                    throw TokenStoreException("transient post-rename syncDir failure", isTransient = true)
+                }
+            }
+
+            override fun restoreActivePointer(activeIssuer: String?, activeOrganisationId: String?) {
+                restorePointerCalls.incrementAndGet()
+                if (failRestorePointer) {
+                    throw TokenStoreException("transient rollback write failure", isTransient = true)
+                }
+                delegate.restoreActivePointer(activeIssuer, activeOrganisationId)
+            }
+
+            override fun wipe(issuer: String) {
+                wipeCalls.incrementAndGet()
+                delegate.wipe(issuer)
+            }
+        }
+        val service = KoderaSignInService(config, store, FakeBackend())
+        service.signInAccepted(issuerBeta)
+        val commOwner = service.signInAccepted(issuerCommunity)
+        val orgId = "11111111-1111-4111-8111-111111111111"
+        delegate.saveKnownSpaces(
+            delegate.loadKnownSpaces().copy(activeIssuer = issuerCommunity, activeOrganisationId = orgId)
+        )
+
+        // Both setActiveIssuer(Beta) AND immediate restoreActivePointer(Community, orgId) fail transiently!
+        failSetActiveBeta = true
+        failRestorePointer = true
+        val failedOutcome = service.switchIssuerResult(issuerBeta)
+        assertEquals(IssuerSwitchOutcome.TransientStorageFailure, failedOutcome)
+        assertEquals("Healthy Beta grant MUST NOT be wiped on transient rollback failure", 0, wipeCalls.get())
+        assertTrue("Beta grant remains eligible", service.hasStoredGrant(issuerBeta))
+        assertEquals("Community owner remains active in memory", commOwner, service.captureAcceptedOwner())
+
+        // While rollback is still failing transiently, retrying switch still returns TransientStorageFailure with 0 wipes!
+        failSetActiveBeta = false
+        assertEquals(IssuerSwitchOutcome.TransientStorageFailure, service.switchIssuerResult(issuerBeta))
+        assertEquals(0, wipeCalls.get())
+        assertTrue(service.hasStoredGrant(issuerBeta))
+
+        // Storage recovers: retrying switch reconciles pointer cleanly and activates Beta with ZERO wipes!
+        failRestorePointer = false
+        val recovered = service.switchIssuerResult(issuerBeta)
+        assertTrue("Retry switch MUST succeed after recovery, got $recovered", recovered is IssuerSwitchOutcome.Switched)
+        assertEquals(issuerBeta, (recovered as IssuerSwitchOutcome.Switched).owner.session.issuer)
+        assertEquals("ZERO wipes of healthy target grant across full outage+recovery", 0, wipeCalls.get())
+        assertTrue("Rollback pointer recovery ran", restorePointerCalls.get() >= 2)
+        assertEquals(issuerBeta, delegate.loadKnownSpaces().activeIssuer)
+    }
 }

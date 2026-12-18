@@ -74,6 +74,13 @@ class KoderaSignInService private constructor(
      */
     private val pendingRetireIssuers = LinkedHashSet<String>()
     /**
+     * Pending active-pointer rollback `(previousActiveIssuer, previousActiveOrgId)` recorded when
+     * `setActiveIssuer(target)` fails and immediate rollback also fails transiently. Kept strictly
+     * separate from [pendingRetireIssuers] so healthy target grants are never wiped on recovery.
+     * Guarded by [lock].
+     */
+    private var pendingPointerReconcile: Pair<String?, String?>? = null
+    /**
      * Lock-free monotonic generation bumped whenever global sign-out / account deletion starts so
      * pending authorizations and refreshes fail closed without blocking the main thread on [lock].
      */
@@ -303,6 +310,7 @@ class KoderaSignInService private constructor(
                             attemptStored = true
                             signOutDetachedOwner = null
                             recoveryRevokedOwner = null
+                            pendingPointerReconcile = null
                             generation = nextGen
                             this.grant = grant
                             this.admitted = admitted
@@ -437,6 +445,18 @@ class KoderaSignInService private constructor(
         }
     }
 
+    /** Callers hold [lock]. Retries restoring any active pointer whose earlier rollback failed transiently. */
+    private fun retryPendingPointerReconcileLocked(multi: OidcSessionStore): Boolean {
+        val pending = pendingPointerReconcile ?: return true
+        return try {
+            multi.restoreActivePointer(pending.first, pending.second)
+            pendingPointerReconcile = null
+            true
+        } catch (_: TokenStoreException) {
+            false
+        }
+    }
+
     /** Callers hold [lock]. A plain function: its early returns stay out of the inlined lock and fence. */
     private fun restoreLocked(strictRead: Boolean = false): AcceptedOwner? {
         val multi = multiIssuerStore
@@ -446,11 +466,13 @@ class KoderaSignInService private constructor(
                 if (wipedAll) {
                     leftover = false
                     pendingRetireIssuers.clear()
+                    pendingPointerReconcile = null
                 }
                 return null
             }
             val hadPendingBeforeRetry = pendingRetireIssuers.isNotEmpty()
             retryPendingRetireIssuersLocked(multi)
+            retryPendingPointerReconcileLocked(multi)
             acceptedOwner?.let { return it }
             try {
                 multi.migrateLegacyIfNeeded()
@@ -654,19 +676,25 @@ class KoderaSignInService private constructor(
                 if (targetCanonical in pendingRetireIssuers || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                     return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
+                val rollbackTarget: Pair<String?, String?> = pendingPointerReconcile
+                    ?: (previousDir?.activeIssuer to previousDir?.activeOrganisationId)
+                if (!retryPendingPointerReconcileLocked(multi)) {
+                    return@synchronized IssuerSwitchOutcome.TransientStorageFailure
+                }
                 fun restorePreviousActivePointerLocked() {
                     try {
-                        if (previousDir != null) {
-                            multi.restoreActivePointer(previousDir.activeIssuer, previousDir.activeOrganisationId)
-                        } else {
-                            multi.restoreActivePointer(null, null)
-                        }
+                        multi.restoreActivePointer(rollbackTarget.first, rollbackTarget.second)
+                        pendingPointerReconcile = null
                     } catch (_: TokenStoreException) {
-                        pendingRetireIssuers += targetCanonical
+                        // Never add a healthy target issuer to pendingRetireIssuers on pointer
+                        // rollback failure; retain pointer reconciliation separately so the target
+                        // grant stays intact and the pointer recovers once storage is healthy.
+                        pendingPointerReconcile = rollbackTarget
                     }
                 }
                 try {
                     multi.setActiveIssuer(targetCanonical)
+                    pendingPointerReconcile = null
                 } catch (error: TokenStoreException) {
                     // Roll back in case setActiveIssuer failed AFTER atomic rename (e.g. post-rename syncDir).
                     restorePreviousActivePointerLocked()
@@ -865,6 +893,7 @@ class KoderaSignInService private constructor(
                 if (wipeAllOk) {
                     leftover = false
                     pendingRetireIssuers.clear()
+                    pendingPointerReconcile = null
                 } else {
                     leftover = true
                     activeCanonical?.let { pendingRetireIssuers += it }
@@ -1046,6 +1075,7 @@ class KoderaSignInService private constructor(
         if (multi != null) multi.wipeAll() else checkNotNull(store).wipe()
         leftover = false
         pendingRetireIssuers.clear()
+        pendingPointerReconcile = null
     }
 
     override fun signOut() {

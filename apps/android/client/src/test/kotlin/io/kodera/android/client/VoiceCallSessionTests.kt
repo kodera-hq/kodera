@@ -1644,4 +1644,158 @@ class VoiceCallSessionTests {
             }
         }
     }
+
+    @Test
+    fun mediaDisableFailurePropagatesFirstDisconnectThrowEvenWhenSecondDisconnectSucceeds() {
+        for (mode in listOf("MIC_DISABLE_FAIL", "CAMERA_DISABLE_FAIL")) {
+            val connectedLatch = java.util.concurrent.CountDownLatch(1)
+            val disconnectCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            var failMicOff = false
+            var failCameraOff = false
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks) =
+                    VoiceMediaConnectResult(handle = Any(), microphonePublished = false)
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean =
+                    if (!enabled && failMicOff) false else true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun setCameraEnabled(handle: Any, enabled: Boolean, facing: VoiceCameraFacing): Boolean =
+                    if (!enabled && failCameraOff) false else true
+                override fun disconnect(handle: Any) {
+                    // Throw ONLY on the 1st disconnect; any 2nd call silently returns normally!
+                    if (disconnectCalls.incrementAndGet() == 1) {
+                        throw IllegalStateException("first disconnect boom ($mode)")
+                    }
+                }
+            }
+            val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+            val session = VoiceCallSession(
+                grantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+                mediaEngine = mediaEngine,
+                systemBridge = FakeVoiceBridge(),
+                workerExecutor = java.util.concurrent.Executor { it.run() },
+                callIdGenerator = { "call-disable-fail-$mode" },
+            )
+            val teardownFutureRef = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CompletableFuture<Boolean>?>(null)
+            val teardownStartedLatch = java.util.concurrent.CountDownLatch(1)
+            session.onTeardownStarted = { f ->
+                teardownFutureRef.set(f)
+                teardownStartedLatch.countDown()
+            }
+            val obs = session.observe { snap ->
+                if (snap.phase == VoiceSessionPhase.CONNECTED) connectedLatch.countDown()
+            }
+            try {
+                session.join(
+                    VoiceCallTarget(
+                        organisationId = "11111111-1111-4111-8111-111111111111",
+                        channelId = "vc-1",
+                        channelName = "Voice Room",
+                        matrixRoomId = "!room:kodera.test",
+                        isConfidential = false,
+                    )
+                )
+                assertTrue(connectedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                if (mode == "CAMERA_DISABLE_FAIL") {
+                    val camOnLatch = java.util.concurrent.CountDownLatch(1)
+                    val camObs = session.observe { snap ->
+                        if (snap.cameraState == VoiceCameraState.ON) camOnLatch.countDown()
+                    }
+                    try {
+                        session.setCameraEnabled(true)
+                        assertTrue(camOnLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    } finally {
+                        camObs.close()
+                    }
+                    failCameraOff = true
+                    session.setCameraEnabled(false)
+                } else {
+                    failMicOff = true
+                    session.setMuted(true)
+                }
+                assertTrue("$mode: onTeardownStarted must fire", teardownStartedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                val future = checkNotNull(teardownFutureRef.get())
+                assertEquals(
+                    "$mode: teardown barrier MUST report false (first disconnect throw never swallowed)",
+                    false,
+                    future.get(5, java.util.concurrent.TimeUnit.SECONDS),
+                )
+                assertEquals("$mode: disconnect invoked exactly once by centralized teardown", 1, disconnectCalls.get())
+            } finally {
+                obs.close()
+                session.close()
+            }
+        }
+    }
+
+    @Test
+    fun overlappingDisconnectForSessionEndComposesWithInFlightRemoteTeardown() {
+        for (shouldThrow in listOf(true, false)) {
+            val mediaQueue = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+            val pauseMedia = java.util.concurrent.atomic.AtomicBoolean(false)
+            val callbacksRef = java.util.concurrent.atomic.AtomicReference<VoiceMediaCallbacks?>(null)
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult {
+                    callbacksRef.set(callbacks)
+                    return VoiceMediaConnectResult(handle = Any(), microphonePublished = false)
+                }
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) {
+                    if (shouldThrow) throw IllegalStateException("first remote teardown boom")
+                }
+            }
+            val controlledMediaExecutor = java.util.concurrent.Executor { task ->
+                if (pauseMedia.get()) mediaQueue.add(task) else task.run()
+            }
+            val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+            val session = VoiceCallSession(
+                grantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+                mediaEngine = mediaEngine,
+                systemBridge = FakeVoiceBridge(),
+                workerExecutor = java.util.concurrent.Executor { it.run() },
+                mediaExecutor = controlledMediaExecutor,
+                callIdGenerator = { "call-overlap-$shouldThrow" },
+            )
+            val teardownFutures = java.util.concurrent.CopyOnWriteArrayList<java.util.concurrent.CompletableFuture<Boolean>>()
+            session.onTeardownStarted = { f -> teardownFutures += f }
+            try {
+                session.join(
+                    VoiceCallTarget(
+                        organisationId = "11111111-1111-4111-8111-111111111111",
+                        channelId = "vc-1",
+                        channelName = "Voice Room",
+                        matrixRoomId = "!room:kodera.test",
+                        isConfidential = false,
+                    )
+                )
+                assertEquals(VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+
+                // Pause mediaExecutor so remote termination's teardown stays in-flight!
+                pauseMedia.set(true)
+                checkNotNull(callbacksRef.get()).onDisconnected(VoiceMediaDisconnectReason.PARTICIPANT_REMOVED)
+                assertEquals(1, teardownFutures.size)
+                assertFalse("First teardown future is pending", teardownFutures[0].isDone)
+
+                // Overlapping disconnectForSessionEndAsync while first terminal teardown is still queued!
+                val secondOutcome = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
+                session.disconnectForSessionEndAsync { ok -> secondOutcome.set(ok) }
+                assertNull(
+                    "Overlapping disconnectForSessionEndAsync MUST NOT complete early before first teardown settles",
+                    secondOutcome.get(),
+                )
+                assertEquals(2, teardownFutures.size)
+                assertFalse("Second composed teardown future is pending", teardownFutures[1].isDone)
+
+                // Drain paused mediaExecutor -> both barriers settle with the true outcome!
+                while (true) {
+                    (mediaQueue.poll() ?: break).run()
+                }
+                assertEquals(!shouldThrow, teardownFutures[0].get(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(!shouldThrow, teardownFutures[1].get(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(!shouldThrow, secondOutcome.get())
+            } finally {
+                session.close()
+            }
+        }
+    }
 }

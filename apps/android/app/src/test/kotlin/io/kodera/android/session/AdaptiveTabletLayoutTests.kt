@@ -559,4 +559,34 @@ class AdaptiveTabletLayoutTests : DebugComposeTest() {
         assertEquals(true, removedKeys.contains("$spacePrefixA:${WorkspaceTab.CHANNELS.name}"))
         assertEquals(true, removedKeys.contains("$spacePrefixA:conv:${dmScopeA.key}"))
     }
+
+    @Test fun standaloneSpaceReauthNoticeRendersDismissibleBannerWithoutReauthSheet() {
+        var dismissed = 0
+        var notice by mutableStateOf<Int?>(R.string.signin_storage)
+        compose.setContent {
+            KoderaTheme {
+                Box(Modifier.width(900.dp).fillMaxHeight()) {
+                    SignedInScreen(
+                        member = blockingMember,
+                        workspace = blockingWorkspace(),
+                        onRetry = {},
+                        onCheckAgain = {},
+                        onWorkspaceRetry = {},
+                        onSignOut = {},
+                        pendingSpaceReauth = null,
+                        spaceReauthNotice = notice,
+                        onDismissSpaceReauth = { dismissed++; notice = null },
+                    )
+                }
+            }
+        }
+        val res = RuntimeEnvironment.getApplication().resources
+        compose.onNodeWithTag("space_notice_banner").assertIsDisplayed()
+        compose.onNodeWithText(res.getString(R.string.signin_storage)).assertIsDisplayed()
+        compose.onNodeWithTag("space_reauth_sheet").assertDoesNotExist()
+        compose.onNodeWithText(res.getString(R.string.kit_toast_dismiss)).performClick()
+        compose.waitForIdle()
+        assertEquals(1, dismissed)
+        compose.onNodeWithTag("space_notice_banner").assertDoesNotExist()
+    }
 }
