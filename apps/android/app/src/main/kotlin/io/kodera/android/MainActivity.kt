@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -92,7 +93,15 @@ class MainActivity : ComponentActivity() {
         session.onProximityPermissionResult()
         completeProximityPermissionWhenResumed()
     }
+    private data class CameraPermissionToken(
+        val callId: String,
+        val callGeneration: Long,
+    )
+
     private var pendingVoiceEntry: Pair<io.kodera.android.client.WorkspaceChannel, String>? = null
+    private var pendingCameraPermissionToken: CameraPermissionToken? = null
+    private var lastPipCallId: String? = null
+    private var activePipPendingIntents: List<PendingIntent> = emptyList()
     private var inPipMode by mutableStateOf(false)
     private var expandVoiceSheetRequest by mutableIntStateOf(0)
     private val voiceMicPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -103,42 +112,73 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val voiceCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val token = pendingCameraPermissionToken
+        pendingCameraPermissionToken = null
+        if (token == null) return@registerForActivityResult
         if (granted) {
-            session.setVoiceCameraEnabled(true)
+            session.setVoiceCameraEnabledForCall(token.callId, token.callGeneration, true)
         } else {
-            session.reportVoiceCameraDenied()
+            session.reportVoiceCameraDeniedForCall(token.callId, token.callGeneration)
         }
     }
 
     private fun toggleVoiceCameraWithPermissionCheck() {
         val current = session.voiceCallSnapshot
         if (!current.isActive) return
+        val callId = current.callId ?: return
+        val callGen = current.callGeneration
         if (current.cameraState != VoiceCameraState.OFF) {
-            session.setVoiceCameraEnabled(false)
+            pendingCameraPermissionToken = null
+            session.setVoiceCameraEnabledForCall(callId, callGen, false)
             return
         }
         if (current.isListenOnly) return
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            session.setVoiceCameraEnabled(true)
+            session.setVoiceCameraEnabledForCall(callId, callGen, true)
             return
         }
+        pendingCameraPermissionToken = CameraPermissionToken(callId, callGen)
         try {
             voiceCameraPermission.launch(Manifest.permission.CAMERA)
         } catch (_: Exception) {
-            session.reportVoiceCameraDenied()
+            pendingCameraPermissionToken = null
+            session.reportVoiceCameraDeniedForCall(callId, callGen)
         }
     }
 
+    private fun cancelObsoletePipPendingIntents() {
+        for (pending in activePipPendingIntents) {
+            runCatching { pending.cancel() }
+        }
+        activePipPendingIntents = emptyList()
+    }
+
     private fun buildPipParams(snapshot: VoiceCallSnapshot): PictureInPictureParams {
-        val callId = VoiceRoomTelecomBridge.currentCallId()
+        val callId = snapshot.callId?.takeIf { snapshot.isActive }
+        if (callId != lastPipCallId) {
+            cancelObsoletePipPendingIntents()
+            lastPipCallId = callId
+        }
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+
+        if (callId == null) {
+            builder.setActions(emptyList())
+            if (Build.VERSION.SDK_INT >= 31) {
+                builder.setAutoEnterEnabled(false)
+            }
+            return builder.build()
+        }
+
         val muteLabel = getString(if (snapshot.isMuted) R.string.voice_call_unmute else R.string.voice_call_mute)
         val muteIntent = Intent(this, NativeCallActionReceiver::class.java)
             .setPackage(packageName)
             .setAction(VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE)
-            .apply { if (callId != null) putExtra(NativeTelecomRuntime.CALL_ID, callId) }
+            .setData(Uri.parse("kodera-pip://action/${VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE}/$callId"))
+            .putExtra(NativeTelecomRuntime.CALL_ID, callId)
         val mutePending = PendingIntent.getBroadcast(
             this,
-            PIP_REQUEST_MUTE,
+            ("${VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE}|$callId").hashCode(),
             muteIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
@@ -155,10 +195,11 @@ class MainActivity : ComponentActivity() {
         val leaveIntent = Intent(this, NativeCallActionReceiver::class.java)
             .setPackage(packageName)
             .setAction(VoiceRoomTelecomBridge.ACTION_PIP_LEAVE)
-            .apply { if (callId != null) putExtra(NativeTelecomRuntime.CALL_ID, callId) }
+            .setData(Uri.parse("kodera-pip://action/${VoiceRoomTelecomBridge.ACTION_PIP_LEAVE}/$callId"))
+            .putExtra(NativeTelecomRuntime.CALL_ID, callId)
         val leavePending = PendingIntent.getBroadcast(
             this,
-            PIP_REQUEST_LEAVE,
+            ("${VoiceRoomTelecomBridge.ACTION_PIP_LEAVE}|$callId").hashCode(),
             leaveIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
@@ -168,12 +209,11 @@ class MainActivity : ComponentActivity() {
             leaveLabel,
             leavePending,
         )
+        activePipPendingIntents = listOf(mutePending, leavePending)
 
-        val builder = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
-            .setActions(listOf(muteAction, leaveAction))
+        builder.setActions(listOf(muteAction, leaveAction))
         if (Build.VERSION.SDK_INT >= 31) {
-            builder.setAutoEnterEnabled(snapshot.isActive && snapshot.hasActiveRemoteVideo)
+            builder.setAutoEnterEnabled(snapshot.hasActiveRemoteVideo)
         }
         return builder.build()
     }
@@ -304,11 +344,11 @@ class MainActivity : ComponentActivity() {
                     val voiceSnapshot = session.voiceCallSnapshot
                     val videoSurface: VoiceVideoSurfaceRenderer? = remember(session) {
                         session.liveKitMediaEngine?.let { engine ->
-                            { feed, isPiP, modifier ->
+                            { feed, mirrored, modifier ->
                                 LiveKitVideoSurface(
                                     engine = engine,
                                     feed = feed,
-                                    isPiP = isPiP,
+                                    mirrored = mirrored,
                                     modifier = modifier,
                                 )
                             }
@@ -316,13 +356,16 @@ class MainActivity : ComponentActivity() {
                     }
                     LaunchedEffect(
                         voiceSnapshot.isActive,
+                        voiceSnapshot.callId,
                         voiceSnapshot.hasActiveRemoteVideo,
                         voiceSnapshot.isMuted,
                         voiceSnapshot.isListenOnly,
                     ) {
                         updatePipParams(voiceSnapshot)
                     }
-                    if (inPipMode && voiceSnapshot.isActive) {
+                    // Exclusive PiP-safe composition: while in Picture-in-Picture, NEVER fall
+                    // through to ordinary workspace UI even if the call ends or remote video stops.
+                    if (inPipMode) {
                         VoiceCallPipOverlay(
                             snapshot = voiceSnapshot,
                             videoSurface = videoSurface,
@@ -492,12 +535,9 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
     override fun onDestroy() {
+        cancelObsoletePipPendingIntents()
+        pendingCameraPermissionToken = null
         session.destroyMainActivity(isChangingConfigurations, presenter)
         super.onDestroy()
-    }
-
-    companion object {
-        private const val PIP_REQUEST_MUTE = 4101
-        private const val PIP_REQUEST_LEAVE = 4102
     }
 }

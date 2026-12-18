@@ -78,11 +78,12 @@ import kotlinx.coroutines.delay
 
 /**
  * Renders the video surface for a single [VoiceVideoFeed].
- * `isPiP` is `true` only inside Android Picture-in-Picture, where mirroring MUST be disabled.
+ * `mirrored` is `true` ONLY for confirmed local front-facing camera tiles in the grid (never in
+ * pinned spotlight and never in Picture-in-Picture).
  */
 internal typealias VoiceVideoSurfaceRenderer = @Composable (
     feed: VoiceVideoFeed,
-    isPiP: Boolean,
+    mirrored: Boolean,
     modifier: Modifier,
 ) -> Unit
 
@@ -491,6 +492,7 @@ internal fun VideoStage(
                 label = videoFeedLabel(spotlight, participantNames),
                 isSpeaking = spotlight.userId in snapshot.activeSpeakers,
                 isPinned = snapshot.pinnedVideoKey == spotlight.key,
+                allowMirror = false,
                 onTogglePin = {
                     onPinVideo(if (snapshot.pinnedVideoKey == spotlight.key) null else spotlight.key)
                 },
@@ -514,6 +516,7 @@ internal fun VideoStage(
                             label = videoFeedLabel(feed, participantNames),
                             isSpeaking = feed.userId in snapshot.activeSpeakers,
                             isPinned = snapshot.pinnedVideoKey == feed.key,
+                            allowMirror = true,
                             onTogglePin = { onPinVideo(feed.key) },
                             videoSurface = videoSurface,
                             compact = true,
@@ -547,6 +550,7 @@ internal fun VideoStage(
                                     label = videoFeedLabel(feed, participantNames),
                                     isSpeaking = feed.userId in snapshot.activeSpeakers,
                                     isPinned = snapshot.pinnedVideoKey == feed.key,
+                                    allowMirror = true,
                                     onTogglePin = { onPinVideo(feed.key) },
                                     videoSurface = videoSurface,
                                     modifier = Modifier
@@ -571,6 +575,7 @@ private fun VideoFeedTile(
     label: String,
     isSpeaking: Boolean,
     isPinned: Boolean,
+    allowMirror: Boolean,
     onTogglePin: () -> Unit,
     videoSurface: VoiceVideoSurfaceRenderer?,
     modifier: Modifier = Modifier,
@@ -664,9 +669,10 @@ private fun VideoFeedTile(
                 } else {
                     Modifier
                 }
+                val effectiveMirrored = allowMirror && feed.isMirrored && feed.source == VoiceVideoSource.CAMERA
                 videoSurface(
                     feed,
-                    false,
+                    effectiveMirrored,
                     Modifier
                         .fillMaxSize()
                         .then(transformModifier),
@@ -687,7 +693,7 @@ private fun VideoFeedTile(
                     color = palette.onInverse,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = 2.dp),
+                    modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
                 )
             }
 
@@ -737,7 +743,7 @@ private fun VideoFeedTile(
                         text = resetLabel,
                         style = NativeTypography.mobile.caption,
                         color = palette.onInverse,
-                        modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
                     )
                 }
             }
@@ -746,8 +752,13 @@ private fun VideoFeedTile(
 }
 
 /**
- * Clean, clutter-free full-bleed Picture-in-Picture video view.
- * Always renders un-mirrored (`isPiP = true`); system PiP owns the Mute & Leave RemoteActions.
+ * Exclusive, clutter-free full-bleed Picture-in-Picture surface.
+ *
+ * Security & privacy invariants:
+ * - Renders ONLY qualifying remote video feeds (never falls back to local self-preview).
+ * - Always renders un-mirrored (`mirrored = false`); system PiP owns Mute & Leave RemoteActions.
+ * - When remote feeds disappear or the call ends while in PiP, renders a neutral placeholder so
+ *   signed-in workspace UI is NEVER exposed inside the PiP window.
  */
 @Composable
 internal fun VoiceCallPipOverlay(
@@ -758,11 +769,12 @@ internal fun VoiceCallPipOverlay(
     val palette = LocalKoderaPalette.current
     val pipDescription = stringResource(R.string.voice_call_pip_label)
     val feeds = remember(snapshot.videos) { sortVoiceVideoFeeds(snapshot.videos) }
-    val activeFeed = remember(feeds, snapshot.pinnedVideoKey) {
-        val spotlight = spotlightOf(feeds, snapshot.pinnedVideoKey)
-        when {
-            spotlight != null && !spotlight.isLocal -> spotlight
-            else -> feeds.firstOrNull { !it.isLocal } ?: spotlight ?: feeds.firstOrNull()
+    val remoteFeed = remember(feeds, snapshot.pinnedVideoKey, snapshot.isActive) {
+        if (!snapshot.isActive) {
+            null
+        } else {
+            val spotlight = spotlightOf(feeds, snapshot.pinnedVideoKey)
+            spotlight?.takeIf { !it.isLocal } ?: feeds.firstOrNull { !it.isLocal }
         }
     }
     val channelName = snapshot.target?.channelName.orEmpty()
@@ -775,29 +787,34 @@ internal fun VoiceCallPipOverlay(
             .semantics { contentDescription = pipDescription },
         contentAlignment = Alignment.Center,
     ) {
-        if (activeFeed != null && videoSurface != null) {
-            videoSurface(activeFeed, true, Modifier.fillMaxSize())
+        if (remoteFeed != null && videoSurface != null) {
+            videoSurface(remoteFeed, false, Modifier.fillMaxSize())
         } else {
+            val placeholderLabel = if (!snapshot.isActive) {
+                stringResource(R.string.voice_call_error_closed)
+            } else {
+                channelName.ifEmpty { pipDescription }
+            }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
-                modifier = Modifier.padding(KoderaTokens.Space.s2),
+                modifier = Modifier
+                    .padding(KoderaTokens.Space.s2)
+                    .testTag(if (!snapshot.isActive) "voice-pip-ended-placeholder" else "voice-pip-audio-placeholder"),
             ) {
                 KIcon(
-                    icon = KIconName.Video,
+                    icon = if (snapshot.isActive) KIconName.Speaker else KIconName.PhoneEnd,
                     contentDescription = null,
                     size = KIconSize.Lg,
                     tint = palette.onInverse,
                 )
-                if (channelName.isNotEmpty()) {
-                    Text(
-                        text = channelName,
-                        style = NativeTypography.mobile.caption,
-                        color = palette.onInverse,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    text = placeholderLabel,
+                    style = NativeTypography.mobile.caption,
+                    color = palette.onInverse,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

@@ -1180,7 +1180,7 @@ fresh; replace $M/AndroidManifest.xml 'android:roundIcon="@mipmap/ic_launcher_ro
 expect_refusal "an unapproved round launcher icon reference" 1 'AndroidManifest.xml does not set android:roundIcon="@mipmap/ic_launcher_round"'
 
 fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET"/></manifest>\n' > "$work/$M/AndroidManifest.xml"
-expect_refusal "a manifest with no application element" 12 'AndroidManifest.xml does not set android:allowBackup="false"'
+expect_refusal "a manifest with no application element" 15 'AndroidManifest.xml does not set android:allowBackup="false"'
 
 fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/><application'
 expect_refusal "an extra permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
@@ -1865,7 +1865,7 @@ expect_merged_refusal "an unexpected merged application attribute" 1 'merged man
 
 # Every application guard speaks; there are no components to read.
 merged_fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET" /></manifest>\n' > "$work/merged.xml"
-expect_merged_refusal "a manifest with no application element" 9 'merged manifest does not set android:allowBackup="false"'
+expect_merged_refusal "a manifest with no application element" 12 'merged manifest does not set android:allowBackup="false"'
 
 # AppAuth's redirect receiver: exactly VIEW + DEFAULT + BROWSABLE and the one scheme.
 RA="net.openid.appauth.RedirectUriReceiverActivity"
@@ -2026,7 +2026,30 @@ expect_merged_refusal "a call service without its system binder permission" 1 "m
 call_merged; replace $F 'phoneCall|microphone|camera' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone|camera"
 
+# Camera V1 source & merged manifest pins (optional camera feature, PiP opt-in, ScreenCaptureService removal).
+fresh; replace $M/AndroidManifest.xml '<uses-feature android:name="android.hardware.camera" android:required="false"/>' ''
+expect_refusal "missing optional camera uses-feature" 1 'AndroidManifest.xml must declare <uses-feature android:name="android.hardware.camera" android:required="false"/>'
+fresh; replace $M/AndroidManifest.xml '<uses-feature android:name="android.hardware.camera" android:required="false"/>' '<uses-feature android:name="android.hardware.camera" android:required="true"/>'
+expect_refusal "required camera uses-feature" 1 'AndroidManifest.xml must declare <uses-feature android:name="android.hardware.camera" android:required="false"/>'
+fresh; replace $M/AndroidManifest.xml 'android:supportsPictureInPicture="true"' 'android:supportsPictureInPicture="false"'
+expect_refusal "MainActivity without PiP opt-in" 1 'AndroidManifest.xml MainActivity must set android:supportsPictureInPicture="true"'
+fresh; replace $M/AndroidManifest.xml '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" tools:node="remove"/>' ''
+expect_refusal "missing forbidden permission removal in source manifest" 1 'AndroidManifest.xml must keep tools:node="remove" for forbidden permissions'
+fresh; replace $M/AndroidManifest.xml 'io.livekit.android.room.track.screencapture.ScreenCaptureService' 'io.kodera.android.UnusedService'
+expect_refusal "missing ScreenCaptureService removal in source manifest" 2 'AndroidManifest.xml must keep tools:node="remove" for ScreenCaptureService'
+
+merged_fresh; replace $F '<uses-permission android:name="android.permission.CAMERA" />' ''
+expect_merged_refusal "merged manifest missing CAMERA permission" 1 "merged manifest is missing required camera permission android.permission.CAMERA"
+merged_fresh; replace $F '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />' ''
+expect_merged_refusal "merged manifest missing FOREGROUND_SERVICE_CAMERA permission" 1 "merged manifest is missing required camera permission android.permission.FOREGROUND_SERVICE_CAMERA"
+merged_fresh; replace $F '<uses-feature android:name="android.hardware.camera" android:required="false" />' '<uses-feature android:name="android.hardware.camera" android:required="true" />'
+expect_merged_refusal "merged manifest with required camera feature" 1 'merged manifest must declare <uses-feature android:name="android.hardware.camera" android:required="false"/>'
+merged_fresh; replace $F 'android:supportsPictureInPicture="true"' ''
+expect_merged_refusal "merged manifest MainActivity without PiP opt-in" 1 'merged manifest MainActivity must set android:supportsPictureInPicture="true"'
+merged_fresh; replace $F '</application>' '<service android:name="io.livekit.android.room.track.screencapture.ScreenCaptureService" android:exported="false" /></application>'
+expect_merged_refusal "merged manifest retaining non-exported ScreenCaptureService" 1 "merged manifest retains forbidden service io.livekit.android.room.track.screencapture.ScreenCaptureService"
+
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=262
+expected_cases=272
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

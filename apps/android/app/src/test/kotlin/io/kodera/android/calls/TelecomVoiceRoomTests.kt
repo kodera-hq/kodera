@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Bundle
 import android.telecom.CallAudioState
@@ -17,6 +18,10 @@ import io.kodera.android.client.LiveKitWebRTCSession
 import io.kodera.android.client.NativeCallCoordinator
 import io.kodera.android.client.NativeCallResolver
 import io.kodera.android.client.VoiceAudioRoute
+import io.kodera.android.client.VoiceFgsCameraResult
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import io.kodera.android.domain.NativeCallWake
 import io.kodera.android.domain.NativeRingPhase
 import io.kodera.android.session.ConversationCallTransport
@@ -383,18 +388,30 @@ class TelecomVoiceRoomTests {
             bridge.lastForegroundServiceType,
         )
 
-        // Ungranted CAMERA permission: turning video active MUST NOT add FOREGROUND_SERVICE_TYPE_CAMERA!
-        bridge.setVoiceRoomVideoActive("voice-call-camera-fgs", true)
-        assertEquals(VideoProfile.STATE_BIDIRECTIONAL, connection.videoState)
+        // Ungranted CAMERA permission: turning video active MUST return DENIED, keep audio-only,
+        // and NEVER add FOREGROUND_SERVICE_TYPE_CAMERA!
+        assertEquals(
+            VoiceFgsCameraResult.DENIED,
+            bridge.setVoiceRoomVideoActive("voice-call-camera-fgs", true),
+        )
+        assertEquals(
+            "Telecom must stay STATE_AUDIO_ONLY when CAMERA permission is not granted",
+            VideoProfile.STATE_AUDIO_ONLY,
+            connection.videoState,
+        )
         assertEquals(
             "API 34+ must never pass FOREGROUND_SERVICE_TYPE_CAMERA when CAMERA permission is not granted",
             0,
             bridge.lastForegroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
         )
 
-        // Granted CAMERA permission: turning video active adds FOREGROUND_SERVICE_TYPE_CAMERA
+        // Granted CAMERA permission: turning video active returns GRANTED, promotes FGS + Telecom video state
         shadowApp.grantPermissions(Manifest.permission.CAMERA)
-        bridge.setVoiceRoomVideoActive("voice-call-camera-fgs", true)
+        assertEquals(
+            VoiceFgsCameraResult.GRANTED,
+            bridge.setVoiceRoomVideoActive("voice-call-camera-fgs", true),
+        )
+        assertEquals(VideoProfile.STATE_BIDIRECTIONAL, connection.videoState)
         assertEquals(
             ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
@@ -403,7 +420,10 @@ class TelecomVoiceRoomTests {
         )
 
         // Turning video off reverts FGS back to PHONE_CALL | MICROPHONE and Telecom back to STATE_AUDIO_ONLY
-        bridge.setVoiceRoomVideoActive("voice-call-camera-fgs", false)
+        assertEquals(
+            VoiceFgsCameraResult.GRANTED,
+            bridge.setVoiceRoomVideoActive("voice-call-camera-fgs", false),
+        )
         assertEquals(VideoProfile.STATE_AUDIO_ONLY, connection.videoState)
         assertEquals(
             ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
@@ -414,14 +434,104 @@ class TelecomVoiceRoomTests {
     }
 
     @Test
-    fun pipBroadcastActionsValidateActiveCallIdBeforeInvokingHandlers() {
+    fun acknowledgedFgsPromotionAwaitsDelayedDispatcherAndRejectsSecurityException() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = Shadows.shadowOf(app)
+        shadowApp.grantPermissions(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+
+        val delayedExecutor = Executors.newSingleThreadExecutor()
+        val throwSecurity = AtomicBoolean(true)
+        val fgsAttempted = AtomicBoolean(false)
+        try {
+            val bridge = VoiceRoomTelecomBridge(
+                context = app,
+                mainDispatcher = { task ->
+                    delayedExecutor.execute {
+                        Thread.sleep(25)
+                        task()
+                    }
+                },
+                foregroundStarter = { service, id, notification, types ->
+                    fgsAttempted.set(true)
+                    if (throwSecurity.get() && (types and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA) != 0) {
+                        throw SecurityException("simulated API 34 mid-promotion revocation")
+                    }
+                    service.startForeground(id, notification, types)
+                },
+            )
+
+            bridge.startOutgoingVoiceRoomCall(
+                callId = "delayed-fgs-call",
+                channelName = "Delayed FGS",
+                onHeld = {},
+                onUnhold = {},
+                onMuteFromSystem = {},
+                onRouteChanged = { _, _ -> },
+                onEndedFromSystem = {},
+            )
+
+            val service = Robolectric.setupService(KoderaConnectionService::class.java)
+            val account = PhoneAccountHandle(ComponentName(app, KoderaConnectionService::class.java), "voice-rooms")
+            val extras = Bundle().apply {
+                putString(NativeTelecomRuntime.CALL_ID, "delayed-fgs-call")
+                putBoolean(KoderaConnectionService.EXTRA_VOICE_ROOM, true)
+            }
+            val request = ConnectionRequest(account, Uri.fromParts("tel", "kodera-voice", null), extras)
+            val connection = service.onCreateOutgoingConnection(account, request) as KoderaVoiceRoomConnection
+            val startIntent = Intent(app, KoderaConnectionService::class.java)
+                .putExtra(NativeTelecomRuntime.CALL_ID, "delayed-fgs-call")
+                .putExtra(KoderaConnectionService.EXTRA_VOICE_ROOM, true)
+            service.onStartCommand(startIntent, 0, 1)
+
+            // SecurityException during camera FGS promotion returns DENIED synchronously after delayed main hop
+            // and leaves Telecom audio-only!
+            fgsAttempted.set(false)
+            val denied = bridge.setVoiceRoomVideoActive("delayed-fgs-call", true)
+            assertTrue("Caller must wait for delayed main-thread FGS attempt before returning", fgsAttempted.get())
+            assertEquals(VoiceFgsCameraResult.DENIED, denied)
+            assertEquals(VideoProfile.STATE_AUDIO_ONLY, connection.videoState)
+            assertEquals(0, bridge.lastForegroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+
+            // Once startForeground succeeds, acknowledged call returns GRANTED and sets STATE_BIDIRECTIONAL
+            throwSecurity.set(false)
+            val granted = bridge.setVoiceRoomVideoActive("delayed-fgs-call", true)
+            assertEquals(VoiceFgsCameraResult.GRANTED, granted)
+            assertEquals(VideoProfile.STATE_BIDIRECTIONAL, connection.videoState)
+            assertNotEquals(0, bridge.lastForegroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+
+            bridge.endVoiceRoomCall("delayed-fgs-call")
+        } finally {
+            delayedExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun pipBroadcastActionsValidateActiveCallIdAndRejectWhenNoCallActive() {
         val app = RuntimeEnvironment.getApplication()
         val bridge = VoiceRoomTelecomBridge(app)
-        var pipMuteCount = 0
-        var pipLeaveCount = 0
-        VoiceRoomTelecomBridge.pipToggleMuteHandler = { pipMuteCount++ }
-        VoiceRoomTelecomBridge.pipLeaveHandler = { pipLeaveCount++ }
+        val mutedCallIds = mutableListOf<String>()
+        val leftCallIds = mutableListOf<String>()
+        VoiceRoomTelecomBridge.pipToggleMuteHandler = { mutedCallIds += it }
+        VoiceRoomTelecomBridge.pipLeaveHandler = { leftCallIds += it }
         try {
+            val receiver = NativeCallActionReceiver()
+
+            // When no call is active (expectedId == null), PiP broadcasts MUST be rejected!
+            VoiceRoomTelecomBridge.current.set(null)
+            receiver.onReceive(
+                app,
+                Intent(app, NativeCallActionReceiver::class.java)
+                    .setAction(VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE)
+                    .putExtra(NativeTelecomRuntime.CALL_ID, "orphan-call"),
+            )
+            receiver.onReceive(
+                app,
+                Intent(app, NativeCallActionReceiver::class.java)
+                    .setAction(VoiceRoomTelecomBridge.ACTION_PIP_LEAVE)
+                    .putExtra(NativeTelecomRuntime.CALL_ID, "orphan-call"),
+            )
+            assertTrue("PiP broadcasts must be rejected when no active call exists", mutedCallIds.isEmpty() && leftCallIds.isEmpty())
+
             bridge.startOutgoingVoiceRoomCall(
                 callId = "pip-call-1",
                 channelName = "Demo",
@@ -431,7 +541,6 @@ class TelecomVoiceRoomTests {
                 onRouteChanged = { _, _ -> },
                 onEndedFromSystem = {},
             )
-            val receiver = NativeCallActionReceiver()
 
             // Mismatched call ID is ignored
             receiver.onReceive(
@@ -440,9 +549,9 @@ class TelecomVoiceRoomTests {
                     .setAction(VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE)
                     .putExtra(NativeTelecomRuntime.CALL_ID, "stale-call-id"),
             )
-            assertEquals(0, pipMuteCount)
+            assertTrue(mutedCallIds.isEmpty())
 
-            // Matching call ID invokes Mute and Leave handlers cleanly
+            // Matching call ID invokes Mute and Leave handlers with exact callId
             receiver.onReceive(
                 app,
                 Intent(app, NativeCallActionReceiver::class.java)
@@ -455,12 +564,60 @@ class TelecomVoiceRoomTests {
                     .setAction(VoiceRoomTelecomBridge.ACTION_PIP_LEAVE)
                     .putExtra(NativeTelecomRuntime.CALL_ID, "pip-call-1"),
             )
-            assertEquals(1, pipMuteCount)
-            assertEquals(1, pipLeaveCount)
+            assertEquals(listOf("pip-call-1"), mutedCallIds)
+            assertEquals(listOf("pip-call-1"), leftCallIds)
             bridge.endVoiceRoomCall("pip-call-1")
         } finally {
             VoiceRoomTelecomBridge.pipToggleMuteHandler = null
             VoiceRoomTelecomBridge.pipLeaveHandler = null
         }
+    }
+
+    @Test
+    fun localCameraShutdownVerifierAndLiveDataSaverMonitorEnforceInvariants() {
+        // P0-02: Any shutdown failure or lingering published state returns false (never silently true)
+        assertFalse(
+            LiveKitMediaEngine.verifyLocalCameraShutdown(
+                disableCamera = { throw IllegalStateException("stop failed") },
+                tracks = emptyList(),
+                isCameraStillActive = { false },
+            )
+        )
+        assertFalse(
+            LiveKitMediaEngine.verifyLocalCameraShutdown(
+                disableCamera = { true },
+                tracks = listOf(LiveKitMediaEngine.LocalCameraTrackShutdown(stopCapture = { error("hardware stuck") }, unpublish = {})),
+                isCameraStillActive = { false },
+            )
+        )
+        assertFalse(
+            LiveKitMediaEngine.verifyLocalCameraShutdown(
+                disableCamera = { true },
+                tracks = listOf(LiveKitMediaEngine.LocalCameraTrackShutdown(stopCapture = {}, unpublish = {})),
+                isCameraStillActive = { true },
+            )
+        )
+        assertTrue(
+            LiveKitMediaEngine.verifyLocalCameraShutdown(
+                disableCamera = { true },
+                tracks = listOf(LiveKitMediaEngine.LocalCameraTrackShutdown(stopCapture = {}, unpublish = {})),
+                isCameraStillActive = { false },
+            )
+        )
+
+        // P2-01: Live Data Saver broadcast triggers policy callback while active and stops after close()
+        val app = RuntimeEnvironment.getApplication()
+        val policyChanges = AtomicInteger(0)
+        val monitor = LiveKitMediaEngine.registerNetworkPolicyMonitor(app, null) {
+            policyChanges.incrementAndGet()
+        }
+        app.sendBroadcast(Intent(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED))
+        Shadows.shadowOf(app.mainLooper).idle()
+        assertEquals(1, policyChanges.get())
+
+        monitor.close()
+        app.sendBroadcast(Intent(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED))
+        Shadows.shadowOf(app.mainLooper).idle()
+        assertEquals("Closed monitor must not fire after teardown", 1, policyChanges.get())
     }
 }

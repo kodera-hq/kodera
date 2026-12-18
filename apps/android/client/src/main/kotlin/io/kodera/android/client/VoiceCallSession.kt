@@ -93,9 +93,18 @@ class VoiceCameraException(
     cause: Throwable? = null,
 ) : RuntimeException(problem.name, cause)
 
+/** Acknowledged result of requesting or clearing camera foreground-service ownership. */
+enum class VoiceFgsCameraResult {
+    GRANTED,
+    DENIED,
+    UNAVAILABLE,
+}
+
 data class VoiceCallSnapshot(
     val phase: VoiceSessionPhase = VoiceSessionPhase.IDLE,
     val target: VoiceCallTarget? = null,
+    val callId: String? = null,
+    val callGeneration: Long = 0L,
     val participants: List<VoiceParticipant> = emptyList(),
     val activeSpeakers: Set<String> = emptySet(),
     val isMuted: Boolean = false,
@@ -176,6 +185,7 @@ interface VoiceMediaCallbacks {
     fun onActiveSpeakersChanged(speakerUserIds: Set<String>)
     fun onPublishPermissionChanged(canPublish: Boolean)
     fun onVideoFeedsChanged(feeds: List<VoiceVideoFeed>) {}
+    fun onVideoSubscriptionPolicyChanged() {}
     fun onReconnecting()
     fun onReconnected()
     fun onDisconnected(reason: VoiceMediaDisconnectReason)
@@ -197,7 +207,7 @@ interface VoiceMediaEngine {
 
     /**
      * Enables or disables local camera capture/publishing on [handle].
-     * Turning camera off MUST stop hardware capture immediately.
+     * Turning camera off MUST stop hardware capture immediately and return `true` ONLY when shutdown is verified.
      * May throw [VoiceCameraException] to report a specific [VoiceVideoProblem].
      */
     fun setCameraEnabled(
@@ -206,8 +216,11 @@ interface VoiceMediaEngine {
         facing: VoiceCameraFacing = VoiceCameraFacing.FRONT,
     ): Boolean = !enabled
 
-    /** Switches the active local camera between front and back lenses on [handle]. */
-    fun flipCamera(handle: Any): Boolean = false
+    /**
+     * Switches the active local camera between front and back lenses on [handle].
+     * Returns the confirmed active [VoiceCameraFacing] if switching succeeded, or `null` otherwise.
+     */
+    fun flipCamera(handle: Any): VoiceCameraFacing? = null
 
     /** Pauses or resumes remote video track subscriptions on [handle] (e.g. background without PiP). */
     fun setVideoSubscriptionsPaused(handle: Any, paused: Boolean) {}
@@ -239,7 +252,8 @@ interface VoiceSystemCallBridge {
 
     fun markVoiceRoomCallActive(callId: String)
     fun setVoiceRoomAudioRoute(callId: String, route: VoiceAudioRoute)
-    fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean) = Unit
+    fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean): VoiceFgsCameraResult =
+        VoiceFgsCameraResult.GRANTED
     fun endVoiceRoomCall(callId: String)
 
     companion object {
@@ -362,6 +376,10 @@ class VoiceCallSession private constructor(
     private var desiredCameraOn = false
     private var desiredCameraFacing = VoiceCameraFacing.FRONT
     private var lastAppliedCameraOn = false
+    private var cameraIntentGeneration = 0L
+
+    /** Authoritative publish restriction for the active connection (grant baseline superseded by live SDK updates). */
+    private var authoritativeListenOnly = false
 
     /** Whether remote video subscriptions are paused (e.g. backgrounded without PiP). */
     private var videoSubscriptionsPaused = false
@@ -433,6 +451,8 @@ class VoiceCallSession private constructor(
             desiredCameraOn = false
             desiredCameraFacing = VoiceCameraFacing.FRONT
             lastAppliedCameraOn = false
+            cameraIntentGeneration += 1
+            authoritativeListenOnly = false
             if (initialMuted == true) {
                 localMuted = true
             }
@@ -441,6 +461,8 @@ class VoiceCallSession private constructor(
                 VoiceCallSnapshot(
                     phase = VoiceSessionPhase.JOINING,
                     target = target,
+                    callId = newCallId,
+                    callGeneration = newGen,
                     isMuted = startingMuted,
                     isListenOnly = false,
                     audioRoute = defaultPreferredRoute(snapshot.availableRoutes),
@@ -498,7 +520,6 @@ class VoiceCallSession private constructor(
                     callId = callId,
                     target = target,
                     handle = handle,
-                    listenOnlyFromGrant = null,
                     markTelecomActive = false,
                     promoteToConnected = false,
                 )
@@ -509,6 +530,25 @@ class VoiceCallSession private constructor(
     fun toggleMute() {
         val currentlyMuted = synchronized(lock) { localMuted || snapshot.isMuted }
         setMuted(!currentlyMuted)
+    }
+
+    /** Call-scoped mute toggle used by Picture-in-Picture actions to fence stale intents. */
+    fun toggleMuteForCall(callId: String) {
+        val nextMuted = synchronized(lock) {
+            if (closed || !snapshot.isActive || activeCallId != callId) return
+            !(localMuted || snapshot.isMuted)
+        }
+        setMuted(nextMuted)
+    }
+
+    /** Call-scoped leave used by Picture-in-Picture actions so stale intents cannot end a newer call. */
+    fun leaveCall(callId: String) {
+        val matches = synchronized(lock) {
+            !closed && activeCallId == callId && (snapshot.isActive || snapshot.phase == VoiceSessionPhase.ENDED)
+        }
+        if (matches) {
+            leave()
+        }
     }
 
     /**
@@ -524,8 +564,9 @@ class VoiceCallSession private constructor(
         val shouldApplyMedia: Boolean
         synchronized(lock) {
             if (closed || !snapshot.isActive) return
-            if (enabled && (snapshot.isListenOnly || held)) return
+            if (enabled && (authoritativeListenOnly || snapshot.isListenOnly || held)) return
             desiredCameraOn = enabled
+            cameraIntentGeneration += 1
             gen = generation
             callId = activeCallId
             target = snapshot.target
@@ -559,11 +600,21 @@ class VoiceCallSession private constructor(
                     callId = callId,
                     target = target,
                     handle = handle,
-                    listenOnlyFromGrant = null,
                     markTelecomActive = false,
                     promoteToConnected = false,
                 )
             }
+        }
+    }
+
+    /** Call-generation-fenced camera toggle for async runtime permission callbacks. */
+    fun setCameraEnabledForCall(callId: String, callGeneration: Long, enabled: Boolean) {
+        val allowed = synchronized(lock) {
+            !closed && snapshot.isActive && activeCallId == callId && generation == callGeneration &&
+                (!enabled || (!authoritativeListenOnly && !snapshot.isListenOnly && !held))
+        }
+        if (allowed) {
+            setCameraEnabled(enabled)
         }
     }
 
@@ -572,67 +623,84 @@ class VoiceCallSession private constructor(
         setCameraEnabled(turnOn)
     }
 
-    /** Surfaces a camera permission refusal banner cleanly without crashing or looping. */
+    /** Surfaces a camera permission refusal banner and verifies hardware/FGS shutdown. */
     fun reportCameraPermissionDenied() {
+        val (callId, callGen) = synchronized(lock) {
+            val id = activeCallId ?: return
+            id to generation
+        }
+        reportCameraPermissionDeniedForCall(callId, callGen)
+    }
+
+    /** Call-generation-fenced permission refusal: ignores stale callbacks and verifies OFF state. */
+    fun reportCameraPermissionDeniedForCall(callId: String, callGeneration: Long) {
+        val target: VoiceCallTarget?
+        val handle: Any?
+        val needsMediaShutdown: Boolean
         synchronized(lock) {
-            if (closed || !snapshot.isActive) return
+            if (closed || !snapshot.isActive || activeCallId != callId || generation != callGeneration) return
             desiredCameraOn = false
+            cameraIntentGeneration += 1
+            target = snapshot.target
+            handle = activeMediaHandle
+            needsMediaShutdown = handle != null && (lastAppliedCameraOn || snapshot.cameraState != VoiceCameraState.OFF)
+            val nextVideos = snapshot.videos.filterNot { it.isLocal && it.source == VoiceVideoSource.CAMERA }
+            val nextPinned = snapshot.pinnedVideoKey?.takeIf { key -> nextVideos.any { it.key == key } }
             publishLocked(
                 snapshot.copy(
                     cameraState = VoiceCameraState.OFF,
                     videoProblem = VoiceVideoProblem.CAMERA_DENIED,
+                    videos = nextVideos,
+                    pinnedVideoKey = nextPinned,
                 )
             )
         }
+        if (needsMediaShutdown && handle != null && target != null) {
+            enqueueMedia {
+                reconcileMediaState(
+                    gen = callGeneration,
+                    callId = callId,
+                    target = target,
+                    handle = handle,
+                    markTelecomActive = false,
+                    promoteToConnected = false,
+                )
+            }
+        } else {
+            runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
+        }
     }
 
-    /** Flips the active local camera between front and back lenses. */
+    /**
+     * Flips the active local camera between front and back lenses, updating facing and mirroring
+     * ONLY after the media engine confirms the lens switch succeeded.
+     */
     fun flipCamera() {
         val gen: Long
         val handle: Any?
-        val nextFacing: VoiceCameraFacing
         synchronized(lock) {
-            if (closed || !snapshot.isActive || snapshot.isListenOnly || held) return
-            if (!desiredCameraOn && snapshot.cameraState != VoiceCameraState.ON) return
-            nextFacing = if (desiredCameraFacing == VoiceCameraFacing.FRONT) {
-                VoiceCameraFacing.BACK
-            } else {
-                VoiceCameraFacing.FRONT
-            }
-            desiredCameraFacing = nextFacing
+            if (closed || !snapshot.isActive || authoritativeListenOnly || snapshot.isListenOnly || held) return
+            if (!desiredCameraOn || snapshot.cameraState != VoiceCameraState.ON) return
             gen = generation
             handle = activeMediaHandle
-            val updatedVideos = snapshot.videos.map { feed ->
-                if (feed.isLocal && feed.source == VoiceVideoSource.CAMERA) {
-                    feed.copy(isMirrored = nextFacing == VoiceCameraFacing.FRONT)
-                } else {
-                    feed
-                }
-            }
-            publishLocked(snapshot.copy(cameraFacing = nextFacing, videos = updatedVideos))
         }
         if (handle != null) {
             enqueueMedia {
                 if (!isHandleStillActive(gen, handle)) return@enqueueMedia
-                val flipped = runCatching { mediaEngine.flipCamera(handle) }.getOrDefault(false)
-                if (!flipped) {
-                    synchronized(lock) {
-                        if (!closed && generation == gen && activeMediaHandle === handle && snapshot.isActive) {
-                            val reverted = if (nextFacing == VoiceCameraFacing.FRONT) {
-                                VoiceCameraFacing.BACK
+                val confirmedFacing = runCatching { mediaEngine.flipCamera(handle) }.getOrNull() ?: return@enqueueMedia
+                synchronized(lock) {
+                    if (!closed && generation == gen && activeMediaHandle === handle &&
+                        snapshot.isActive && desiredCameraOn && !held && !authoritativeListenOnly
+                    ) {
+                        desiredCameraFacing = confirmedFacing
+                        val updatedVideos = snapshot.videos.map { feed ->
+                            if (feed.isLocal && feed.source == VoiceVideoSource.CAMERA) {
+                                feed.copy(isMirrored = confirmedFacing == VoiceCameraFacing.FRONT)
                             } else {
-                                VoiceCameraFacing.FRONT
+                                feed
                             }
-                            desiredCameraFacing = reverted
-                            val revertedVideos = snapshot.videos.map { feed ->
-                                if (feed.isLocal && feed.source == VoiceVideoSource.CAMERA) {
-                                    feed.copy(isMirrored = reverted == VoiceCameraFacing.FRONT)
-                                } else {
-                                    feed
-                                }
-                            }
-                            publishLocked(snapshot.copy(cameraFacing = reverted, videos = revertedVideos))
                         }
+                        publishLocked(snapshot.copy(cameraFacing = confirmedFacing, videos = updatedVideos))
                     }
                 }
             }
@@ -648,13 +716,12 @@ class VoiceCallSession private constructor(
         }
     }
 
-    /** Pauses or resumes remote video subscriptions (e.g. backgrounded without PiP). */
+    /** Pauses or resumes remote video subscriptions (e.g. backgrounded without PiP or Data Saver change). */
     fun setVideoSubscriptionsPaused(paused: Boolean) {
         val gen: Long
         val handle: Any?
         synchronized(lock) {
             if (closed) return
-            if (videoSubscriptionsPaused == paused) return
             videoSubscriptionsPaused = paused
             gen = generation
             handle = activeMediaHandle
@@ -665,6 +732,15 @@ class VoiceCallSession private constructor(
                 runCatching { mediaEngine.setVideoSubscriptionsPaused(handle, paused) }
             }
         }
+    }
+
+    /** Re-evaluates remote video subscriptions on the serial media executor (e.g. live Data Saver change). */
+    fun refreshVideoSubscriptions() {
+        val paused = synchronized(lock) {
+            if (closed) return
+            videoSubscriptionsPaused
+        }
+        setVideoSubscriptionsPaused(paused)
     }
 
     fun setAudioRoute(route: VoiceAudioRoute) {
@@ -695,6 +771,7 @@ class VoiceCallSession private constructor(
             if (held && snapshot.phase == VoiceSessionPhase.HELD) return
             held = true
             desiredCameraOn = false
+            cameraIntentGeneration += 1
             gen = generation
             callId = activeCallId
             target = snapshot.target
@@ -718,7 +795,6 @@ class VoiceCallSession private constructor(
                     callId = callId,
                     target = target,
                     handle = handle,
-                    listenOnlyFromGrant = null,
                     markTelecomActive = false,
                     promoteToConnected = false,
                 )
@@ -756,7 +832,6 @@ class VoiceCallSession private constructor(
                     callId = callId,
                     target = target,
                     handle = handle,
-                    listenOnlyFromGrant = null,
                     markTelecomActive = false,
                     promoteToConnected = false,
                 )
@@ -781,6 +856,7 @@ class VoiceCallSession private constructor(
             desiredCameraOn = false
             desiredCameraFacing = VoiceCameraFacing.FRONT
             lastAppliedCameraOn = false
+            cameraIntentGeneration += 1
             prevCallId = activeCallId
             prevHandle = activeMediaHandle
             activeCallId = null
@@ -818,6 +894,7 @@ class VoiceCallSession private constructor(
             desiredCameraOn = false
             desiredCameraFacing = VoiceCameraFacing.FRONT
             lastAppliedCameraOn = false
+            cameraIntentGeneration += 1
             prevCallId = activeCallId
             prevHandle = activeMediaHandle
             activeCallId = null
@@ -839,6 +916,7 @@ class VoiceCallSession private constructor(
             desiredCameraOn = false
             desiredCameraFacing = VoiceCameraFacing.FRONT
             lastAppliedCameraOn = false
+            cameraIntentGeneration += 1
             prevCallId = activeCallId
             prevHandle = activeMediaHandle
             activeCallId = null
@@ -993,8 +1071,10 @@ class VoiceCallSession private constructor(
                 val handle = synchronized(lock) {
                     if (closed || generation != gen || !snapshot.isActive) return
                     val listenOnly = !canPublish
+                    authoritativeListenOnly = listenOnly
                     if (listenOnly) {
                         desiredCameraOn = false
+                        cameraIntentGeneration += 1
                     }
                     val nextVideos = if (listenOnly) {
                         snapshot.videos.filterNot { it.isLocal }
@@ -1020,7 +1100,6 @@ class VoiceCallSession private constructor(
                             callId = callId,
                             target = target,
                             handle = handle,
-                            listenOnlyFromGrant = true,
                             markTelecomActive = false,
                             promoteToConnected = false,
                         )
@@ -1041,6 +1120,12 @@ class VoiceCallSession private constructor(
                     val sorted = sortVoiceVideoFeeds(normalized)
                     val nextPinned = snapshot.pinnedVideoKey?.takeIf { key -> sorted.any { it.key == key } }
                     publishLocked(snapshot.copy(videos = sorted, pinnedVideoKey = nextPinned))
+                }
+            }
+
+            override fun onVideoSubscriptionPolicyChanged() {
+                if (isCurrentGeneration(gen)) {
+                    refreshVideoSubscriptions()
                 }
             }
 
@@ -1066,7 +1151,6 @@ class VoiceCallSession private constructor(
                         callId = callId,
                         target = target,
                         handle = handle,
-                        listenOnlyFromGrant = null,
                         markTelecomActive = false,
                         promoteToConnected = true,
                     )
@@ -1078,6 +1162,26 @@ class VoiceCallSession private constructor(
                 // before clearing activeMediaHandle.
                 val disconnectedHandle = handleBox[0]
                 handleMediaDisconnected(gen, callId, target, reason, disconnectedHandle)
+            }
+        }
+
+        // Initialize authoritative publish rights from the grant BEFORE connect() so live SDK
+        // permission revocations delivered during connect() supersede the grant and are never overwritten.
+        synchronized(lock) {
+            if (closed || generation != gen || !snapshot.isActive) return
+            authoritativeListenOnly = grant.listenOnly
+            if (grant.listenOnly) {
+                desiredCameraOn = false
+                cameraIntentGeneration += 1
+            }
+            if (snapshot.isListenOnly != grant.listenOnly) {
+                publishLocked(
+                    snapshot.copy(
+                        isListenOnly = grant.listenOnly,
+                        isMuted = if (grant.listenOnly) true else snapshot.isMuted,
+                        cameraState = if (grant.listenOnly) VoiceCameraState.OFF else snapshot.cameraState,
+                    )
+                )
             }
         }
 
@@ -1118,22 +1222,21 @@ class VoiceCallSession private constructor(
             callId = callId,
             target = target,
             handle = handle,
-            listenOnlyFromGrant = grant.listenOnly,
             markTelecomActive = true,
             promoteToConnected = true,
         )
     }
 
     /**
-     * Reconciles hardware microphone and remote audio playback state on the serial media executor
-     * until the applied state matches desired `(held, localMuted, isListenOnly)` under [lock].
+     * Reconciles hardware microphone, camera, and remote audio/video state on the serial media
+     * executor until the applied state matches desired intent under [lock].
      *
-     * Privacy invariant:
-     * - If disabling the microphone (`setMicrophoneEnabled(handle, false)`) ever returns `false`
-     *   or throws (during mute, hold, connect, or reconnect), fails closed immediately by
-     *   disconnecting [handle] and ending with [VoiceCallProblem.UNAVAILABLE].
-     * - If desired mute/hold intent changes while a media call is in flight, loops and re-applies
-     *   before publishing `CONNECTED` or `HELD`.
+     * Privacy invariants:
+     * - Camera shutdown executes FIRST (before subscription/microphone work) and fails closed by
+     *   disconnecting [handle] if capture stop cannot be verified.
+     * - Before promoting FGS camera ownership AND immediately before calling `setCameraEnabled(true)`,
+     *   intent, generation, hold, and listen-only state are revalidated under [lock].
+     * - Camera capture starts ONLY after acknowledged FGS promotion returns [VoiceFgsCameraResult.GRANTED].
      */
     private data class DesiredMediaState(
         val held: Boolean,
@@ -1141,16 +1244,30 @@ class VoiceCallSession private constructor(
         val listenOnly: Boolean,
         val cameraOn: Boolean,
         val cameraFacing: VoiceCameraFacing,
+        val cameraIntentGen: Long,
         val videoSubscriptionsPaused: Boolean,
         val shouldEnsureCameraOff: Boolean,
     )
+
+    private fun isCameraStartStillValidLocked(
+        gen: Long,
+        handle: Any,
+        expectedIntentGen: Long,
+    ): Boolean = !closed &&
+        generation == gen &&
+        activeMediaHandle === handle &&
+        snapshot.isActive &&
+        !held &&
+        !authoritativeListenOnly &&
+        !snapshot.isListenOnly &&
+        desiredCameraOn &&
+        cameraIntentGeneration == expectedIntentGen
 
     private fun reconcileMediaState(
         gen: Long,
         callId: String,
         target: VoiceCallTarget,
         handle: Any,
-        listenOnlyFromGrant: Boolean?,
         markTelecomActive: Boolean,
         promoteToConnected: Boolean,
     ) {
@@ -1161,7 +1278,7 @@ class VoiceCallSession private constructor(
                 if (closed || generation != gen || activeMediaHandle !== handle || !snapshot.isActive) {
                     null
                 } else {
-                    val listenOnly = listenOnlyFromGrant ?: snapshot.isListenOnly
+                    val listenOnly = authoritativeListenOnly || snapshot.isListenOnly
                     if (listenOnly) {
                         desiredCameraOn = false
                     }
@@ -1171,14 +1288,16 @@ class VoiceCallSession private constructor(
                         listenOnly = listenOnly,
                         cameraOn = desiredCameraOn,
                         cameraFacing = desiredCameraFacing,
+                        cameraIntentGen = cameraIntentGeneration,
                         videoSubscriptionsPaused = videoSubscriptionsPaused,
                         shouldEnsureCameraOff = lastAppliedCameraOn || snapshot.cameraState != VoiceCameraState.OFF,
                     )
                 }
             }
             if (desired == null) {
+                runCatching { mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT) }
+                runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
                 if (markTelecomActive) {
-                    runCatching { mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT) }
                     runCatching { mediaEngine.disconnect(handle) }
                 }
                 return
@@ -1194,7 +1313,22 @@ class VoiceCallSession private constructor(
             var micProblem: VoiceCallProblem? = null
             var cameraActuallyOn = false
             var cameraProblem: VoiceVideoProblem? = null
+            var cameraStartAbortedMidFlight = false
 
+            // 1. Prioritize verified camera shutdown BEFORE subscription and microphone work.
+            if (!wantCamera && desired.shouldEnsureCameraOff) {
+                val cameraOff = runCatching {
+                    mediaEngine.setCameraEnabled(handle, false, wantCameraFacing)
+                }.getOrDefault(false)
+                runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
+                if (!cameraOff) {
+                    failClosedCameraDisableFailed(gen, callId, target, handle)
+                    return
+                }
+                cameraActuallyOn = false
+            }
+
+            // 2. Reconcile remote video subscriptions and microphone / remote audio state.
             runCatching { mediaEngine.setVideoSubscriptionsPaused(handle, desired.videoSubscriptionsPaused) }
 
             if (wantHeld) {
@@ -1223,30 +1357,61 @@ class VoiceCallSession private constructor(
                 }
             }
 
+            // 3. Revalidate camera intent BEFORE FGS promotion and again BEFORE hardware capture!
             if (wantCamera) {
-                // Promote Telecom & FGS camera ownership before starting hardware capture (API 34+ FGS rule).
-                runCatching { systemBridge.setVoiceRoomVideoActive(callId, true) }
-                try {
-                    val published = mediaEngine.setCameraEnabled(handle, true, wantCameraFacing)
-                    cameraActuallyOn = published
-                    if (!published) {
-                        cameraProblem = VoiceVideoProblem.CAMERA_UNAVAILABLE
+                val validBeforeFgs = synchronized(lock) {
+                    isCameraStartStillValidLocked(gen, handle, desired.cameraIntentGen)
+                }
+                if (!validBeforeFgs) {
+                    cameraStartAbortedMidFlight = true
+                } else {
+                    val fgsResult = runCatching {
+                        systemBridge.setVoiceRoomVideoActive(callId, true)
+                    }.getOrDefault(VoiceFgsCameraResult.UNAVAILABLE)
+                    when (fgsResult) {
+                        VoiceFgsCameraResult.DENIED -> {
+                            cameraActuallyOn = false
+                            cameraProblem = VoiceVideoProblem.CAMERA_DENIED
+                        }
+                        VoiceFgsCameraResult.UNAVAILABLE -> {
+                            cameraActuallyOn = false
+                            cameraProblem = VoiceVideoProblem.CAMERA_UNAVAILABLE
+                        }
+                        VoiceFgsCameraResult.GRANTED -> {
+                            val validBeforeCapture = synchronized(lock) {
+                                isCameraStartStillValidLocked(gen, handle, desired.cameraIntentGen)
+                            }
+                            if (!validBeforeCapture) {
+                                runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
+                                cameraStartAbortedMidFlight = true
+                            } else {
+                                try {
+                                    val published = mediaEngine.setCameraEnabled(handle, true, wantCameraFacing)
+                                    cameraActuallyOn = published
+                                    if (!published) {
+                                        cameraProblem = VoiceVideoProblem.CAMERA_UNAVAILABLE
+                                    }
+                                } catch (cameraEx: VoiceCameraException) {
+                                    cameraActuallyOn = false
+                                    cameraProblem = cameraEx.problem
+                                } catch (_: Exception) {
+                                    cameraActuallyOn = false
+                                    cameraProblem = VoiceVideoProblem.CAMERA_UNAVAILABLE
+                                }
+                                if (!cameraActuallyOn) {
+                                    val stopped = runCatching {
+                                        mediaEngine.setCameraEnabled(handle, false, wantCameraFacing)
+                                    }.getOrDefault(false)
+                                    runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
+                                    if (!stopped) {
+                                        failClosedCameraDisableFailed(gen, callId, target, handle)
+                                        return
+                                    }
+                                }
+                            }
+                        }
                     }
-                } catch (cameraEx: VoiceCameraException) {
-                    cameraActuallyOn = false
-                    cameraProblem = cameraEx.problem
-                } catch (_: Exception) {
-                    cameraActuallyOn = false
-                    cameraProblem = VoiceVideoProblem.CAMERA_UNAVAILABLE
                 }
-                if (!cameraActuallyOn) {
-                    runCatching { mediaEngine.setCameraEnabled(handle, false, wantCameraFacing) }
-                    runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
-                }
-            } else if (desired.shouldEnsureCameraOff) {
-                runCatching { mediaEngine.setCameraEnabled(handle, false, wantCameraFacing) }
-                runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
-                cameraActuallyOn = false
             }
 
             // Re-check under lock whether intent changed while the engine call was executing!
@@ -1256,12 +1421,13 @@ class VoiceCallSession private constructor(
                 } else {
                     if (cameraProblem != null) {
                         desiredCameraOn = false
+                        cameraIntentGeneration += 1
                     }
                     lastAppliedCameraOn = cameraActuallyOn
-                    val nowListenOnly = listenOnlyFromGrant ?: snapshot.isListenOnly
+                    val nowListenOnly = authoritativeListenOnly || snapshot.isListenOnly
                     val nowWantMic = !held && !localMuted && !nowListenOnly
                     val nowWantCamera = !held && !nowListenOnly && desiredCameraOn
-                    if (held != wantHeld || nowWantMic != wantMic ||
+                    if (cameraStartAbortedMidFlight || held != wantHeld || nowWantMic != wantMic ||
                         (cameraProblem == null && (nowWantCamera != wantCamera || (nowWantCamera && desiredCameraFacing != wantCameraFacing)))
                     ) {
                         0 // intent changed mid-reconciliation -> loop and re-apply
@@ -1319,8 +1485,11 @@ class VoiceCallSession private constructor(
                     return
                 }
                 -1 -> {
-                    if (markTelecomActive) {
+                    if (cameraActuallyOn || lastAppliedCameraOn) {
                         runCatching { mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT) }
+                        runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
+                    }
+                    if (markTelecomActive) {
                         runCatching { mediaEngine.disconnect(handle) }
                     }
                     return
@@ -1332,6 +1501,26 @@ class VoiceCallSession private constructor(
         failClosedMediaDisableFailed(gen, callId, target, handle)
     }
 
+    private fun failClosedCameraDisableFailed(
+        gen: Long,
+        callId: String,
+        target: VoiceCallTarget,
+        handle: Any,
+    ) {
+        // Disconnect and release the handle synchronously on the serial media thread so hardware
+        // capture cannot stay active while UI reports camera OFF.
+        runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
+        runCatching { mediaEngine.disconnect(handle) }
+        endWithProblem(
+            gen = gen,
+            callId = callId,
+            target = target,
+            problem = VoiceCallProblem.UNAVAILABLE,
+            videoProblem = VoiceVideoProblem.CAMERA_UNAVAILABLE,
+            explicitHandle = handle,
+        )
+    }
+
     private fun failClosedMediaDisableFailed(
         gen: Long,
         callId: String,
@@ -1340,6 +1529,7 @@ class VoiceCallSession private constructor(
     ) {
         // Disconnect handle synchronously on the serial media thread first so capture stops immediately!
         runCatching { mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT) }
+        runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
         runCatching { mediaEngine.disconnect(handle) }
         endWithProblem(gen, callId, target, VoiceCallProblem.UNAVAILABLE, explicitHandle = handle)
     }
@@ -1416,17 +1606,26 @@ class VoiceCallSession private constructor(
                 desiredCameraOn = false
                 desiredCameraFacing = VoiceCameraFacing.FRONT
                 lastAppliedCameraOn = false
+                cameraIntentGeneration += 1
                 gaveUp = true
                 publishLocked(
                     snapshot.copy(
                         phase = VoiceSessionPhase.ENDED,
+                        callId = null,
                         problem = fallbackProblem,
                         cameraState = VoiceCameraState.OFF,
+                        cameraFacing = VoiceCameraFacing.FRONT,
                         videos = emptyList(),
                         pinnedVideoKey = null,
                     )
                 )
             } else {
+                // P0-01 privacy invariant: never carry camera intent across a disconnection or
+                // automatic rejoin; require an explicit fresh user action on the replacement connection.
+                desiredCameraOn = false
+                desiredCameraFacing = VoiceCameraFacing.FRONT
+                lastAppliedCameraOn = false
+                cameraIntentGeneration += 1
                 val nextAttempt = attemptIndex + 1
                 val nextPhase = if (held) VoiceSessionPhase.HELD else VoiceSessionPhase.RECONNECTING
                 publishLocked(
@@ -1434,6 +1633,10 @@ class VoiceCallSession private constructor(
                         phase = nextPhase,
                         reconnectAttempt = nextAttempt,
                         problem = fallbackProblem,
+                        cameraState = VoiceCameraState.OFF,
+                        cameraFacing = VoiceCameraFacing.FRONT,
+                        videos = snapshot.videos.filterNot { it.isLocal },
+                        pinnedVideoKey = null,
                     )
                 )
                 val delayMs = rejoinDelayMs(attemptIndex, randomUnit)
@@ -1444,7 +1647,10 @@ class VoiceCallSession private constructor(
                                 activeMediaHandle.also { activeMediaHandle = null }
                             }
                             if (staleHandle != null) {
-                                enqueueMedia { runCatching { mediaEngine.disconnect(staleHandle) } }
+                                enqueueMedia {
+                                    runCatching { mediaEngine.setCameraEnabled(staleHandle, false, VoiceCameraFacing.FRONT) }
+                                    runCatching { mediaEngine.disconnect(staleHandle) }
+                                }
                             }
                             performGrantAndConnect(gen, callId, target, isReconnect = true)
                         }
@@ -1454,8 +1660,14 @@ class VoiceCallSession private constructor(
         }
         if (gaveUp) {
             teardownHandleAsync(callId, releaseHandle)
-        } else if (releaseHandle != null) {
-            enqueueMedia { runCatching { mediaEngine.disconnect(releaseHandle) } }
+        } else {
+            runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
+            if (releaseHandle != null) {
+                enqueueMedia {
+                    runCatching { mediaEngine.setCameraEnabled(releaseHandle, false, VoiceCameraFacing.FRONT) }
+                    runCatching { mediaEngine.disconnect(releaseHandle) }
+                }
+            }
         }
     }
 
@@ -1464,6 +1676,7 @@ class VoiceCallSession private constructor(
         callId: String,
         target: VoiceCallTarget,
         problem: VoiceCallProblem,
+        videoProblem: VoiceVideoProblem? = null,
         explicitHandle: Any? = null,
     ) {
         val prevHandle: Any?
@@ -1483,11 +1696,13 @@ class VoiceCallSession private constructor(
                 desiredCameraOn = false
                 desiredCameraFacing = VoiceCameraFacing.FRONT
                 lastAppliedCameraOn = false
+                cameraIntentGeneration += 1
                 publishLocked(
                     VoiceCallSnapshot(
                         phase = VoiceSessionPhase.ENDED,
                         target = target,
                         problem = problem,
+                        videoProblem = videoProblem,
                         audioRoute = snapshot.audioRoute,
                         availableRoutes = snapshot.availableRoutes,
                     )

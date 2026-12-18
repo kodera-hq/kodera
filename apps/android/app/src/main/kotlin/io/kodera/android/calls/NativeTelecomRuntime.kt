@@ -37,8 +37,10 @@ import io.kodera.android.client.NativeCallPresenter
 import io.kodera.android.client.NativeCallWakeData
 import io.kodera.android.client.VoiceAudioRoute
 import io.kodera.android.client.VoiceCallSession
+import io.kodera.android.client.VoiceFgsCameraResult
 import io.kodera.android.client.VoiceSystemCallBridge
 import io.kodera.android.domain.NativeRingPhase
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
@@ -294,9 +296,14 @@ class NativeTelecomRuntime(private val context: Context, val coordinator: Native
  *   (`requestCallEndpointChange` / `setAudioRoute`); falls back to `AudioManager` only when
  *   Telecom is unavailable.
  */
-class VoiceRoomTelecomBridge(
+class VoiceRoomTelecomBridge internal constructor(
     context: Context,
+    private val mainDispatcher: ((() -> Unit) -> Unit)? = null,
+    private val foregroundStarter: ((Service, Int, Notification, Int) -> Unit)? = null,
+    private val fgsAckTimeoutMs: Long = FGS_ACK_TIMEOUT_MS,
 ) : VoiceSystemCallBridge {
+
+    constructor(context: Context) : this(context, null, null, FGS_ACK_TIMEOUT_MS)
 
     private val appContext = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -484,22 +491,51 @@ class VoiceRoomTelecomBridge(
         }
     }
 
-    override fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean) {
-        onMain {
+    override fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean): VoiceFgsCameraResult {
+        return runOnMainAcknowledged {
             val channelName: String
             val connection: KoderaVoiceRoomConnection?
             val service: Service?
             synchronized(lock) {
-                val entry = activeCall?.takeIf { it.callId == callId } ?: return@onMain
-                entry.videoActive = videoActive
+                val entry = activeCall?.takeIf { it.callId == callId } ?: return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
                 channelName = entry.channelName
                 connection = activeConnection
                 service = foregroundService
+                if (!videoActive) {
+                    entry.videoActive = false
+                }
             }
-            connection?.applyVideoActive(videoActive)
-            if (service != null) {
-                applyForegroundServiceTypes(service, callId, channelName, videoActive)
+            if (!videoActive) {
+                connection?.applyVideoActive(false)
+                if (service != null) {
+                    applyForegroundServiceTypes(service, callId, channelName, videoActive = false)
+                }
+                return@runOnMainAcknowledged VoiceFgsCameraResult.GRANTED
             }
+
+            val hasCamera = appContext.checkSelfPermission(Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!hasCamera) {
+                return@runOnMainAcknowledged VoiceFgsCameraResult.DENIED
+            }
+            if (service == null) {
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+            }
+            val result = applyForegroundServiceTypes(service, callId, channelName, videoActive = true)
+            if (result != VoiceFgsCameraResult.GRANTED) {
+                return@runOnMainAcknowledged result
+            }
+            val stillActive = synchronized(lock) {
+                val entry = activeCall?.takeIf { it.callId == callId } ?: return@synchronized false
+                entry.videoActive = true
+                true
+            }
+            if (!stillActive) {
+                applyForegroundServiceTypes(service, callId, channelName, videoActive = false)
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+            }
+            connection?.applyVideoActive(true)
+            VoiceFgsCameraResult.GRANTED
         }
     }
 
@@ -572,26 +608,43 @@ class VoiceRoomTelecomBridge(
         callId: String,
         channelName: String,
         videoActive: Boolean,
-    ) {
+    ): VoiceFgsCameraResult {
         ensureNotificationChannel()
         val notification = ongoingNotification(callId, channelName)
-        if (Build.VERSION.SDK_INT >= 30) {
+        return if (Build.VERSION.SDK_INT >= 30) {
             val hasMic = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
             val hasCamera = appContext.checkSelfPermission(Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
+            if (videoActive && !hasCamera) {
+                return VoiceFgsCameraResult.DENIED
+            }
             val types = computeForegroundServiceTypes(
                 hasMicPermission = hasMic,
                 hasCameraPermission = hasCamera,
                 videoActive = videoActive,
             )
-            runCatching {
-                service.startForeground(callId.hashCode(), notification, types)
+            try {
+                if (foregroundStarter != null) {
+                    foregroundStarter.invoke(service, callId.hashCode(), notification, types)
+                } else {
+                    service.startForeground(callId.hashCode(), notification, types)
+                }
                 lastForegroundServiceType = types
+                VoiceFgsCameraResult.GRANTED
+            } catch (_: SecurityException) {
+                VoiceFgsCameraResult.DENIED
+            } catch (_: Exception) {
+                VoiceFgsCameraResult.UNAVAILABLE
             }
         } else {
-            runCatching {
+            try {
                 service.startForeground(callId.hashCode(), notification)
+                VoiceFgsCameraResult.GRANTED
+            } catch (_: SecurityException) {
+                VoiceFgsCameraResult.DENIED
+            } catch (_: Exception) {
+                VoiceFgsCameraResult.UNAVAILABLE
             }
         }
     }
@@ -770,18 +823,42 @@ class VoiceRoomTelecomBridge(
     }
 
     private fun onMain(body: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) body() else main.post(body)
+        if (mainDispatcher != null) {
+            mainDispatcher.invoke(body)
+        } else if (Looper.myLooper() == Looper.getMainLooper()) {
+            body()
+        } else {
+            main.post(body)
+        }
+    }
+
+    private fun runOnMainAcknowledged(body: () -> VoiceFgsCameraResult): VoiceFgsCameraResult {
+        if (mainDispatcher == null && Looper.myLooper() == Looper.getMainLooper()) {
+            return body()
+        }
+        val result = AtomicReference(VoiceFgsCameraResult.UNAVAILABLE)
+        val latch = CountDownLatch(1)
+        onMain {
+            try {
+                result.set(body())
+            } finally {
+                latch.countDown()
+            }
+        }
+        val completed = runCatching { latch.await(fgsAckTimeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        return if (completed) result.get() else VoiceFgsCameraResult.UNAVAILABLE
     }
 
     companion object {
         internal val current = AtomicReference<VoiceRoomTelecomBridge?>()
         internal const val ACTION_PIP_TOGGLE_MUTE = "io.kodera.android.calls.PIP_TOGGLE_MUTE"
         internal const val ACTION_PIP_LEAVE = "io.kodera.android.calls.PIP_LEAVE"
+        private const val FGS_ACK_TIMEOUT_MS = 2_000L
         private const val VOICE_ROOM_ACCOUNT_ID = "voice-rooms"
         private const val CHANNEL = "voice-room-calls"
 
-        @Volatile internal var pipToggleMuteHandler: (() -> Unit)? = null
-        @Volatile internal var pipLeaveHandler: (() -> Unit)? = null
+        @Volatile internal var pipToggleMuteHandler: ((String) -> Unit)? = null
+        @Volatile internal var pipLeaveHandler: ((String) -> Unit)? = null
 
         internal fun currentCallId(): String? = current.get()?.let { bridge ->
             synchronized(bridge.lock) { bridge.activeCall?.callId }
@@ -845,18 +922,18 @@ class NativeCallActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE -> {
-                val expectedId = VoiceRoomTelecomBridge.currentCallId()
-                val incomingId = intent.getStringExtra(NativeTelecomRuntime.CALL_ID)
-                if (expectedId == null || incomingId == expectedId) {
-                    VoiceRoomTelecomBridge.pipToggleMuteHandler?.invoke()
+                val expectedId = VoiceRoomTelecomBridge.currentCallId() ?: return
+                val incomingId = intent.getStringExtra(NativeTelecomRuntime.CALL_ID) ?: return
+                if (incomingId == expectedId) {
+                    VoiceRoomTelecomBridge.pipToggleMuteHandler?.invoke(incomingId)
                 }
                 return
             }
             VoiceRoomTelecomBridge.ACTION_PIP_LEAVE -> {
-                val expectedId = VoiceRoomTelecomBridge.currentCallId()
-                val incomingId = intent.getStringExtra(NativeTelecomRuntime.CALL_ID)
-                if (expectedId == null || incomingId == expectedId) {
-                    VoiceRoomTelecomBridge.pipLeaveHandler?.invoke()
+                val expectedId = VoiceRoomTelecomBridge.currentCallId() ?: return
+                val incomingId = intent.getStringExtra(NativeTelecomRuntime.CALL_ID) ?: return
+                if (incomingId == expectedId) {
+                    VoiceRoomTelecomBridge.pipLeaveHandler?.invoke(incomingId)
                 }
                 return
             }

@@ -1,7 +1,11 @@
 package io.kodera.android.ui.screens
 
+import android.content.Context
+import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.testTag
@@ -14,6 +18,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import io.kodera.android.R
+import io.kodera.android.calls.KeyedVideoSurfaceHost
+import io.kodera.android.calls.VideoRendererLifecycleAdapter
 import io.kodera.android.client.VoiceAudioRoute
 import io.kodera.android.client.VoiceCallSnapshot
 import io.kodera.android.client.VoiceCallTarget
@@ -181,9 +187,9 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
 
         compose.setContent {
             KoderaTheme {
-                val renderer: VoiceVideoSurfaceRenderer = { feed, isPiP, modifier ->
-                    renderedMirroredStates["${feed.key}:$isPiP"] = !isPiP && feed.isMirrored
-                    Box(modifier = modifier.testTag("surface-${feed.key}-${if (isPiP) "pip" else "stage"}"))
+                val renderer: VoiceVideoSurfaceRenderer = { feed, mirrored, modifier ->
+                    renderedMirroredStates["${feed.key}:$showPip"] = mirrored
+                    Box(modifier = modifier.testTag("surface-${feed.key}-${if (showPip) "pip" else "stage"}"))
                 }
                 if (showPip) {
                     VoiceCallPipOverlay(snapshot = snapshot, videoSurface = renderer)
@@ -219,6 +225,14 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
             assertEquals(false, renderedMirroredStates["k-screen:false"])
         }
 
+        // Pin local camera into spotlight: spotlight MUST be un-mirrored (P2-03)
+        compose.onNodeWithTag("video-tile-k-local").performClick()
+        compose.onNodeWithTag("video-spotlight-k-local").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals("k-local", pinnedKey)
+            assertEquals(false, renderedMirroredStates["k-local:false"])
+        }
+
         // Tap remote camera tile to pin it into spotlight
         compose.onNodeWithTag("video-tile-k-bob").performClick()
         compose.runOnIdle { assertEquals("k-bob", pinnedKey) }
@@ -235,6 +249,94 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
         compose.onNodeWithTag("surface-k-bob-pip").assertIsDisplayed()
         compose.runOnIdle {
             assertEquals(false, renderedMirroredStates["k-bob:true"])
+        }
+
+        // P2-04: When only local camera exists, PiP NEVER falls back to local self-preview
+        snapshot = snapshot.copy(videos = listOf(localCam), pinnedVideoKey = "k-local")
+        compose.onNodeWithTag("voice-pip-audio-placeholder").assertIsDisplayed()
+        compose.onNodeWithTag("surface-k-local-pip").assertDoesNotExist()
+
+        // P2-04: When call ends while in PiP, renders neutral call-ended placeholder
+        snapshot = VoiceCallSnapshot(phase = VoiceSessionPhase.ENDED)
+        compose.onNodeWithTag("voice-pip-ended-placeholder").assertIsDisplayed()
+    }
+
+    @Test
+    fun keyedVideoSurfaceHostDetachesAndReleasesOnSameSidTrackReplacementAndPiPMirrorToggle() {
+        var createCount = 0
+        var updateCount = 0
+        var releaseCount = 0
+        val attachedTokens = mutableListOf<String>()
+        val releasedTokens = mutableListOf<String>()
+        val observedMirrors = mutableListOf<Boolean>()
+
+        val adapter = object : VideoRendererLifecycleAdapter<View, String> {
+            override fun createAndAttach(context: Context, binding: String, mirrored: Boolean, fitInside: Boolean): View {
+                createCount++
+                attachedTokens += binding
+                observedMirrors += mirrored
+                return View(context)
+            }
+
+            override fun update(view: View, mirrored: Boolean, fitInside: Boolean) {
+                updateCount++
+                observedMirrors += mirrored
+            }
+
+            override fun detachAndRelease(view: View, binding: String) {
+                releaseCount++
+                releasedTokens += binding
+            }
+        }
+
+        var visible by mutableStateOf(true)
+        var connId by mutableLongStateOf(1L)
+        var trackToken by mutableIntStateOf(101)
+        var bindingLabel by mutableStateOf("track-v1")
+        var mirrored by mutableStateOf(true)
+
+        compose.setContent {
+            if (visible) {
+                KeyedVideoSurfaceHost(
+                    connectionId = connId,
+                    identityToken = trackToken,
+                    binding = bindingLabel,
+                    mirrored = mirrored,
+                    fitInside = false,
+                    adapter = adapter,
+                )
+            }
+        }
+
+        compose.runOnIdle {
+            assertEquals(1, createCount)
+            assertEquals(0, releaseCount)
+            assertEquals(listOf("track-v1"), attachedTokens)
+        }
+
+        // Mirror toggle (grid -> spotlight / PiP) updates in place without EGL recreate
+        mirrored = false
+        compose.runOnIdle {
+            assertEquals(1, createCount)
+            assertEquals(0, releaseCount)
+            assertEquals(false, observedMirrors.last())
+        }
+
+        // Same-SID track replacement (identityToken changes) cleanly releases old track and attaches new track
+        trackToken = 202
+        bindingLabel = "track-v2"
+        compose.runOnIdle {
+            assertEquals(2, createCount)
+            assertEquals(1, releaseCount)
+            assertEquals(listOf("track-v1"), releasedTokens)
+            assertEquals(listOf("track-v1", "track-v2"), attachedTokens)
+        }
+
+        // Teardown releases final renderer (0 leaks)
+        visible = false
+        compose.runOnIdle {
+            assertEquals(2, releaseCount)
+            assertEquals(listOf("track-v1", "track-v2"), releasedTokens)
         }
     }
 }

@@ -2862,14 +2862,34 @@ class SessionController internal constructor(
         voiceCallSession?.toggleMute()
     }
 
+    fun toggleVoiceMuteForCall(callId: String) {
+        requireMain()
+        voiceCallSession?.toggleMuteForCall(callId)
+    }
+
+    fun leaveVoiceChannelForCall(callId: String) {
+        requireMain()
+        voiceCallSession?.leaveCall(callId)
+    }
+
     fun setVoiceCameraEnabled(enabled: Boolean) {
         requireMain()
         voiceCallSession?.setCameraEnabled(enabled)
     }
 
+    fun setVoiceCameraEnabledForCall(callId: String, callGeneration: Long, enabled: Boolean) {
+        requireMain()
+        voiceCallSession?.setCameraEnabledForCall(callId, callGeneration, enabled)
+    }
+
     fun reportVoiceCameraDenied() {
         requireMain()
         voiceCallSession?.reportCameraPermissionDenied()
+    }
+
+    fun reportVoiceCameraDeniedForCall(callId: String, callGeneration: Long) {
+        requireMain()
+        voiceCallSession?.reportCameraPermissionDeniedForCall(callId, callGeneration)
     }
 
     fun flipVoiceCamera() {
@@ -2915,8 +2935,8 @@ class SessionController internal constructor(
             workerExecutor = workers,
         )
         voiceCallSession = session
-        VoiceRoomTelecomBridge.pipToggleMuteHandler = { main.execute { if (!closed) toggleVoiceMute() } }
-        VoiceRoomTelecomBridge.pipLeaveHandler = { main.execute { if (!closed) leaveVoiceChannel() } }
+        VoiceRoomTelecomBridge.pipToggleMuteHandler = { callId -> main.execute { if (!closed) toggleVoiceMuteForCall(callId) } }
+        VoiceRoomTelecomBridge.pipLeaveHandler = { callId -> main.execute { if (!closed) leaveVoiceChannelForCall(callId) } }
         voiceCallObserver = session.observe {
             val publishLatest = {
                 if (!closed && voiceCallSession === session) {
