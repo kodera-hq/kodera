@@ -18,6 +18,7 @@ from config.environment import (
     INFRASTRUCTURE_NAMES,
     INFRASTRUCTURE_PREFIXES,
     NONCREDENTIAL_METADATA_NAMES,
+    PUSH_WORKER_SECRET_NAMES,
     ImproperlyConfigured as ImproperlyConfigured,
     unadmitted_secret_names,
 )
@@ -57,6 +58,21 @@ def worker_deployment(environment: Mapping[str, str]) -> dict[str, Any]:
     """The worker's fixed entry: the same refusals and a database; it serves no HTTP, so it reads
     no host and no signing key."""
     _refuse_unsafe(environment, "config.settings.deploy_worker")
+    database = _database(environment)
+    database["OPTIONS"] = {**database["OPTIONS"], **WORKER_CONNECTION}
+    return {"DATABASES": {"default": database}}
+
+
+def push_worker_deployment(environment: Mapping[str, str]) -> dict[str, Any]:
+    """Isolated command-only entry for `dispatch_push`.
+
+    Admits only `PUSH_WORKER_SECRET_NAMES` beyond the shared deployed refusals so the API profile
+    (`config.settings.deploy`) continues to refuse APNs and FCM credential selectors at startup.
+    """
+    filtered = {
+        name: value for name, value in environment.items() if name not in PUSH_WORKER_SECRET_NAMES
+    }
+    _refuse_unsafe(filtered, "config.settings.deploy_push_worker")
     database = _database(environment)
     database["OPTIONS"] = {**database["OPTIONS"], **WORKER_CONNECTION}
     return {"DATABASES": {"default": database}}

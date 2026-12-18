@@ -152,6 +152,8 @@ def _child(
         # The worker's profile loads only in a process that entered the worker's boundary.
         environment["DATABASE_URL"] = "postgresql://synthetic:synthetic-pass@db/kodera_server"
         script = WORKER_BOOT + script
+    elif settings_module == "config.settings.deploy_push_worker":
+        environment["DATABASE_URL"] = "postgresql://synthetic:synthetic-pass@db/kodera_server"
     path = [str(ROOT)] if extra_path is None else [str(extra_path), str(ROOT)]
     environment.update(
         {"DJANGO_SETTINGS_MODULE": settings_module, "PYTHONPATH": os.pathsep.join(path), **inputs}

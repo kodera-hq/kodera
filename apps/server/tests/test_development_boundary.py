@@ -92,6 +92,7 @@ def assert_image_boundary(ignore):
         "job_queue.py",
         "deploy_operator.py",
         "deploy_worker.py",
+        "deploy_push_worker.py",
     ):
         assert "config/settings/" + name in ignore[included + 1 :], (
             "the image carries "

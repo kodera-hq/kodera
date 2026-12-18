@@ -665,7 +665,13 @@ def test_no_settings_module_removes_a_control_from_a_serving_profile():
         for path in (ROOT / "config/settings").glob("*.py")
         if "MIDDLEWARE" in path.read_text()
     )
-    assert naming == ["base.py", "customer_http.py", "deploy_operator.py", "deploy_worker.py"]
+    assert naming == [
+        "base.py",
+        "customer_http.py",
+        "deploy_operator.py",
+        "deploy_push_worker.py",
+        "deploy_worker.py",
+    ]
     assert _only_appends_quota_middleware((ROOT / "config/settings/customer_http.py").read_text())
 
 

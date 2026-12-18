@@ -33,7 +33,7 @@ client to fetch its inbox over authenticated HTTPS. There is no encrypted payloa
 to construct for this empty-body mode. The subscription's encryption keys remain
 validated and sealed for protocol compatibility.
 
-Run the bounded worker command `python manage.py dispatch_push --settings config.settings.deploy --key-file
+Run the bounded worker command `python manage.py dispatch_push --settings config.settings.deploy_push_worker --key-file
 /run/kodera/push-vapid.pem --subject mailto:operations@example.org --max-jobs 100`
 in its separately provisioned worker process. It reloads the application signing
 key for each claimed job and requires its public point to match discovery. The
@@ -95,19 +95,27 @@ octal/hex/short IPv4 forms such as `127.1`, `0177.0.0.1`, `0x7f000001`, and `::f
 
 ### Isolated worker delivery (`dispatch_push`)
 
-`apps/notifications/providers.py` and `apps/notifications/dispatcher.py` are excluded from the
-customer-facing API container image (`.dockerignore` + `test_development_boundary.py`). Only the
-separately provisioned `dispatch_push` worker loads native provider credentials via
+`apps/notifications/providers.py`, `apps/notifications/dispatcher.py`, and
+`config/settings/deploy_push_worker.py` are excluded from the customer-facing API container image
+(`.dockerignore` + `test_development_boundary.py`). Run the worker with
+`DJANGO_SETTINGS_MODULE=config.settings.deploy_push_worker`, which admits the worker-only provider
+selectors while `config.settings.deploy` continues to refuse APNs and FCM credentials at startup.
+Only the separately provisioned `dispatch_push` worker loads native provider credentials via
 `providers.load_provider_registry_from_env()`:
 - APNs (optional, all-or-none): `KODERA_APNS_KEY_FILE` (`.p8` P-256 key, bounded `<= 16 KiB`),
   `KODERA_APNS_KEY_ID`, `KODERA_APNS_TEAM_ID`. Uses a persistent HTTP/2 `httpx.Client` with bounded
   `16 KiB` streaming response reads, cached ES256 JWTs (invalidated on `403 ExpiredProviderToken`),
-  `apns-push-type: alert` + `aps.alert.loc-key = "push.new_message"` + `mutable-content: 1` when
-  `event_id` is present (triggering `UNNotificationServiceExtension` with zero plaintext), and
-  `apns-push-type: background` + `apns-priority: 5` + `content-available: 1` when `event_id` is absent.
+  `apns-push-type: alert` + `aps.alert.loc-key = "push.new_message"` + `mutable-content: 1` (plus
+  optional `badge`) when `event_id` is present (triggering `UNNotificationServiceExtension` with
+  zero plaintext), and `apns-push-type: background` + `apns-priority: 5` + strictly
+  `aps: {"content-available": 1}` (no `badge` or `alert`) when `event_id` is absent.
+  **Cross-lane rollout prerequisite:** do not provision live APNs credentials in production until
+  the iOS app bundle (`A4.3b` / `IO4`) ships the localized `"push.new_message"` string key in
+  `Localizable.xcstrings`.
 - FCM HTTP v1 (optional): `KODERA_FCM_SERVICE_ACCOUNT_FILE` (bounded `<= 32 KiB`). Exchanges cached
-  RS256 OAuth2 tokens outside the cache lock, sends strictly data-only messages (no `notification`
-  block), and classifies `dead` only on explicit structured `errorCode == "UNREGISTERED"`.
+  RS256 OAuth2 tokens outside the cache lock (invalidated on HTTP `401`), sends strictly data-only
+  messages (no `notification` block), and classifies `dead` only on explicit structured
+  `error.details[].errorCode == "UNREGISTERED"`.
 - UnifiedPush: always enabled via SSRF-pinned `apps.media.outbound.request(..., pool="push")`.
 - Permanent provider rejections (`dead`) durably revoke exact `(pk, version)` subscriptions and
   rotate `version` so subsequent Synapse calls immediately observe the revocation and receive the

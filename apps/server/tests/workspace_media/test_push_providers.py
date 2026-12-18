@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import http.client
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -99,6 +105,38 @@ def test_apns_sender_alert_vs_background_headers_payload_and_jwt_rotation():
     now[0] += 3600
     sender.send(token=token, app_id="io.kodera.app", environment="production", wakeup=alert_wakeup)
     assert calls[2][1]["authorization"] != headers["authorization"]
+
+
+@pytest.mark.parametrize("unread", [0, 4])
+def test_apns_background_payload_strictly_omits_badge_and_alert(unread: int):
+    calls: list[tuple[str, dict[str, str], bytes]] = []
+
+    def transport(url: str, headers: dict[str, str], body: bytes) -> providers.ProviderHttpResponse:
+        calls.append((url, headers, body))
+        return providers.ProviderHttpResponse(status=200)
+
+    sender = providers.Http2ApnsSender(
+        key_id="KEY1234567",
+        team_id="TEAM123456",
+        private_key=_apns_key(),
+        transport=transport,
+    )
+    res = sender.send(
+        token="b" * 64,
+        app_id="io.kodera.app",
+        environment="production",
+        wakeup=providers.PushWakeupMetadata(event_id=None, unread=unread, prio="high"),
+    )
+    assert res == providers.DeliveryResult("delivered")
+    assert len(calls) == 1
+    _, headers, raw_body = calls[0]
+    assert headers["apns-push-type"] == "background"
+    assert headers["apns-priority"] == "5"
+    payload = json.loads(raw_body.decode("utf-8"))
+    assert payload == {"aps": {"content-available": 1}}
+    assert "badge" not in payload["aps"]
+    assert "alert" not in payload["aps"]
+    assert "mutable-content" not in payload["aps"]
 
 
 def test_apns_invalidates_cached_jwt_on_403_expired_provider_token():
@@ -316,9 +354,10 @@ def test_fcm_sender_exchanges_cached_rs256_oauth_without_holding_lock():
             b'{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}',
             "dead",
         ),
-        # Bare HTTP 404 or NOT_FOUND without explicit UNREGISTERED must NOT wipe device token!
+        # Bare HTTP 404 or NOT_FOUND / top-level status without details[].errorCode must NOT wipe token!
         (404, b"<html>Not Found</html>", "refused"),
         (404, b'{"error":{"status":"NOT_FOUND","message":"Project not found"}}', "refused"),
+        (404, b'{"error":{"status":"UNREGISTERED"}}', "refused"),
         # Brittle 400 message substrings must NOT classify as dead!
         (
             400,
@@ -351,6 +390,65 @@ def test_fcm_response_classification_strict_unregistered_only(
     assert res.outcome == expected_outcome
     if expected_outcome == "retry":
         assert res.retry_after == 45
+
+
+def test_fcm_invalidates_oauth_on_401_and_catches_http_client_exceptions():
+    oauth_calls = 0
+    fcm_calls = 0
+
+    def token_transport(_u: str, _h: dict[str, str], _b: bytes) -> providers.ProviderHttpResponse:
+        nonlocal oauth_calls
+        oauth_calls += 1
+        return providers.ProviderHttpResponse(
+            status=200,
+            body=json.dumps({"access_token": f"tok-{oauth_calls}", "expires_in": 3600}).encode(),
+        )
+
+    def fcm_transport(_u: str, _h: dict[str, str], _b: bytes) -> providers.ProviderHttpResponse:
+        nonlocal fcm_calls
+        fcm_calls += 1
+        if fcm_calls == 1:
+            return providers.ProviderHttpResponse(
+                status=401, body=b'{"error":{"status":"UNAUTHENTICATED"}}'
+            )
+        if fcm_calls == 2:
+            raise http.client.IncompleteRead(b"truncated")
+        return providers.ProviderHttpResponse(status=200, body=b'{"name":"ok"}')
+
+    sender = providers.HttpFcmSender(
+        project_id="kodera-test-proj",
+        client_email="push@kodera-test-proj.iam.gserviceaccount.com",
+        private_key=_fcm_key(),
+        token_transport=token_transport,
+        transport=fcm_transport,
+    )
+    wakeup = providers.PushWakeupMetadata(event_id="$ev_401")
+    token = "fcm_token_" + "q" * 40
+
+    first = sender.send(token=token, app_id="io.kodera.app.android", wakeup=wakeup)
+    assert first == providers.DeliveryResult("retry", 1, "oauth-token-expired")
+    assert oauth_calls == 1
+
+    # Second send must re-exchange OAuth token (invalidated by 401) and catch IncompleteRead cleanly.
+    second = sender.send(token=token, app_id="io.kodera.app.android", wakeup=wakeup)
+    assert second == providers.DeliveryResult("retry", 60, "transport-error")
+    assert oauth_calls == 2
+
+    third = sender.send(token=token, app_id="io.kodera.app.android", wakeup=wakeup)
+    assert third == providers.DeliveryResult("delivered")
+    assert oauth_calls == 2
+
+    # UnifiedPush also catches http.client.HTTPException cleanly without aborting worker batches.
+    def broken_up(_u: str, _h: dict[str, str], _b: bytes) -> providers.ProviderHttpResponse:
+        raise http.client.IncompleteRead(b"half")
+
+    up_sender = providers.HttpUnifiedPushSender(transport=broken_up)
+    up_res = up_sender.send(
+        endpoint="https://ntfy.example.org/topic-broken",
+        app_id="io.kodera.app.foss",
+        wakeup=wakeup,
+    )
+    assert up_res == providers.DeliveryResult("retry", 60, "transport-error")
 
 
 @pytest.mark.parametrize(
@@ -536,3 +634,119 @@ def test_load_provider_registry_from_env_wires_apns_fcm_and_unifiedpush(tmp_path
         )
     finally:
         registry.close()
+
+
+def test_deploy_push_worker_profile_admits_apns_fcm_while_deploy_api_refuses(tmp_path: Path):
+    server_root = Path(__file__).resolve().parents[2]
+    apns_file = tmp_path / "apns.p8"
+    apns_file.write_bytes(
+        _apns_key().private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    fcm_pem = (
+        _fcm_key()
+        .private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        .decode("ascii")
+    )
+    fcm_file = tmp_path / "fcm.json"
+    fcm_file.write_text(
+        json.dumps(
+            {
+                "project_id": "kodera-worker-test",
+                "client_email": "push@kodera-worker-test.iam.gserviceaccount.com",
+                "private_key": fcm_pem,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    worker_script = (
+        "import django, json, os; django.setup(); "
+        "from apps.notifications import providers; "
+        "reg = providers.load_provider_registry_from_env(os.environ); "
+        "print(json.dumps({'apns': reg.apns is not None, 'fcm': reg.fcm is not None, 'up': reg.unifiedpush is not None})); "
+        "reg.close()"
+    )
+    worker_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "PYTHONPATH": str(server_root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "DJANGO_SETTINGS_MODULE": "config.settings.deploy_push_worker",
+        "DATABASE_URL": "postgresql://synthetic:synthetic-pass@private-db.test/core",
+        "KODERA_NOTIFICATION_SEAL_KEY": base64.urlsafe_b64encode(b"a" * 32).decode("ascii"),
+        "KODERA_APNS_KEY_FILE": str(apns_file),
+        "KODERA_APNS_KEY_ID": "ABCD123456",
+        "KODERA_APNS_TEAM_ID": "TEAM987654",
+        "KODERA_APNS_BUNDLE_ID": "io.kodera.app",
+        "KODERA_FCM_PROJECT_ID": "kodera-worker-test",
+        "KODERA_FCM_SERVICE_ACCOUNT_FILE": str(fcm_file),
+    }
+    worker_proc = subprocess.run(  # noqa: S603 - fixed interpreter and inline script
+        [sys.executable, "-B", "-c", worker_script],
+        cwd=server_root,
+        env=worker_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert worker_proc.returncode == 0, worker_proc.stderr[-2000:]
+    assert json.loads(worker_proc.stdout.strip().splitlines()[-1]) == {
+        "apns": True,
+        "fcm": True,
+        "up": True,
+    }
+
+    # The push worker still enforces ADR-0003 banned/unlisted credential refusals.
+    for forbidden_name in ("SCW_SECRET_KEY", "VAULT_TOKEN"):
+        refused_worker = subprocess.run(  # noqa: S603
+            [sys.executable, "-B", "-c", "import django; django.setup()"],
+            cwd=server_root,
+            env={**worker_env, forbidden_name: "synthetic-secret"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert refused_worker.returncode != 0
+        assert (
+            refused_worker.stderr.strip().splitlines()[-1]
+            == "django.core.exceptions.ImproperlyConfigured: Deployment configuration refused"
+        )
+
+    # The customer-facing API profile (`config.settings.deploy`) MUST still refuse APNs/FCM selectors.
+    api_base_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "PYTHONPATH": str(server_root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "DJANGO_SETTINGS_MODULE": "config.settings.deploy",
+        "DJANGO_SECRET_KEY": "synthetic-deployment-only-" + "abc0123456789" * 5,
+        "DJANGO_ALLOWED_HOSTS": "api.synthetic.test",
+        "DATABASE_URL": "postgresql://synthetic:synthetic-pass@private-db.test/core",
+    }
+    for worker_only_var, worker_only_val in (
+        ("KODERA_APNS_KEY_FILE", str(apns_file)),
+        ("KODERA_APNS_KEY_ID", "ABCD123456"),
+        ("KODERA_FCM_SERVICE_ACCOUNT_FILE", str(fcm_file)),
+    ):
+        refused_api = subprocess.run(  # noqa: S603
+            [sys.executable, "-B", "-c", "import django; django.setup()"],
+            cwd=server_root,
+            env={**api_base_env, worker_only_var: worker_only_val},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert refused_api.returncode != 0, f"deploy API unexpectedly booted with {worker_only_var}"
+        assert (
+            refused_api.stderr.strip().splitlines()[-1]
+            == "django.core.exceptions.ImproperlyConfigured: Deployment configuration refused"
+        )

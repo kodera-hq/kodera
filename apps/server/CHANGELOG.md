@@ -16,13 +16,16 @@ Status: Active
   HMAC-SHA256 `pushkey_digest` (capped at 16 candidates per device with optional `organisation_id`
   filtering), enforces foreground presence suppression and definitive-vs-transient eligibility,
   enqueues opaque wakeup metadata into `PushOutbox` for asynchronous delivery by the isolated
-  `dispatch_push` worker (keeping `providers.py` and all APNs/FCM credentials out of the API
-  container image per ADR-0003), and returns exact Sygnal `{"rejected": [...]}` payloads. Worker
-  adapters (`Http2ApnsSender` over persistent `httpx[http2]`, `HttpFcmSender`, and SSRF-pinned
-  `HttpUnifiedPushSender`) are wired via `load_provider_registry_from_env()` in `dispatch_push`.
-  **Upgrade step:** apply notifications migration `0005_native_push_subscriptions` and update
-  `kodera_api` column grants (`transport`, `app_id`, `pushkey_digest` on
-  `notifications_pushsubscription`) before serving this release.
+  `dispatch_push` worker running with `DJANGO_SETTINGS_MODULE=config.settings.deploy_push_worker`
+  (keeping `providers.py`, `dispatcher.py`, `deploy_push_worker.py`, and all APNs/FCM credentials
+  out of the API container image per ADR-0003), and returns exact Sygnal `{"rejected": [...]}`
+  payloads. Worker adapters (`Http2ApnsSender` over persistent `httpx[http2]`, `HttpFcmSender`, and
+  SSRF-pinned `HttpUnifiedPushSender`) are wired via `load_provider_registry_from_env()` in
+  `dispatch_push`.
+  **Upgrade step:** apply notifications migrations `0005_native_push_subscriptions` (persistent
+  `DEFAULT` columns for rolling-deploy compatibility) and `0006_native_push_indexes` (concurrent
+  lookup and active-event deduplication indexes) and update `kodera_api` column grants (`transport`,
+  `app_id`, `pushkey_digest` on `notifications_pushsubscription`) before serving this release.
 
 - Core API 0.76.0 adds per-channel `can_invite` on `WorkspaceChannel` and workspace-level caller
   capabilities (`can_invite`, `can_create_channel`, `can_manage_workspace`, omitted while

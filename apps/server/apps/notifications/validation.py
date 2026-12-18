@@ -92,3 +92,13 @@ def validate_unifiedpush_endpoint(endpoint: Any, *, resolve: bool = True) -> str
                 else:
                     outbound.addresses(destination, time.monotonic() + 3)
     return destination.url
+
+
+def canonicalize_pushkey_for_lookup(pushkey: str) -> str:
+    """Canonicalize UnifiedPush HTTPS pushkeys to match `validate_unifiedpush_endpoint` storage."""
+    if pushkey.lower().startswith("https://"):
+        try:
+            return validate_unifiedpush_endpoint(pushkey, resolve=False)
+        except (NativeSubscriptionError, outbound.BlockedTargetError, ValueError):
+            return pushkey
+    return pushkey

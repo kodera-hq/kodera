@@ -16,27 +16,27 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name="pushsubscription",
             name="transport",
-            field=models.TextField(default="webpush"),
+            field=models.TextField(db_default="webpush", default="webpush"),
         ),
         migrations.AddField(
             model_name="pushsubscription",
             name="app_id",
-            field=models.TextField(blank=True, default=""),
+            field=models.TextField(blank=True, db_default="", default=""),
         ),
         migrations.AddField(
             model_name="pushsubscription",
             name="pushkey_digest",
-            field=models.TextField(blank=True, default=""),
+            field=models.TextField(blank=True, db_default="", default=""),
         ),
         migrations.AddField(
             model_name="pushoutbox",
             name="event_id",
-            field=models.TextField(blank=True, default=""),
+            field=models.TextField(blank=True, db_default="", default=""),
         ),
         migrations.AddField(
             model_name="pushoutbox",
             name="room_id",
-            field=models.TextField(blank=True, default=""),
+            field=models.TextField(blank=True, db_default="", default=""),
         ),
         migrations.AddField(
             model_name="pushoutbox",
@@ -46,21 +46,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name="pushoutbox",
             name="priority",
-            field=models.TextField(default="high"),
-        ),
-        migrations.AddIndex(
-            model_name="pushsubscription",
-            index=models.Index(
-                fields=["pushkey_digest", "app_id"],
-                name="push_sub_pushkey_app_idx",
-            ),
-        ),
-        migrations.AddIndex(
-            model_name="pushoutbox",
-            index=models.Index(
-                fields=["subscription", "event_id"],
-                name="push_outbox_sub_event_idx",
-            ),
+            field=models.TextField(db_default="high", default="high"),
         ),
         migrations.AddConstraint(
             model_name="pushsubscription",

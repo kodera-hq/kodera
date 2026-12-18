@@ -18,7 +18,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from apps.media.context import RefusalError
@@ -207,7 +207,29 @@ def _enqueue_outbox_wakeup(
     event_id = wakeup.event_id or ""
     room_id = wakeup.room_id or ""
     now = timezone.now()
-    with transaction.atomic():
+    try:
+        with transaction.atomic():
+            if (
+                event_id
+                and PushOutbox.objects.filter(
+                    subscription=subscription,
+                    subscription_version=subscription.version,
+                    event_id=event_id,
+                    state__in=("pending", "in_flight"),
+                ).exists()
+            ):
+                return False
+            PushOutbox.objects.create(
+                subscription=subscription,
+                subscription_version=subscription.version,
+                available_at=now,
+                event_id=event_id,
+                room_id=room_id,
+                unread_count=wakeup.unread,
+                priority=wakeup.prio,
+            )
+            return True
+    except IntegrityError:
         if (
             event_id
             and PushOutbox.objects.filter(
@@ -218,16 +240,7 @@ def _enqueue_outbox_wakeup(
             ).exists()
         ):
             return False
-        PushOutbox.objects.create(
-            subscription=subscription,
-            subscription_version=subscription.version,
-            available_at=now,
-            event_id=event_id,
-            room_id=room_id,
-            unread_count=wakeup.unread,
-            priority=wakeup.prio,
-        )
-        return True
+        raise
 
 
 def notify_gateway(raw_body: bytes) -> dict[str, list[str]]:
@@ -239,25 +252,22 @@ def notify_gateway(raw_body: bytes) -> dict[str, list[str]]:
     key = seal_key()
     wakeup, devices = parse_notify_request(raw_body)
 
-    rejected: list[str] = []
-    rejected_seen: set[str] = set()
+    rejected_candidates: list[tuple[str, str]] = []
+    rejected_candidate_seen: set[str] = set()
+    saw_non_rejected: set[str] = set()
     processed_keys: set[tuple[str, str, UUID | None]] = set()
     enqueued_count = 0
     suppressed_count = 0
     transient_count = 0
 
-    def mark_rejected(pushkey: str) -> None:
-        if pushkey not in rejected_seen:
-            rejected_seen.add(pushkey)
-            rejected.append(pushkey)
-
     for device in devices:
-        dedup_key = (device.app_id, device.pushkey, device.organisation_id)
+        lookup_pushkey = validation.canonicalize_pushkey_for_lookup(device.pushkey)
+        dedup_key = (device.app_id, lookup_pushkey, device.organisation_id)
         if dedup_key in processed_keys:
             continue
         processed_keys.add(dedup_key)
 
-        digest = pushkey_digest(key, device.pushkey)
+        digest = pushkey_digest(key, lookup_pushkey)
         qs = (
             PushSubscription.objects.filter(
                 pushkey_digest=digest,
@@ -269,7 +279,9 @@ def notify_gateway(raw_body: bytes) -> dict[str, list[str]]:
         )
         if device.organisation_id is not None:
             qs = qs.filter(organisation_id=device.organisation_id)
-        candidates = list(qs[:MAX_CANDIDATES_PER_DEVICE])
+        raw_candidates = list(qs[: MAX_CANDIDATES_PER_DEVICE + 1])
+        truncated = len(raw_candidates) > MAX_CANDIDATES_PER_DEVICE
+        candidates = raw_candidates[:MAX_CANDIDATES_PER_DEVICE]
 
         eligible_matches: list[PushSubscription] = []
         saw_transient = False
@@ -281,7 +293,7 @@ def notify_gateway(raw_body: bytes) -> dict[str, list[str]]:
                 saw_unseal_error = True
                 continue
             stored = _stored_pushkey(row.transport, material)
-            if not hmac.compare_digest(stored.encode("utf-8"), device.pushkey.encode("utf-8")):
+            if not hmac.compare_digest(stored.encode("utf-8"), lookup_pushkey.encode("utf-8")):
                 continue
             status = subscription_gateway_status(row)
             if status == "eligible":
@@ -290,12 +302,15 @@ def notify_gateway(raw_body: bytes) -> dict[str, list[str]]:
                 saw_transient = True
 
         if not eligible_matches:
-            if saw_transient or saw_unseal_error:
+            if saw_transient or saw_unseal_error or truncated:
                 transient_count += 1
-            else:
-                mark_rejected(device.pushkey)
+                saw_non_rejected.add(lookup_pushkey)
+            elif device.pushkey not in rejected_candidate_seen:
+                rejected_candidate_seen.add(device.pushkey)
+                rejected_candidates.append((device.pushkey, lookup_pushkey))
             continue
 
+        saw_non_rejected.add(lookup_pushkey)
         now = timezone.now()
         unsuppressed = [
             row
@@ -316,6 +331,11 @@ def notify_gateway(raw_body: bytes) -> dict[str, list[str]]:
         if _enqueue_outbox_wakeup(subscription=unsuppressed[0], wakeup=wakeup):
             enqueued_count += 1
 
+    rejected = [
+        raw_pushkey
+        for raw_pushkey, canonical_pushkey in rejected_candidates
+        if canonical_pushkey not in saw_non_rejected
+    ]
     log.info(
         "matrix_push_gateway_processed devices=%d enqueued=%d suppressed=%d transient=%d rejected=%d",
         len(devices),

@@ -7,6 +7,7 @@ import json
 import secrets
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -926,3 +927,352 @@ def test_api_writer_role_runs_native_subscriptions_and_gateway_outbox_enqueue(wo
     finally:
         with pytest.raises(StopIteration):
             next(role_gen)
+
+
+def test_gateway_unifiedpush_canonicalizes_endpoint_across_registration_and_notify(
+    world, configured
+):
+    _, _, _, tokens = world
+    raw_endpoint = "https://Push.example.org:443/topic"
+    canonical_endpoint = "https://push.example.org/topic"
+
+    service.put_subscription(
+        verified=tokens[3],
+        device_id=uuid4(),
+        body={
+            "transport": "unifiedpush",
+            "platform": "android",
+            "endpoint": raw_endpoint,
+            "appId": "io.kodera.app.foss",
+        },
+        request_id=str(uuid4()),
+    )
+
+    first = gateway.notify_gateway(
+        json.dumps(
+            _rich_synapse_payload(
+                [{"app_id": "io.kodera.app.foss", "pushkey": raw_endpoint}],
+                event_id="$ev_up_raw",
+            )
+        ).encode()
+    )
+    second = gateway.notify_gateway(
+        json.dumps(
+            _rich_synapse_payload(
+                [{"app_id": "io.kodera.app.foss", "pushkey": canonical_endpoint}],
+                event_id="$ev_up_canonical",
+            )
+        ).encode()
+    )
+    assert first == {"rejected": []}
+    assert second == {"rejected": []}
+    assert PushOutbox.objects.filter(state="pending").count() == 2
+
+
+def test_gateway_partial_unique_constraint_and_concurrent_savepoint_dedup(world, configured):
+    from django.db import IntegrityError, transaction
+
+    _, _, _, tokens = world
+    apns_token = "88889999" * 8
+    dev_id = uuid4()
+    service.put_subscription(
+        verified=tokens[3],
+        device_id=dev_id,
+        body={
+            "transport": "apns",
+            "platform": "ios",
+            "token": apns_token,
+            "appId": "io.kodera.app",
+        },
+        request_id=str(uuid4()),
+    )
+    sub = PushSubscription.objects.get(device_id=dev_id)
+    wakeup = providers.PushWakeupMetadata(event_id="$ev_unique_race", room_id="!r:kodera.test")
+
+    assert gateway._enqueue_outbox_wakeup(subscription=sub, wakeup=wakeup) is True
+
+    # Direct duplicate active insert is rejected by PostgreSQL partial unique index.
+    with pytest.raises(IntegrityError):
+        with transaction.atomic():
+            PushOutbox.objects.create(
+                subscription=sub,
+                subscription_version=sub.version,
+                available_at=timezone.now(),
+                event_id="$ev_unique_race",
+                room_id="!r:kodera.test",
+                priority="high",
+            )
+
+    # Simulate a concurrent race where `.exists()` missed the row right before `create()` hit IntegrityError.
+    with transaction.atomic():
+        original_filter = PushOutbox.objects.filter
+        calls = 0
+
+        def race_filter(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return PushOutbox.objects.none()
+            return original_filter(*args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(PushOutbox.objects, "filter", race_filter)
+            assert gateway._enqueue_outbox_wakeup(subscription=sub, wakeup=wakeup) is False
+        # Outer transaction must still be healthy after savepoint recovery.
+        assert PushOutbox.objects.filter(event_id="$ev_unique_race").count() == 1
+
+    # Once delivered, the partial unique constraint allows a subsequent retry/redelivery row.
+    PushOutbox.objects.filter(event_id="$ev_unique_race").update(state="delivered")
+    assert gateway._enqueue_outbox_wakeup(subscription=sub, wakeup=wakeup) is True
+    assert PushOutbox.objects.filter(event_id="$ev_unique_race").count() == 2
+
+
+def test_gateway_truncated_candidate_cap_never_rejects_pushkey(world, configured):
+    from apps.identity.models import Identity, User
+    from apps.orgs.models import Membership, Organisation, SlugReservation
+    from apps.workspaces.models import Workspace, WorkspaceMemberRestriction
+
+    apns_token = "abcd1234" * 8
+    key = service.seal_key()
+    digest = service.pushkey_digest(key, apns_token)
+
+    # Create 17 active PushSubscription rows sharing the same (pushkey_digest, app_id):
+    # first 16 belong to banned members (ineligible), 17th belongs to an active member beyond cap.
+    for idx in range(17):
+        slug = f"cap-{idx}-{uuid4().hex[:8]}"
+        org = Organisation.objects.create(
+            slug=slug,
+            realm=slug,
+            name=f"Cap Org {idx}",
+            issuer=f"https://identity.example.org/realms/{slug}",
+            state="active",
+        )
+        SlugReservation.objects.create(
+            organisation=org,
+            slug=slug,
+            namespace="organisation",
+            state="permanent",
+            protected_at=timezone.now(),
+        )
+        workspace = Workspace.objects.create(organisation=org)
+        user = User.objects.create(email=f"cap-{slug}@example.org", enabled=True)
+        Identity.objects.create(
+            user=user,
+            organisation=org,
+            issuer=org.issuer,
+            realm=slug,
+            subject=f"cap-sub-{slug}",
+            email=user.email,
+            enabled=True,
+        )
+        member = Membership.objects.create(
+            organisation=org,
+            user=user,
+            role="org_owner",
+            state="active",
+            accepted_at=timezone.now(),
+        )
+        if idx < 16:
+            WorkspaceMemberRestriction.objects.create(
+                workspace=workspace,
+                membership=member,
+                banned=True,
+                kicked=False,
+            )
+        sub_id = uuid4()
+        version = uuid4()
+        device_id = uuid4()
+        aad = service.associated_v3(
+            SimpleNamespace(
+                id=sub_id,
+                organisation_id=org.id,
+                membership_id=member.id,
+                device_id=device_id,
+                version=version,
+                platform="ios",
+                transport="apns",
+                app_id="io.kodera.app",
+            )
+        )
+        from core import sealing
+
+        sealed = sealing.seal(
+            key,
+            aad,
+            json.dumps({"token": apns_token, "apnsEnvironment": "production"}).encode("utf-8"),
+        )
+        PushSubscription.objects.create(
+            id=sub_id,
+            organisation=org,
+            membership=member,
+            device_id=device_id,
+            platform="ios",
+            transport="apns",
+            app_id="io.kodera.app",
+            version=version,
+            endpoint_digest=service.native_endpoint_digest(
+                key, transport="apns", app_id="io.kodera.app", pushkey=apns_token
+            ),
+            pushkey_digest=digest,
+            sealed_subscription=sealed,
+        )
+
+    res = gateway.notify_gateway(
+        json.dumps(
+            _rich_synapse_payload(
+                [{"app_id": "io.kodera.app", "pushkey": apns_token}],
+                event_id="$ev_truncated_17",
+            )
+        ).encode()
+    )
+    # Candidate scan hit the 16-row truncation cap -> treated as transient, NEVER rejected!
+    assert res == {"rejected": []}
+
+
+def test_gateway_aggregates_per_pushkey_across_mixed_organisations(world, configured):
+    from apps.identity.models import Identity, User
+    from apps.orgs.models import Membership, Organisation, SlugReservation
+    from apps.workspaces.models import Workspace
+    from core import sealing
+
+    org_a, _, members_a, tokens_a = world
+    apns_token = "fedcba98" * 8
+    dev_a = uuid4()
+    service.put_subscription(
+        verified=tokens_a[3],
+        device_id=dev_a,
+        body={
+            "transport": "apns",
+            "platform": "ios",
+            "token": apns_token,
+            "appId": "io.kodera.app",
+        },
+        request_id=str(uuid4()),
+    )
+    # Ban the member in org_a so org_a's scoped entry is definitively rejected.
+    moderation.moderate(
+        verified=tokens_a[2],
+        organisation_id=org_a.id,
+        target_id=members_a[3].id,
+        action="ban",
+        reason="Removed from org A",
+        expires_at=None,
+        request_id=str(uuid4()),
+    )
+    PushOutbox.objects.all().delete()
+
+    # Same pushkey registered in active org_b.
+    slug_b = f"orgb-{uuid4().hex[:8]}"
+    org_b = Organisation.objects.create(
+        slug=slug_b,
+        realm=slug_b,
+        name="Active Org B",
+        issuer=f"https://identity.example.org/realms/{slug_b}",
+        state="active",
+    )
+    SlugReservation.objects.create(
+        organisation=org_b,
+        slug=slug_b,
+        namespace="organisation",
+        state="permanent",
+        protected_at=timezone.now(),
+    )
+    Workspace.objects.create(organisation=org_b)
+    user_b = User.objects.create(email=f"mixed-{slug_b}@example.org", enabled=True)
+    Identity.objects.create(
+        user=user_b,
+        organisation=org_b,
+        issuer=org_b.issuer,
+        realm=slug_b,
+        subject=f"mixed-sub-{slug_b}",
+        email=user_b.email,
+        enabled=True,
+    )
+    member_b = Membership.objects.create(
+        organisation=org_b,
+        user=user_b,
+        role="org_owner",
+        state="active",
+        accepted_at=timezone.now(),
+    )
+    key = service.seal_key()
+    sub_b_id = uuid4()
+    ver_b = uuid4()
+    dev_b = uuid4()
+    aad_b = service.associated_v3(
+        SimpleNamespace(
+            id=sub_b_id,
+            organisation_id=org_b.id,
+            membership_id=member_b.id,
+            device_id=dev_b,
+            version=ver_b,
+            platform="ios",
+            transport="apns",
+            app_id="io.kodera.app",
+        )
+    )
+    PushSubscription.objects.create(
+        id=sub_b_id,
+        organisation=org_b,
+        membership=member_b,
+        device_id=dev_b,
+        platform="ios",
+        transport="apns",
+        app_id="io.kodera.app",
+        version=ver_b,
+        endpoint_digest=service.native_endpoint_digest(
+            key, transport="apns", app_id="io.kodera.app", pushkey=apns_token
+        ),
+        pushkey_digest=service.pushkey_digest(key, apns_token),
+        sealed_subscription=sealing.seal(
+            key,
+            aad_b,
+            json.dumps({"token": apns_token, "apnsEnvironment": "production"}).encode("utf-8"),
+        ),
+    )
+
+    # Order 1: rejected org_a first, active org_b second -> pushkey MUST NOT be rejected.
+    res_ab = gateway.notify_gateway(
+        json.dumps(
+            _rich_synapse_payload(
+                [
+                    {
+                        "app_id": "io.kodera.app",
+                        "pushkey": apns_token,
+                        "data": {"organisation_id": str(org_a.id)},
+                    },
+                    {
+                        "app_id": "io.kodera.app",
+                        "pushkey": apns_token,
+                        "data": {"organisation_id": str(org_b.id)},
+                    },
+                ],
+                event_id="$ev_mixed_ab",
+            )
+        ).encode()
+    )
+    assert res_ab == {"rejected": []}
+    assert PushOutbox.objects.filter(event_id="$ev_mixed_ab", subscription_id=sub_b_id).count() == 1
+
+    # Order 2: active org_b first, rejected org_a second -> pushkey MUST NOT be rejected.
+    res_ba = gateway.notify_gateway(
+        json.dumps(
+            _rich_synapse_payload(
+                [
+                    {
+                        "app_id": "io.kodera.app",
+                        "pushkey": apns_token,
+                        "data": {"organisation_id": str(org_b.id)},
+                    },
+                    {
+                        "app_id": "io.kodera.app",
+                        "pushkey": apns_token,
+                        "data": {"organisation_id": str(org_a.id)},
+                    },
+                ],
+                event_id="$ev_mixed_ba",
+            )
+        ).encode()
+    )
+    assert res_ba == {"rejected": []}
+    assert PushOutbox.objects.filter(event_id="$ev_mixed_ba", subscription_id=sub_b_id).count() == 1

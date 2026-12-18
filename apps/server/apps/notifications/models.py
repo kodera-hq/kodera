@@ -45,11 +45,11 @@ class PushSubscription(StoredModel):
     membership = models.ForeignKey("orgs.Membership", on_delete=models.RESTRICT)
     device_id = models.UUIDField()
     platform = models.TextField(default="web")
-    transport = models.TextField(default="webpush")
-    app_id = models.TextField(default="", blank=True)
+    transport = models.TextField(default="webpush", db_default="webpush")
+    app_id = models.TextField(default="", db_default="", blank=True)
     version = models.UUIDField()
     endpoint_digest = models.TextField()
-    pushkey_digest = models.TextField(default="", blank=True)
+    pushkey_digest = models.TextField(default="", db_default="", blank=True)
     sealed_subscription = models.BinaryField()
     revoked_at = models.DateTimeField(null=True, blank=True)
 
@@ -142,10 +142,10 @@ class PushOutbox(StoredModel):
     lease_expires_at = models.DateTimeField(null=True, blank=True)
     attempts = models.IntegerField(default=0)
     # Strictly DEC-3 allowlisted opaque wakeup metadata (zero plaintext, sender, or room name).
-    event_id = models.TextField(default="", blank=True)
-    room_id = models.TextField(default="", blank=True)
+    event_id = models.TextField(default="", db_default="", blank=True)
+    room_id = models.TextField(default="", db_default="", blank=True)
     unread_count = models.IntegerField(null=True, blank=True)
-    priority = models.TextField(default="high")
+    priority = models.TextField(default="high", db_default="high")
 
     class Meta:
         constraints = [
@@ -189,6 +189,11 @@ class PushOutbox(StoredModel):
             models.CheckConstraint(
                 condition=models.Q(priority__in=["high", "low"]),
                 name="push_outbox_priority_valid",
+            ),
+            models.UniqueConstraint(
+                fields=["subscription", "subscription_version", "event_id"],
+                condition=models.Q(state__in=["pending", "in_flight"]) & ~models.Q(event_id=""),
+                name="push_outbox_active_event_unique",
             ),
         ]
         indexes = [

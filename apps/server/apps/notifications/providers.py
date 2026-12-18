@@ -6,6 +6,7 @@ Excluded from the customer-facing API container image (ADR-0003); imported only 
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -121,10 +122,12 @@ def apns_payload(wakeup: PushWakeupMetadata) -> dict[str, Any]:
     """Build a strict DEC-3 zero-plaintext APNs payload matching Apple's alert/background contract.
 
     - Alert pushes (`event_id` present): set `mutable-content: 1`, `sound: default`, and a generic
-      `loc-key` alert dictionary so iOS invokes `UNNotificationServiceExtension` (`IO4`) while
-      keeping wire payloads strictly free of message plaintext, sender names, or channel names.
-    - Background pushes (`event_id` absent): set only `content-available: 1` (no `alert`, no
-      `mutable-content`) paired with `apns-push-type: background` and `apns-priority: 5`.
+      `loc-key` alert dictionary (plus optional `badge`) so iOS invokes
+      `UNNotificationServiceExtension` (`IO4`) while keeping wire payloads strictly free of
+      message plaintext, sender names, or channel names.
+    - Background pushes (`event_id` absent): set strictly `{"content-available": 1}` (no `alert`,
+      no `mutable-content`, no `badge`) paired with `apns-push-type: background` and
+      `apns-priority: 5`.
     """
     if wakeup.event_id is not None:
         aps: dict[str, Any] = {
@@ -132,10 +135,10 @@ def apns_payload(wakeup: PushWakeupMetadata) -> dict[str, Any]:
             "alert": {"loc-key": APNS_ALERT_LOC_KEY},
             "sound": "default",
         }
+        if wakeup.unread is not None:
+            aps["badge"] = wakeup.unread
     else:
         aps = {"content-available": 1}
-    if wakeup.unread is not None:
-        aps["badge"] = wakeup.unread
     payload: dict[str, Any] = {"aps": aps}
     if wakeup.event_id is not None:
         payload["event_id"] = wakeup.event_id
@@ -354,7 +357,7 @@ class Http2ApnsSender:
                 response = self._post_http2(url, headers, body)
         except (ImportError, RuntimeError):
             return DeliveryResult("retry", 60, "http2-unavailable")
-        except (httpx.HTTPError, outbound.FetchError, OSError):
+        except (httpx.HTTPError, outbound.FetchError, http.client.HTTPException, OSError):
             return DeliveryResult("retry", 60, "transport-error")
         result = _classify_apns_response(response)
         if response.status == 403 and result.reason == "ExpiredProviderToken":
@@ -455,6 +458,11 @@ class HttpFcmSender:
             self._access_token_expires_at = now + ttl
         return access_token
 
+    def _invalidate_access_token(self) -> None:
+        with self._lock:
+            self._access_token = None
+            self._access_token_expires_at = 0.0
+
     def send(
         self,
         *,
@@ -466,7 +474,7 @@ class HttpFcmSender:
         validate_app_id(app_id)
         try:
             bearer = self._oauth_access_token()
-        except (outbound.FetchError, OSError, ValueError):
+        except (outbound.FetchError, http.client.HTTPException, OSError, ValueError):
             return DeliveryResult("retry", 60, "oauth-unavailable")
         url = FCM_ENDPOINT_TEMPLATE.format(project_id=self._project_id)
         body = json.dumps(fcm_payload(validated_token, wakeup), separators=(",", ":")).encode(
@@ -478,8 +486,11 @@ class HttpFcmSender:
         }
         try:
             response = self._transport(url, headers, body)
-        except (outbound.FetchError, OSError):
+        except (outbound.FetchError, http.client.HTTPException, OSError):
             return DeliveryResult("retry", 60, "transport-error")
+        if response.status == 401:
+            self._invalidate_access_token()
+            return DeliveryResult("retry", 1, "oauth-token-expired")
         return _classify_fcm_response(response)
 
 
@@ -508,8 +519,8 @@ def _classify_fcm_response(response: ProviderHttpResponse) -> DeliveryResult:
                             break
         except ValueError:
             pass
-    if fcm_code in FCM_PERMANENT_ERROR_CODES or status_name in FCM_PERMANENT_ERROR_CODES:
-        return DeliveryResult("dead", reason=fcm_code or status_name)
+    if fcm_code in FCM_PERMANENT_ERROR_CODES:
+        return DeliveryResult("dead", reason=fcm_code)
     if response.status == 429 or 500 <= response.status < 600:
         return DeliveryResult(
             "retry", _retry_after_seconds(response), reason=fcm_code or status_name
@@ -545,7 +556,7 @@ class HttpUnifiedPushSender:
             response = self._transport(validated_url, headers, body)
         except outbound.BlockedTargetError:
             return DeliveryResult("refused", reason="blocked-target")
-        except (outbound.FetchError, OSError):
+        except (outbound.FetchError, http.client.HTTPException, OSError):
             return DeliveryResult("retry", 60, "transport-error")
         if response.status in {200, 201, 202, 204}:
             return DeliveryResult("delivered")
