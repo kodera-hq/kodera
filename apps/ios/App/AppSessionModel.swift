@@ -122,6 +122,8 @@ final class AppSessionModel: ObservableObject {
     @Published private(set) var searchInvalidationRevision: UInt64 = 0
     private var capabilitiesRequestGeneration: UInt64 = 0
     private var directRefreshBootstrapTask: Task<Void, Never>?
+    private var pendingDirectOpenTask: Task<Void, Never>?
+    private var pendingDirectOpenGeneration: UInt64 = 0
     var currentWorkspaceOperationFence: SessionFence { workspaceOperationFence }
     private var workspaceOperationFence = SessionFence()
     private var workspaceOperationParentRegistration: (fence: SessionFence, token: UUID?)?
@@ -2369,6 +2371,7 @@ final class AppSessionModel: ObservableObject {
             organisationId: organisationId,
             channelId: currentChannel.id
         )
+        cancelPendingDirectOpen()
         revokeAndClearPlaintextConversation()
         activeConfidentialConversation?.wipeAndClose()
         activeConfidentialConversation = nil
@@ -2543,6 +2546,7 @@ final class AppSessionModel: ObservableObject {
     }
 
     func closeChannel() {
+        cancelPendingDirectOpen()
         nativeCalls?.stop(); nativeCalls = nil
         resetReportSenderResolution()
         activeConversation?.clear()
@@ -2585,9 +2589,16 @@ final class AppSessionModel: ObservableObject {
         return retiring
     }
 
+    private func cancelPendingDirectOpen() {
+        pendingDirectOpenGeneration &+= 1
+        pendingDirectOpenTask?.cancel()
+        pendingDirectOpenTask = nil
+    }
+
     /// Resets all mobile parity controllers (DMs, pending DM invites, search cache, invitations, capabilities)
     /// at every sign-out, workspace sign-out, account deletion, owner retirement, and authority boundary.
     func resetParityControllers(clearPendingIncoming: Bool = true) {
+        cancelPendingDirectOpen()
         directRefreshBootstrapTask?.cancel()
         directRefreshBootstrapTask = nil
         capabilitiesRequestGeneration &+= 1
@@ -2805,6 +2816,80 @@ final class AppSessionModel: ObservableObject {
               case let .loaded(snapshot) = workspace,
               snapshot.organisationId == organisationId,
               snapshot.setup.state == .ready else { return }
+        cancelPendingDirectOpen()
+
+        let summaryConfidential = directMessagesController.summaries.first(where: { $0.roomId == roomId })?.isConfidential == true
+        let initialProtected = summaryConfidential
+            || isDirectRoomProtected(organisationId: organisationId, roomId: roomId)
+        if !initialProtected, conversationTransportFactory == nil {
+            let resolved = sharedDirectMessagesTransport(organisationId: organisationId)
+            if resolved == nil, workspaceMatrixStart?.organisationId == organisationId {
+                let sessionFence = activeSessionFence
+                let wsFence = workspaceOperationFence
+                pendingDirectOpenGeneration &+= 1
+                let openGen = pendingDirectOpenGeneration
+                pendingDirectOpenTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let awaitedTransport = await self.resolveSharedDirectMessagesTransport(organisationId: organisationId)
+                    guard !Task.isCancelled,
+                          self.pendingDirectOpenGeneration == openGen,
+                          !sessionFence.isInvalidated,
+                          !wsFence.isInvalidated,
+                          case .signedIn = self.phase,
+                          !self.workspaceIsSignedOut(organisationId),
+                          case .loaded = self.member,
+                          case let .loaded(currentSnapshot) = self.workspace,
+                          currentSnapshot.organisationId == organisationId,
+                          currentSnapshot.setup.state == .ready else { return }
+                    self.pendingDirectOpenTask = nil
+                    self.installDirectConversation(
+                        roomId: roomId,
+                        title: title,
+                        organisationId: organisationId,
+                        highlightEventId: highlightEventId,
+                        transport: awaitedTransport
+                    )
+                }
+                return
+            }
+            installDirectConversation(
+                roomId: roomId,
+                title: title,
+                organisationId: organisationId,
+                highlightEventId: highlightEventId,
+                transport: resolved
+            )
+            return
+        }
+
+        let transport: (any ChannelConversationTransport)?
+        if let customFactory = conversationTransportFactory,
+           let scope = ChannelConversationScope(
+               organisationId: organisationId,
+               directRoomId: roomId,
+               title: title,
+               isConfidential: initialProtected
+           ) {
+            transport = customFactory(scope, core?.requester)
+        } else {
+            transport = nil
+        }
+        installDirectConversation(
+            roomId: roomId,
+            title: title,
+            organisationId: organisationId,
+            highlightEventId: highlightEventId,
+            transport: transport
+        )
+    }
+
+    private func installDirectConversation(
+        roomId: String,
+        title: String,
+        organisationId: String,
+        highlightEventId: String?,
+        transport: (any ChannelConversationTransport)?
+    ) {
         let summaryConfidential = directMessagesController.summaries.first(where: { $0.roomId == roomId })?.isConfidential == true
         let boundary: ConfidentialBoundaryState
         if summaryConfidential {
@@ -2855,13 +2940,6 @@ final class AppSessionModel: ObservableObject {
         var exchangeNoticeKey: ((MatrixClientFailure) -> String?)?
         if matrixSessionExchange.isEnabled {
             exchangeNoticeKey = { failure in Self.messagesNoticeKey(for: failure) }
-        }
-        let transport: (any ChannelConversationTransport)?
-        if let customFactory = conversationTransportFactory {
-            transport = customFactory(scope, core?.requester)
-        } else {
-            // Always reuse the single shared workspace transport for DM rooms (never construct a second one).
-            transport = sharedDirectMessagesTransport(organisationId: organisationId)
         }
         activeConversation = ChannelConversationModel(
             scope: scope,

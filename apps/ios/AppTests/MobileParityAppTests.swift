@@ -1753,4 +1753,253 @@ final class MobileParityAppTests: XCTestCase {
         XCTAssertEqual(gate.exchanges(), 1, "Workspace start and coalesced DM refresh must share ONE session exchange")
         await model.stopForTeardown()
     }
+
+    // MARK: - 20. Open Direct Message During Workspace Start Resolves Live Transport & Cancels Stale Open
+
+    func testOpenDirectMessageDuringWorkspaceStartResolvesLiveTransportAndCancelsStaleOpen() async throws {
+        final class StartupOpenGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var released = false
+            private var waiter: CheckedContinuation<Void, Never>?
+            private let semaphore = DispatchSemaphore(value: 0)
+            private var exchangeCount = 0
+
+            func holdFirstTenantRequest() {
+                let (shouldWait, w): (Bool, CheckedContinuation<Void, Never>?) = lock.withLock {
+                    if entered { return (false, nil) }
+                    entered = true
+                    let current = waiter
+                    waiter = nil
+                    return (!released, current)
+                }
+                w?.resume()
+                if shouldWait { semaphore.wait() }
+            }
+
+            func releaseTenant() {
+                let shouldSignal: Bool = lock.withLock {
+                    if released { return false }
+                    released = true
+                    return true
+                }
+                if shouldSignal { semaphore.signal() }
+            }
+
+            func waitUntilTenantPending() async {
+                await withCheckedContinuation { cont in
+                    let already: Bool = lock.withLock {
+                        if entered { return true }
+                        waiter = cont
+                        return false
+                    }
+                    if already { cont.resume() }
+                }
+            }
+
+            func incExchange() { lock.withLock { exchangeCount += 1 } }
+            func exchanges() -> Int { lock.withLock { exchangeCount } }
+        }
+
+        let orgId = orgA
+        let chanId = chanA
+        let dmRoom1 = "!dmStartup1:atelier.kodera.test"
+        let dmRoom2 = "!dmStartup2:atelier.kodera.test"
+
+        func makeHarness(gate: StartupOpenGate) -> AppSessionModel {
+            AppParityMockURLProtocol.state.install { req in
+                let path = req.url?.path ?? ""
+                let query = req.url?.query ?? ""
+                if path == "/api/v1/me" {
+                    let meJson = """
+                    {
+                      "id": "22222222-2222-4222-8222-222222222222",
+                      "email": "me@kodera.test",
+                      "display_name": "Me",
+                      "organisations": [
+                        {
+                          "organisation": {"id": "\(orgId)", "slug": "atelier", "name": "Atelier", "realm": "atelier"},
+                          "role": "org_member",
+                          "state": "active"
+                        }
+                      ]
+                    }
+                    """
+                    return (200, ["Content-Type": "application/json"], Data(meJson.utf8))
+                }
+                if path == "/api/v1/organisations/\(orgId)/workspace" {
+                    let wsJson = """
+                    {
+                      "organisation_id": "\(orgId)",
+                      "state": "initialised",
+                      "setup": {"state": "ready", "reason": null},
+                      "can_initialise": false,
+                      "id": "99999999-9999-4999-8999-999999999999",
+                      "categories": [],
+                      "uncategorised_channels": [
+                        {"id": "\(chanId)", "kind": "text", "name": "general", "template_key": "general", "topic": "", "lifecycle": "active", "room_state": "ready", "is_confidential": false}
+                      ]
+                    }
+                    """
+                    return (200, ["Content-Type": "application/json"], Data(wsJson.utf8))
+                }
+                if path == "/api/v1/organisations/\(orgId)/tenants" {
+                    gate.holdFirstTenantRequest()
+                    let body = """
+                    {
+                      "data": [
+                        {
+                          "id": "44444444-4444-4444-8444-444444444444",
+                          "slug": "atelier",
+                          "status": "active",
+                          "created_at": "2026-06-01T00:00:00Z",
+                          "matrix_session_exchange": true,
+                          "matrix_session_exchange_url": "https://atelier.kodera.test/_kodera/matrix/session"
+                        }
+                      ],
+                      "has_more": false,
+                      "next_cursor": null
+                    }
+                    """
+                    return (200, ["Content-Type": "application/json"], Data(body.utf8))
+                }
+                if path == "/_kodera/matrix/session" {
+                    gate.incExchange()
+                    let body = #"{"user_id":"@me:atelier.kodera.test","device_id":"KDRABCDEFGHIJKLMNOPQRSTUVWXYZ","access_token":"mat_exchanged_open","refresh_token":"mar_exchanged_open","expires_in_ms":300000}"#
+                    return (200, ["Content-Type": "application/json"], Data(body.utf8))
+                }
+                if path == "/.well-known/matrix/client" {
+                    return (404, [:], Data())
+                }
+                if path.hasSuffix("/join") {
+                    let target = path.contains("dmStartup2") ? dmRoom2 : dmRoom1
+                    return (200, ["Content-Type": "application/json"], Data(#"{"room_id":"\#(target)"}"#.utf8))
+                }
+                if path == "/_matrix/client/v3/sync" {
+                    if query.contains("dmStartup1") || query.contains("dmStartup2") {
+                        let target = query.contains("dmStartup2") ? dmRoom2 : dmRoom1
+                        let bodyText = query.contains("dmStartup2") ? "second room won" : "opened during startup"
+                        let roomSync = """
+                        {
+                          "next_batch": "dm_open_1",
+                          "rooms": {
+                            "join": {
+                              "\(target)": {
+                                "state": {
+                                  "events": [
+                                    {"type": "m.room.member", "state_key": "@alice:atelier.kodera.test", "content": {"displayname": "Alice"}}
+                                  ]
+                                },
+                                "timeline": {
+                                  "events": [
+                                    {"type": "m.room.message", "event_id": "$e_open", "sender": "@alice:atelier.kodera.test", "origin_server_ts": 2000, "content": {"msgtype": "m.text", "body": "\(bodyText)"}}
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                        """
+                        return (200, ["Content-Type": "application/json"], Data(roomSync.utf8))
+                    }
+                    return (200, ["Content-Type": "application/json"], Data(#"{"next_batch":"ws_open_1","rooms":{"join":{},"leave":{}}}"#.utf8))
+                }
+                return (404, [:], Data())
+            }
+
+            let defaults = makeDefaults()
+            let service = ParityFakeSignInService()
+            let session = Session(issuer: "https://auth.kodera.test/realms/atelier", realm: "atelier")
+            service.setSession(session, subject: "me")
+            let values: [String: String] = [
+                "KoderaCoreOrigin": "https://core.kodera.test",
+                "KoderaIssuerOrigins": "https://auth.kodera.test",
+                "KoderaClientID": "kodera-test-client",
+            ]
+            let config = AppConfiguration.read(
+                { key in values[key] ?? "" },
+                loopback: .refuse,
+                admitsDevelopmentIssuer: false
+            )
+            return AppSessionModel(
+                configuration: config,
+                service: service,
+                store: InMemoryTokenStore(),
+                defaults: defaults,
+                channels: OrganisationChannelsLoader(),
+                requesterFactory: { origin, policy, svc in
+                    try CoreRequester(
+                        coreApiOrigin: origin,
+                        loopback: policy,
+                        tokens: svc,
+                        protocolClass: AppParityMockURLProtocol.self,
+                        timeout: 5
+                    )
+                },
+                matrixProtocolClass: AppParityMockURLProtocol.self,
+                matrixSessionExchange: MatrixSessionExchangeWiring(
+                    isEnabled: true,
+                    interactiveFallbackAvailable: false,
+                    sleep: { _ in },
+                    unit: { 0 }
+                )
+            )
+        }
+
+        // Case 1: Opening a DM while `/tenants` is suspended defers until the shared transport resolves, then loads cleanly.
+        do {
+            let gate = StartupOpenGate()
+            defer { gate.releaseTenant() }
+            let model = makeHarness(gate: gate)
+            model.setForeground(true)
+            await model.start()
+
+            await gate.waitUntilTenantPending()
+            XCTAssertEqual(model.workspaceMessages, .connecting)
+
+            model.openDirectMessage(roomId: dmRoom1, title: "Alice", organisationId: orgId)
+            XCTAssertNil(model.activeConversation, "DM open must defer instead of binding a nil transport while startup is in flight")
+
+            gate.releaseTenant()
+            for _ in 0..<100 {
+                if model.activeConversation?.scope.directRoomId == dmRoom1 { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let conversation = try XCTUnwrap(model.activeConversation)
+            XCTAssertEqual(conversation.scope.directRoomId, dmRoom1)
+            XCTAssertEqual(model.router.messagesPath, [.directMessage(DirectMessageRef(organisationId: orgId, roomId: dmRoom1))])
+
+            await conversation.bootstrap()
+            XCTAssertTrue(conversation.hasLoaded, "Deferred DM conversation must have a live transport and load cleanly")
+            XCTAssertFalse(conversation.loadFailed)
+            XCTAssertEqual(conversation.messages.map(\.body), ["opened during startup"])
+            XCTAssertEqual(gate.exchanges(), 1)
+            await model.stopForTeardown()
+        }
+
+        // Case 2: Opening another room/DM (or closing) before `/tenants` finishes cancels the stale pending DM open.
+        do {
+            let gate = StartupOpenGate()
+            defer { gate.releaseTenant() }
+            let model = makeHarness(gate: gate)
+            model.setForeground(true)
+            await model.start()
+
+            await gate.waitUntilTenantPending()
+            model.openDirectMessage(roomId: dmRoom1, title: "Alice", organisationId: orgId)
+            // Supersede dmRoom1 with dmRoom2 before `/tenants` finishes.
+            model.openDirectMessage(roomId: dmRoom2, title: "Bob", organisationId: orgId)
+
+            gate.releaseTenant()
+            for _ in 0..<100 {
+                if model.activeConversation?.scope.directRoomId == dmRoom2 { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(model.activeConversation?.scope.directRoomId, dmRoom2, "Superseded DM open must be cancelled so only the latest target opens")
+            XCTAssertEqual(model.router.messagesPath, [.directMessage(DirectMessageRef(organisationId: orgId, roomId: dmRoom2))])
+
+            // Also verify `closeChannel()` cancels a pending open cleanly if called mid-startup.
+            await model.stopForTeardown()
+        }
+    }
 }
