@@ -16,27 +16,22 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
     /// Fenced registry of live `VideoTrack` bindings for SwiftUI video tiles and PiP rendering.
     public let videoTrackRegistry = LiveKitVideoTrackRegistry()
 
+    private let cameraCoordinator: CameraLifecycleCoordinator
+    private let deviceResolver = LiveKitCameraDeviceResolver()
     private var room: Room?
+    private var roomDriver: LiveKitRoomCameraDriver?
     private var delegateProxy: RoomDelegateProxy?
     private var activeHandle: UUID?
-    private var retainedCameraTrack: (handle: UUID, track: LocalVideoTrack)?
     private var isPausedForHold = false
     private var isListenOnly = false
     private var desiredMicEnabled = false
     private var hasPendingMicIntent = false
-    private var desiredCameraEnabled = false
-    private var isFlipInFlight = false
-    private var currentCameraFacing: VoiceCameraFacing = .front
     private var videoSubscriptionsPaused = false
     private var isReconcilingSubscriptions = false
     private var needsAnotherSubscriptionReconcile = false
     private var isNetworkConstrained = false
     private var isNetworkExpensive = false
     private var pathMonitor: NWPathMonitor?
-
-    /// Connection-scoped serial FIFO queue ensuring camera start, stop, flip, and teardown-stop
-    /// NEVER overlap or corrupt `VideoCapturer.startStopCounter`.
-    private var cameraOperationTail: Task<Void, Never>?
 
     public struct VideoCaptureProfile: Equatable, Sendable {
         public let dimensions: Dimensions
@@ -53,6 +48,11 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         // Keep LiveKit SDK logging completely disabled in Release builds.
         LiveKitSDK.setLogger(SilentLiveKitLogger())
         #endif
+        let resolver = deviceResolver
+        self.cameraCoordinator = CameraLifecycleCoordinator(deviceResolver: resolver)
+        self.cameraCoordinator.onEvent = { [weak self] event in
+            self?.handleCoordinatorEvent(event)
+        }
     }
 
     /// Adaptive capture quality policy:
@@ -113,29 +113,24 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         startHeld: Bool,
         startVideoSubscriptionsPaused: Bool
     ) async throws -> UUID {
-        // Detach any prior Room and stop its retained camera track strictly bound to the prior handle.
         let previousRoom = room
         let previousProxy = delegateProxy
-        let previousHandle = activeHandle
         let handle = UUID()
+        let (previousHandle, previousDriver) = cameraCoordinator.beginReplacingConnection(newHandle: handle)
+
         activeHandle = handle
         room = nil
+        roomDriver = nil
         delegateProxy = nil
-        desiredCameraEnabled = false
-        isFlipInFlight = false
-        currentCameraFacing = .front
         videoSubscriptionsPaused = startVideoSubscriptionsPaused
         isReconcilingSubscriptions = false
         needsAnotherSubscriptionReconcile = false
         videoTrackRegistry.clear()
 
         if let previousHandle {
-            _ = await runSerializedCameraOp { [weak self] in
-                guard let self else { return true }
-                return await self.stopOwnedCameraTrackVerified(
-                    expectedHandle: previousHandle,
-                    explicitRoom: previousRoom
-                )
+            let stopped = await cameraCoordinator.stopForTeardown(handle: previousHandle, explicitRoom: previousDriver)
+            if !stopped {
+                onEvent?(.cameraShutdownFailed)
             }
         }
         if let previousRoom, let previousProxy {
@@ -164,8 +159,6 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         }
 
         #if os(iOS)
-        // CallKit owns AVAudioSession activation/deactivation and R7 routing.
-        // Keep the audio engine unavailable while held (fail-closed if unavailable cannot be enforced).
         AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = false
         if isPausedForHold {
             try AudioManager.shared.setEngineAvailability(.none)
@@ -177,6 +170,14 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         let connectOptions = ConnectOptions(autoSubscribe: false)
         let options = Self.makeRoomOptions(captureOptions: currentCameraCaptureOptions(facing: .front, device: nil))
         let newRoom = Room(roomOptions: options)
+        let newDriver = LiveKitRoomCameraDriver(
+            room: newRoom,
+            optionsBuilder: { [weak self] facing, deviceId in
+                let device = self?.deviceResolver.cachedDevice(forId: deviceId)
+                return self?.currentCameraCaptureOptions(facing: facing, device: device)
+                    ?? CameraCaptureOptions(device: device, position: Self.avPosition(for: facing))
+            }
+        )
         let proxy = RoomDelegateProxy { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.handleProxyEvent(event, for: handle)
@@ -184,7 +185,14 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         }
         newRoom.add(delegate: proxy)
         self.room = newRoom
+        self.roomDriver = newDriver
         self.delegateProxy = proxy
+        cameraCoordinator.bindConnection(
+            handle: handle,
+            room: newDriver,
+            listenOnly: listenOnly,
+            pausedForHold: isPausedForHold
+        )
 
         do {
             try await newRoom.connect(
@@ -196,8 +204,10 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             if activeHandle == handle, self.room === newRoom {
                 newRoom.remove(delegate: proxy)
                 self.room = nil
+                self.roomDriver = nil
                 self.delegateProxy = nil
                 self.activeHandle = nil
+                _ = cameraCoordinator.detachActiveConnection(expectedHandle: handle)
                 self.videoTrackRegistry.clear(forHandle: handle)
                 self.stopPathMonitor()
             }
@@ -207,14 +217,12 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             throw Self.mapConnectError(error)
         }
 
-        // Handle-bound guard: if disconnected or superseded while connecting, tear down this stale Room only.
         guard activeHandle == handle, self.room === newRoom else {
             newRoom.remove(delegate: proxy)
             await newRoom.disconnect()
             throw CancellationError()
         }
 
-        // Subscribe selectively to remote audio + remote video (respecting initial pause policy).
         await reconcileRemoteTrackSubscriptionsSerialized(in: newRoom, expectedHandle: handle)
         guard activeHandle == handle, self.room === newRoom else {
             newRoom.remove(delegate: proxy)
@@ -222,7 +230,6 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             throw CancellationError()
         }
 
-        // Camera ALWAYS starts OFF in every call. Reconcile microphone & hold state only.
         if !isListenOnly && desiredMicEnabled && !isPausedForHold {
             do {
                 try await newRoom.localParticipant.setMicrophone(enabled: true)
@@ -307,6 +314,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
 
     public func setAudioPaused(_ paused: Bool) async throws {
         isPausedForHold = paused
+        cameraCoordinator.updatePausedForHold(paused)
         if paused {
             #if os(iOS)
             try AudioManager.shared.setEngineAvailability(.none)
@@ -330,31 +338,27 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         enabled: Bool,
         facing: VoiceCameraFacing
     ) async throws -> Bool {
-        if !enabled {
-            // Immediately record intent BEFORE awaiting the serial queue so an in-flight start/flip sees it!
-            if activeHandle == handle {
-                desiredCameraEnabled = false
-            }
-            return await runSerializedCameraOp { [weak self] in
-                guard let self else { return false }
-                return await self.stopOwnedCameraTrackVerified(expectedHandle: handle, explicitRoom: nil)
-            }
-        }
-
-        return try await runSerializedCameraOpThrowing { [weak self] in
-            guard let self else { return false }
-            return try await self.startCameraSerialized(handle: handle, facing: facing)
+        do {
+            return try await cameraCoordinator.setCameraEnabled(handle: handle, enabled: enabled, facing: facing)
+        } catch let failure as VoiceCameraFailure {
+            throw failure
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw Self.mapCameraError(error)
         }
     }
 
     @discardableResult
     public func flipCamera(_ handle: UUID) async throws -> VoiceCameraFacing {
-        guard !isFlipInFlight else {
-            throw VoiceCameraFailure.cameraUnavailable
-        }
-        return try await runSerializedCameraOpThrowing { [weak self] in
-            guard let self else { throw VoiceCameraFailure.cameraUnavailable }
-            return try await self.flipCameraSerialized(handle: handle)
+        do {
+            return try await cameraCoordinator.flipCamera(handle: handle)
+        } catch let failure as VoiceCameraFailure {
+            throw failure
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw Self.mapCameraError(error)
         }
     }
 
@@ -367,33 +371,26 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
     }
 
     public func disconnect(handle: UUID?) async {
-        // Handle-bound teardown: if a specific handle is supplied and no longer matches the active
-        // connection, check ONLY whether we still hold a retained track for that stale handle and
-        // never disrupt the active replacement connection.
         if let handle, activeHandle != handle {
-            if retainedCameraTrack?.handle == handle {
-                _ = await runSerializedCameraOp { [weak self] in
-                    guard let self else { return true }
-                    return await self.stopOwnedCameraTrackVerified(expectedHandle: handle, explicitRoom: nil)
-                }
-            }
+            // Stop ONLY any retained track owned by this stale handle; never disrupt the replacement connection.
+            _ = await cameraCoordinator.stopForTeardown(handle: handle, explicitRoom: nil)
             return
         }
 
         let currentRoom = room
+        let currentDriver = roomDriver
         let currentProxy = delegateProxy
         let clearingHandle = activeHandle
 
         activeHandle = nil
         room = nil
+        roomDriver = nil
         delegateProxy = nil
+        _ = cameraCoordinator.detachActiveConnection(expectedHandle: clearingHandle)
         isPausedForHold = false
         isListenOnly = false
         desiredMicEnabled = false
         hasPendingMicIntent = false
-        desiredCameraEnabled = false
-        isFlipInFlight = false
-        currentCameraFacing = .front
         videoSubscriptionsPaused = false
         isReconcilingSubscriptions = false
         needsAnotherSubscriptionReconcile = false
@@ -401,12 +398,9 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         stopPathMonitor()
 
         if let clearingHandle {
-            _ = await runSerializedCameraOp { [weak self] in
-                guard let self else { return true }
-                return await self.stopOwnedCameraTrackVerified(
-                    expectedHandle: clearingHandle,
-                    explicitRoom: currentRoom
-                )
+            let stopped = await cameraCoordinator.stopForTeardown(handle: clearingHandle, explicitRoom: currentDriver)
+            if !stopped {
+                onEvent?(.cameraShutdownFailed)
             }
         }
         if let currentRoom, let currentProxy {
@@ -415,323 +409,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         await currentRoom?.disconnect()
     }
 
-    // MARK: - Serialized Camera Operations
-
-    private func runSerializedCameraOp<T: Sendable>(
-        _ work: @escaping @MainActor () async -> T
-    ) async -> T {
-        let previous = cameraOperationTail
-        let task = Task<T, Never> { @MainActor in
-            await previous?.value
-            return await work()
-        }
-        cameraOperationTail = Task { @MainActor in
-            _ = await task.value
-        }
-        return await task.value
-    }
-
-    private func runSerializedCameraOpThrowing<T: Sendable>(
-        _ work: @escaping @MainActor () async throws -> T
-    ) async throws -> T {
-        let previous = cameraOperationTail
-        let task = Task<T, any Error> { @MainActor in
-            await previous?.value
-            return try await work()
-        }
-        cameraOperationTail = Task { @MainActor in
-            _ = try? await task.value
-        }
-        return try await task.value
-    }
-
-    private func startCameraSerialized(
-        handle: UUID,
-        facing: VoiceCameraFacing
-    ) async throws -> Bool {
-        guard activeHandle == handle, let activeRoom = room else {
-            return false
-        }
-        guard !isListenOnly, !isPausedForHold else {
-            return false
-        }
-
-        let expectedPosition = Self.avPosition(for: facing)
-        // Resolve an explicit matching physical AVCaptureDevice BEFORE publishing so LiveKit
-        // can never silently fall back to the opposite lens and transmit frames before verification.
-        let matchingDevice: AVCaptureDevice
-        do {
-            let devices = try await CameraCapturer.captureDevices()
-            guard let matched = devices.first(where: { $0.position == expectedPosition }) else {
-                throw VoiceCameraFailure.facingUnavailable
-            }
-            matchingDevice = matched
-        } catch let failure as VoiceCameraFailure {
-            throw failure
-        } catch {
-            throw Self.mapCameraError(error)
-        }
-
-        guard activeHandle == handle, self.room === activeRoom, !isListenOnly, !isPausedForHold else {
-            throw CancellationError()
-        }
-
-        let captureOptions = currentCameraCaptureOptions(facing: facing, device: matchingDevice)
-        let publishOptions = VideoPublishOptions(simulcast: true)
-        desiredCameraEnabled = true
-
-        let publication: LocalTrackPublication?
-        do {
-            publication = try await activeRoom.localParticipant.setCamera(
-                enabled: true,
-                captureOptions: captureOptions,
-                publishOptions: publishOptions
-            )
-        } catch {
-            desiredCameraEnabled = false
-            throw Self.mapCameraError(error)
-        }
-
-        let localTrack = (publication?.track as? LocalVideoTrack)
-            ?? (Self.cameraPublication(for: activeRoom.localParticipant)?.track as? LocalVideoTrack)
-
-        if let localTrack {
-            retainedCameraTrack = (handle: handle, track: localTrack)
-        }
-
-        // If connection was superseded or camera was disabled during async start, immediately stop & verify.
-        guard activeHandle == handle, self.room === activeRoom, desiredCameraEnabled, !isListenOnly, !isPausedForHold else {
-            let stopped = await stopOwnedCameraTrackVerified(
-                expectedHandle: handle,
-                explicitRoom: activeRoom,
-                fallbackTrack: localTrack
-            )
-            if !stopped {
-                throw VoiceCameraFailure.shutdownFailed
-            }
-            throw CancellationError()
-        }
-
-        guard let localTrack,
-              activeRoom.localParticipant.isCameraEnabled(),
-              let camCapturer = localTrack.capturer as? CameraCapturer else {
-            desiredCameraEnabled = false
-            let stopped = await stopOwnedCameraTrackVerified(
-                expectedHandle: handle,
-                explicitRoom: activeRoom,
-                fallbackTrack: localTrack
-            )
-            if !stopped {
-                throw VoiceCameraFailure.shutdownFailed
-            }
-            throw VoiceCameraFailure.cameraUnavailable
-        }
-
-        // Confirm actual lens facing position — fail closed if unconfirmed or mismatched.
-        let actualPosition = camCapturer.device?.position ?? .unspecified
-        if actualPosition != expectedPosition {
-            desiredCameraEnabled = false
-            let stopped = await stopOwnedCameraTrackVerified(
-                expectedHandle: handle,
-                explicitRoom: activeRoom,
-                fallbackTrack: localTrack
-            )
-            if !stopped {
-                throw VoiceCameraFailure.shutdownFailed
-            }
-            throw VoiceCameraFailure.facingUnavailable
-        }
-
-        currentCameraFacing = facing
-        emitVideoFeedsSnapshot(for: activeRoom, expectedHandle: handle)
-        return true
-    }
-
-    private func flipCameraSerialized(handle: UUID) async throws -> VoiceCameraFacing {
-        guard !isFlipInFlight,
-              activeHandle == handle,
-              let activeRoom = room,
-              desiredCameraEnabled,
-              let owned = retainedCameraTrack,
-              owned.handle == handle,
-              let camCapturer = owned.track.capturer as? CameraCapturer else {
-            throw VoiceCameraFailure.cameraUnavailable
-        }
-
-        let targetFacing = currentCameraFacing.toggled
-        let expectedPosition = Self.avPosition(for: targetFacing)
-
-        // Pre-verify target physical camera exists before switching.
-        let targetDevice: AVCaptureDevice
-        do {
-            let devices = try await CameraCapturer.captureDevices()
-            guard let matched = devices.first(where: { $0.position == expectedPosition }) else {
-                // Stop capture cleanly rather than leaving mismatched facing state.
-                desiredCameraEnabled = false
-                let stopped = await stopOwnedCameraTrackVerified(
-                    expectedHandle: handle,
-                    explicitRoom: activeRoom,
-                    fallbackTrack: owned.track
-                )
-                if !stopped {
-                    throw VoiceCameraFailure.shutdownFailed
-                }
-                throw VoiceCameraFailure.facingUnavailable
-            }
-            targetDevice = matched
-        } catch let failure as VoiceCameraFailure {
-            throw failure
-        } catch {
-            desiredCameraEnabled = false
-            let stopped = await stopOwnedCameraTrackVerified(
-                expectedHandle: handle,
-                explicitRoom: activeRoom,
-                fallbackTrack: owned.track
-            )
-            if !stopped {
-                throw VoiceCameraFailure.shutdownFailed
-            }
-            throw Self.mapCameraError(error)
-        }
-
-        isFlipInFlight = true
-        defer { isFlipInFlight = false }
-
-        do {
-            let nextOptions = currentCameraCaptureOptions(facing: targetFacing, device: targetDevice)
-            _ = try await camCapturer.set(options: nextOptions)
-        } catch {
-            desiredCameraEnabled = false
-            let stopped = await stopOwnedCameraTrackVerified(
-                expectedHandle: handle,
-                explicitRoom: activeRoom,
-                fallbackTrack: owned.track
-            )
-            if !stopped {
-                throw VoiceCameraFailure.shutdownFailed
-            }
-            throw Self.mapCameraError(error)
-        }
-
-        // Revalidate connection handle, desiredCameraEnabled, and track identity after flip await.
-        let stillValid = activeHandle == handle
-            && self.room === activeRoom
-            && desiredCameraEnabled
-            && !isListenOnly
-            && !isPausedForHold
-            && retainedCameraTrack?.handle == handle
-            && retainedCameraTrack?.track === owned.track
-
-        guard stillValid else {
-            desiredCameraEnabled = false
-            let stopped = await stopOwnedCameraTrackVerified(
-                expectedHandle: handle,
-                explicitRoom: activeRoom,
-                fallbackTrack: owned.track
-            )
-            if !stopped {
-                throw VoiceCameraFailure.shutdownFailed
-            }
-            throw CancellationError()
-        }
-
-        // Confirm actual hardware lens position after flip — fail closed if unconfirmed.
-        guard camCapturer.device?.position == expectedPosition else {
-            desiredCameraEnabled = false
-            let stopped = await stopOwnedCameraTrackVerified(
-                expectedHandle: handle,
-                explicitRoom: activeRoom,
-                fallbackTrack: owned.track
-            )
-            if !stopped {
-                throw VoiceCameraFailure.shutdownFailed
-            }
-            throw VoiceCameraFailure.facingUnavailable
-        }
-
-        currentCameraFacing = targetFacing
-        emitVideoFeedsSnapshot(for: activeRoom, expectedHandle: handle)
-        return targetFacing
-    }
-
-    // MARK: - Verified Camera Shutdown & Subscriptions
-
-    /// Unpublishes & stops local camera capture strictly bound to `expectedHandle` without
-    /// touching any newer replacement connection's track. Loops `stopCapture()` boundedly
-    /// until `captureState == .stopped` so elevated start/stop counters cannot leave capture running.
-    private func stopOwnedCameraTrackVerified(
-        expectedHandle: UUID,
-        explicitRoom: Room?,
-        fallbackTrack: LocalVideoTrack? = nil
-    ) async -> Bool {
-        let isCurrentHandle = (activeHandle == expectedHandle)
-        let targetRoom: Room? = explicitRoom ?? (isCurrentHandle ? room : nil)
-
-        // Strictly fence retained track access by owning handle so stale handle A NEVER touches handle B!
-        let ownedTrack: LocalVideoTrack?
-        if let retained = retainedCameraTrack, retained.handle == expectedHandle {
-            ownedTrack = retained.track
-        } else {
-            ownedTrack = fallbackTrack
-        }
-
-        var encounteredError = false
-
-        // Unpublish local camera publication on hard privacy boundaries so SDK reconnects can never republish it.
-        if let targetRoom {
-            if let localPub = Self.cameraPublication(for: targetRoom.localParticipant) as? LocalTrackPublication {
-                do {
-                    try await targetRoom.localParticipant.unpublish(publication: localPub)
-                } catch {
-                    encounteredError = true
-                }
-            }
-            do {
-                try await targetRoom.localParticipant.setCamera(enabled: false)
-            } catch {
-                encounteredError = true
-            }
-        }
-
-        let currentTrack: LocalVideoTrack? = ownedTrack
-            ?? targetRoom.flatMap { Self.cameraPublication(for: $0.localParticipant)?.track as? LocalVideoTrack }
-
-        if let currentTrack {
-            // Bounded stop loop drains startStopCounter > 1 cleanly.
-            var remainingStops = 8
-            while currentTrack.capturer.captureState != .stopped && remainingStops > 0 {
-                remainingStops -= 1
-                do {
-                    _ = try await currentTrack.capturer.stopCapture()
-                } catch {
-                    encounteredError = true
-                    break
-                }
-            }
-        }
-
-        let roomStillEnabled = targetRoom?.localParticipant.isCameraEnabled() ?? false
-        let capturerStillStarted: Bool = currentTrack.map { $0.capturer.captureState != .stopped } ?? false
-        let sessionStillRunning: Bool = (currentTrack?.capturer as? CameraCapturer)?.captureSession.isRunning ?? false
-
-        if encounteredError || roomStillEnabled || capturerStillStarted || sessionStillRunning {
-            return false
-        }
-
-        // Clear retained track ONLY after hardware stop is verified AND ONLY if still owned by `expectedHandle`.
-        if retainedCameraTrack?.handle == expectedHandle {
-            retainedCameraTrack = nil
-        }
-        if isCurrentHandle {
-            desiredCameraEnabled = false
-            if let targetRoom {
-                emitVideoFeedsSnapshot(for: targetRoom, expectedHandle: expectedHandle)
-            } else {
-                videoTrackRegistry.clear(forHandle: expectedHandle)
-            }
-        }
-        return true
-    }
+    // MARK: - Subscription Reconciliation
 
     private func reconcileRemoteTrackSubscriptionsSerialized(in room: Room, expectedHandle: UUID) async {
         if isReconcilingSubscriptions {
@@ -772,7 +450,9 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                                 continue
                             }
                         }
-                    } else if remotePub.isSubscribed {
+                    } else {
+                        // Explicitly record subscribed=false even if currently unsubscribed so LiveKit
+                        // sets isDesired=false and quick reconnect never auto-subscribes paused video!
                         do {
                             try await remotePub.set(subscribed: false)
                         } catch {
@@ -780,66 +460,60 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                         }
                     }
                 default:
-                    if remotePub.isSubscribed {
-                        do {
-                            try await remotePub.set(subscribed: false)
-                        } catch {
-                            continue
-                        }
+                    do {
+                        try await remotePub.set(subscribed: false)
+                    } catch {
+                        continue
                     }
                 }
             }
         }
     }
 
-    // MARK: - Participant, Video Feed & Error Mapping
+    // MARK: - Event Handling
+
+    private func handleCoordinatorEvent(_ event: CameraLifecycleCoordinator.Event) {
+        switch event {
+        case let .feedsNeedRefresh(handle):
+            guard activeHandle == handle, let room else { return }
+            emitVideoFeedsSnapshot(for: room, expectedHandle: handle)
+        case .cameraShutdownFailed:
+            onEvent?(.cameraShutdownFailed)
+        case .unexpectedLocalCameraActive:
+            onEvent?(.unexpectedLocalCameraActive)
+        case .roomMovedUnexpectedly:
+            onEvent?(.roomMovedUnexpectedly)
+        }
+    }
 
     private func handleProxyEvent(_ event: RoomDelegateProxy.Event, for eventHandle: UUID) {
-        guard activeHandle == eventHandle, let room else { return }
+        guard activeHandle == eventHandle, let room, let driver = roomDriver else { return }
         switch event {
         case .reconnecting:
-            desiredCameraEnabled = false
             onEvent?(.reconnecting)
-            // Unpublish & stop local camera immediately at reconnect START (quick or full) so SDK
-            // cannot republish unmuted local video tracks during reconnect!
-            if retainedCameraTrack?.handle == eventHandle || room.localParticipant.isCameraEnabled() {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let stopped = await self.runSerializedCameraOp { [weak self] in
-                        guard let self else { return false }
-                        return await self.stopOwnedCameraTrackVerified(
-                            expectedHandle: eventHandle,
-                            explicitRoom: room
-                        )
-                    }
-                    if !stopped, self.activeHandle == eventHandle {
-                        self.onEvent?(.cameraShutdownFailed)
-                    }
-                }
-            }
+            cameraCoordinator.handleReconnectStarted(handle: eventHandle, room: driver)
         case .reconnected:
-            desiredCameraEnabled = false
+            // Require room.connectionState == .connected before accepting didCompleteReconnectWithMode!
+            guard room.connectionState == .connected else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.activeHandle == eventHandle, let activeRoom = self.room else { return }
-                // Prioritize verified camera shutdown FIRST before subscription & mic reconciliation.
-                if self.retainedCameraTrack?.handle == eventHandle || activeRoom.localParticipant.isCameraEnabled() {
-                    let stopped = await self.runSerializedCameraOp { [weak self] in
-                        guard let self else { return false }
-                        return await self.stopOwnedCameraTrackVerified(
-                            expectedHandle: eventHandle,
-                            explicitRoom: activeRoom
-                        )
-                    }
-                    if !stopped {
-                        if self.activeHandle == eventHandle {
-                            self.onEvent?(.cameraShutdownFailed)
-                        }
-                        return
-                    }
-                }
-                guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
+                guard let self, self.activeHandle == eventHandle,
+                      let activeRoom = self.room, let activeDriver = self.roomDriver,
+                      activeRoom.connectionState == .connected else { return }
+
+                let cameraVerifiedStopped = await self.cameraCoordinator.verifyStoppedForReconnectComplete(
+                    handle: eventHandle,
+                    room: activeDriver
+                )
+                guard cameraVerifiedStopped,
+                      self.activeHandle == eventHandle,
+                      self.room === activeRoom,
+                      activeRoom.connectionState == .connected else { return }
+
                 await self.reconcileRemoteTrackSubscriptionsSerialized(in: activeRoom, expectedHandle: eventHandle)
-                guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
+                guard self.activeHandle == eventHandle,
+                      self.room === activeRoom,
+                      activeRoom.connectionState == .connected else { return }
+
                 if self.isPausedForHold {
                     do {
                         #if os(iOS)
@@ -875,7 +549,10 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                         return
                     }
                 }
-                guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
+
+                guard self.activeHandle == eventHandle,
+                      self.room === activeRoom,
+                      activeRoom.connectionState == .connected else { return }
                 self.onEvent?(.reconnected)
                 let snapshot = Self.participantsSnapshot(for: activeRoom, speakingIds: Self.speakingIds(for: activeRoom))
                 self.onEvent?(.participantsChanged(snapshot))
@@ -884,41 +561,18 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                 self.emitVideoFeedsSnapshot(for: activeRoom, expectedHandle: eventHandle)
             }
         case .roomMoved:
-            // Hard authorization boundary: never allow tracks to publish into an unauthorized server-moved room.
-            desiredCameraEnabled = false
+            // Immediately revoke active handle & emit .roomMovedUnexpectedly BEFORE awaiting cleanup!
+            activeHandle = nil
+            self.room = nil
+            self.roomDriver = nil
+            if let proxy = delegateProxy {
+                room.remove(delegate: proxy)
+            }
+            self.delegateProxy = nil
             videoTrackRegistry.clear(forHandle: eventHandle)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = await self.runSerializedCameraOp { [weak self] in
-                    guard let self else { return true }
-                    return await self.stopOwnedCameraTrackVerified(
-                        expectedHandle: eventHandle,
-                        explicitRoom: room
-                    )
-                }
-                if self.activeHandle == eventHandle {
-                    self.onEvent?(.roomMovedUnexpectedly)
-                }
-            }
-        case .localCameraUnmutedUnexpectedly:
-            // Fail-closed defense if SDK ever unmutes local camera while Kodera expects camera OFF.
-            guard !desiredCameraEnabled else {
-                emitVideoFeedsSnapshot(for: room, expectedHandle: eventHandle)
-                return
-            }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let stopped = await self.runSerializedCameraOp { [weak self] in
-                    guard let self else { return false }
-                    return await self.stopOwnedCameraTrackVerified(
-                        expectedHandle: eventHandle,
-                        explicitRoom: room
-                    )
-                }
-                if !stopped, self.activeHandle == eventHandle {
-                    self.onEvent?(.unexpectedLocalCameraActive)
-                }
-            }
+            cameraCoordinator.handleRoomMoved(handle: eventHandle, room: driver)
+        case .localCameraPublishedOrUnmuted:
+            cameraCoordinator.handleUnexpectedLocalCameraActivity(handle: eventHandle, room: driver)
         case .remoteTrackPublished:
             Task { @MainActor [weak self] in
                 guard let self, self.activeHandle == eventHandle, let activeRoom = self.room else { return }
@@ -927,6 +581,18 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                 let snapshot = Self.participantsSnapshot(for: activeRoom, speakingIds: Self.speakingIds(for: activeRoom))
                 self.onEvent?(.participantsChanged(snapshot))
                 self.emitVideoFeedsSnapshot(for: activeRoom, expectedHandle: eventHandle)
+            }
+        case .remoteVideoSubscribed:
+            if videoSubscriptionsPaused {
+                // Late subscription callback arrived while paused: immediately reconcile back to unsubscribed!
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeHandle == eventHandle, let activeRoom = self.room else { return }
+                    await self.reconcileRemoteTrackSubscriptionsSerialized(in: activeRoom, expectedHandle: eventHandle)
+                    guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
+                    self.emitVideoFeedsSnapshot(for: activeRoom, expectedHandle: eventHandle)
+                }
+            } else {
+                emitVideoFeedsSnapshot(for: room, expectedHandle: eventHandle)
             }
         case .videoTracksUpdated:
             emitVideoFeedsSnapshot(for: room, expectedHandle: eventHandle)
@@ -941,26 +607,12 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             onEvent?(.localMuteChanged(muted))
         case let .localPermissionsUpdated(canPublish):
             isListenOnly = !canPublish
-            if !canPublish {
-                desiredMicEnabled = false
-                desiredCameraEnabled = false
-            }
+            if !canPublish { desiredMicEnabled = false }
+            cameraCoordinator.updateListenOnly(!canPublish)
             onEvent?(.publishPermissionChanged(canPublish: canPublish))
         case let .disconnected(errorType):
-            desiredCameraEnabled = false
             videoTrackRegistry.clear(forHandle: eventHandle)
-            if retainedCameraTrack?.handle == eventHandle {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    _ = await self.runSerializedCameraOp { [weak self] in
-                        guard let self else { return true }
-                        return await self.stopOwnedCameraTrackVerified(
-                            expectedHandle: eventHandle,
-                            explicitRoom: room
-                        )
-                    }
-                }
-            }
+            cameraCoordinator.handleDisconnected(handle: eventHandle, room: driver)
             onEvent?(.disconnected(Self.mapDisconnectReason(errorType)))
         }
     }
@@ -968,10 +620,19 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
     private func emitVideoFeedsSnapshot(for room: Room, expectedHandle: UUID) {
         guard activeHandle == expectedHandle, self.room === room else { return }
 
+        // Independent defense: if snapshot ever observes an active local camera track while desired OFF,
+        // immediately trigger unexpected-camera stop!
+        if !cameraCoordinator.isCameraDesiredOn,
+           let cameraPub = Self.cameraPublication(for: room.localParticipant),
+           !cameraPub.isMuted,
+           let driver = roomDriver {
+            cameraCoordinator.handleUnexpectedLocalCameraActivity(handle: expectedHandle, room: driver)
+        }
+
         var feeds: [VoiceVideoFeed] = []
         var tracksByKey: [String: any VideoTrack] = [:]
 
-        if desiredCameraEnabled,
+        if cameraCoordinator.isCameraDesiredOn,
            let localIdentity = room.localParticipant.identity?.stringValue,
            !localIdentity.isEmpty,
            let cameraPub = Self.cameraPublication(for: room.localParticipant),
@@ -986,7 +647,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                 displayName: name,
                 source: .camera,
                 isLocal: true,
-                isMirrored: currentCameraFacing == .front
+                isMirrored: cameraCoordinator.currentCameraFacing == .front
             ))
             tracksByKey[key] = videoTrack
         }
@@ -1076,11 +737,11 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         pathMonitor = nil
     }
 
-    private static func cameraPublication(for participant: Participant) -> TrackPublication? {
+    internal static func cameraPublication(for participant: Participant) -> TrackPublication? {
         participant.videoTracks.first(where: { $0.source == .camera })
     }
 
-    private static func avPosition(for facing: VoiceCameraFacing) -> AVCaptureDevice.Position {
+    internal static func avPosition(for facing: VoiceCameraFacing) -> AVCaptureDevice.Position {
         switch facing {
         case .front: .front
         case .back: .back
@@ -1211,14 +872,140 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
     }
 }
 
+// MARK: - Production LiveKit Camera Driver Adapters
+
+@MainActor
+private final class LiveKitCameraDeviceResolver: CameraDeviceResolver {
+    private var devicesById: [String: AVCaptureDevice] = [:]
+
+    func resolveDeviceId(for facing: VoiceCameraFacing) async throws -> String? {
+        let expected = LiveKitMediaEngine.avPosition(for: facing)
+        let devices = try await CameraCapturer.captureDevices()
+        for device in devices {
+            devicesById[device.uniqueID] = device
+        }
+        return devices.first(where: { $0.position == expected })?.uniqueID
+    }
+
+    func cachedDevice(forId uniqueId: String) -> AVCaptureDevice? {
+        devicesById[uniqueId]
+    }
+}
+
+@MainActor
+private final class LiveKitCameraDriverTrack: CameraDriverTrack {
+    let localTrack: LocalVideoTrack
+    private let optionsBuilder: @MainActor (VoiceCameraFacing, String) -> CameraCaptureOptions
+
+    init(
+        localTrack: LocalVideoTrack,
+        optionsBuilder: @escaping @MainActor (VoiceCameraFacing, String) -> CameraCaptureOptions
+    ) {
+        self.localTrack = localTrack
+        self.optionsBuilder = optionsBuilder
+    }
+
+    var trackIdentifier: ObjectIdentifier { ObjectIdentifier(localTrack) }
+
+    var isCapturerStopped: Bool {
+        localTrack.capturer.captureState == .stopped
+    }
+
+    var isCaptureSessionRunning: Bool {
+        (localTrack.capturer as? CameraCapturer)?.captureSession.isRunning ?? false
+    }
+
+    var confirmedFacing: VoiceCameraFacing? {
+        guard let camCapturer = localTrack.capturer as? CameraCapturer,
+              let pos = camCapturer.device?.position else {
+            return nil
+        }
+        switch pos {
+        case .front: return .front
+        case .back: return .back
+        default: return nil
+        }
+    }
+
+    func stopCaptureOnce() async throws {
+        _ = try await localTrack.capturer.stopCapture()
+    }
+
+    func switchCamera(to facing: VoiceCameraFacing, deviceId: String) async throws {
+        guard let camCapturer = localTrack.capturer as? CameraCapturer else {
+            throw VoiceCameraFailure.cameraUnavailable
+        }
+        let options = optionsBuilder(facing, deviceId)
+        _ = try await camCapturer.set(options: options)
+    }
+}
+
+@MainActor
+private final class LiveKitRoomCameraDriver: CameraDriverRoom {
+    private let room: Room
+    private let optionsBuilder: @MainActor (VoiceCameraFacing, String) -> CameraCaptureOptions
+
+    init(
+        room: Room,
+        optionsBuilder: @escaping @MainActor (VoiceCameraFacing, String) -> CameraCaptureOptions
+    ) {
+        self.room = room
+        self.optionsBuilder = optionsBuilder
+    }
+
+    var isConnected: Bool { room.connectionState == .connected }
+    var isCameraEnabled: Bool { room.localParticipant.isCameraEnabled() }
+
+    var currentCameraTrack: (any CameraDriverTrack)? {
+        guard let localTrack = LiveKitMediaEngine.cameraPublication(for: room.localParticipant)?.track as? LocalVideoTrack else {
+            return nil
+        }
+        return LiveKitCameraDriverTrack(localTrack: localTrack, optionsBuilder: optionsBuilder)
+    }
+
+    func hasPublishedCameraTrack() -> Bool {
+        LiveKitMediaEngine.cameraPublication(for: room.localParticipant) is LocalTrackPublication
+    }
+
+    func publishCamera(facing: VoiceCameraFacing, deviceId: String) async throws -> (any CameraDriverTrack)? {
+        let captureOptions = optionsBuilder(facing, deviceId)
+        let publishOptions = VideoPublishOptions(simulcast: true)
+        let pub = try await room.localParticipant.setCamera(
+            enabled: true,
+            captureOptions: captureOptions,
+            publishOptions: publishOptions
+        )
+        guard let localTrack = (pub?.track as? LocalVideoTrack)
+            ?? (LiveKitMediaEngine.cameraPublication(for: room.localParticipant)?.track as? LocalVideoTrack) else {
+            return nil
+        }
+        return LiveKitCameraDriverTrack(localTrack: localTrack, optionsBuilder: optionsBuilder)
+    }
+
+    func unpublishCameraPublication() async throws {
+        if let localPub = LiveKitMediaEngine.cameraPublication(for: room.localParticipant) as? LocalTrackPublication {
+            try await room.localParticipant.unpublish(publication: localPub)
+        }
+    }
+
+    func disableCameraFlag() async throws {
+        try await room.localParticipant.setCamera(enabled: false)
+    }
+
+    func disconnectRoom() async {
+        await room.disconnect()
+    }
+}
+
 /// Sendable `RoomDelegate` bridge forwarding LiveKit events back to `LiveKitMediaEngine` on `@MainActor`.
 private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendable {
     enum Event: Sendable {
         case reconnecting
         case reconnected
         case roomMoved
-        case localCameraUnmutedUnexpectedly
+        case localCameraPublishedOrUnmuted
         case remoteTrackPublished
+        case remoteVideoSubscribed
         case videoTracksUpdated
         case participantsUpdated
         case speakersUpdated([String])
@@ -1233,17 +1020,14 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
         self.emit = emit
     }
 
-    // Fires for BOTH `.quick` and `.full` reconnect modes (unlike `roomIsReconnecting`).
     func room(_ room: Room, didStartReconnectWithMode reconnectMode: ReconnectMode) {
         emit(.reconnecting)
     }
 
-    // Fires for BOTH `.quick` and `.full` reconnect modes (unlike `roomDidReconnect`).
     func room(_ room: Room, didCompleteReconnectWithMode reconnectMode: ReconnectMode) {
         emit(.reconnected)
     }
 
-    // Hard authorization boundary: server-directed room move disconnects fail-closed.
     func room(_ room: Room, didMoveToRoomNamed roomName: String) {
         emit(.roomMoved)
     }
@@ -1268,7 +1052,7 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
 
     func room(_ room: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
         if publication.kind == .video {
-            emit(.videoTracksUpdated)
+            emit(.remoteVideoSubscribed)
         }
     }
 
@@ -1279,7 +1063,10 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, participant: LocalParticipant, didPublishTrack publication: LocalTrackPublication) {
-        if publication.kind == .video {
+        if publication.source == .camera {
+            // Detached SDK republication emits didPublishTrack without didUpdateIsMuted — guard both!
+            emit(.localCameraPublishedOrUnmuted)
+        } else if publication.kind == .video {
             emit(.videoTracksUpdated)
         }
     }
@@ -1303,7 +1090,7 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
             emit(.participantsUpdated)
         } else if trackPublication.kind == .video {
             if participant is LocalParticipant && trackPublication.source == .camera && !isMuted {
-                emit(.localCameraUnmutedUnexpectedly)
+                emit(.localCameraPublishedOrUnmuted)
             } else {
                 emit(.videoTracksUpdated)
             }

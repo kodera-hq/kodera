@@ -17,6 +17,7 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
     }
 
     var ops: [Op] = []
+    var onOp: (@MainActor (Op) -> Void)?
     var activeHandle: UUID?
     var cameraOffResult: Bool = true
     var cameraOffError: (any Error)?
@@ -54,6 +55,7 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
         let handle = UUID()
         activeHandle = handle
         ops.append(.connect(handle, startVideoSubscriptionsPaused))
+        onOp?(.connect(handle, startVideoSubscriptionsPaused))
         onDuringConnect?(self)
         let local = VoiceParticipant(id: "@me:community.kodera.example", displayName: "Me", isLocal: true, isMuted: startMuted)
         onEvent?(.connected(participants: [local], localMuted: startMuted))
@@ -67,11 +69,14 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
 
     func setAudioPaused(_ paused: Bool) async throws {
         ops.append(.audioPaused(paused))
+        onOp?(.audioPaused(paused))
     }
 
     @discardableResult
     func setCameraEnabled(_ handle: UUID, enabled: Bool, facing: VoiceCameraFacing) async throws -> Bool {
-        ops.append(.camera(handle, enabled, facing))
+        let op = Op.camera(handle, enabled, facing)
+        ops.append(op)
+        onOp?(op)
         if enabled {
             if let cameraOnError { throw cameraOnError }
             if cameraOnResult {
@@ -117,13 +122,16 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
     }
 
     func setVideoSubscriptionsPaused(_ handle: UUID, paused: Bool) async {
-        ops.append(.videoSubscriptionsPaused(handle, paused))
+        let op = Op.videoSubscriptionsPaused(handle, paused)
+        ops.append(op)
+        onOp?(op)
     }
 
     func disconnect(handle: UUID?) async {
         if let handle, activeHandle != handle { return }
         activeHandle = nil
         ops.append(.disconnect(handle))
+        onOp?(.disconnect(handle))
     }
 
     func resumeCameraOff(_ stopped: Bool) {
@@ -325,7 +333,19 @@ final class VoiceCameraSessionTests: XCTestCase {
         await session.setCameraEnabled(false)
         XCTAssertEqual(session.cameraState, .off)
 
-        // Single-use context: second replay of the exact same context MUST be ignored.
+        // True single-use context replay WITHOUT an intervening OFF:
+        // consuming the context on a denial must immediately invalidate it so a second grant replay stays `.off`.
+        let denialContext = session.captureCameraPermissionContext()
+        XCTAssertNotNil(denialContext)
+        if let denialContext {
+            await session.completeCameraPermissionGrant(false, context: denialContext)
+            XCTAssertEqual(session.cameraState, .off)
+            XCTAssertEqual(session.videoProblem, .cameraDenied)
+            await session.completeCameraPermissionGrant(true, context: denialContext)
+            XCTAssertEqual(session.cameraState, .off, "Replayed single-use context without intervening OFF must be ignored")
+        }
+
+        // Single-use context: second replay after grant + OFF MUST also be ignored.
         let context = session.captureCameraPermissionContext()
         XCTAssertNotNil(context)
         if let context {
@@ -602,23 +622,224 @@ final class VoiceCameraSessionTests: XCTestCase {
         engine.ops.removeAll()
         engine.suspendCameraOff = true
 
-        // Enter hold -> camera shutdown starts and suspends BEFORE setAudioPaused(true).
-        bridge.onAction?(.setHeld(true))
+        // Enter hold -> camera shutdown suspends, yet outgoing audio MUST be suppressed immediately
+        // without blocking behind slow camera shutdown!
+        var pausedCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if op == .audioPaused(true) {
+                pausedCont?.resume()
+                pausedCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            pausedCont = cont
+            bridge.onAction?(.setHeld(true))
+        }
         while engine.cameraOffContinuation == nil { await Task.yield() }
         XCTAssertEqual(session.phase, .held)
+        XCTAssertTrue(engine.ops.contains(.audioPaused(true)), "Hold must immediately suppress outgoing mic without waiting for camera shutdown")
 
         // Rapid unhold arrives BEFORE camera shutdown finishes!
-        bridge.onAction?(.setHeld(false))
-        try await Task.sleep(nanoseconds: 20_000_000)
+        var resumedCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if op == .audioPaused(false) {
+                resumedCont?.resume()
+                resumedCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            resumedCont = cont
+            bridge.onAction?(.setHeld(false))
+        }
+        engine.onOp = nil
         XCTAssertEqual(session.phase, .connected)
 
-        // Now resolve camera shutdown -> stale hold task MUST NOT call setAudioPaused(true)!
+        // Now resolve camera shutdown -> stale hold task MUST NOT emit a late setAudioPaused(true)!
         engine.resumeCameraOff(true)
-        try await Task.sleep(nanoseconds: 30_000_000)
+        while session.cameraState != .off { await Task.yield() }
 
         XCTAssertEqual(session.phase, .connected)
         XCTAssertEqual(session.cameraState, .off)
-        XCTAssertFalse(engine.ops.contains(.audioPaused(true)), "Stale hold task must never pause audio after rapid unhold")
+        let audioPauseOps = engine.ops.compactMap { op -> Bool? in
+            if case let .audioPaused(paused) = op { return paused }
+            return nil
+        }
+        XCTAssertEqual(audioPauseOps, [true, false], "Rapid hold->unhold must leave audio resumed with no late pause after camera shutdown")
+        await session.leave()
+    }
+
+    @MainActor
+    func testTeardownSuspendedInCameraStopNeverSchedulesReconnectOnConnectionLost() async {
+        let engine = CameraTestMediaEngine()
+        let bridge = CameraTestSystemBridge()
+        let sleepGate = CameraTestSleepGate()
+        let session = VoiceCallSession(
+            engine: engine,
+            systemBridge: bridge,
+            grantProvider: { _ in
+                RoomGrant(url: URL(string: "wss://community.kodera.example/")!, token: "jwt-teardown", listenOnly: false)
+            },
+            sleepMilliseconds: { ms in
+                if ms != 1_000 {
+                    await sleepGate.recordSleep(ms: ms)
+                }
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            },
+            randomUnit: { 1.0 }
+        )
+
+        await session.join(roomA)
+        await session.setCameraEnabled(true)
+        XCTAssertEqual(session.cameraState, .on)
+        sleepGate.resetRecorded()
+        let connectCountBeforeLeave = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+
+        // Suspend leave() inside camera shutdown, then inject a late `.disconnected(.connectionLost)`.
+        engine.suspendCameraOff = true
+        let leaveTask = Task { await session.leave() }
+        while engine.cameraOffContinuation == nil { await Task.yield() }
+
+        engine.onEvent?(.disconnected(.connectionLost))
+        await Task.yield()
+
+        engine.resumeCameraOff(true)
+        await leaveTask.value
+
+        XCTAssertEqual(session.phase, .ended)
+        XCTAssertFalse(sleepGate.invoked, "Teardown must never schedule reconnect sleep on late connectionLost")
+        let connectCountAfterLeave = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(connectCountAfterLeave, connectCountBeforeLeave, "Teardown must never schedule a new connect")
+    }
+
+    @MainActor
+    func testReconnectWithUnverifiedCameraStopFailsClosedWithoutReconnecting() async {
+        let engine = CameraTestMediaEngine()
+        let bridge = CameraTestSystemBridge()
+        let sleepGate = CameraTestSleepGate()
+        let session = VoiceCallSession(
+            engine: engine,
+            systemBridge: bridge,
+            grantProvider: { _ in
+                RoomGrant(url: URL(string: "wss://community.kodera.example/")!, token: "jwt-failclosed", listenOnly: false)
+            },
+            sleepMilliseconds: { ms in
+                if ms != 1_000 {
+                    await sleepGate.recordSleep(ms: ms)
+                }
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            },
+            randomUnit: { 1.0 }
+        )
+
+        await session.join(roomA)
+        await session.setCameraEnabled(true)
+        XCTAssertEqual(session.cameraState, .on)
+        sleepGate.resetRecorded()
+        let connectCountBefore = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+
+        // Simulate hardware stop failing on CONNECTION_LOST reconnect -> must fail closed and NOT reconnect!
+        engine.cameraOffResult = false
+        var disconnectCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .disconnect = op {
+                disconnectCont?.resume()
+                disconnectCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            disconnectCont = cont
+            engine.onEvent?(.disconnected(.connectionLost))
+        }
+        engine.onOp = nil
+        while session.phase != .ended { await Task.yield() }
+
+        XCTAssertEqual(session.phase, .ended)
+        XCTAssertEqual(session.cameraState, .off)
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+        XCTAssertFalse(sleepGate.invoked)
+        let connectCountAfter = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(connectCountAfter, connectCountBefore)
+    }
+
+    @MainActor
+    func testLatePiPActivationAfterGraceWindowResumesSubscriptionsAndRejectsNilCallId() async throws {
+        let engine = CameraTestMediaEngine()
+        let bridge = CameraTestSystemBridge()
+        let sleepGate = CameraTestSleepGate()
+        let session = VoiceCallSession(
+            engine: engine,
+            systemBridge: bridge,
+            grantProvider: { _ in
+                RoomGrant(url: URL(string: "wss://community.kodera.example/")!, token: "jwt-pip", listenOnly: false)
+            },
+            sleepMilliseconds: { ms in
+                if ms == 400 {
+                    try await sleepGate.suspendUntilResumed()
+                } else {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            }
+        )
+
+        await session.join(roomA)
+        let callId = try XCTUnwrap(session.activeCallId)
+        let remoteFeed = VoiceVideoFeed(
+            key: "@bob:example:camera:remote",
+            userId: "@bob:example",
+            displayName: "Bob",
+            source: .camera,
+            isLocal: false
+        )
+        engine.onEvent?(.videoFeedsChanged([remoteFeed]))
+
+        // Nil and mismatched callIds MUST be rejected when trying to activate PiP.
+        session.setPiPActiveSync(true, forCallId: nil)
+        await session.setPiPActive(true, forCallId: nil)
+        session.setPiPActiveSync(true, forCallId: UUID())
+        await session.setPiPActive(true, forCallId: UUID())
+
+        // Background with PiP auto-start ready -> grace window starts, then expires BEFORE willStart arrives!
+        session.setPiPAutoStartReady(true, forCallId: callId)
+        await session.handleAppDidEnterBackground()
+        XCTAssertFalse(session.isVideoSubscriptionsPaused)
+        while !sleepGate.isSuspended { await Task.yield() }
+
+        var pausedCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .videoSubscriptionsPaused(_, true) = op {
+                pausedCont?.resume()
+                pausedCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            pausedCont = cont
+            sleepGate.resume()
+        }
+        engine.onOp = nil
+        XCTAssertTrue(session.isVideoSubscriptionsPaused, "Expired grace window must pause remote video while backgrounded")
+
+        // Late PiP willStart + didStart arrive AFTER grace window already paused subscriptions ->
+        // even though setPiPActiveSync already flipped isPiPActive = true, setPiPActive MUST reconcile & resume!
+        session.setPiPActiveSync(true, forCallId: callId)
+        await session.setPiPActive(true, forCallId: callId)
+        XCTAssertFalse(session.isVideoSubscriptionsPaused, "Late PiP activation after grace expiry must resume remote video subscriptions")
+        XCTAssertTrue(engine.ops.contains { op in
+            if case .videoSubscriptionsPaused(_, false) = op { return true }
+            return false
+        })
+
         await session.leave()
     }
 
@@ -771,5 +992,34 @@ final class VoiceCameraSessionTests: XCTestCase {
             },
             sleepMilliseconds: { _ in try await Task.sleep(nanoseconds: sleepMs * 1_000_000) }
         )
+    }
+}
+
+@MainActor
+private final class CameraTestSleepGate {
+    var invoked = false
+    private var continuation: CheckedContinuation<Void, any Error>?
+
+    var isSuspended: Bool { continuation != nil }
+
+    func resetRecorded() {
+        invoked = false
+    }
+
+    func recordSleep(ms: UInt64) {
+        invoked = true
+    }
+
+    func suspendUntilResumed() async throws {
+        invoked = true
+        try await withCheckedThrowingContinuation { cont in
+            continuation = cont
+        }
+    }
+
+    func resume() {
+        let cont = continuation
+        continuation = nil
+        cont?.resume()
     }
 }

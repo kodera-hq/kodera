@@ -609,6 +609,7 @@ public final class VoiceCallSession: VoiceCallObservable {
     private var reconnectTask: Task<Void, Never>?
     private var elapsedTask: Task<Void, Never>?
     private var intentionalDisconnect = false
+    private var isTearingDown = false
 
     public init(
         engine: any VoiceMediaEngine,
@@ -727,6 +728,8 @@ public final class VoiceCallSession: VoiceCallObservable {
         micOpVersion &+= 1
         holdOpVersion &+= 1
         let owner = generation
+        intentionalDisconnect = false
+        isTearingDown = false
         cancelReconnect()
         cancelPiPGrace()
         stopElapsedClock()
@@ -1220,26 +1223,39 @@ public final class VoiceCallSession: VoiceCallObservable {
     }
 
     /// Synchronously marks PiP active (called from `willStartPictureInPicture`) fenced by call ID.
+    /// Requires a non-nil matching `callId` when activating PiP so stale callbacks can never activate a newer call.
     public func setPiPActiveSync(_ active: Bool, forCallId callId: UUID? = nil) {
-        if let callId, callId != activeCallUUID { return }
         if active {
+            guard let callId, callId == activeCallUUID else { return }
             cancelPiPGrace()
+        } else if let callId, callId != activeCallUUID {
+            return
         }
         isPiPActive = active
     }
 
     public func setPiPActive(_ active: Bool, forCallId callId: UUID? = nil) async {
-        if let callId, callId != activeCallUUID { return }
         if active {
+            guard let callId, callId == activeCallUUID else { return }
             cancelPiPGrace()
+        } else if let callId, callId != activeCallUUID {
+            return
         }
-        guard isPiPActive != active || (isInBackground && !active && !isVideoSubscriptionsPaused) else { return }
+        let stateChanged = (isPiPActive != active)
         isPiPActive = active
-        await reconcileVideoSubscriptions()
+        // Always reconcile when effective pause policy differs from applied pause policy
+        // (including late PiP activation after the grace window already paused remote video!).
+        if stateChanged || shouldPauseVideoSubscriptions != isVideoSubscriptionsPaused {
+            await reconcileVideoSubscriptions()
+        }
     }
 
     public func setPiPAutoStartReady(_ ready: Bool, forCallId callId: UUID? = nil) {
-        if let callId, callId != activeCallUUID { return }
+        if ready {
+            guard let callId, callId == activeCallUUID else { return }
+        } else if let callId, callId != activeCallUUID {
+            return
+        }
         isPiPAutoStartReady = ready
     }
 
@@ -1395,6 +1411,8 @@ public final class VoiceCallSession: VoiceCallObservable {
         generation &+= 1
         connectionEpoch &+= 1
         let owner = generation
+        intentionalDisconnect = false
+        isTearingDown = false
         cancelReconnect()
         errorBanner = nil
         reconnectAttempt = 0
@@ -1611,35 +1629,17 @@ public final class VoiceCallSession: VoiceCallObservable {
     }
 
     private func scheduleReconnect(target: VoiceCallTarget, owner: UInt64, lastError: VoiceCallFailure) {
-        guard generation == owner else { return }
+        guard generation == owner, !intentionalDisconnect, !isTearingDown else { return }
         // Camera is never carried across disconnects or automatic CONNECTION_LOST rejoins.
         // Preserve conservative state until any prior connection handle's camera stop is verified.
         connectionEpoch &+= 1
+        let reconnectEpoch = connectionEpoch
         cameraOpVersion &+= 1
         desiredCameraOn = false
         isFlippingCamera = false
         let previousHandle = activeEngineHandle
         let hadCamera = lastAppliedCameraOn || cameraState != .off
         let previousFacing = cameraFacing
-        if hadCamera, let previousHandle {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let stopped = (try? await self.engine.setCameraEnabled(previousHandle, enabled: false, facing: previousFacing)) ?? false
-                if !stopped {
-                    await self.engine.disconnect(handle: previousHandle)
-                }
-                if self.generation == owner && !self.desiredCameraOn {
-                    self.lastAppliedCameraOn = false
-                    self.cameraState = .off
-                    self.cameraFacing = .front
-                    self.videoFeeds = []
-                    self.pinnedFeedKey = nil
-                    self.syncCallKitVideoState()
-                }
-            }
-        } else {
-            resetCameraStateForNewConnection(clearFacing: true)
-        }
 
         guard reconnectAttempt < Self.maxReconnectAttempts else {
             Task { @MainActor [weak self] in
@@ -1666,15 +1666,67 @@ public final class VoiceCallSession: VoiceCallObservable {
         let delayMs = Self.reconnectDelayMilliseconds(attempt: attemptIndex, randomUnit: randomUnit())
 
         cancelReconnect()
-        reconnectTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                try await self.sleepMilliseconds(delayMs)
-            } catch {
-                return
+        if hadCamera, let previousHandle {
+            // Do NOT clear conservative camera state or schedule reconnect until hardware shutdown is verified;
+            // if stop fails, fail closed immediately rather than reconnecting with an unverified camera!
+            reconnectTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let stopped = (try? await self.engine.setCameraEnabled(previousHandle, enabled: false, facing: previousFacing)) ?? false
+                guard !Task.isCancelled,
+                      self.generation == owner,
+                      self.connectionEpoch == reconnectEpoch,
+                      !self.intentionalDisconnect,
+                      !self.isTearingDown else {
+                    if !stopped {
+                        await self.engine.disconnect(handle: previousHandle)
+                    }
+                    return
+                }
+                guard stopped else {
+                    await self.failClosedCameraShutdown(handle: previousHandle, owner: owner)
+                    return
+                }
+                self.lastAppliedCameraOn = false
+                self.cameraState = .off
+                self.cameraFacing = .front
+                self.videoFeeds = []
+                self.pinnedFeedKey = nil
+                self.syncCallKitVideoState()
+
+                do {
+                    try await self.sleepMilliseconds(delayMs)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled,
+                      self.generation == owner,
+                      self.connectionEpoch == reconnectEpoch,
+                      !self.intentionalDisconnect,
+                      !self.isTearingDown,
+                      self.phase == .reconnecting || (self.phase == .held && self.phaseBeforeHold == .reconnecting) else {
+                    return
+                }
+                await self.performConnect(target: target, owner: owner, isReconnect: true)
             }
-            guard !Task.isCancelled, self.generation == owner else { return }
-            await self.performConnect(target: target, owner: owner, isReconnect: true)
+        } else {
+            resetCameraStateForNewConnection(clearFacing: true)
+            reconnectTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.sleepMilliseconds(delayMs)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled,
+                      self.generation == owner,
+                      self.connectionEpoch == reconnectEpoch,
+                      !self.intentionalDisconnect,
+                      !self.isTearingDown,
+                      self.phase == .reconnecting || (self.phase == .held && self.phaseBeforeHold == .reconnecting) else {
+                    return
+                }
+                await self.performConnect(target: target, owner: owner, isReconnect: true)
+            }
         }
     }
 
@@ -1685,12 +1737,16 @@ public final class VoiceCallSession: VoiceCallObservable {
         finalPhase: VoiceCallPhase,
         error: VoiceCallFailure?
     ) async -> Bool {
+        // Establish terminal generation-bound teardown state SYNCHRONOUSLY BEFORE the first await
+        // so late `.disconnected(.connectionLost)` or engine events during teardown can NEVER schedule a reconnect!
         generation &+= 1
         connectionEpoch &+= 1
         micOpVersion &+= 1
         holdOpVersion &+= 1
         cameraOpVersion &+= 1
         let teardownOwner = generation
+        intentionalDisconnect = true
+        isTearingDown = true
         cancelReconnect()
         cancelPiPGrace()
         stopElapsedClock()
@@ -1715,10 +1771,10 @@ public final class VoiceCallSession: VoiceCallObservable {
             _ = try? await engine.setCameraEnabled(handle, enabled: false, facing: previousFacing)
         }
 
-        intentionalDisconnect = true
         await engine.disconnect(handle: handleToDisconnect)
         if generation == teardownOwner {
             intentionalDisconnect = false
+            isTearingDown = false
         }
 
         if let callUUID {
@@ -1752,6 +1808,8 @@ public final class VoiceCallSession: VoiceCallObservable {
     }
 
     private func handleEngineEvent(_ event: VoiceMediaEngineEvent) {
+        // Reject all late engine events while a terminal teardown is in flight.
+        guard !isTearingDown else { return }
         switch event {
         case let .connected(list, localMuted):
             guard phase.isActive else { return }
@@ -2109,18 +2167,20 @@ public final class VoiceCallSession: VoiceCallObservable {
                 let camOpVersion = cameraOpVersion
                 let owner = generation
                 let epoch = connectionEpoch
-                Task { @MainActor [weak self] in
-                    guard let self, self.generation == owner else { return }
-                    if needsCameraShutdown {
-                        let stopped = await self.shutdownCameraVerified(
+                // Initiate camera shutdown AND immediately suppress outgoing audio independently
+                // so a slow camera stop/flip/unpublish never delays microphone suppression!
+                if needsCameraShutdown {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == owner else { return }
+                        await self.shutdownCameraVerified(
                             owner: owner,
                             epoch: epoch,
                             opVersion: camOpVersion
                         )
-                        guard stopped, self.generation == owner else { return }
                     }
-                    // Revalidate current deactivation state & fence after async camera shutdown!
-                    guard self.generation == owner,
+                }
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == owner,
                           self.holdOpVersion == currentHoldVersion,
                           self.isAudioSessionDeactivated || self.isHeld else { return }
                     do {
@@ -2171,20 +2231,20 @@ public final class VoiceCallSession: VoiceCallObservable {
             }
             let owner = generation
             let epoch = connectionEpoch
-            Task { @MainActor [weak self] in
-                guard let self, self.generation == owner else { return }
-                // Prioritize verified camera shutdown BEFORE audio pause reconciliation.
-                if needsCameraShutdown {
-                    let stopped = await self.shutdownCameraVerified(
+            // Initiate camera shutdown first AND independently suppress microphone audio immediately
+            // so a slow camera stop/flip/unpublish never blocks outgoing mic suppression!
+            if needsCameraShutdown {
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == owner else { return }
+                    await self.shutdownCameraVerified(
                         owner: owner,
                         epoch: epoch,
                         opVersion: camOpVersion
                     )
-                    guard stopped, self.generation == owner else { return }
                 }
-                // Revalidate hold state & op fence after awaiting camera shutdown so rapid hold/unhold
-                // never leaves audio paused!
-                guard self.generation == owner,
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == owner,
                       self.holdOpVersion == currentHoldVersion,
                       self.isHeld || self.isAudioSessionDeactivated else { return }
                 do {

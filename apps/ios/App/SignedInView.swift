@@ -89,6 +89,7 @@ struct SignedInView: View {
                         registry: session.voiceVideoTrackRegistry,
                         onRestoreCallSheet: session.openActiveVoiceSheet
                     )
+                    .id(voiceCallSession.activeCallId)
                     .frame(width: 1, height: 1)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
