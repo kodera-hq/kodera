@@ -932,10 +932,22 @@ class SessionStorageTests {
             assertFalse(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.key-retire").exists())
             store3.wipe(issuerA)
             assertTrue(store3.pendingRetireIssuers().isEmpty())
-            store3.clearPendingVaultRetirement(issuerA)
+            assertTrue(store3.clearPendingVaultRetirement(issuerA))
             assertTrue(store3.pendingVaultRetirements().isEmpty())
             assertTrue("Sibling issuer B untouched across cold retirement recovery", store3.hasStoredGrant(issuerB))
             assertEquals(0, backingB.destroyed)
+
+            // 4. Re-saving an issuer atomically clears any leftover .vault-retire marker, and
+            //    sweepPendingKeyRetires() returns false if a .key-retire remains beside a live .bin.
+            assertTrue(store3.markPendingVaultRetirement(issuerA, orgA))
+            assertTrue(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.vault-retire").isFile)
+            store3.saveAndActivate(issuerA, """{"version":1,"issuer":"$issuerA","state":"a-fresh"}""".toByteArray())
+            assertFalse(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.vault-retire").exists())
+            assertTrue(store3.pendingVaultRetirements().isEmpty())
+            val strayKeyRetire = File(SessionStorage.oidcIssuersDirectory(root), "$hashB.key-retire")
+            strayKeyRetire.writeBytes(byteArrayOf(0x31))
+            assertFalse("sweepPendingKeyRetires must return false while .key-retire remains beside live .bin", store3.sweepPendingKeyRetires())
+            assertTrue(strayKeyRetire.delete())
         } finally {
             root.deleteRecursively()
         }

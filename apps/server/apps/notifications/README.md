@@ -110,9 +110,10 @@ Only the separately provisioned `dispatch_push` worker loads native provider cre
   zero plaintext), and `apns-push-type: background` + `apns-priority: 5` + strictly
   `aps: {"content-available": 1}` (no `badge` or `alert`) when `event_id` is absent.
   **Cross-lane rollout note:** the iOS app bundle (`A4.3b` / `IO4`) ships localized EN/FR
-  `"push.new_message"` and `"push.new_confidential_message"` keys in both `App/Localizable.xcstrings`
-  and `NotificationService/Localizable.xcstrings`; verify the deployed iOS build includes `IO4`
-  before enabling live APNs credentials in production.
+  `"push.new_message"` and `"push.new_confidential_message"` keys in both
+  `apps/ios/App/Resources/Localizable.xcstrings` and
+  `apps/ios/NotificationService/Resources/Localizable.xcstrings`; verify the deployed iOS build
+  includes `IO4` before enabling live APNs credentials in production.
 - FCM HTTP v1 (optional): `KODERA_FCM_SERVICE_ACCOUNT_FILE` (bounded `<= 32 KiB`). Exchanges cached
   RS256 OAuth2 tokens outside the cache lock (invalidated on HTTP `401`), sends strictly data-only
   messages (no `notification` block), and classifies `dead` only on explicit structured

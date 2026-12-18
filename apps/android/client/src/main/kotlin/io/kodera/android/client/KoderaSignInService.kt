@@ -434,8 +434,8 @@ class KoderaSignInService private constructor(
 
     override fun restoreAcceptedForSignOut(): AcceptedOwner? = synchronized(lock) { restoreLocked(strictRead = true) }
 
-    /** Callers hold [lock]. Seeds durable per-issuer retirement markers and sweeps pending key-retire markers. */
-    private fun syncPendingRetireIssuersFromStoreLocked(multi: OidcSessionStore) {
+    /** Callers hold [lock]. Seeds durable per-issuer retirement markers and optionally sweeps pending key-retire markers. */
+    private fun syncPendingRetireIssuersFromStoreLocked(multi: OidcSessionStore, sweepKeyRetires: Boolean = true) {
         val activeCanonical = canonicalIssuerOrNull(admitted?.issuer)
         val isActiveLive = acceptedOwner?.isRetired == false
         val persisted = runCatching { multi.pendingRetireIssuers() }.getOrDefault(emptySet())
@@ -444,7 +444,9 @@ class KoderaSignInService private constructor(
             if (isActiveLive && canon == activeCanonical) continue
             pendingRetireIssuers += canon
         }
-        runCatching { multi.sweepPendingKeyRetires() }
+        if (sweepKeyRetires) {
+            runCatching { multi.sweepPendingKeyRetires() }
+        }
     }
 
     /** Callers hold [lock]. Records [canonical] as pending scoped retirement in memory and durably in [multi]. */
@@ -498,8 +500,8 @@ class KoderaSignInService private constructor(
                 }
                 return null
             }
-            syncPendingRetireIssuersFromStoreLocked(multi)
-            val hadPendingBeforeRetry = pendingRetireIssuers.isNotEmpty()
+            val hadInProcessPendingBeforeRetry = pendingRetireIssuers.isNotEmpty()
+            syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = true)
             retryPendingRetireIssuersLocked(multi)
             retryPendingPointerReconcileLocked(multi)
             acceptedOwner?.let { return it }
@@ -521,10 +523,10 @@ class KoderaSignInService private constructor(
                 val canon = canonicalIssuerOrNull(it)
                 canon != null && canon !in pendingRetireIssuers && multi.hasStoredGrant(it)
             }
-            // If a failed wipe just retried cleanly on the previously active issuer and cleared it,
+            // If an in-process failed wipe just retried cleanly on the previously active issuer,
             // return null on that cleanup pass when no explicit active issuer remains, preserving
-            // leftover-retry semantics while keeping any still-pending issuers strictly ineligible.
-            if (activeCandidate == null && hadPendingBeforeRetry && !strictRead) {
+            // leftover-retry semantics. Cold-seeded disk retirements fall through to healthy siblings.
+            if (activeCandidate == null && hadInProcessPendingBeforeRetry && !strictRead) {
                 return null
             }
             val candidateIssuer = activeCandidate
@@ -604,7 +606,7 @@ class KoderaSignInService private constructor(
             if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                 return IssuerSwitchOutcome.ReauthRequired
             }
-            syncPendingRetireIssuersFromStoreLocked(multi)
+            syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = false)
             if (targetCanonical in pendingRetireIssuers) {
                 // Only retry pending retirements if directory snapshot is healthy (ZERO mutations on transient outage).
                 val check = try {
@@ -658,7 +660,7 @@ class KoderaSignInService private constructor(
                 if (acceptedOwner !== originalOwner || generation != originalGeneration) {
                     return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
-                syncPendingRetireIssuersFromStoreLocked(multi)
+                syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = false)
                 if (targetCanonical in pendingRetireIssuers) {
                     return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
@@ -787,7 +789,7 @@ class KoderaSignInService private constructor(
         if (multi != null) {
             val canonical = canonicalIssuerOrNull(issuer) ?: return false
             synchronized(lock) {
-                syncPendingRetireIssuersFromStoreLocked(multi)
+                syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = false)
                 if (canonical in pendingRetireIssuers) return false
             }
             return multi.hasStoredGrant(canonical)
@@ -802,7 +804,7 @@ class KoderaSignInService private constructor(
         val multi = multiIssuerStore
         if (multi != null) {
             val pending = synchronized(lock) {
-                syncPendingRetireIssuersFromStoreLocked(multi)
+                syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = false)
                 pendingRetireIssuers.toSet()
             }
             return multi.storedIssuers().filterNotTo(LinkedHashSet()) { it in pending }
