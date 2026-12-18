@@ -125,23 +125,20 @@ def apns_payload(wakeup: PushWakeupMetadata) -> dict[str, Any]:
       `loc-key` alert dictionary (plus optional `badge`) so iOS invokes
       `UNNotificationServiceExtension` (`IO4`) while keeping wire payloads strictly free of
       message plaintext, sender names, or channel names.
-    - Background pushes (`event_id` absent): set strictly `{"content-available": 1}` (no `alert`,
-      no `mutable-content`, no `badge`) paired with `apns-push-type: background` and
-      `apns-priority: 5`.
+    - Background pushes (`event_id` absent): return strictly `{"aps": {"content-available": 1}}`
+      (no `alert`, no `mutable-content`, no `badge`, no top-level `room_id`) paired with
+      `apns-push-type: background` and `apns-priority: 5`.
     """
-    if wakeup.event_id is not None:
-        aps: dict[str, Any] = {
-            "mutable-content": 1,
-            "alert": {"loc-key": APNS_ALERT_LOC_KEY},
-            "sound": "default",
-        }
-        if wakeup.unread is not None:
-            aps["badge"] = wakeup.unread
-    else:
-        aps = {"content-available": 1}
-    payload: dict[str, Any] = {"aps": aps}
-    if wakeup.event_id is not None:
-        payload["event_id"] = wakeup.event_id
+    if wakeup.event_id is None:
+        return {"aps": {"content-available": 1}}
+    aps: dict[str, Any] = {
+        "mutable-content": 1,
+        "alert": {"loc-key": APNS_ALERT_LOC_KEY},
+        "sound": "default",
+    }
+    if wakeup.unread is not None:
+        aps["badge"] = wakeup.unread
+    payload: dict[str, Any] = {"aps": aps, "event_id": wakeup.event_id}
     if wakeup.room_id is not None:
         payload["room_id"] = wakeup.room_id
     return payload

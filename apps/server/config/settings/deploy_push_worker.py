@@ -25,9 +25,18 @@ MIDDLEWARE: list[str] = []
 INSTALLED_APPS = [
     "apps.identity",
     "apps.orgs",
+    "apps.jobs",
+    "apps.audit",
+    "apps.outbox",
+    "apps.legal",
+    "apps.tenancy",
+    "apps.billing",
+    "apps.engine_intents",
     "apps.workspaces",
     "apps.media",
     "apps.notifications",
+    "apps.e2ee",
+    "apps.confidential",
 ]
 KODERA_LOOPBACK_ISSUERS = False
 KODERA_NOTIFICATION_SEAL_KEY, KODERA_PUSH_VAPID_PUBLIC_KEY = notification_settings(os.environ)

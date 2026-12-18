@@ -8,7 +8,7 @@ import secrets
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -1079,7 +1079,9 @@ def test_gateway_truncated_candidate_cap_never_rejects_pushkey(world, configured
                 banned=True,
                 kicked=False,
             )
-        sub_id = uuid4()
+        # Deterministic ordered UUIDs ensure rows 0..15 (banned) sort strictly before row 16 (active)
+        # under `.order_by("id")` so row 16 always falls beyond the 16-row candidate cap.
+        sub_id = UUID(f"00000000-0000-4000-8000-{idx + 1:012x}")
         version = uuid4()
         device_id = uuid4()
         aad = service.associated_v3(
@@ -1125,8 +1127,10 @@ def test_gateway_truncated_candidate_cap_never_rejects_pushkey(world, configured
             )
         ).encode()
     )
-    # Candidate scan hit the 16-row truncation cap -> treated as transient, NEVER rejected!
+    # Candidate scan hit the 16-row truncation cap -> treated as transient, NEVER rejected,
+    # and the 17th row beyond the cap is not enqueued.
     assert res == {"rejected": []}
+    assert PushOutbox.objects.count() == 0
 
 
 def test_gateway_aggregates_per_pushkey_across_mixed_organisations(world, configured):

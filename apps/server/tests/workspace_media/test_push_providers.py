@@ -125,7 +125,12 @@ def test_apns_background_payload_strictly_omits_badge_and_alert(unread: int):
         token="b" * 64,
         app_id="io.kodera.app",
         environment="production",
-        wakeup=providers.PushWakeupMetadata(event_id=None, unread=unread, prio="high"),
+        wakeup=providers.PushWakeupMetadata(
+            event_id=None,
+            room_id="!r:example",
+            unread=unread,
+            prio="high",
+        ),
     )
     assert res == providers.DeliveryResult("delivered")
     assert len(calls) == 1
@@ -134,6 +139,7 @@ def test_apns_background_payload_strictly_omits_badge_and_alert(unread: int):
     assert headers["apns-priority"] == "5"
     payload = json.loads(raw_body.decode("utf-8"))
     assert payload == {"aps": {"content-available": 1}}
+    assert "room_id" not in payload
     assert "badge" not in payload["aps"]
     assert "alert" not in payload["aps"]
     assert "mutable-content" not in payload["aps"]
@@ -670,8 +676,10 @@ def test_deploy_push_worker_profile_admits_apns_fcm_while_deploy_api_refuses(tmp
     worker_script = (
         "import django, json, os; django.setup(); "
         "from apps.notifications import providers; "
+        "from apps.notifications.management.commands import dispatch_push; "
+        "cmd = dispatch_push.Command(); "
         "reg = providers.load_provider_registry_from_env(os.environ); "
-        "print(json.dumps({'apns': reg.apns is not None, 'fcm': reg.fcm is not None, 'up': reg.unifiedpush is not None})); "
+        "print(json.dumps({'cmd': cmd.__class__.__name__, 'apns': reg.apns is not None, 'fcm': reg.fcm is not None, 'up': reg.unifiedpush is not None})); "
         "reg.close()"
     )
     worker_env = {
@@ -699,10 +707,25 @@ def test_deploy_push_worker_profile_admits_apns_fcm_while_deploy_api_refuses(tmp
     )
     assert worker_proc.returncode == 0, worker_proc.stderr[-2000:]
     assert json.loads(worker_proc.stdout.strip().splitlines()[-1]) == {
+        "cmd": "Command",
         "apns": True,
         "fcm": True,
         "up": True,
     }
+
+    # Prove `manage.py dispatch_push --help` actually loads under the deployed push-worker profile.
+    help_proc = subprocess.run(  # noqa: S603 - fixed interpreter and manage.py command
+        [sys.executable, "-B", "manage.py", "dispatch_push", "--help"],
+        cwd=server_root,
+        env=worker_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr[-2000:]
+    assert "--key-file" in help_proc.stdout
+    assert "--max-jobs" in help_proc.stdout
 
     # The push worker still enforces ADR-0003 banned/unlisted credential refusals.
     for forbidden_name in ("SCW_SECRET_KEY", "VAULT_TOKEN"):
