@@ -2697,16 +2697,22 @@ final class AppSessionModel: ObservableObject {
     /// Coalesces with an in-flight `startWorkspaceMessages` before reusing or creating the single
     /// workspace Matrix transport.
     func resolveSharedDirectMessagesTransport(organisationId: String) async -> MatrixChannelConversationTransport? {
-        if let existing = workspaceMatrixTransport,
-           !workspaceOperationFence.isInvalidated,
-           channels.loadedOrganisation?.id == organisationId {
-            return existing
-        }
         let fence = workspaceOperationFence
-        if let start = workspaceMatrixStart, start.organisationId == organisationId {
-            _ = await Self.firstValue(of: start.task, fence: fence)
-            guard !fence.isInvalidated else { return nil }
+        var awaitedStartIds: Set<UUID> = []
+        while !Task.isCancelled, !fence.isInvalidated {
+            if let existing = workspaceMatrixTransport,
+               channels.loadedOrganisation?.id == organisationId {
+                return existing
+            }
+            if let start = workspaceMatrixStart,
+               start.organisationId == organisationId,
+               awaitedStartIds.insert(start.id).inserted {
+                _ = await Self.firstValue(of: start.task, fence: fence)
+                continue
+            }
+            break
         }
+        guard !Task.isCancelled, !fence.isInvalidated else { return nil }
         return sharedDirectMessagesTransport(organisationId: organisationId)
     }
 
