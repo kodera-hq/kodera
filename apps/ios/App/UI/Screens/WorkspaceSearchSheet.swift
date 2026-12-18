@@ -150,9 +150,13 @@ struct WorkspaceSearchSheet: View {
                 }
             }
         }
+        .onChange(of: invalidationToken) { _ in
+            // Synchronously hide stale/evicted/confidential hits before async recomputation runs.
+            results = .empty
+        }
         .task(id: "\(query)|\(invalidationToken)") {
+            results = .empty
             if trimmedLength < MessageSearchMatcher.minQueryLength {
-                results = .empty
                 return
             }
             let computed = await search(query)

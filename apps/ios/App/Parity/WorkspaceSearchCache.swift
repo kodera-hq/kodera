@@ -189,7 +189,7 @@ final class WorkspaceSearchCache: ObservableObject {
         boundary: ConfidentialBoundaryTracker,
         channels: [WorkspaceChannel],
         directs: [DirectSummary],
-        confirmedJoinedDirectRoomIds: Set<String>? = nil,
+        confirmedJoinedDirectRoomIds: Set<String> = [],
         isChannelConfidential: (String) -> Bool
     ) -> WorkspaceSearchSnapshot {
         let activeChannels = channels.filter { $0.lifecycle == .active }
@@ -199,7 +199,7 @@ final class WorkspaceSearchCache: ObservableObject {
                 .filter { $0.isConfidential == false }
                 .map(\.id)
         )
-        let allowedDirectRoomIds = confirmedJoinedDirectRoomIds ?? Set(directs.map(\.roomId))
+        let allowedDirectRoomIds = confirmedJoinedDirectRoomIds
 
         var eligibleTimelines: [CachedOrdinaryTimeline] = []
         var staleKeys: [String] = []
@@ -242,7 +242,7 @@ final class WorkspaceSearchCache: ObservableObject {
         boundary: ConfidentialBoundaryTracker,
         channels: [WorkspaceChannel],
         directs: [DirectSummary],
-        confirmedJoinedDirectRoomIds: Set<String>? = nil,
+        confirmedJoinedDirectRoomIds: Set<String> = [],
         isChannelConfidential: (String) -> Bool
     ) -> WorkspaceSearchResults {
         let terms = MessageSearchMatcher.queryTerms(query)
@@ -266,7 +266,7 @@ final class WorkspaceSearchCache: ObservableObject {
         boundary: ConfidentialBoundaryTracker,
         channels: [WorkspaceChannel],
         directs: [DirectSummary],
-        confirmedJoinedDirectRoomIds: Set<String>? = nil,
+        confirmedJoinedDirectRoomIds: Set<String> = [],
         isChannelConfidential: (String) -> Bool
     ) async -> WorkspaceSearchResults {
         let terms = MessageSearchMatcher.queryTerms(query)

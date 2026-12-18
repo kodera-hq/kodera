@@ -2650,6 +2650,12 @@ final class AppSessionModel: ObservableObject {
            channels.loadedOrganisation?.id == organisationId {
             return existing
         }
+        // While `startWorkspaceMessages` is resolving and creating the single workspace transport,
+        // return `nil` so async callers coalesce via `resolveSharedDirectMessagesTransport` instead of
+        // spinning up a competing transport.
+        if workspaceMatrixStart?.organisationId == organisationId {
+            return nil
+        }
         guard case .signedIn = phase, !workspaceIsSignedOut(organisationId),
               !workspaceOperationFence.isInvalidated,
               case .loaded = member,
@@ -3223,12 +3229,12 @@ final class AppSessionModel: ObservableObject {
             guard let self, !fence.isInvalidated else { return nil }
             guard case let .tenant(tenant) = resolution else {
                 // Core could not say which homeserver: nothing is exchanged, nothing opens by itself.
-                self.workspaceStartFailed(id: id, .serviceUnavailable, release: release)
+                self.workspaceStartFailed(id: id, .serviceUnavailable, fence: fence, release: release)
                 return nil
             }
             self.resolvedTenantSlug = (organisationId, tenant.slug)
             let transport: MatrixChannelConversationTransport
-            if let existing = self.workspaceMatrixTransport, !parent.isInvalidated {
+            if let existing = self.workspaceMatrixTransport, !parent.isInvalidated, !wsParent.isInvalidated {
                 transport = existing
             } else if let created = self.makeMatrixTransport(organisationId: organisationId, fence: fence,
                                                              accountFence: accountFence, homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
@@ -3237,7 +3243,7 @@ final class AppSessionModel: ObservableObject {
                 self.workspaceMatrixTransport = created
                 transport = created
             } else {
-                self.workspaceStartFailed(id: id, .serviceUnavailable, release: release)
+                self.workspaceStartFailed(id: id, .serviceUnavailable, fence: fence, release: release)
                 return tenant.slug
             }
             do throws(MatrixClientFailure) {
@@ -3245,7 +3251,7 @@ final class AppSessionModel: ObservableObject {
                 _ = try await transport.syncWorkspace(renew: renew)
                 if !fence.isInvalidated { self.workspaceMessages = .synced }
             } catch {
-                if !fence.isInvalidated { self.workspaceStartFailed(id: id, error, release: release) }
+                if !fence.isInvalidated { self.workspaceStartFailed(id: id, error, fence: fence, release: release) }
             }
             if self.isSceneVisible && !fence.isInvalidated { self.startForegroundMaintenance() }
             return tenant.slug
@@ -3270,9 +3276,10 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
-    /// The workspace start `id` failed: its state says why, and it no longer stands in the way of the next start.
-    /// `release` unregisters its fence from the session's.
-    private func workspaceStartFailed(id: UUID, _ failure: MatrixClientFailure, release: () -> Void) {
+    /// The workspace start `id` failed: invalidates its transport fence, unregisters parent handlers,
+    /// records the failure, and clears startup state so no retained transport can outlive authority loss.
+    private func workspaceStartFailed(id: UUID, _ failure: MatrixClientFailure, fence: SessionFence, release: () -> Void) {
+        fence.invalidate()
         release()
         workspaceMessages = .failed(failure)
         if workspaceMatrixStart?.id == id {
@@ -3281,13 +3288,12 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
-    /// The homeserver slug a channel of the active workspace uses (exchange on): the workspace start's tenant
-    /// once it finished (so the channel restores the session it stored rather than exchanging again), else a
-    /// fresh tenant read. When Core cannot say (an outage, the page bound), the channel fails with
-    /// `.serviceUnavailable` and resolves nothing: the organisation's slug never names the homeserver, no vault
-    /// slot is opened for it, and the next attempt (Try again, a poll) reads Core again. Closing the channel
-    /// stops the wait.
+    /// The homeserver slug a channel of the active workspace uses (exchange on): returns an already-resolved
+    /// tenant slug immediately (avoiding self-deadlock when called while `startWorkspaceMessages` is syncing),
+    /// otherwise waits for the in-flight workspace start or performs a fresh Core tenant read.
     private func workspaceTenantSlug(organisationId: String, fence: SessionFence) async throws(MatrixClientFailure) -> String {
+        try fence.checkActive()
+        if let resolved = resolvedTenantSlug, resolved.organisationId == organisationId { return resolved.slug }
         if let start = workspaceMatrixStart, start.organisationId == organisationId,
            let slug = await Self.firstValue(of: start.task, fence: fence) {
             return slug

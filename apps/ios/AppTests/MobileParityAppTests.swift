@@ -6,7 +6,7 @@ import XCTest
 import KoderaDomain
 @testable import Kodera
 
-private final class ParityFakeSignInService: SignInService, @unchecked Sendable {
+private final class ParityFakeSignInService: SignInService, ExchangeIDTokenSource, @unchecked Sendable {
     private let lock = NSLock()
     private var currentSession: Session?
     private var currentSubject: String?
@@ -72,6 +72,10 @@ private final class ParityFakeSignInService: SignInService, @unchecked Sendable 
 
     func addSessionEndedListener(_ listener: @escaping @Sendable (SessionEnded) -> Void) async {
         lock.withLock { listeners.append(listener) }
+    }
+
+    func exchangeIDToken() async throws(AccessTokenFailure) -> String {
+        "test-exchange-id-token"
     }
 }
 
@@ -1046,7 +1050,19 @@ final class MobileParityAppTests: XCTestCase {
 
         let activeChannelA = WorkspaceChannel(id: chanA, kind: .text, name: "general", templateKey: "general", topic: "", lifecycle: .active, roomState: .ready, isConfidential: false)
         let activeDmA = DirectSummary(roomId: dmRoomA, userIds: ["@alice:atelier.kodera.test"], name: "Alice", unread: 0)
+        // Explicit confirmed joined DM membership authorizes dmRoomA; default empty set fails closed.
         let asyncHits = await cache.searchAsync(
+            organisationId: orgA,
+            query: "blueprint",
+            boundary: boundary,
+            channels: [activeChannelA],
+            directs: [activeDmA],
+            confirmedJoinedDirectRoomIds: [dmRoomA],
+            isChannelConfidential: { _ in false }
+        )
+        XCTAssertEqual(Set(asyncHits.messages.map(\.roomKey)), [chanA, dmRoomA])
+
+        let failClosedDefault = cache.search(
             organisationId: orgA,
             query: "blueprint",
             boundary: boundary,
@@ -1054,7 +1070,8 @@ final class MobileParityAppTests: XCTestCase {
             directs: [activeDmA],
             isChannelConfidential: { _ in false }
         )
-        XCTAssertEqual(Set(asyncHits.messages.map(\.roomKey)), [chanA, dmRoomA])
+        XCTAssertEqual(Set(failClosedDefault.messages.map(\.roomKey)), [chanA], "Default confirmedJoinedDirectRoomIds must fail closed")
+        XCTAssertTrue(failClosedDefault.directs.isEmpty)
     }
 
     // MARK: - 13. Invitations Dedicated Identity, Double-Tap Guard & Clear Secret
@@ -1509,5 +1526,231 @@ final class MobileParityAppTests: XCTestCase {
         XCTAssertEqual(transport.counts()["one.txt"], 1, "Already-uploaded first attachment must be preserved across retry")
         XCTAssertEqual(transport.counts()["two.txt"], 2)
         XCTAssertEqual(transport.recordedSentAttachments().first?.map(\.filename), ["one.txt", "two.txt"])
+    }
+
+    // MARK: - 19. DM Refresh Started While Workspace Start Is In-Flight Completes Without Deadlock
+
+    func testDirectMessagesRefreshWhileWorkspaceStartIsInFlightCompletesWithoutDeadlock() async throws {
+        final class TenantGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var released = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private let semaphore = DispatchSemaphore(value: 0)
+            var exchangeCalls = 0
+
+            func holdFirstTenantRequest() {
+                let (shouldWait, waiter): (Bool, CheckedContinuation<Void, Never>?) = lock.withLock {
+                    if entered { return (false, nil) }
+                    entered = true
+                    let w = enteredWaiter
+                    enteredWaiter = nil
+                    return (!released, w)
+                }
+                waiter?.resume()
+                if shouldWait {
+                    semaphore.wait()
+                }
+            }
+
+            func releaseTenant() {
+                let shouldSignal: Bool = lock.withLock {
+                    if released { return false }
+                    released = true
+                    return true
+                }
+                if shouldSignal {
+                    semaphore.signal()
+                }
+            }
+
+            func waitUntilTenantPending() async {
+                await withCheckedContinuation { cont in
+                    let already: Bool = lock.withLock {
+                        if entered { return true }
+                        enteredWaiter = cont
+                        return false
+                    }
+                    if already { cont.resume() }
+                }
+            }
+
+            func incExchange() { lock.withLock { exchangeCalls += 1 } }
+            func exchanges() -> Int { lock.withLock { exchangeCalls } }
+        }
+
+        let gate = TenantGate()
+        defer { gate.releaseTenant() }
+        let orgId = orgA
+        let chanId = chanA
+        let dmRoom = dmRoomA
+
+        AppParityMockURLProtocol.state.install { req in
+            let path = req.url?.path ?? ""
+            let query = req.url?.query ?? ""
+            if path == "/api/v1/me" {
+                let meJson = """
+                {
+                  "id": "22222222-2222-4222-8222-222222222222",
+                  "email": "me@kodera.test",
+                  "display_name": "Me",
+                  "organisations": [
+                    {
+                      "organisation": {"id": "\(orgId)", "slug": "atelier", "name": "Atelier", "realm": "atelier"},
+                      "role": "org_member",
+                      "state": "active"
+                    }
+                  ]
+                }
+                """
+                return (200, ["Content-Type": "application/json"], Data(meJson.utf8))
+            }
+            if path == "/api/v1/organisations/\(orgId)/workspace" {
+                let wsJson = """
+                {
+                  "organisation_id": "\(orgId)",
+                  "state": "initialised",
+                  "setup": {"state": "ready", "reason": null},
+                  "can_initialise": false,
+                  "id": "99999999-9999-4999-8999-999999999999",
+                  "categories": [],
+                  "uncategorised_channels": [
+                    {"id": "\(chanId)", "kind": "text", "name": "general", "template_key": "general", "topic": "", "lifecycle": "active", "room_state": "ready", "is_confidential": false}
+                  ]
+                }
+                """
+                return (200, ["Content-Type": "application/json"], Data(wsJson.utf8))
+            }
+            if path == "/api/v1/organisations/\(orgId)/tenants" {
+                gate.holdFirstTenantRequest()
+                let body = """
+                {
+                  "data": [
+                    {
+                      "id": "44444444-4444-4444-8444-444444444444",
+                      "slug": "atelier",
+                      "status": "active",
+                      "created_at": "2026-06-01T00:00:00Z",
+                      "matrix_session_exchange": true,
+                      "matrix_session_exchange_url": "https://atelier.kodera.test/_kodera/matrix/session"
+                    }
+                  ],
+                  "has_more": false,
+                  "next_cursor": null
+                }
+                """
+                return (200, ["Content-Type": "application/json"], Data(body.utf8))
+            }
+            if path == "/_kodera/matrix/session" {
+                gate.incExchange()
+                let body = #"{"user_id":"@me:atelier.kodera.test","device_id":"KDRABCDEFGHIJKLMNOPQRSTUVWXYZ","access_token":"mat_exchanged_dm","refresh_token":"mar_exchanged_dm","expires_in_ms":300000}"#
+                return (200, ["Content-Type": "application/json"], Data(body.utf8))
+            }
+            if path == "/.well-known/matrix/client" {
+                return (404, [:], Data())
+            }
+            if path.hasSuffix("/account_data/m.direct") {
+                return (200, ["Content-Type": "application/json"], Data(#"{"@alice:atelier.kodera.test":["\#(dmRoom)"]}"#.utf8))
+            }
+            if path == "/_matrix/client/v3/capabilities" {
+                return (200, ["Content-Type": "application/json"], Data(#"{"capabilities":{}}"#.utf8))
+            }
+            if path == "/_matrix/client/v3/sync" {
+                if query.contains("limit%22%3A0") || query.contains("limit\":0") {
+                    return (200, ["Content-Type": "application/json"], Data(#"{"next_batch":"dm_inv_1","rooms":{"invite":{},"leave":{}}}"#.utf8))
+                }
+                if query.contains(dmRoom.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? dmRoom) || query.contains("dmAlpha") {
+                    let dmSync = """
+                    {
+                      "next_batch": "dm_rm_1",
+                      "rooms": {
+                        "join": {
+                          "\(dmRoom)": {
+                            "state": {
+                              "events": [
+                                {"type": "m.room.member", "state_key": "@alice:atelier.kodera.test", "content": {"displayname": "Alice"}}
+                              ]
+                            },
+                            "timeline": {
+                              "events": [
+                                {"type": "m.room.message", "event_id": "$e1", "sender": "@alice:atelier.kodera.test", "origin_server_ts": 1000, "content": {"msgtype": "m.text", "body": "no deadlock"}}
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                    """
+                    return (200, ["Content-Type": "application/json"], Data(dmSync.utf8))
+                }
+                return (200, ["Content-Type": "application/json"], Data(#"{"next_batch":"ws_sync_1","rooms":{"join":{},"leave":{}}}"#.utf8))
+            }
+            return (404, [:], Data())
+        }
+
+        let defaults = makeDefaults()
+        let service = ParityFakeSignInService()
+        let session = Session(issuer: "https://auth.kodera.test/realms/atelier", realm: "atelier")
+        service.setSession(session, subject: "me")
+        let values: [String: String] = [
+            "KoderaCoreOrigin": "https://core.kodera.test",
+            "KoderaIssuerOrigins": "https://auth.kodera.test",
+            "KoderaClientID": "kodera-test-client",
+        ]
+        let config = AppConfiguration.read(
+            { key in values[key] ?? "" },
+            loopback: .refuse,
+            admitsDevelopmentIssuer: false
+        )
+        let model = AppSessionModel(
+            configuration: config,
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, svc in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: svc,
+                    protocolClass: AppParityMockURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            matrixProtocolClass: AppParityMockURLProtocol.self,
+            matrixSessionExchange: MatrixSessionExchangeWiring(
+                isEnabled: true,
+                interactiveFallbackAvailable: false,
+                sleep: { _ in },
+                unit: { 0 }
+            )
+        )
+        model.setForeground(true)
+        await model.start()
+
+        // Wait until `startWorkspaceMessages` is genuinely suspended inside `/tenants`.
+        await gate.waitUntilTenantPending()
+        XCTAssertEqual(model.workspaceMessages, .connecting)
+        XCTAssertNil(
+            model.sharedDirectMessagesTransport(organisationId: orgA),
+            "In-flight workspace start must prevent creating a competing DM transport"
+        )
+
+        // Start a DM refresh WHILE workspace start is pending; then release `/tenants`.
+        model.refreshDirectMessages(allowsSignInPrompt: false)
+        gate.releaseTenant()
+
+        // Both workspace sync AND DM refresh must complete cleanly with zero deadlock and a single exchange.
+        for _ in 0..<100 {
+            if model.workspaceMessages == .synced && model.directMessagesController.summaries.count == 1 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(model.workspaceMessages, .synced)
+        XCTAssertEqual(model.directMessagesController.summaries.map(\.roomId), [dmRoom])
+        XCTAssertEqual(model.directMessagesController.summaries.first?.lastMessageExcerpt, "no deadlock")
+        XCTAssertEqual(gate.exchanges(), 1, "Workspace start and coalesced DM refresh must share ONE session exchange")
+        await model.stopForTeardown()
     }
 }
