@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add confidential device management, key-renewal recovery, local Ed25519 verification bundle checks, 8×4 security code verification sheets, and a durable scoped trust store wiped on sign-out, account deletion, and self-device revocation (gated behind `DEBUG` and `KODERA_E2EE_RELAY_ENABLED`).
 - Join ordinary voice channels directly from the channel list with a persistent call bar that stays connected while you browse channels, switch tabs, or background the app, with mute, audio output selection (speakerphone by default unless a headset or Bluetooth device is connected), automatic phone-call hold, and fail-closed protection keeping confidential voice channels blocked with guidance.
 - Message actions now offer Report message / Signaler ce message for verified workspace members, keeping reporting hidden for your own, redacted, or unverified senders.
 - View mentions, invitations, safety updates, and document notifications from You, and mark them as read individually or together.

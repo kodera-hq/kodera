@@ -3,6 +3,11 @@ package_name = "io.kodera.crypto"
 cdylib_name = "kodera_rs_ffi"
 android = true
 
+[bindings.kotlin.rename]
+"ConfidentialDevice.close" = "close_handle"
+"ConfidentialRoomActor.close" = "close_handle"
+"RoomBoundaryClassifier.close" = "close_handle"
+
 [bindings.swift]
 module_name = "KoderaCrypto"
 ffi_module_name = "KoderaCryptoFFI"

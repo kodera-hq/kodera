@@ -202,11 +202,21 @@ public struct ConfidentialEpochCommitted: Equatable, Sendable {
 public struct ConfidentialRetiredDevice: Equatable, Sendable {
     public let epoch: UInt64
     public let rekeyRequired: Bool
+    public let deviceId: String?
+    public let roomId: String?
     public let idempotencyReplayed: Bool
 
-    public init(epoch: UInt64, rekeyRequired: Bool, idempotencyReplayed: Bool = false) {
+    public init(
+        epoch: UInt64,
+        rekeyRequired: Bool,
+        deviceId: String? = nil,
+        roomId: String? = nil,
+        idempotencyReplayed: Bool = false
+    ) {
         self.epoch = epoch
         self.rekeyRequired = rekeyRequired
+        self.deviceId = deviceId
+        self.roomId = roomId
         self.idempotencyReplayed = idempotencyReplayed
     }
 }

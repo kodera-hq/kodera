@@ -20,6 +20,15 @@ private actor BridgeStubRelay: ConfidentialRelayTransport {
     var commitHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialEpochCommitted = { (_: Data, _: String) async throws(ConfidentialRelayError) in
         throw ConfidentialRelayError.transport(.other)
     }
+    var retireHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialRetiredDevice = { (_: Data, _: String) async throws(ConfidentialRelayError) in
+        throw ConfidentialRelayError.transport(.other)
+    }
+    var revokeHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialRevokedDevice = { (_: Data, _: String) async throws(ConfidentialRelayError) in
+        throw ConfidentialRelayError.transport(.other)
+    }
+    var publishBundleHandler: @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialPublishedVerificationBundle = { (_: Data, _: String) async throws(ConfidentialRelayError) in
+        throw ConfidentialRelayError.transport(.other)
+    }
 
     init(discovery: ConfidentialRoomDiscovery, page: ConfidentialEnvelopePage) {
         self.discovery = discovery
@@ -31,6 +40,9 @@ private actor BridgeStubRelay: ConfidentialRelayTransport {
     func setReadOpHandler(_ fn: @escaping @Sendable (String, ConfidentialRecordedOperationName, Data) async throws(ConfidentialRelayError) -> ConfidentialOperationOutcome) { readOpHandler = fn }
     func setClaimHandler(_ fn: @escaping @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim) { claimHandler = fn }
     func setCommitHandler(_ fn: @escaping @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialEpochCommitted) { commitHandler = fn }
+    func setRetireHandler(_ fn: @escaping @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialRetiredDevice) { retireHandler = fn }
+    func setRevokeHandler(_ fn: @escaping @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialRevokedDevice) { revokeHandler = fn }
+    func setPublishBundleHandler(_ fn: @escaping @Sendable (Data, String) async throws(ConfidentialRelayError) -> ConfidentialPublishedVerificationBundle) { publishBundleHandler = fn }
 
     func discoverRoom(organisationId: String, roomId: String, deviceId: String) async throws(ConfidentialRelayError) -> ConfidentialRoomDiscovery {
         discovery
@@ -44,6 +56,15 @@ private actor BridgeStubRelay: ConfidentialRelayTransport {
     }
     func claimKeyPackage(organisationId: String, roomId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim {
         try await claimHandler(signedBody, idempotencyKey)
+    }
+    func retireRoomDevice(organisationId: String, roomId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialRetiredDevice {
+        try await retireHandler(signedBody, idempotencyKey)
+    }
+    func revokeDevice(organisationId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialRevokedDevice {
+        try await revokeHandler(signedBody, idempotencyKey)
+    }
+    func publishVerificationBundle(organisationId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialPublishedVerificationBundle {
+        try await publishBundleHandler(signedBody, idempotencyKey)
     }
     func readOperation(organisationId: String, roomId: String, operationId: String, operation: ConfidentialRecordedOperationName, signedBody: Data) async throws(ConfidentialRelayError) -> ConfidentialOperationOutcome {
         try await readOpHandler(operationId, operation, signedBody)
@@ -96,8 +117,20 @@ private actor BridgeStubEngine: ConfidentialRoomEngine {
     func stageAdd(roomId: String, claim: ConfidentialKeyPackageClaim, roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit {
         ConfidentialPendingCommit(id: UUID().uuidString.lowercased(), commitRequestBody: Data("{}".utf8))
     }
+    func stageRemove(roomId: String, targetDeviceIds: [String], roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit {
+        ConfidentialPendingCommit(id: UUID().uuidString.lowercased(), commitRequestBody: Data("{}".utf8))
+    }
     func stageRotate(roomId: String, roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit {
         ConfidentialPendingCommit(id: UUID().uuidString.lowercased(), commitRequestBody: Data("{}".utf8))
+    }
+    func signRevokeDevice(targetDeviceId: String) async throws -> Data {
+        Data("{\"targetDeviceId\":\"\(targetDeviceId)\"}".utf8)
+    }
+    func signRetireRoomDevice(roomId: String, targetDeviceId: String, epoch: UInt64) async throws -> Data {
+        Data("{\"targetDeviceId\":\"\(targetDeviceId)\",\"epoch\":\(epoch)}".utf8)
+    }
+    func prepareVerificationBundle(revision: UInt64) async throws -> Data {
+        Data("{\"revision\":\(revision)}".utf8)
     }
 }
 
@@ -787,6 +820,237 @@ final class ConfidentialRelayVaultBridgeTests: XCTestCase {
         let keptEpoch1 = try await verifier.retainedClaim(roomId: roomID, targetDeviceId: otherID, epoch: 1)
         XCTAssertNil(prunedEpoch0)
         XCTAssertEqual(keptEpoch1, replacementClaim)
+    }
+
+    func testSelfRevokeTearsDownVaultCustodyAndTrustStoreViaBridge() async throws {
+        final class BridgeKeychainStub: ConfidentialKeychainBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String: Data] = [:]
+            var failDelete = false
+            var itemCount: Int { lock.withLock { items.count } }
+            func read(_ alias: String) throws -> Data? { lock.withLock { items[alias] } }
+            func write(_ data: Data, alias: String) throws { lock.withLock { items[alias] = data } }
+            func delete(_ alias: String) throws {
+                try lock.withLock {
+                    if failDelete { throw ConfidentialKeychainFailure(errSecNotAvailable) }
+                    items.removeValue(forKey: alias)
+                }
+            }
+            func aliases(prefix: String) throws -> [String] { lock.withLock { items.keys.filter { $0.hasPrefix(prefix) } } }
+            func createSecureEnclaveKey(_ alias: String) throws { throw ConfidentialKeychainFailure(errSecNotAvailable) }
+            func wrap(_ data: Data, keyAlias: String) throws -> Data { throw ConfidentialKeychainFailure(errSecNotAvailable) }
+            func unwrap(_ data: Data, keyAlias: String) throws -> Data { throw ConfidentialKeychainFailure(errSecNotAvailable) }
+            func deleteKey(_ alias: String) throws {}
+            func keyExists(_ alias: String) throws -> Bool { false }
+            func keyAliases(prefix: String) throws -> [String] { [] }
+        }
+
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kodera-bridge-revoke-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let authority = ConfidentialAuthorityToken()
+        let store = try await AtomicConfidentialVaultStore.openAsync(
+            vaultId: "vault-self-revoke",
+            baseDirectory: base,
+            authority: authority
+        )
+        let backend = BridgeKeychainStub()
+        let custody = ConfidentialHostSecretCustody(backend: backend)
+        _ = try await custody.loadOrCreateAsync(vaultId: "vault-self-revoke", persistedBlobsExist: false)
+        XCTAssertGreaterThan(backend.itemCount, 0)
+
+        let signer = CryptoKitEd25519RelaySigner()
+        let scope = ConfidentialRoomScope(
+            ownerID: ownerID, orgID: orgID, membershipID: memberID,
+            devicePublicKey: signer.publicKey.map { String(format: "%02x", $0) }.joined(),
+            deviceID: deviceID, roomID: roomID
+        )
+        let trustStore = try FileConfidentialTrustStore(vaultStore: store, authority: authority)
+        let trustScope = try ConfidentialTrustScope(organisationId: orgID, membershipId: memberID, ownDeviceId: deviceID)
+        try await trustStore.pin(deviceId: otherID, masterKeyBase64: Data(repeating: 0x44, count: 32).base64EncodedString(), scope: trustScope)
+
+        let bridge = ConfidentialVaultRelayBridge(store: store, authority: authority, scope: scope, featureGate: enabledGate)
+        let ownEntry = ConfidentialRosterEntry(deviceId: deviceID, publicKey: signer.publicKey, signingKeyBase64: signer.publicKey.base64EncodedString())
+        let relay = BridgeStubRelay(
+            discovery: ConfidentialRoomDiscovery(
+                roomId: roomID, channelId: channelID, epoch: 1, algorithm: .openMLS,
+                rekeyRequired: false, deviceIds: [deviceID], commitSequence: 1,
+                commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                verificationBundles: []
+            ),
+            page: ConfidentialEnvelopePage(roomId: roomID, epoch: 1, rekeyRequired: false, hasMore: false, nextAfter: 1, devices: [ownEntry], envelopes: [])
+        )
+        await relay.setRevokeHandler { [deviceID] _, _ in
+            ConfidentialRevokedDevice(deviceId: deviceID, revoked: true)
+        }
+        let engine = BridgeStubEngine()
+        let coordinator = try await bridge.makeCoordinator(
+            channelId: channelID,
+            signingKeyBase64: signer.publicKey.base64EncodedString(),
+            relay: relay,
+            engine: engine,
+            trustStore: trustStore,
+            custody: custody
+        )
+
+        let revoked = try await coordinator.revokeDevice(targetDeviceId: deviceID)
+        XCTAssertEqual(revoked.deviceId, deviceID)
+        XCTAssertTrue(revoked.revoked)
+
+        // Authority is invalidated, vault directory is wiped, custody is wiped, and trust store is wiped.
+        XCTAssertThrowsError(try authority.checkCurrent())
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: store.directory.path).isEmpty)
+        XCTAssertEqual(backend.itemCount, 0)
+
+        do {
+            _ = try await coordinator.sync()
+            XCTFail("Revoked coordinator must remain locked")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .authorityInvalidated)
+        }
+    }
+
+    func testSelfRevokeTeardownFailureNeverSwallowedAndKeepsCoordinatorLocked() async throws {
+        final class FailingKeychainStub: ConfidentialKeychainBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String: Data] = [:]
+            func read(_ alias: String) throws -> Data? { lock.withLock { items[alias] } }
+            func write(_ data: Data, alias: String) throws { lock.withLock { items[alias] = data } }
+            func delete(_ alias: String) throws { throw ConfidentialKeychainFailure(errSecNotAvailable) }
+            func aliases(prefix: String) throws -> [String] { lock.withLock { items.keys.filter { $0.hasPrefix(prefix) } } }
+            func createSecureEnclaveKey(_ alias: String) throws { throw ConfidentialKeychainFailure(errSecNotAvailable) }
+            func wrap(_ data: Data, keyAlias: String) throws -> Data { throw ConfidentialKeychainFailure(errSecNotAvailable) }
+            func unwrap(_ data: Data, keyAlias: String) throws -> Data { throw ConfidentialKeychainFailure(errSecNotAvailable) }
+            func deleteKey(_ alias: String) throws { throw ConfidentialKeychainFailure(errSecNotAvailable) }
+            func keyExists(_ alias: String) throws -> Bool { false }
+            func keyAliases(prefix: String) throws -> [String] { [] }
+        }
+
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kodera-bridge-revoke-fail-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let authority = ConfidentialAuthorityToken()
+        let store = try await AtomicConfidentialVaultStore.openAsync(
+            vaultId: "vault-revoke-fail",
+            baseDirectory: base,
+            authority: authority
+        )
+        let backend = FailingKeychainStub()
+        let custody = ConfidentialHostSecretCustody(backend: backend)
+        // Write a fallback item so wipeCustody attempts deletion and fails.
+        try backend.write(Data(repeating: 0x77, count: 32), alias: ConfidentialVaultNamespace.keyAliasPrefix + "vault-revoke-fail.kc-secret")
+        let signer = CryptoKitEd25519RelaySigner()
+        let scope = ConfidentialRoomScope(
+            ownerID: ownerID, orgID: orgID, membershipID: memberID,
+            devicePublicKey: signer.publicKey.map { String(format: "%02x", $0) }.joined(),
+            deviceID: deviceID, roomID: roomID
+        )
+        let bridge = ConfidentialVaultRelayBridge(store: store, authority: authority, scope: scope, featureGate: enabledGate)
+        let ownEntry = ConfidentialRosterEntry(deviceId: deviceID, publicKey: signer.publicKey, signingKeyBase64: signer.publicKey.base64EncodedString())
+        let relay = BridgeStubRelay(
+            discovery: ConfidentialRoomDiscovery(
+                roomId: roomID, channelId: channelID, epoch: 1, algorithm: .openMLS,
+                rekeyRequired: false, deviceIds: [deviceID], commitSequence: 1,
+                commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                verificationBundles: []
+            ),
+            page: ConfidentialEnvelopePage(roomId: roomID, epoch: 1, rekeyRequired: false, hasMore: false, nextAfter: 1, devices: [ownEntry], envelopes: [])
+        )
+        await relay.setRevokeHandler { [deviceID] _, _ in
+            ConfidentialRevokedDevice(deviceId: deviceID, revoked: true)
+        }
+        let engine = BridgeStubEngine()
+        let coordinator = try await bridge.makeCoordinator(
+            channelId: channelID,
+            signingKeyBase64: signer.publicKey.base64EncodedString(),
+            relay: relay,
+            engine: engine,
+            custody: custody
+        )
+
+        do {
+            _ = try await coordinator.revokeDevice(targetDeviceId: deviceID)
+            XCTFail("Self-revoke MUST throw .selfRevokedWipeFailed when custody teardown fails")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .selfRevokedWipeFailed)
+        }
+
+        // Coordinator remains permanently locked.
+        do {
+            _ = try await coordinator.sync()
+            XCTFail("Coordinator must stay locked after failed teardown")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .authorityInvalidated)
+        }
+    }
+
+    func testMakeCoordinatorWithoutCustodyFailsSelfRevokeLoudlyAndBrokenTrustStoreDoesNotBlockSync() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kodera-bridge-lazy-trust-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let authority = ConfidentialAuthorityToken()
+        let store = try await AtomicConfidentialVaultStore.openAsync(
+            vaultId: "vault-lazy-trust",
+            baseDirectory: base,
+            authority: authority
+        )
+        // Corrupt the trust-pins path by placing a regular file where trust-pins directory belongs.
+        let badTrustPath = store.directory.appendingPathComponent(FileConfidentialTrustStore.vaultSubdirectoryName)
+        try Data("not-a-dir".utf8).write(to: badTrustPath)
+
+        let signer = CryptoKitEd25519RelaySigner()
+        let scope = ConfidentialRoomScope(
+            ownerID: ownerID, orgID: orgID, membershipID: memberID,
+            devicePublicKey: signer.publicKey.map { String(format: "%02x", $0) }.joined(),
+            deviceID: deviceID, roomID: roomID
+        )
+        let bridge = ConfidentialVaultRelayBridge(store: store, authority: authority, scope: scope, featureGate: enabledGate)
+        let ownEntry = ConfidentialRosterEntry(deviceId: deviceID, publicKey: signer.publicKey, signingKeyBase64: signer.publicKey.base64EncodedString())
+        let relay = BridgeStubRelay(
+            discovery: ConfidentialRoomDiscovery(
+                roomId: roomID, channelId: channelID, epoch: 1, algorithm: .openMLS,
+                rekeyRequired: false, deviceIds: [deviceID], commitSequence: 1,
+                commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                verificationBundles: []
+            ),
+            page: ConfidentialEnvelopePage(roomId: roomID, epoch: 1, rekeyRequired: false, hasMore: false, nextAfter: 1, devices: [ownEntry], envelopes: [])
+        )
+        await relay.setRevokeHandler { [deviceID] _, _ in
+            ConfidentialRevokedDevice(deviceId: deviceID, revoked: true)
+        }
+        let engine = BridgeStubEngine()
+
+        // 1. makeCoordinator MUST succeed (lazy trust store) and sync() MUST NOT be blocked by broken trust storage!
+        let coordinator = try await bridge.makeCoordinator(
+            channelId: channelID,
+            signingKeyBase64: signer.publicKey.base64EncodedString(),
+            relay: relay,
+            engine: engine
+        )
+        let synced = try await coordinator.sync()
+        XCTAssertTrue(synced)
+
+        // 2. Trust refresh fails loudly with .storage on broken trust-pins path.
+        do {
+            _ = try await coordinator.refreshDeviceTrust()
+            XCTFail("Broken trust-pins path must fail refreshDeviceTrust with .storage")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .storage)
+        }
+
+        // 3. Self-revoke without custody/onSelfDeviceRevoked MUST fail loudly with .selfRevokedWipeFailed and lock coordinator!
+        do {
+            _ = try await coordinator.revokeDevice(targetDeviceId: deviceID)
+            XCTFail("Self-revoke without custody must fail loudly with .selfRevokedWipeFailed")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .selfRevokedWipeFailed)
+        }
+        do {
+            _ = try await coordinator.sync()
+            XCTFail("Coordinator must remain locked after self-revoke without custody")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .authorityInvalidated)
+        }
     }
     #endif
 }

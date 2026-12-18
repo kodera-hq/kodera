@@ -86,6 +86,9 @@ final class AppSessionModel: ObservableObject {
     private static let vaultDeviceIdDefaultsKey = "io.kodera.app.session.vault_device_id"
     private static let pushDeviceIdDefaultsKey = "io.kodera.app.session.push_device_id"
     private static let vaultUnwipedDefaultsKey = "io.kodera.app.session.vault_unwiped"
+    /// Set when the confidential trust store wipe failed during sign-out or account deletion
+    /// so `retryVaultWipe` retries it cleanly (even on an issuerless path) without stranding in `SessionNotWiped`.
+    private static let trustStoreUnwipedDefaultsKey = "io.kodera.app.session.confidential_trust_unwiped"
     /// This install's session vault was wiped (first launch) or has been written since: a cleared first-launch
     /// marker (`FirstLaunch.requireWipe`, an OIDC copy that must go) is then never read as a reinstall, and the
     /// whole vault, every issuer's sessions, keys and installation IDs included, is never wiped for it.
@@ -121,8 +124,10 @@ final class AppSessionModel: ObservableObject {
     private let confidentialFeatureGate: ConfidentialRelayFeatureGate
     typealias ConfidentialConversationControllerFactory = @MainActor (ChannelConversationScope, SessionFence) -> (any ConfidentialConversationController)?
     typealias ConfidentialAttachmentSealerFactory = @MainActor (ChannelConversationScope) -> any ConfidentialAttachmentSealer
+    typealias ConfidentialTrustStoreWipe = @Sendable () throws -> Void
     private let confidentialConversationControllerFactory: ConfidentialConversationControllerFactory?
     private let confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory?
+    private let confidentialTrustStoreWipe: ConfidentialTrustStoreWipe
 #if DEBUG
     typealias KeyBackupServiceFactory = @MainActor () -> any KeyBackupService
     /// Injectable DEBUG seam so development builds and integration tests can wire a live
@@ -276,7 +281,8 @@ final class AppSessionModel: ObservableObject {
          confidentialAttachmentSealerFactory: ConfidentialAttachmentSealerFactory? = nil,
          voiceMediaEngine: (any VoiceMediaEngine)? = nil,
          voiceCallSystemBridge: (any VoiceCallSystemBridge)? = nil,
-         voiceGrantProvider: VoiceCallSession.GrantProvider? = nil) {
+         voiceGrantProvider: VoiceCallSession.GrantProvider? = nil,
+         confidentialTrustStoreWipe: ConfidentialTrustStoreWipe? = nil) {
         self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
             gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
         )
@@ -301,6 +307,9 @@ final class AppSessionModel: ObservableObject {
         self.confidentialFeatureGate = confidentialFeatureGate
         self.confidentialConversationControllerFactory = confidentialConversationControllerFactory
         self.confidentialAttachmentSealerFactory = confidentialAttachmentSealerFactory
+        self.confidentialTrustStoreWipe = confidentialTrustStoreWipe ?? {
+            try FileConfidentialTrustStore.wipeAllVaultTrustStoresSync()
+        }
         self.matrixSsoAuthorizerFactory = matrixSsoAuthorizerFactory
         self.matrixProtocolClass = matrixProtocolClass
         self.matrixSessionExchange = matrixSessionExchange
@@ -614,6 +623,15 @@ final class AppSessionModel: ObservableObject {
                 channels.completeAuthentication(context, failed: true, notWiped: true) {}
                 return
             }
+        } else if defaults.bool(forKey: Self.trustStoreUnwipedDefaultsKey) {
+            do {
+                try confidentialTrustStoreWipe()
+                defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+            } catch {
+                // Keep pending marker durable across relaunches without disturbing other workspaces' sessions.
+                defaults.set(true, forKey: Self.trustStoreUnwipedDefaultsKey)
+                updateSignOutFinishing()
+            }
         } else if (isNewInstall && !defaults.bool(forKey: Self.vaultInstalledDefaultsKey))
                     || defaults.bool(forKey: Self.reinstallVaultWipePendingKey) {
             // A reinstall's leftover vault, or one whose wipe failed before. A first-launch marker cleared only
@@ -622,6 +640,8 @@ final class AppSessionModel: ObservableObject {
             defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
             do {
                 try sessionVault.wipe()
+                try confidentialTrustStoreWipe()
+                defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
                 defaults.removeObject(forKey: Self.reinstallVaultWipePendingKey)
                 defaults.set(true, forKey: Self.vaultInstalledDefaultsKey)
             } catch {
@@ -716,6 +736,8 @@ final class AppSessionModel: ObservableObject {
             }
             do {
                 try sessionVault.wipe()
+                try confidentialTrustStoreWipe()
+                defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
                 defaults.removeObject(forKey: Self.reinstallVaultWipePendingKey)
                 defaults.set(true, forKey: Self.vaultInstalledDefaultsKey)
                 defaults.set(true, forKey: FirstLaunch.markerKey)
@@ -1304,6 +1326,7 @@ final class AppSessionModel: ObservableObject {
             // requester immediately; signOut rotates the workspace fences and cancels their work.
             requester.invalidate()
             workspaceMatrixStart?.task.cancel()
+            try? confidentialTrustStoreWipe()
             signOut()
         case let .failure(error): applySafetySessionEnd(error)
         }
@@ -1690,10 +1713,12 @@ final class AppSessionModel: ObservableObject {
                 if owner?.wiped == false { throw SessionNotWiped() }
             }
             try sessionVault.retireSessions(issuer: issuer) {}
+            try confidentialTrustStoreWipe()
             guard matrixAccessEndedAccounts.vaultWiped(issuer: issuer) else { throw SessionNotWiped() }
             defaults.removeObject(forKey: Self.explicitRetirementKey)
             defaults.removeObject(forKey: Self.wipeIssuerKey)
             defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+            defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
             vaultUnwiped = false
             defaults.set(true, forKey: FirstLaunch.markerKey)
             let requester = makeRetirementRequester(owner, basedOn: retirementRequesterBasis)
@@ -1722,6 +1747,7 @@ final class AppSessionModel: ObservableObject {
 
     private func updateSignOutFinishing() {
         signOutFinishing = vaultUnwiped || defaults.string(forKey: Self.explicitRetirementKey) != nil
+            || defaults.bool(forKey: Self.trustStoreUnwipedDefaultsKey)
             || ((try? sessionVault.hasPendingLocalRetirement()) != false)
             || ((try? sessionVault.pendingSignOuts().isEmpty) != true)
     }
@@ -1785,6 +1811,13 @@ final class AppSessionModel: ObservableObject {
                     vaultUnwiped = false
                     defaults.removeObject(forKey: AppSessionModel.vaultUnwipedDefaultsKey)
                 } catch { return }
+            } else if defaults.bool(forKey: AppSessionModel.trustStoreUnwipedDefaultsKey) {
+                do {
+                    try confidentialTrustStoreWipe()
+                    defaults.removeObject(forKey: AppSessionModel.trustStoreUnwipedDefaultsKey)
+                } catch {
+                    // Retain the retry marker without blocking independent Matrix retirement replay.
+                }
             }
             do { try sessionVault.finishPendingWorkspaceRetirements() } catch { return }
             let detachedIssuer = detachedGrant?.issuer
@@ -1881,6 +1914,13 @@ final class AppSessionModel: ObservableObject {
             do {
                 try sessionVault.retireSessions(issuer: binding.issuer, workspace: binding, legacy: binding) {
                     retired.invalidate()
+                }
+                do {
+                    try confidentialTrustStoreWipe()
+                    defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+                } catch {
+                    defaults.set(true, forKey: Self.trustStoreUnwipedDefaultsKey)
+                    throw error
                 }
             } catch {
                 updateSignOutFinishing()
@@ -2462,14 +2502,30 @@ final class AppSessionModel: ObservableObject {
 
     private func retryVaultWipe() throws {
         let issuer = defaults.string(forKey: Self.wipeIssuerKey) ?? vaultIssuer
+        let trustPending = defaults.bool(forKey: Self.trustStoreUnwipedDefaultsKey)
+        if let issuer {
+            try sessionVault.retireSessions(issuer: issuer, legacy: retirementLegacyBinding()) {}
+            do {
+                try confidentialTrustStoreWipe()
+                defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+            } catch {
+                defaults.set(true, forKey: Self.trustStoreUnwipedDefaultsKey)
+                throw error
+            }
+            // The issuer stays saved until its accounts are cleared from the record too: a relaunch retries.
+            guard matrixAccessEndedAccounts.vaultWiped(issuer: issuer) else { throw EndedAccountsNotCleared() }
+            defaults.removeObject(forKey: Self.wipeIssuerKey)
+            return
+        }
+        if trustPending {
+            try confidentialTrustStoreWipe()
+            defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+            return
+        }
         // No issuer named and nothing left unwiped: nothing of this app's is in the vault to wipe, and the whole
         // vault would take every other issuer's sessions, keys and installation IDs with it.
-        if issuer == nil, !vaultUnwiped, !defaults.bool(forKey: Self.vaultUnwipedDefaultsKey) { return }
-        guard let issuer else { throw SessionNotWiped() }
-        try sessionVault.retireSessions(issuer: issuer, legacy: retirementLegacyBinding()) {}
-        // The issuer stays saved until its accounts are cleared from the record too: a relaunch retries.
-        guard matrixAccessEndedAccounts.vaultWiped(issuer: issuer) else { throw EndedAccountsNotCleared() }
-        defaults.removeObject(forKey: Self.wipeIssuerKey)
+        if !vaultUnwiped, !defaults.bool(forKey: Self.vaultUnwipedDefaultsKey) { return }
+        throw SessionNotWiped()
     }
 
     @discardableResult
@@ -2479,10 +2535,23 @@ final class AppSessionModel: ObservableObject {
         // Before any session is entered (a relaunch whose retried wipe failed), the issuer saved for that retry
         // is the one wiped: never the whole vault, which would take every other issuer's sessions with it.
         let targetIssuer = vaultIssuer ?? defaults.string(forKey: Self.wipeIssuerKey)
-        // No issuer named and nothing left unwiped (a relaunch's `.ended` already wiped the saved issuer and
-        // cleared it): there is nothing of this app's to wipe, and a whole-vault wipe would take every other
-        // issuer's sessions, keys and installation IDs with it.
-        if targetIssuer == nil, !vaultUnwiped, !defaults.bool(forKey: Self.vaultUnwipedDefaultsKey) {
+        let trustPending = defaults.bool(forKey: Self.trustStoreUnwipedDefaultsKey)
+        // No issuer named and either nothing left unwiped or only a pending confidential trust-store wipe:
+        // wipe the confidential trust store cleanly without touching other issuers' session vaults.
+        if targetIssuer == nil, (trustPending || (!vaultUnwiped && !defaults.bool(forKey: Self.vaultUnwipedDefaultsKey))) {
+            do {
+                try confidentialTrustStoreWipe()
+                defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+                vaultUnwiped = false
+                defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+            } catch {
+                defaults.set(true, forKey: Self.trustStoreUnwipedDefaultsKey)
+                vaultUnwiped = true
+                defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
+                sessionNotWiped()
+                retiringFence?.invalidate()
+                return false
+            }
             retiringFence?.invalidate()
             return true
         }
@@ -2490,6 +2559,13 @@ final class AppSessionModel: ObservableObject {
             guard let targetIssuer else { throw SessionNotWiped() }
             try sessionVault.retireSessions(issuer: targetIssuer, legacy: legacy) {
                 retiringFence?.invalidate()
+            }
+            do {
+                try confidentialTrustStoreWipe()
+                defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+            } catch {
+                defaults.set(true, forKey: Self.trustStoreUnwipedDefaultsKey)
+                throw error
             }
             guard matrixAccessEndedAccounts.vaultWiped(issuer: targetIssuer) else {
                 // The vault is wiped, but the issuer's held-back accounts are still in their record: the wipe is
