@@ -360,13 +360,9 @@ class UnifiedPushTransport(
                     ?.let(NativePushValidation::validateMatrixPushkey)
                     ?: return false
                 val validAppId = NativePushValidation.validateMatrixAppId(appId) ?: return false
-                // Acknowledge NEW_ENDPOINT when distributor attaches id/messageIdentifier so endpoints are not pruned.
-                extractMessageId(intent)?.let { msgId ->
-                    sendMessageAck(verifiedDistributor.packageName, expectedToken, msgId)
-                }
-                // Always persist pendingTransport/pendingEndpoint BEFORE invoking the listener so a transient
-                // Core/Matrix failure or process death never loses a live endpoint rotation.
-                runCatching {
+                // Persist pendingTransport/pendingEndpoint FIRST; if durable persistence fails, do NOT send
+                // MESSAGE_ACK and do NOT invoke the listener so the distributor can redeliver cleanly.
+                val persisted = runCatching {
                     stateStore.update { prev ->
                         prev.copy(
                             pendingTransport = NativePushTransport.UNIFIED_PUSH.wireValue,
@@ -375,6 +371,11 @@ class UnifiedPushTransport(
                             activeAppId = validAppId,
                         )
                     }
+                }.isSuccess
+                if (!persisted) return false
+                // Acknowledge NEW_ENDPOINT only after durable persistence succeeded so endpoints are not pruned.
+                extractMessageId(intent)?.let { msgId ->
+                    sendMessageAck(verifiedDistributor.packageName, expectedToken, msgId)
                 }
                 listener?.onEndpointRegistered(PushEndpointRegistration.UnifiedPush(canonical, validAppId))
                 true

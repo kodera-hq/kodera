@@ -157,11 +157,17 @@ class PushCleanupStore(
     fun updateOrRemove(cleanup: PendingPushCleanup): Unit = synchronized(GATE) {
         storage {
             val file = File(directory, "${cleanup.id}.sealed")
-            if (cleanup.isComplete) {
+            val merged = if (file.exists()) {
+                val existing = runCatching { read(file) }.getOrNull()
+                if (existing != null) mergeClearedLegs(existing, cleanup) else cleanup
+            } else {
+                cleanup
+            }
+            if (merged.isComplete) {
                 if (file.exists()) remove(file)
             } else {
-                validate(cleanup)
-                write(file, cleanup)
+                validate(merged)
+                write(file, merged)
             }
         }
     }
@@ -197,11 +203,44 @@ class PushCleanupStore(
             if (loaded.corePending && loaded.coreDeviceId == coreDeviceId && issuerMatches) {
                 val updated = loaded.markCoreDone()
                 runCatching {
-                    if (updated.isComplete) {
-                        if (file.exists()) remove(file)
-                    } else {
-                        write(file, updated)
-                    }
+                    writeOrRemoveLocked(file, updated)
+                    superseded++
+                }
+            }
+        }
+        superseded
+    }
+
+    /**
+     * Supersedes any pending Matrix `/pushers/set` (`kind: null`) cleanup obligation for
+     * `(homeserverOrigin, pushkey, appId)` once a fresh/restored Matrix pusher is confirmed active.
+     * Preserves any independent Core leg and unrelated Matrix obligations.
+     */
+    fun supersedeMatrixCleanup(
+        homeserverOrigin: String,
+        pushkey: String,
+        appId: String = NativePushValidation.DEFAULT_APP_ID,
+    ): Int = synchronized(GATE) {
+        val files = try {
+            entries()
+        } catch (_: Exception) {
+            return@synchronized 0
+        }
+        var superseded = 0
+        for (file in files) {
+            val loaded = try {
+                if (file.exists()) read(file) else null
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (loaded.matrixPending &&
+                loaded.matrixHomeserverOrigin == homeserverOrigin &&
+                loaded.pushkey == pushkey &&
+                loaded.appId == appId
+            ) {
+                val updated = loaded.markMatrixDone()
+                runCatching {
+                    writeOrRemoveLocked(file, updated)
                     superseded++
                 }
             }
@@ -214,8 +253,13 @@ class PushCleanupStore(
      * Each handler returns `true` when the remote side confirmed deletion (or terminal
      * `403`/`404`/`410`/`401 M_UNKNOWN_TOKEN`), or `false` when a transient outage requires retry.
      *
-     * Purges records whose age exceeds [MAX_PENDING_AGE_MS] so abandoned tokens cannot sit forever.
-     * Returns `true` ONLY when zero pending or unresolved files remain on disk.
+     * Concurrency & expiry guarantees:
+     * - Re-reads each record under [GATE] before each leg and merges leg completion under [GATE] so
+     *   a concurrent [supersedeCoreCleanup] or [supersedeMatrixCleanup] is never skipped or clobbered.
+     * - Purges records whose age exceeds [MAX_PENDING_AGE_MS] (including unreadable files whose
+     *   Keystore key vanished past the 7-day TTL) so abandoned tokens or vanished keys cannot wedge
+     *   `signOutFinishing` forever.
+     * - Returns `true` ONLY when zero pending or unresolved files remain on disk.
      */
     fun replay(
         deleteCore: (PendingPushCleanup) -> Boolean,
@@ -235,7 +279,7 @@ class PushCleanupStore(
                 continue
             }
             try {
-                val loaded = try {
+                val initial = try {
                     synchronized(GATE) { if (file.exists()) read(file) else null }
                 } catch (_: AEADBadTagException) {
                     // Permanent authentication-tag / framing corruption while Keystore is healthy:
@@ -253,34 +297,70 @@ class PushCleanupStore(
                     runCatching { synchronized(GATE) { if (file.exists()) remove(file) } }
                         .onFailure { sawUnresolved = true }
                     continue
+                } catch (_: KeyMissingException) {
+                    // Keystore returned null (key vanished): purge if file mtime is older than 7-day TTL
+                    // so a permanently vanished key cannot wedge signOutFinishing forever; otherwise keep.
+                    val expired = synchronized(GATE) {
+                        val mtime = if (file.exists()) file.lastModified() else 0L
+                        mtime > 0L && now > mtime && (now - mtime) >= MAX_PENDING_AGE_MS
+                    }
+                    if (expired) {
+                        runCatching { synchronized(GATE) { if (file.exists()) remove(file) } }
+                            .onFailure { sawUnresolved = true }
+                    } else {
+                        sawUnresolved = true
+                    }
+                    continue
                 } catch (_: Exception) {
                     // Transient Keystore/IO failure: preserve file intact for retry.
                     sawUnresolved = true
                     continue
                 } ?: continue
 
-                if (loaded.isExpired(now)) {
+                if (initial.isExpired(now)) {
                     runCatching { synchronized(GATE) { if (file.exists()) remove(file) } }
                         .onFailure { sawUnresolved = true }
                     continue
                 }
 
-                var current = loaded
-                if (current.matrixPending) {
-                    val ok = runCatching { deleteMatrix(current) }.getOrDefault(false)
+                // 1. Re-read under GATE before executing Matrix leg so a concurrent supersession skips it!
+                val forMatrix = synchronized(GATE) {
+                    if (file.exists()) runCatching { read(file) }.getOrNull() else null
+                }
+                if (forMatrix != null && forMatrix.matrixPending) {
+                    val ok = runCatching { deleteMatrix(forMatrix) }.getOrDefault(false)
                     if (ok) {
-                        current = current.markMatrixDone()
-                        runCatching { updateOrRemove(current) }.onFailure { sawUnresolved = true }
+                        runCatching {
+                            synchronized(GATE) {
+                                val latest = if (file.exists()) read(file) else null
+                                if (latest != null) {
+                                    writeOrRemoveLocked(file, latest.markMatrixDone())
+                                }
+                            }
+                        }.onFailure { sawUnresolved = true }
                     }
                 }
-                if (current.corePending) {
-                    val ok = runCatching { deleteCore(current) }.getOrDefault(false)
+
+                // 2. Re-read under GATE before executing Core leg so a concurrent supersession skips it!
+                val forCore = synchronized(GATE) {
+                    if (file.exists()) runCatching { read(file) }.getOrNull() else null
+                }
+                if (forCore != null && forCore.corePending) {
+                    val ok = runCatching { deleteCore(forCore) }.getOrDefault(false)
                     if (ok) {
-                        current = current.markCoreDone()
-                        runCatching { updateOrRemove(current) }.onFailure { sawUnresolved = true }
+                        runCatching {
+                            synchronized(GATE) {
+                                val latest = if (file.exists()) read(file) else null
+                                if (latest != null) {
+                                    writeOrRemoveLocked(file, latest.markCoreDone())
+                                }
+                            }
+                        }.onFailure { sawUnresolved = true }
                     }
                 }
-                if (!current.isComplete) {
+
+                val stillExists = synchronized(GATE) { file.exists() }
+                if (stillExists) {
                     sawUnresolved = true
                 }
             } finally {
@@ -289,6 +369,25 @@ class PushCleanupStore(
         }
         return !sawUnresolved && !hasPendingOrUnresolved()
     }
+
+    private fun mergeClearedLegs(existing: PendingPushCleanup, incoming: PendingPushCleanup): PendingPushCleanup {
+        var result = existing
+        if (!incoming.corePending && result.corePending) result = result.markCoreDone()
+        if (!incoming.matrixPending && result.matrixPending) result = result.markMatrixDone()
+        return result
+    }
+
+    /** Caller holds [GATE]. */
+    private fun writeOrRemoveLocked(file: File, cleanup: PendingPushCleanup) {
+        if (cleanup.isComplete) {
+            if (file.exists()) remove(file)
+        } else {
+            validate(cleanup)
+            write(file, cleanup)
+        }
+    }
+
+    private class KeyMissingException : IOException("push cleanup key missing")
 
     private fun validate(cleanup: PendingPushCleanup) {
         require(HEX_ID.matches(cleanup.id)) { "invalid cleanup id" }
@@ -319,9 +418,9 @@ class PushCleanupStore(
     }
 
     private fun read(file: File): PendingPushCleanup {
-        // Resolve the Keystore key FIRST so a transient Keystore outage throws IOException rather
-        // than being misclassified as permanent ciphertext length/tag corruption.
-        val key = keys.existing() ?: throw IOException("push cleanup key unavailable")
+        // Resolve the Keystore key FIRST so a transient Keystore outage or missing key is never
+        // misclassified as permanent ciphertext length/tag corruption.
+        val key = keys.existing() ?: throw KeyMissingException()
         val bytes = file.readBytes()
         if (bytes.size !in 29..65536) throw AEADBadTagException("invalid sealed push cleanup length")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

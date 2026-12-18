@@ -1619,6 +1619,50 @@ class AndroidPushTests {
             assertEquals("io.heckel.ntfy", ack.`package`)
             assertEquals(boundToken, ack.getStringExtra(UnifiedPushTransport.EXTRA_TOKEN))
             assertEquals("ep-ack-99", ack.getStringExtra(UnifiedPushTransport.EXTRA_MESSAGE_ID))
+
+            // 3. If PushStateStore persistence throws on NEW_ENDPOINT, MUST send NO MESSAGE_ACK and call NO listener!
+            val failRoot = Files.createTempDirectory("kodera-up-r4-persist-fail").toFile()
+            try {
+                val realKeys = SoftwareKeys()
+                var failOnWrite = false
+                val flakyKeys = object : SessionKeys {
+                    override fun existing(): SecretKey? = realKeys.existing()
+                    override fun getOrCreate(): SecretKey {
+                        if (failOnWrite) throw IllegalStateException("keystore write outage")
+                        return realKeys.getOrCreate()
+                    }
+                    override fun destroy() = realKeys.destroy()
+                }
+                val flakyStore = PushStateStore(SessionStorage.pushStateFile(failRoot), flakyKeys)
+                val ackBroadcasts = CopyOnWriteArrayList<Intent>()
+                val listenerCalls = AtomicInteger(0)
+                val flakyTransport = UnifiedPushTransport(
+                    context = context,
+                    stateStore = flakyStore,
+                    broadcastSender = { ackBroadcasts += it },
+                    distributorResolver = { listOf(UnifiedPushDistributorInfo("io.heckel.ntfy", ntfyCertSha256)) },
+                )
+                flakyTransport.start(object : AndroidPushTransportListener {
+                    override fun onEndpointRegistered(registration: PushEndpointRegistration) { listenerCalls.incrementAndGet() }
+                    override fun onEndpointUnregistered(reason: String?) = Unit
+                    override fun onWakeupReceived(wakeup: Dec3WakeupPayload) = Unit
+                })
+                assertTrue(flakyTransport.register())
+                val tok = checkNotNull(flakyStore.loadStrict().unifiedPushInstanceToken)
+                ackBroadcasts.clear()
+
+                failOnWrite = true
+                val failingEndpointIntent = Intent(UnifiedPushTransport.ACTION_NEW_ENDPOINT).apply {
+                    putExtra(UnifiedPushTransport.EXTRA_TOKEN, tok)
+                    putExtra(UnifiedPushTransport.EXTRA_ENDPOINT, validUpEndpoint2)
+                    putExtra(UnifiedPushTransport.EXTRA_MESSAGE_IDENTIFIER, "ep-no-ack-1")
+                }
+                assertFalse("Persistence failure must return false", flakyTransport.handleBroadcast(failingEndpointIntent))
+                assertTrue("No MESSAGE_ACK may be sent when persistence fails", ackBroadcasts.isEmpty())
+                assertEquals("Listener must not be called when persistence fails", 0, listenerCalls.get())
+            } finally {
+                failRoot.deleteRecursively()
+            }
         } finally {
             root.deleteRecursively()
         }
@@ -1757,7 +1801,10 @@ class AndroidPushTests {
 
         val corePuts = CopyOnWriteArrayList<Pair<String?, String>>()
         val coreDeleteLiveChecks = CopyOnWriteArrayList<Pair<String?, Boolean>>()
+        val matrixPusherSets = CopyOnWriteArrayList<MatrixPusherRegistration>()
+        val matrixDeleteCalls = CopyOnWriteArrayList<Pair<String, String>>()
         val coreDeleteShouldFail = AtomicBoolean(false)
+        val matrixDeleteShouldFail = AtomicBoolean(false)
 
         val controller = SessionController(
             deployment = Deployment(null, config, coreOrigin, null, null),
@@ -1801,6 +1848,14 @@ class AndroidPushTests {
                 val live = runCatching { tokenProvider.accessToken(forceRefresh = false) }.isSuccess
                 coreDeleteLiveChecks += service.captureAcceptedOwner()?.session?.issuer to live
             },
+            setMatrixPusher = { _, reg, _ -> matrixPusherSets += reg },
+            deleteMatrixPusher = { origin, _, pushkey, _ ->
+                if (matrixDeleteShouldFail.get()) false
+                else {
+                    matrixDeleteCalls += origin to pushkey
+                    true
+                }
+            },
         )
         try {
             controller.onForeground()
@@ -1815,22 +1870,50 @@ class AndroidPushTests {
             assertEquals(issuerCommunity to true, coreDeleteLiveChecks[0])
             assertTrue("Destination Beta push provisioned after signInAdditionalSpace", corePuts.any { it.first == issuerBeta })
 
-            // 2. Dedicated-issuer switch to expired Community while Core DELETE fails transiently ->
-            //    Rollback re-reconciles Beta -> supersedes deferred Core DELETE so retrySignOuts() NEVER deletes Beta!
+            // Attach an active Matrix session on Beta so BOTH Core AND Matrix pushers are active before rollback test!
+            val betaHsOrigin = url(ConnectionPolicy.HTTPS, "beta-corp.matrix.kodera.test")
+            val activeMatrixField = SessionController::class.java.getDeclaredField("activeMatrixSession")
+            activeMatrixField.isAccessible = true
+            activeMatrixField.set(
+                controller,
+                PersistedMatrixSession(
+                    homeserverOrigin = betaHsOrigin,
+                    serverName = "beta-corp.matrix.kodera.test",
+                    userId = "@u:beta-corp.matrix.kodera.test",
+                    deviceId = "KDRBETA000000000000000001",
+                    accessToken = "mtx_beta_tok",
+                    refreshToken = "mtx_beta_ref",
+                ),
+            )
+            controller.registerNativePushEndpoint(PushEndpointRegistration.UnifiedPush(validUpEndpoint))
+            assertTrue("Beta Matrix pusher registered", matrixPusherSets.any { it.organisationId == orgBetaId })
+
+            // 2. Dedicated-issuer switch to expired Community while BOTH Core DELETE AND Matrix delete fail transiently ->
+            //    Rollback re-reconciles Beta -> supersedes BOTH deferred Core DELETE AND deferred Matrix delete!
             store.wipe(issuerCommunity)
             val communitySpace = controller.knownSpaces.first { it.organisationId == orgCommunityId }
             coreDeleteShouldFail.set(true)
+            matrixDeleteShouldFail.set(true)
+            val matrixSetsBeforeRollback = matrixPusherSets.size
             controller.requestSwitchSpace(communitySpace)
             assertNotNull(controller.pendingSpaceReauth)
+            assertTrue("Beta Matrix pusher restored on rollback", matrixPusherSets.size > matrixSetsBeforeRollback)
             assertTrue(
                 "Deferred Core DELETE for Beta must be superseded on rollback re-registration",
                 cleanupStore.pending().none { it.issuer == issuerBeta && it.corePending },
             )
-            // Network returns and retrySignOuts() runs: ZERO Core DELETEs should fire for restored Beta!
+            assertTrue(
+                "Deferred Matrix deletePusher for Beta must be superseded on rollback re-registration",
+                cleanupStore.pending().none { it.matrixHomeserverOrigin == betaHsOrigin && it.matrixPending },
+            )
+            // Network returns and retrySignOuts() runs: ZERO Core DELETEs and ZERO Matrix deletes fire for restored Beta!
             coreDeleteShouldFail.set(false)
-            val deletesBeforeRetry = coreDeleteLiveChecks.size
+            matrixDeleteShouldFail.set(false)
+            val coreDeletesBeforeRetry = coreDeleteLiveChecks.size
+            val matrixDeletesBeforeRetry = matrixDeleteCalls.size
             controller.retrySignOuts()
-            assertEquals("Superseding prevents delayed replay from revoking restored Beta push", deletesBeforeRetry, coreDeleteLiveChecks.size)
+            assertEquals("Superseding prevents delayed replay from revoking restored Beta Core push", coreDeletesBeforeRetry, coreDeleteLiveChecks.size)
+            assertEquals("Superseding prevents delayed replay from revoking restored Beta Matrix pusher", matrixDeletesBeforeRetry, matrixDeleteCalls.size)
 
             // 3. Cancelled interactive signInAdditionalSpace back to Community restores Beta's push!
             failAuthorize.set(true)
@@ -1947,6 +2030,10 @@ class AndroidPushTests {
                 assertTrue(
                     "Recovery marker must stay intact when PushStateStore.wipe() returns false",
                     SessionStorage.unwipedMarkerFile(SessionStorage.sessionDirectory(root)).isFile,
+                )
+                assertTrue(
+                    "push-device-id.txt must stay intact when PushStateStore.wipe() returns false",
+                    SessionStorage.pushDeviceIdFile(SessionStorage.sessionDirectory(root)).isFile,
                 )
                 assertEquals(R.string.session_not_wiped, coldController.notice)
             } finally {

@@ -613,4 +613,108 @@ class NativePushSubscriptionTests {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun pushCleanupStoreSupersedeMatrixConcurrentReplayAndVanishedKeyTtlPurge() {
+        val dir = Files.createTempDirectory("kodera-push-cleanup-r4").toFile()
+        try {
+            var nowMs = 1_700_000_000_000L
+            val keys = SoftwareKeys()
+            val store = PushCleanupStore(dir, keys, LoopbackPolicy.REFUSE, clockMs = { nowMs })
+            val hsOrigin = "https://acme.matrix.kodera.test"
+            val otherOrigin = "https://other.matrix.kodera.test"
+            val issuer = "https://id.kodera.test/realms/acme"
+
+            // 1. supersedeMatrixCleanup clears matching Matrix leg while preserving independent Core leg & unrelated entries
+            val matrixOnly = PendingPushCleanup(
+                id = PendingPushCleanup.deterministicId(NativePushValidation.DEFAULT_APP_ID, validUpEndpoint, null, issuer, hsOrigin),
+                appId = NativePushValidation.DEFAULT_APP_ID,
+                pushkey = validUpEndpoint,
+                coreDeviceId = null,
+                issuer = issuer,
+                matrixHomeserverOrigin = hsOrigin,
+                matrixAccessToken = "mtx_tok_1",
+                corePending = false,
+                matrixPending = true,
+                createdAtMs = nowMs,
+            )
+            val bothLegs = PendingPushCleanup(
+                id = PendingPushCleanup.deterministicId(NativePushValidation.DEFAULT_APP_ID, validUpEndpoint, deviceId, issuer, hsOrigin),
+                appId = NativePushValidation.DEFAULT_APP_ID,
+                pushkey = validUpEndpoint,
+                coreDeviceId = deviceId,
+                issuer = issuer,
+                matrixHomeserverOrigin = hsOrigin,
+                matrixAccessToken = "mtx_tok_2",
+                corePending = true,
+                matrixPending = true,
+                createdAtMs = nowMs,
+            )
+            val unrelatedMatrix = PendingPushCleanup(
+                id = PendingPushCleanup.deterministicId(NativePushValidation.DEFAULT_APP_ID, validFcmToken, null, issuer, otherOrigin),
+                appId = NativePushValidation.DEFAULT_APP_ID,
+                pushkey = validFcmToken,
+                coreDeviceId = null,
+                issuer = issuer,
+                matrixHomeserverOrigin = otherOrigin,
+                matrixAccessToken = "mtx_tok_3",
+                corePending = false,
+                matrixPending = true,
+                createdAtMs = nowMs,
+            )
+            store.enqueue(matrixOnly)
+            store.enqueue(bothLegs)
+            store.enqueue(unrelatedMatrix)
+
+            assertEquals(2, store.supersedeMatrixCleanup(hsOrigin, validUpEndpoint, NativePushValidation.DEFAULT_APP_ID))
+            val afterMatrixSupersede = store.pending()
+            assertEquals(2, afterMatrixSupersede.size)
+            val remainingBoth = afterMatrixSupersede.single { it.id == bothLegs.id }
+            assertFalse("Matrix leg must be superseded", remainingBoth.matrixPending)
+            assertNull("Matrix access token must be scrubbed when matrixPending cleared", remainingBoth.matrixAccessToken)
+            assertTrue("Independent Core leg must be preserved", remainingBoth.corePending)
+            assertTrue(afterMatrixSupersede.any { it.id == unrelatedMatrix.id && it.matrixPending })
+            store.removeById(bothLegs.id)
+            store.removeById(unrelatedMatrix.id)
+
+            // 2. Concurrent supersession during replay: while deleteMatrix runs, supersedeCoreCleanup clears corePending;
+            //    replay MUST NOT write back corePending=true and MUST skip deleteCore!
+            store.enqueue(bothLegs)
+            var matrixDeleteCalls = 0
+            var coreDeleteCalls = 0
+            val replayOk = store.replay(
+                deleteMatrix = {
+                    matrixDeleteCalls++
+                    // Concurrent registration restores Core subscription while replay is mid-flight on Matrix leg!
+                    assertEquals(1, store.supersedeCoreCleanup(issuer, deviceId))
+                    true
+                },
+                deleteCore = {
+                    coreDeleteCalls++
+                    true
+                },
+            )
+            assertTrue(replayOk)
+            assertEquals(1, matrixDeleteCalls)
+            assertEquals("Concurrently superseded Core leg must be skipped by replay", 0, coreDeleteCalls)
+            assertTrue(store.pending().isEmpty())
+
+            // 3. Vanished Keystore key (keys.existing() == null): fresh file stays unresolved, expired (>7d mtime) is purged!
+            store.enqueue(matrixOnly)
+            val sealedFile = File(dir, "${matrixOnly.id}.sealed")
+            assertTrue(sealedFile.isFile)
+            sealedFile.setLastModified(nowMs - 1_000L)
+            keys.destroy()
+            assertNull(keys.existing())
+            assertFalse("Fresh file with missing key stays unresolved", store.replay({ true }, { true }))
+            assertTrue(sealedFile.isFile)
+
+            nowMs += PushCleanupStore.MAX_PENDING_AGE_MS + 5_000L
+            assertTrue("Expired file (>7d mtime) with vanished key must be purged", store.replay({ true }, { true }))
+            assertFalse(sealedFile.exists())
+            assertFalse(store.hasPendingOrUnresolved())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
