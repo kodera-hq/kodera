@@ -32,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -52,8 +53,12 @@ import io.kodera.android.ui.kit.KEmptyState
 import io.kodera.android.ui.kit.KIcon
 import io.kodera.android.ui.kit.KIconName
 import io.kodera.android.ui.kit.KIconSize
+import io.kodera.android.ui.kit.KListDivider
+import io.kodera.android.ui.kit.KListGroup
 import io.kodera.android.ui.kit.KMarkTile
 import io.kodera.android.ui.kit.KMarkTileSize
+import io.kodera.android.ui.kit.KSettingsRow
+import io.kodera.android.ui.kit.KSettingsRowAccessory
 import io.kodera.android.ui.kit.KSheet
 import io.kodera.android.ui.kit.kHitTarget
 import io.kodera.android.ui.kit.kInitialsOf
@@ -72,9 +77,19 @@ internal enum class AdaptiveLayoutMode {
     EXPANDED,
 }
 
+/** Centralized adaptive width thresholds and token-derived pane dimensions. */
+internal object AdaptiveLayoutMetrics {
+    val MediumMinWidth: Dp = 600.dp
+    val ExpandedMinWidth: Dp = 840.dp
+    val MediumRailWidth: Dp = KoderaTokens.Mobile.Avatar.xl
+    val ExpandedRailWidth: Dp = KoderaTokens.Space.s12 + KoderaTokens.Space.s6
+    val MediumListWidth: Dp = KoderaTokens.Space.shellSidebarWidth + KoderaTokens.Space.s4
+    val ExpandedListWidth: Dp = KoderaTokens.Space.shellDockWidth - KoderaTokens.Space.s10
+}
+
 internal fun resolveAdaptiveLayoutMode(maxWidth: Dp): AdaptiveLayoutMode = when {
-    maxWidth >= 840.dp -> AdaptiveLayoutMode.EXPANDED
-    maxWidth >= 600.dp -> AdaptiveLayoutMode.MEDIUM
+    maxWidth >= AdaptiveLayoutMetrics.ExpandedMinWidth -> AdaptiveLayoutMode.EXPANDED
+    maxWidth >= AdaptiveLayoutMetrics.MediumMinWidth -> AdaptiveLayoutMode.MEDIUM
     else -> AdaptiveLayoutMode.COMPACT
 }
 
@@ -90,9 +105,10 @@ internal fun SpaceRail(
     onJoinSpace: (() -> Unit)?,
     width: Dp,
     modifier: Modifier = Modifier,
+    isPlaceholder: Boolean = false,
 ) {
     val palette = LocalKoderaPalette.current
-    val ordered = remember(spaces) { orderKnownSpaces(spaces) }
+    val ordered = remember(spaces, isPlaceholder) { if (isPlaceholder) spaces else orderKnownSpaces(spaces) }
     val railLabel = stringResource(R.string.space_rail_label)
 
     Surface(
@@ -116,12 +132,14 @@ internal fun SpaceRail(
                 contentPadding = PaddingValues(vertical = KoderaTokens.Space.s1),
                 verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
             ) {
-                items(ordered, key = { it.spaceKey }) { space ->
-                    val isActive = space.spaceKey == activeSpaceKey
+                items(ordered, key = { runCatching { it.spaceKey }.getOrDefault(it.organisationId) }) { space ->
+                    val spaceKey = runCatching { space.spaceKey }.getOrNull()
+                    val isActive = spaceKey != null && spaceKey == activeSpaceKey
                     SpaceRailTile(
                         space = space,
                         isActive = isActive,
-                        onClick = { onSelectSpace(space) },
+                        enabled = !isPlaceholder,
+                        onClick = { if (!isPlaceholder) onSelectSpace(space) },
                     )
                 }
             }
@@ -138,7 +156,7 @@ internal fun SpaceRail(
                     shape = tileShape,
                     border = BorderStroke(Dp.Hairline, palette.borderStrong),
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(KoderaTokens.Mobile.Row.member)
                         .kHitTarget()
                         .clip(tileShape)
                         .testTag("space_rail_join")
@@ -158,13 +176,14 @@ internal fun SpaceRail(
 private fun SpaceRailTile(
     space: KnownSpace,
     isActive: Boolean,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = LocalKoderaPalette.current
     val activeLabel = stringResource(R.string.space_active_status)
     val reauthLabel = stringResource(R.string.space_needs_reauth_status)
     val unreadLabel = if (!isActive && space.lastKnownUnreadCount > 0) {
-        stringResource(R.string.space_unread_count, space.lastKnownUnreadCount)
+        pluralStringResource(R.plurals.space_unread_count, space.lastKnownUnreadCount, space.lastKnownUnreadCount)
     } else null
     val accessibilityLabel = buildList {
         add(space.name)
@@ -174,28 +193,32 @@ private fun SpaceRailTile(
     }.joinToString(", ")
 
     val tileShape = RoundedCornerShape(KoderaTokens.Radius.md)
+    val indicatorWidth = KoderaTokens.Space.s1 - KoderaTokens.Mobile.Border.hairline
+    val zeroHeight = KoderaTokens.Space.s1 - KoderaTokens.Space.s1
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("space_rail_item_${space.slug}")
-            .clickable(role = Role.Button, onClick = onClick)
+            .then(
+                if (enabled) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier
+            )
             .semantics(mergeDescendants = true) {
                 contentDescription = accessibilityLabel
                 selected = isActive
             }
-            .padding(vertical = 2.dp),
+            .padding(vertical = KoderaTokens.Mobile.Message.compactPadY),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // Left active indicator pill
         Box(
             modifier = Modifier
-                .width(3.dp)
-                .height(if (isActive) 28.dp else 0.dp)
-                .clip(RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp))
+                .width(indicatorWidth)
+                .height(if (isActive) KoderaTokens.Mobile.Icon.xl else zeroHeight)
+                .clip(RoundedCornerShape(topEnd = indicatorWidth, bottomEnd = indicatorWidth))
                 .background(if (isActive) palette.accentInk else palette.sunken),
         )
         Spacer(Modifier.weight(1f))
-        Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.size(KoderaTokens.Space.s12), contentAlignment = Alignment.Center) {
             SpaceAvatarTile(space = space, isActive = isActive, shape = tileShape)
             // Inactive unread badge
             if (!isActive && space.lastKnownUnreadCount > 0) {
@@ -215,7 +238,10 @@ private fun SpaceRailTile(
                             style = NativeTypography.mobile.caption,
                             color = palette.onInverse,
                             maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            modifier = Modifier.padding(
+                                horizontal = KoderaTokens.Mobile.Badge.padX,
+                                vertical = KoderaTokens.Mobile.Border.hairline,
+                            ),
                         )
                     }
                 }
@@ -226,10 +252,10 @@ private fun SpaceRailTile(
                     color = palette.warnSoft,
                     contentColor = palette.warnInk,
                     shape = CircleShape,
-                    border = BorderStroke(1.dp, palette.sunken),
+                    border = BorderStroke(KoderaTokens.Mobile.Border.hairline, palette.sunken),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .size(18.dp)
+                        .size(KoderaTokens.Mobile.Badge.minSize)
                         .testTag("space_rail_reauth_${space.slug}"),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -247,11 +273,11 @@ internal fun SpaceAvatarTile(
     space: KnownSpace,
     isActive: Boolean,
     shape: RoundedCornerShape = RoundedCornerShape(KoderaTokens.Radius.md),
-    size: Dp = 44.dp,
+    size: Dp = KoderaTokens.Mobile.Row.member,
 ) {
     val palette = LocalKoderaPalette.current
     val border = if (isActive) {
-        BorderStroke(2.dp, palette.accentInk)
+        BorderStroke(KoderaTokens.Mobile.Presence.ringWidth, palette.accentInk)
     } else {
         BorderStroke(Dp.Hairline, palette.borderSoft)
     }
@@ -294,7 +320,67 @@ internal fun SpaceAvatarTile(
 }
 
 /**
- * `LeaveCallGuard` confirmation sheet shown when switching spaces during an active call.
+ * Compact space switcher sheet accessible from blocking/error states so a failed target
+ * activation never strands the member away from healthy sibling workspaces.
+ */
+@Composable
+internal fun SpaceSwitcherRecoverySheet(
+    spaces: List<KnownSpace>,
+    activeSpaceKey: String?,
+    onSelectSpace: (KnownSpace) -> Unit,
+    onJoinSpace: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val ordered = remember(spaces) { orderKnownSpaces(spaces) }
+    KSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.space_switcher_heading),
+        skipPartiallyExpanded = true,
+    ) {
+        KListGroup {
+            ordered.forEachIndexed { index, space ->
+                if (index > 0) KListDivider()
+                val isActive = runCatching { space.spaceKey }.getOrNull() == activeSpaceKey
+                val value = when {
+                    isActive -> stringResource(R.string.space_active_status)
+                    space.needsReauth -> stringResource(R.string.space_needs_reauth_status)
+                    space.lastKnownUnreadCount > 0 -> pluralStringResource(
+                        R.plurals.space_unread_count,
+                        space.lastKnownUnreadCount,
+                        space.lastKnownUnreadCount,
+                    )
+                    else -> null
+                }
+                KSettingsRow(
+                    title = space.name,
+                    value = value,
+                    icon = if (space.needsReauth) KIconName.Warning else if (isActive) KIconName.Check else KIconName.Chat,
+                    accessory = if (isActive) KSettingsRowAccessory.None else KSettingsRowAccessory.Chevron,
+                    onClick = {
+                        onSelectSpace(space)
+                        onDismiss()
+                    },
+                )
+            }
+            if (onJoinSpace != null) {
+                if (ordered.isNotEmpty()) KListDivider()
+                KSettingsRow(
+                    title = stringResource(R.string.space_join_action),
+                    icon = KIconName.Add,
+                    accessory = KSettingsRowAccessory.Chevron,
+                    onClick = {
+                        onJoinSpace()
+                        onDismiss()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * `LeaveCallGuard` confirmation sheet shown when switching spaces or joining another workspace
+ * during an active voice/video call.
  */
 @Composable
 internal fun LeaveCallGuardSheet(
@@ -313,7 +399,7 @@ internal fun LeaveCallGuardSheet(
             verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4),
         ) {
             Text(
-                text = stringResource(R.string.space_leave_call_body, pending.target.name),
+                text = stringResource(R.string.space_leave_call_body, pending.targetName),
                 style = NativeTypography.mobile.body,
                 color = palette.ink2,
             )

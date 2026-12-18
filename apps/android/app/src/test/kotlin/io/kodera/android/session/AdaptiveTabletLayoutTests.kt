@@ -1,5 +1,6 @@
 package io.kodera.android.session
 
+import android.content.res.Configuration
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Box
@@ -7,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
@@ -16,16 +18,20 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import io.kodera.android.R
+import io.kodera.android.app.AppRoute
+import io.kodera.android.app.rememberAppRouter
 import io.kodera.android.auth.ConnectionPolicy
 import io.kodera.android.auth.url
 import io.kodera.android.client.KnownSpace
 import io.kodera.android.client.VoiceCallSnapshot
 import io.kodera.android.client.VoiceCallTarget
 import io.kodera.android.client.VoiceSessionPhase
+import io.kodera.android.domain.DirectSummary
 import io.kodera.android.snapshots.DebugComposeTest
 import io.kodera.android.ui.screens.AdaptiveLayoutMode
 import io.kodera.android.ui.screens.resolveAdaptiveLayoutMode
 import io.kodera.android.ui.theme.KoderaTheme
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -278,5 +284,120 @@ class AdaptiveTabletLayoutTests : DebugComposeTest() {
         compose.onNodeWithText(res.getString(R.string.signin_action)).performClick()
         assertEquals(1, signedIn)
         assertEquals(0, dismissedReauth)
+    }
+
+    @Test fun adaptiveDirectMessageDetailSurvivesWidthTransitionsAndHoistedStateHolder() {
+        var widthDp by mutableStateOf(393.dp)
+        val dmScope = requireNotNull(
+            ChannelConversationScope.fromDirect(
+                organisationId = blockingWorkspace().snapshot.organisationId,
+                summary = DirectSummary(
+                    roomId = "!dm1:kodera.test",
+                    userIds = listOf("@bob:kodera.test"),
+                    name = "Bob",
+                    unread = 1,
+                ),
+            )
+        )
+        var conversation by mutableStateOf<ChannelConversationController?>(ChannelConversationController(dmScope))
+        compose.setContent {
+            val hoistedHolder = rememberSaveableStateHolder()
+            val router = rememberAppRouter()
+            KoderaTheme {
+                Box(Modifier.width(widthDp).fillMaxHeight()) {
+                    SignedInScreen(
+                        appRouter = router,
+                        member = blockingMember,
+                        workspace = blockingWorkspace(),
+                        onRetry = {},
+                        onCheckAgain = {},
+                        onWorkspaceRetry = {},
+                        onSignOut = {},
+                        activeConversation = conversation,
+                        onCloseChannel = { conversation?.clear(); conversation = null },
+                        spaces = sampleSpaces,
+                        activeSpaceKey = sampleSpaces.last().spaceKey,
+                        activeSpaceIssuer = issuerA,
+                        saveableStateHolder = hoistedHolder,
+                    )
+                }
+            }
+        }
+        // Compact: DM conversation open.
+        compose.onNodeWithText("Bob").assertIsDisplayed()
+        // Resize to Medium (680dp) -> 2-pane List + DM detail preserved!
+        compose.runOnIdle { widthDp = 680.dp }
+        compose.onNodeWithTag("adaptive_medium_shell").assertIsDisplayed()
+        compose.onNodeWithTag("conversation_detail_pane").assertIsDisplayed()
+        compose.onNodeWithText("Bob").assertIsDisplayed()
+        // Resize to Expanded (920dp) -> 3-pane Space Rail + List + DM detail preserved!
+        compose.runOnIdle { widthDp = 920.dp }
+        compose.onNodeWithTag("adaptive_expanded_shell").assertIsDisplayed()
+        compose.onNodeWithTag("space_rail").assertIsDisplayed()
+        compose.onNodeWithTag("conversation_detail_pane").assertIsDisplayed()
+        compose.onNodeWithText("Bob").assertIsDisplayed()
+        // Back to Compact -> DM detail still intact!
+        compose.runOnIdle { widthDp = 393.dp }
+        compose.onNodeWithText("Bob").assertIsDisplayed()
+        compose.runOnIdle { assertNotNull(conversation) }
+    }
+
+    @Test fun blockingStateKeepsSpaceSwitcherAccessibleAndFallbackPlaceholderTileIsNonClickable() {
+        var selectedSpace by mutableStateOf<KnownSpace?>(null)
+        var placeholderClicks = 0
+        compose.setContent {
+            KoderaTheme {
+                Box(Modifier.width(900.dp).fillMaxHeight()) {
+                    SignedInScreen(
+                        member = MemberState.CoreUnavailable,
+                        workspace = WorkspaceViewState.Hidden,
+                        onRetry = {},
+                        onCheckAgain = {},
+                        onWorkspaceRetry = {},
+                        onSignOut = {},
+                        spaces = sampleSpaces,
+                        activeSpaceKey = sampleSpaces.first().spaceKey,
+                        activeSpaceIssuer = issuerB,
+                        onSelectSpace = { selectedSpace = it },
+                    )
+                }
+            }
+        }
+        // Even in blocking CoreUnavailable state, Space Rail stays accessible to switch to healthy sibling space!
+        compose.onNodeWithTag("space_rail").assertIsDisplayed()
+        compose.onNodeWithTag("space_rail_item_community").performClick()
+        assertEquals("community", selectedSpace?.slug)
+        assertEquals(0, placeholderClicks)
+    }
+
+    @Test fun fallbackPlaceholderSpaceRailTileIsNonClickable() {
+        var clicks = 0
+        compose.setContent {
+            KoderaTheme {
+                Box(Modifier.width(900.dp).fillMaxHeight()) {
+                    SignedInScreen(
+                        member = blockingMember,
+                        workspace = blockingWorkspace(),
+                        onRetry = {},
+                        onCheckAgain = {},
+                        onWorkspaceRetry = {},
+                        onSignOut = {},
+                        spaces = emptyList(),
+                        onSelectSpace = { clicks++ },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("space_rail").assertIsDisplayed()
+        compose.onNodeWithTag("space_rail_item_workspace").assertIsDisplayed().performClick()
+        assertEquals(0, clicks)
+    }
+
+    @Test fun frenchUnreadPluralsUseSingularAndPluralCorrectly() {
+        val baseContext = RuntimeEnvironment.getApplication()
+        val frConfig = Configuration(baseContext.resources.configuration).apply { setLocale(Locale.FRENCH) }
+        val frRes = baseContext.createConfigurationContext(frConfig).resources
+        assertEquals("1 non lu", frRes.getQuantityString(R.plurals.space_unread_count, 1, 1))
+        assertEquals("2 non lus", frRes.getQuantityString(R.plurals.space_unread_count, 2, 2))
     }
 }

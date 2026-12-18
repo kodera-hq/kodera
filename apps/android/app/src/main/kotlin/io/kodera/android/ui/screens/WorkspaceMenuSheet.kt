@@ -8,6 +8,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -81,7 +82,11 @@ internal fun WorkspaceMenuSheet(
                     val value = when {
                         isActive -> stringResource(R.string.space_active_status)
                         space.needsReauth -> stringResource(R.string.space_needs_reauth_status)
-                        space.lastKnownUnreadCount > 0 -> stringResource(R.string.space_unread_count, space.lastKnownUnreadCount)
+                        space.lastKnownUnreadCount > 0 -> pluralStringResource(
+                            R.plurals.space_unread_count,
+                            space.lastKnownUnreadCount,
+                            space.lastKnownUnreadCount,
+                        )
                         else -> null
                     }
                     KSettingsRow(

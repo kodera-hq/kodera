@@ -229,11 +229,34 @@ internal sealed interface WorkspaceMessagesState {
     }
 }
 
+/** Pending action blocked behind `LeaveCallGuard` while a voice/video call is active. */
+sealed interface PendingCallLeaveAction {
+    data class SwitchSpace(val target: KnownSpace) : PendingCallLeaveAction
+    data class SignInAdditionalSpace(
+        val issuer: String,
+        val organisationId: String?,
+        val organisationSlug: String?,
+        val prompt: AuthPrompt?,
+        val onSuccess: (() -> Unit)?,
+    ) : PendingCallLeaveAction
+    data class AcceptInviteWorkspace(val organisationId: String) : PendingCallLeaveAction
+}
+
 /** Confirmation prompt state for `LeaveCallGuard` before switching away from an active call. */
 data class PendingSpaceSwitch(
-    val target: KnownSpace,
+    val targetName: String,
     val activeCallChannelName: String? = null,
-)
+    val target: KnownSpace? = null,
+    val action: PendingCallLeaveAction = target?.let { PendingCallLeaveAction.SwitchSpace(it) }
+        ?: PendingCallLeaveAction.AcceptInviteWorkspace(""),
+) {
+    constructor(target: KnownSpace, activeCallChannelName: String? = null) : this(
+        targetName = target.name,
+        activeCallChannelName = activeCallChannelName,
+        target = target,
+        action = PendingCallLeaveAction.SwitchSpace(target),
+    )
+}
 
 sealed interface SessionPhase {
     data object Restoring : SessionPhase
@@ -726,6 +749,25 @@ class SessionController internal constructor(
     /** Non-authoritative local directory of known spaces, deterministically ordered (`F7`). */
     var knownSpaces by mutableStateOf<List<KnownSpace>>(emptyList())
         private set
+    /** Locally signed-out shared-realm `(canonicalIssuer|organisationId)` tombstones. */
+    private val signedOutSpaceKeys = linkedSetOf<String>()
+    /** Retired space save keys to evict from hoisted `SaveableStateHolder`. */
+    var retiredSpaceSaveKeys by mutableStateOf<List<String>>(emptyList())
+        private set
+    /** True when the last local space directory write failed (surfaced for recovery, never silent). */
+    var directoryPersistenceError by mutableStateOf(false)
+        private set
+    /** Single-lane serialized transition queue over [workers] preventing out-of-order space switches. */
+    private val spaceTransitionQueue = SerialExecutor(workers)
+    /** Strictly ordered directory writer over [workers] with epoch deletion barrier against full sign-out. */
+    private val directoryWriteQueue = SerialExecutor(workers)
+    private val directoryBarrierLock = Any()
+    private val directoryEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val directoryWriteRevision = java.util.concurrent.atomic.AtomicLong(0L)
+    private val issuerLoopback get() = deployment.signIn?.loopback ?: DevelopmentBuild.loopback
+    private fun canonicalIssuerOf(raw: String): String? =
+        runCatching { OidcIssuerKey.canonicalize(raw, issuerLoopback) }.getOrNull()
+
     /** Active `(canonicalIssuer|organisationId)` key for Space Rail / switcher highlighting. */
     val activeSpaceKey: String?
         get() {
@@ -734,15 +776,13 @@ class SessionController internal constructor(
                 ?: (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId
                 ?: preferredOrganisationId
                 ?: return null
-            val canonical = runCatching { OidcIssuerKey.canonicalize(issuer) }.getOrDefault(issuer.trim())
+            val canonical = canonicalIssuerOf(issuer) ?: return null
             return "$canonical|$orgId"
         }
     /** Active canonical issuer for keying saveable shell state per `(issuer, organisationId)`. */
     val activeSpaceIssuer: String?
-        get() = generation?.session?.issuer?.let {
-            runCatching { OidcIssuerKey.canonicalize(it) }.getOrDefault(it.trim())
-        }
-    /** `LeaveCallGuard`: non-null when switching spaces would disconnect an active call. */
+        get() = generation?.session?.issuer?.let(::canonicalIssuerOf)
+    /** `LeaveCallGuard`: non-null when switching spaces or joining a workspace would disconnect an active call. */
     var pendingSpaceSwitchConfirmation by mutableStateOf<PendingSpaceSwitch?>(null)
         private set
     /** Inline re-auth prompt target when switching to a dedicated-realm space without a valid grant. */
@@ -758,6 +798,8 @@ class SessionController internal constructor(
     fun selectOrganisation(organisationId: String? = null, slug: String? = null) {
         requireMain()
         if (closed) return
+        // Invalidate any in-flight cross-issuer switch so a stale worker completion cannot win.
+        spaceSwitchTicket = Any()
         val changingOrg = activeMemberOrganisation != null && activeMemberOrganisation?.id != organisationId
         snapshotActiveSpaceUnreadLocked()
         leaveProximitySession()
@@ -766,6 +808,12 @@ class SessionController internal constructor(
         preferredOrganisationId = organisationId
         preferredOrganisationSlug = slug
         navigationFenceId = java.util.UUID.randomUUID().toString()
+        if (changingOrg) {
+            activeMatrixSession = null
+            activeConversationMatrixSession?.second?.set(null)
+            activeConversationMatrixSession = null
+            activeVaultOrganisationId = null
+        }
         stopWorkspaceMessages()
         invalidateRead(retainPresentation = false)
         clearReportSenderCache()
@@ -780,6 +828,10 @@ class SessionController internal constructor(
         confidentialBoundaryTracker.clear()
         observedChannelAlgorithms.clear()
         if (phase is SessionPhase.SignedIn) {
+            val activeCanon = activeSpaceIssuer
+            if (activeCanon != null && organisationId != null) {
+                signedOutSpaceKeys.remove("$activeCanon|$organisationId")
+            }
             persistActiveSpacePointer(generation?.session?.issuer, organisationId)
             loadMember(refreshFirst = false)
         }
@@ -794,7 +846,8 @@ class SessionController internal constructor(
     fun requestSwitchSpace(target: KnownSpace) {
         requireMain()
         if (closed || phase !is SessionPhase.SignedIn || fullSignOutRunning || spaceReauthInProgress) return
-        if (target.spaceKey == activeSpaceKey && pendingSpaceReauth == null) return
+        val targetKey = runCatching { target.spaceKey }.getOrNull() ?: return
+        if (targetKey == activeSpaceKey && pendingSpaceReauth == null) return
         if (voiceCallSnapshot.isActive) {
             pendingSpaceSwitchConfirmation = PendingSpaceSwitch(
                 target = target,
@@ -812,11 +865,28 @@ class SessionController internal constructor(
 
     fun confirmLeaveCallAndSwitchSpace() {
         requireMain()
-        val target = pendingSpaceSwitchConfirmation?.target ?: return
+        val pending = pendingSpaceSwitchConfirmation ?: return
         pendingSpaceSwitchConfirmation = null
-        // Disconnect call cleanly (mic + camera + LiveKit + FGS) BEFORE rotating session fence and switching.
-        disconnectVoiceCallForSessionBoundary()
-        executeSwitchSpace(target)
+        val barrierTicket = Any().also { spaceSwitchTicket = it }
+        // Wait for real media + camera + LiveKit + Telecom/FGS teardown completion BEFORE rotating
+        // session fence and activating the target workspace transition.
+        disconnectVoiceCallWithBarrier {
+            if (closed || spaceSwitchTicket !== barrierTicket) return@disconnectVoiceCallWithBarrier
+            when (val action = pending.action) {
+                is PendingCallLeaveAction.SwitchSpace -> executeSwitchSpace(action.target)
+                is PendingCallLeaveAction.SignInAdditionalSpace -> executeSignInAdditionalSpace(
+                    issuer = action.issuer,
+                    organisationId = action.organisationId,
+                    organisationSlug = action.organisationSlug,
+                    prompt = action.prompt,
+                    onSuccess = action.onSuccess,
+                )
+                is PendingCallLeaveAction.AcceptInviteWorkspace -> {
+                    pendingInviteTarget = null
+                    selectOrganisation(organisationId = action.organisationId)
+                }
+            }
+        }
     }
 
     fun dismissSpaceReauth() {
@@ -825,14 +895,43 @@ class SessionController internal constructor(
         spaceReauthNotice = null
     }
 
+    /**
+     * Cancels ONLY an in-flight additional-space / re-auth sign-in attempt while staying signed in
+     * on the active space with its owner, workspace, and sibling grants untouched.
+     */
+    fun cancelAdditionalSignIn() {
+        requireMain()
+        if (closed || !spaceReauthInProgress) return
+        val ticket = signInTicket ?: return
+        val owner = service ?: return
+        if (cancellingSignIn) return
+        cancellingSignIn = true
+        workers.execute {
+            val cancelled = owner.cancelSignIn(ticket)
+            main.execute {
+                cancellingSignIn = false
+                if (closed || signInTicket !== ticket) return@execute
+                if (cancelled) {
+                    signInTicket = null
+                    runningSignIn = null
+                    spaceReauthInProgress = false
+                    pendingSignInCompletion = null
+                    spaceReauthNotice = R.string.signin_cancelled
+                } else {
+                    pendingSignInCompletion?.also { pendingSignInCompletion = null }?.invoke()
+                }
+            }
+        }
+    }
+
     private fun executeSwitchSpace(target: KnownSpace) {
         requireMain()
         val currentSession = (phase as? SessionPhase.SignedIn)?.session ?: return
-        val currentCanonical = runCatching { OidcIssuerKey.canonicalize(currentSession.issuer) }
-            .getOrDefault(currentSession.issuer.trim())
-        val targetCanonical = target.canonicalIssuer
+        val currentCanonical = canonicalIssuerOf(currentSession.issuer) ?: return
+        val targetCanonical = target.canonicalIssuerOrNull(issuerLoopback) ?: return
         pendingSpaceReauth = null
         spaceReauthNotice = null
+        signedOutSpaceKeys.remove("$targetCanonical|${target.organisationId}")
         if (currentCanonical == targetCanonical) {
             selectOrganisation(organisationId = target.organisationId, slug = target.slug)
             return
@@ -840,7 +939,9 @@ class SessionController internal constructor(
         val ownerService = service ?: return
         val ticket = Any().also { spaceSwitchTicket = it }
         snapshotActiveSpaceUnreadLocked()
-        workers.execute {
+        // Serialize ALL space transitions on [spaceTransitionQueue] so overlapping rapid taps can
+        // never finish out of order or desync KoderaSignInService's owner from SessionController.
+        spaceTransitionQueue.execute {
             val switched = if (ownerService.supportsMultiIssuer) {
                 ownerService.switchIssuerAccepted(target.issuer)
             } else {
@@ -866,7 +967,8 @@ class SessionController internal constructor(
 
     /**
      * Signs into an additional or expired-grant space while staying signed in (`F7`).
-     * Cancelling or failing leaves the currently active space and all sibling stored issuers intact.
+     * Enforces `LeaveCallGuard` if a voice/video call is active. Cancelling or failing leaves the
+     * currently active space and all sibling stored issuers intact.
      */
     fun signInAdditionalSpace(
         issuer: String,
@@ -880,9 +982,40 @@ class SessionController internal constructor(
             signIn(issuer, organisationId, organisationSlug, prompt)
             return
         }
+        if (closed || spaceReauthInProgress || runningSignIn != null || fullSignOutRunning || signOutRetryRunning) return
+        if (voiceCallSnapshot.isActive) {
+            val label = knownSpaces.firstOrNull {
+                organisationId != null && it.organisationId == organisationId
+            }?.name ?: organisationSlug ?: issuer
+            pendingSpaceSwitchConfirmation = PendingSpaceSwitch(
+                targetName = label,
+                activeCallChannelName = voiceCallSnapshot.target?.channelName,
+                action = PendingCallLeaveAction.SignInAdditionalSpace(
+                    issuer = issuer,
+                    organisationId = organisationId,
+                    organisationSlug = organisationSlug,
+                    prompt = prompt,
+                    onSuccess = onSuccess,
+                ),
+            )
+            return
+        }
+        executeSignInAdditionalSpace(issuer, organisationId, organisationSlug, prompt, onSuccess)
+    }
+
+    private fun executeSignInAdditionalSpace(
+        issuer: String,
+        organisationId: String?,
+        organisationSlug: String?,
+        prompt: AuthPrompt?,
+        onSuccess: (() -> Unit)?,
+    ) {
+        requireMain()
+        if (phase !is SessionPhase.SignedIn) return
         val owner = service ?: return
         if (closed || spaceReauthInProgress || runningSignIn != null || fullSignOutRunning || signOutRetryRunning) return
         val ticket = SignInAttempt()
+        val transitionTicket = Any().also { spaceSwitchTicket = it }
         signInTicket = ticket
         runningSignIn = ticket
         signInReturned = false
@@ -890,7 +1023,7 @@ class SessionController internal constructor(
         spaceReauthInProgress = true
         spaceReauthNotice = null
         stranded = false
-        workers.execute {
+        spaceTransitionQueue.execute {
             val outcome = try {
                 Result.success(owner.signInAccepted(issuer, prompt, ticket))
             } catch (error: SignInException) {
@@ -905,16 +1038,21 @@ class SessionController internal constructor(
                     if (signInTicket !== ticket) return@completion
                     signInTicket = null
                     outcome.onSuccess { accepted ->
+                        if (spaceSwitchTicket !== transitionTicket) return@onSuccess
                         pendingSpaceReauth = null
                         spaceReauthNotice = null
                         preferredOrganisationId = organisationId
                         preferredOrganisationSlug = organisationSlug
                         snapshotActiveSpaceUnreadLocked()
                         teardownActiveSpaceBeforeEnter()
-                        val canonical = runCatching { OidcIssuerKey.canonicalize(accepted.session.issuer) }
-                            .getOrDefault(accepted.session.issuer.trim())
-                        updateKnownSpacesForIssuerReauth(canonical, needsReauth = false)
-                        persistActiveSpacePointer(canonical, organisationId)
+                        val canonical = canonicalIssuerOf(accepted.session.issuer)
+                        if (canonical != null) {
+                            if (organisationId != null) {
+                                signedOutSpaceKeys.remove("$canonical|$organisationId")
+                            }
+                            updateKnownSpacesForIssuerReauth(canonical, needsReauth = false)
+                            persistActiveSpacePointer(canonical, organisationId)
+                        }
                         if (enter(accepted, refreshFirst = false)) {
                             onSuccess?.invoke()
                         }
@@ -937,7 +1075,15 @@ class SessionController internal constructor(
         proximityPermissionsPrompted = false
         voluntaryProximityController?.updateStatusNote("")
         navigationFenceId = java.util.UUID.randomUUID().toString()
+        // Explicitly clear all issuer/space-bound state and rotate fences BEFORE entering next owner.
+        activeMatrixSession = null
+        activeConversationMatrixSession?.second?.set(null)
+        activeConversationMatrixSession = null
+        activeMemberProfile = null
+        activeMemberOrganisation = null
+        activeVaultOrganisationId = null
         stopWorkspaceMessages()
+        rotateSessionFence()
         clearReportSenderCache()
         closeChannel()
         resetParityControllers(clearPendingInvite = true)
@@ -955,7 +1101,9 @@ class SessionController internal constructor(
     private fun updateKnownSpacesForIssuerReauth(canonicalIssuer: String, needsReauth: Boolean) {
         val updated = orderKnownSpaces(
             knownSpaces.map { space ->
-                if (space.canonicalIssuer == canonicalIssuer) space.copy(needsReauth = needsReauth) else space
+                if (space.canonicalIssuerOrNull(issuerLoopback) == canonicalIssuer) {
+                    space.copy(needsReauth = needsReauth)
+                } else space
             }
         )
         knownSpaces = updated
@@ -966,7 +1114,9 @@ class SessionController internal constructor(
         val currentKey = activeSpaceKey ?: return
         val unread = directMessagesController?.directs?.sumOf { it.unread }?.coerceAtLeast(0) ?: return
         val updated = knownSpaces.map { space ->
-            if (space.spaceKey == currentKey) space.copy(lastKnownUnreadCount = unread) else space
+            if (runCatching { space.spaceKey }.getOrNull() == currentKey) {
+                space.copy(lastKnownUnreadCount = unread)
+            } else space
         }
         if (updated != knownSpaces) {
             knownSpaces = orderKnownSpaces(updated)
@@ -979,11 +1129,20 @@ class SessionController internal constructor(
         organisations: List<MemberOrganisation>,
         activeOrgId: String?,
     ) {
-        val canonical = runCatching { OidcIssuerKey.canonicalize(issuer) }.getOrDefault(issuer.trim())
-        val previousByKey = knownSpaces.associateBy { it.spaceKey }
-        val otherIssuerSpaces = knownSpaces.filter { it.canonicalIssuer != canonical }
+        val canonical = canonicalIssuerOf(issuer) ?: return
+        if (activeOrgId != null) {
+            signedOutSpaceKeys.remove("$canonical|$activeOrgId")
+        }
+        val previousByKey = knownSpaces.mapNotNull { s ->
+            runCatching { s.spaceKey to s }.getOrNull()
+        }.toMap()
+        val otherIssuerSpaces = knownSpaces.filter { it.canonicalIssuerOrNull(issuerLoopback) != canonical }
         val authoritativeForIssuer = organisations
             .filter { it.realm == realm || it.id == activeOrgId }
+            .filter { org ->
+                val key = "$canonical|${org.id}"
+                org.id == activeOrgId || key !in signedOutSpaceKeys
+            }
             .map { org ->
                 val isCommunity = org.slug.equals("community", ignoreCase = true)
                 val key = "$canonical|${org.id}"
@@ -1005,21 +1164,52 @@ class SessionController internal constructor(
     }
 
     private fun persistActiveSpacePointer(issuer: String?, organisationId: String?) {
-        val canonical = issuer?.let { runCatching { OidcIssuerKey.canonicalize(it) }.getOrNull() }
+        val canonical = issuer?.let(::canonicalIssuerOf)
         persistKnownSpacesAsync(knownSpaces, canonical, organisationId)
     }
 
     private fun persistKnownSpacesAsync(spaces: List<KnownSpace>, activeIssuer: String?, activeOrgId: String?) {
         val store = oidcStore ?: return
+        val expectedEpoch = directoryEpoch.get()
+        val revision = directoryWriteRevision.incrementAndGet()
+        val issuers = LinkedHashSet<String>()
+        activeIssuer?.let { issuers += it }
+        spaces.mapNotNullTo(issuers) { it.canonicalIssuerOrNull(issuerLoopback) }
         val snapshot = KnownSpaceDirectory(
             activeIssuer = activeIssuer,
             activeOrganisationId = activeOrgId,
             spaces = orderKnownSpaces(spaces),
+            signedOutSpaceKeys = signedOutSpaceKeys.toSet(),
+            knownIssuers = issuers,
         )
         runCatching {
-            workers.execute {
-                runCatching { store.saveKnownSpaces(snapshot) }
+            directoryWriteQueue.execute {
+                val persisted = synchronized(directoryBarrierLock) {
+                    if (closed || directoryEpoch.get() != expectedEpoch || directoryWriteRevision.get() != revision) {
+                        return@synchronized null
+                    }
+                    try {
+                        store.saveKnownSpaces(snapshot)
+                        true
+                    } catch (_: TokenStoreException) {
+                        false
+                    }
+                } ?: return@execute
+                runCatching {
+                    main.execute {
+                        if (!closed && directoryEpoch.get() == expectedEpoch) {
+                            directoryPersistenceError = !persisted
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    private fun recordRetiredSpaceSaveKey(canonicalIssuer: String, organisationId: String) {
+        val key = "$canonicalIssuer|$organisationId"
+        if (key !in retiredSpaceSaveKeys) {
+            retiredSpaceSaveKeys = (retiredSpaceSaveKeys + key).takeLast(64)
         }
     }
 
@@ -1210,14 +1400,17 @@ class SessionController internal constructor(
         val hydratedSpaces = restoredDirectory?.spaces?.map { space ->
             space.copy(needsReauth = !owner.hasStoredGrant(space.issuer))
         }.orEmpty()
+        val hydratedTombstones = restoredDirectory?.signedOutSpaceKeys.orEmpty()
         val complete = recovery?.complete ?: replaySignOuts(session, grantDefinitelyAbsent = true, fence = fence)
         main.execute {
             if (closed || phase != SessionPhase.Restoring) return@execute
+            signedOutSpaceKeys.clear()
+            signedOutSpaceKeys.addAll(hydratedTombstones)
             if (hydratedSpaces.isNotEmpty()) {
                 knownSpaces = orderKnownSpaces(hydratedSpaces)
             }
             if (session != null && restoredDirectory != null && preferredOrganisationId == null) {
-                val restoredCanonical = runCatching { OidcIssuerKey.canonicalize(session.session.issuer) }.getOrNull()
+                val restoredCanonical = canonicalIssuerOf(session.session.issuer)
                 if (restoredCanonical != null && restoredDirectory.activeIssuer == restoredCanonical &&
                     restoredDirectory.activeOrganisationId != null
                 ) {
@@ -1362,23 +1555,32 @@ class SessionController internal constructor(
         workspace = presentation?.let(WorkspaceViewState::Rereading) ?: WorkspaceViewState.Hidden
     }
 
-    fun signOutWorkspace(organisationId: String) {
+    fun signOutWorkspace(organisationId: String, issuer: String? = null) {
         requireMain()
         val owner = generation ?: return
         val multiIssuer = service?.supportsMultiIssuer == true
-        val knownTarget = knownSpaces.firstOrNull { it.organisationId == organisationId }
-        val activeOrg = pendingWorkspaceSignOuts[organisationId]
-            ?: activeMemberProfile?.organisations?.firstOrNull { it.id == organisationId }
-        if (multiIssuer && activeOrg == null && knownTarget != null) {
+        val activeCanonical = canonicalIssuerOf(owner.session.issuer) ?: return
+        val requestedCanonical = issuer?.let(::canonicalIssuerOf) ?: activeCanonical
+        val targetSpaceKey = "$requestedCanonical|$organisationId"
+        val knownTarget = knownSpaces.firstOrNull {
+            runCatching { it.spaceKey }.getOrNull() == targetSpaceKey
+        } ?: if (issuer == null) knownSpaces.firstOrNull { it.organisationId == organisationId } else null
+        val activeOrg = if (requestedCanonical == activeCanonical) {
+            pendingWorkspaceSignOuts[organisationId]
+                ?: activeMemberProfile?.organisations?.firstOrNull { it.id == organisationId }
+        } else null
+        if (multiIssuer && (activeOrg == null || requestedCanonical != activeCanonical) && knownTarget != null) {
             signOutInactiveKnownSpace(knownTarget)
             return
         }
         val org = activeOrg ?: return
-        val issuerCanonical = runCatching { OidcIssuerKey.canonicalize(owner.session.issuer) }
-            .getOrDefault(owner.session.issuer.trim())
+        val issuerCanonical = activeCanonical
         val otherSpacesOnSameIssuer = (
-            activeMemberProfile?.organisations.orEmpty().filter { it.id != org.id && it.realm == owner.session.realm }.map { it.id } +
-                knownSpaces.filter { it.organisationId != org.id && it.canonicalIssuer == issuerCanonical }.map { it.organisationId }
+            activeMemberProfile?.organisations.orEmpty()
+                .filter { it.id != org.id && it.realm == owner.session.realm && "$issuerCanonical|${it.id}" !in signedOutSpaceKeys }
+                .map { it.id } +
+                knownSpaces.filter { it.organisationId != org.id && it.canonicalIssuerOrNull(issuerLoopback) == issuerCanonical }
+                    .map { it.organisationId }
             ).toSet()
         val retireDedicatedIssuer = multiIssuer && otherSpacesOnSameIssuer.isEmpty()
 
@@ -1389,6 +1591,8 @@ class SessionController internal constructor(
         if (intents == null || vault == null || subject == null || domain == null) {
             if (retireDedicatedIssuer) {
                 retireDedicatedSpaceWithoutIntents(owner, org.id, issuerCanonical)
+            } else if (multiIssuer) {
+                retireSharedSpaceWithoutIntents(owner, org, issuerCanonical, subject, domain)
             }
             return
         }
@@ -1398,7 +1602,7 @@ class SessionController internal constructor(
         publishSignOutFinishing(false)
         val organisations = activeMemberProfile?.organisations.orEmpty()
         val release = intents.reserveIssuer(owner.session.issuer)
-        try { workers.execute {
+        try { spaceTransitionQueue.execute {
             var shared = false
             val sealed = try { runCatching {
                 fun slugFor(target: MemberOrganisation): String = matrixSessionExchange.client?.store?.let { store ->
@@ -1439,25 +1643,44 @@ class SessionController internal constructor(
                 }
                 if (retireDedicatedIssuer && removed) {
                     runCatching { vault.retireAndWipe(owner.session.issuer, listOf(org.id), synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {} }
+                        .onFailure { removed = false }
                 }
                 removed
             }.getOrDefault(false) } finally { release() }
-            val complete = sealed && replaySignOuts(owner)
-            if (retireDedicatedIssuer && sealed && !shared) {
-                service?.signOutIssuer(owner.session.issuer)
-            }
+            val replayed = sealed && replaySignOuts(owner)
+            val oidcRetired = if (retireDedicatedIssuer && sealed && !shared) {
+                service?.signOutIssuer(owner.session.issuer) == true
+            } else true
+            val complete = replayed && oidcRetired
+            // Select fallback space off-main so Keystore/file checks never run on the UI thread.
+            val fallbackCandidate = if (retireDedicatedIssuer && sealed && !shared && oidcRetired) {
+                knownSpaces.firstOrNull { candidate ->
+                    val candCanon = candidate.canonicalIssuerOrNull(issuerLoopback)
+                    candCanon != null && candCanon != issuerCanonical &&
+                        candidate.organisationId != organisationId &&
+                        !candidate.needsReauth &&
+                        service?.hasStoredGrant(candidate.issuer) == true
+                }
+            } else null
             main.execute {
                 if (closed) return@execute
                 runningWorkspaceSignOuts.remove(organisationId)
-                if (sealed) pendingWorkspaceSignOuts.remove(organisationId)
+                if (sealed && oidcRetired) pendingWorkspaceSignOuts.remove(organisationId)
                 if (shared) workspaceSignOutNotice = R.string.workspace_sign_out_shared
+                if (!oidcRetired) notice = R.string.session_not_wiped
                 publishSignOutFinishing(complete)
-                if (retireDedicatedIssuer && sealed && !shared) {
-                    finishDedicatedSpaceSignOutOnMain(owner, organisationId, issuerCanonical)
+                if (retireDedicatedIssuer && sealed && !shared && oidcRetired) {
+                    recordRetiredSpaceSaveKey(issuerCanonical, organisationId)
+                    finishDedicatedSpaceSignOutOnMain(owner, organisationId, issuerCanonical, fallbackCandidate)
                 } else if (multiIssuer && sealed && !shared) {
-                    val remaining = orderKnownSpaces(knownSpaces.filterNot { it.organisationId == organisationId })
+                    val key = "$issuerCanonical|$organisationId"
+                    signedOutSpaceKeys += key
+                    recordRetiredSpaceSaveKey(issuerCanonical, organisationId)
+                    val remaining = orderKnownSpaces(knownSpaces.filterNot {
+                        runCatching { it.spaceKey }.getOrNull() == key
+                    })
                     knownSpaces = remaining
-                    val nextOnIssuer = remaining.firstOrNull { it.canonicalIssuer == issuerCanonical }
+                    val nextOnIssuer = remaining.firstOrNull { it.canonicalIssuerOrNull(issuerLoopback) == issuerCanonical }
                     if (activeMemberOrganisation?.id == organisationId && nextOnIssuer != null) {
                         selectOrganisation(nextOnIssuer.organisationId, nextOnIssuer.slug)
                     } else {
@@ -1472,22 +1695,89 @@ class SessionController internal constructor(
         }
     }
 
+    private fun retireSharedSpaceWithoutIntents(
+        owner: AcceptedOwner,
+        org: MemberOrganisation,
+        issuerCanonical: String,
+        subject: String?,
+        domain: String?,
+    ) {
+        val key = "$issuerCanonical|${org.id}"
+        signedOutSpaceKeys += key
+        recordRetiredSpaceSaveKey(issuerCanonical, org.id)
+        val remaining = orderKnownSpaces(knownSpaces.filterNot { runCatching { it.spaceKey }.getOrNull() == key })
+        knownSpaces = remaining
+        val nextOnIssuer = remaining.firstOrNull { it.canonicalIssuerOrNull(issuerLoopback) == issuerCanonical }
+        spaceTransitionQueue.execute {
+            val vault = rustSessionVault
+            if (vault != null && subject != null && domain != null) {
+                val server = "${org.slug}.$domain"
+                val account = runCatching { VaultAccount(server, "@$subject:$server") }.getOrNull()
+                val deviceId = synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }
+                if (account != null && deviceId != null) {
+                    val binding = SessionVaultBinding(owner.session.issuer, account, org.id, deviceId)
+                    runCatching { vault.removeSessionIfActive(binding) { true } }
+                }
+            }
+            main.execute {
+                if (closed) return@execute
+                if (activeMemberOrganisation?.id == org.id && nextOnIssuer != null) {
+                    selectOrganisation(nextOnIssuer.organisationId, nextOnIssuer.slug)
+                } else {
+                    persistKnownSpacesAsync(remaining, activeSpaceIssuer, activeMemberOrganisation?.id)
+                }
+            }
+        }
+    }
+
     private fun signOutInactiveKnownSpace(target: KnownSpace) {
         val ownerService = service ?: return
-        val targetCanonical = target.canonicalIssuer
-        val otherSpacesOnIssuer = knownSpaces.any { it.organisationId != target.organisationId && it.canonicalIssuer == targetCanonical }
-        val remaining = orderKnownSpaces(knownSpaces.filterNot { it.organisationId == target.organisationId })
+        val targetCanonical = target.canonicalIssuerOrNull(issuerLoopback) ?: return
+        val targetKey = "$targetCanonical|${target.organisationId}"
+        // Check activeSpaceIssuer as occupied so removing an inactive space on the active issuer
+        // can NEVER wipe the active issuer's OIDC grant.
+        val issuerStillOccupied = activeSpaceIssuer == targetCanonical ||
+            knownSpaces.any {
+                runCatching { it.spaceKey }.getOrNull() != targetKey &&
+                    it.canonicalIssuerOrNull(issuerLoopback) == targetCanonical
+            }
+        signedOutSpaceKeys += targetKey
+        recordRetiredSpaceSaveKey(targetCanonical, target.organisationId)
+        val remaining = orderKnownSpaces(knownSpaces.filterNot { runCatching { it.spaceKey }.getOrNull() == targetKey })
         knownSpaces = remaining
         persistKnownSpacesAsync(remaining, activeSpaceIssuer, activeMemberOrganisation?.id)
-        if (pendingSpaceReauth?.organisationId == target.organisationId) {
+        if (pendingSpaceReauth?.let { runCatching { it.spaceKey }.getOrNull() == targetKey } == true) {
             pendingSpaceReauth = null
         }
-        if (!otherSpacesOnIssuer) {
-            workers.execute {
-                runCatching {
-                    rustSessionVault?.retireAndWipe(target.issuer, listOf(target.organisationId), synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
+        val activeSubject = generation?.authenticatedSubject()
+        val domain = deployment.coreApiOrigin?.let { MatrixRoomClient.deriveMatrixDomain(it, DevelopmentBuild.loopback) }
+        spaceTransitionQueue.execute {
+            var cleanupOk = true
+            val vault = rustSessionVault
+            if (vault != null) {
+                val deviceId = synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }
+                if (!issuerStillOccupied) {
+                    runCatching {
+                        vault.retireAndWipe(target.issuer, listOf(target.organisationId), deviceId) {}
+                    }.onFailure { cleanupOk = false }
+                } else if (activeSubject != null && domain != null && deviceId != null) {
+                    // Always retire the target workspace's Matrix KDV2 slot even when sharing an issuer.
+                    val server = "${target.slug}.$domain"
+                    val account = runCatching { VaultAccount(server, "@$activeSubject:$server") }.getOrNull()
+                    if (account != null) {
+                        val binding = SessionVaultBinding(target.issuer, account, target.organisationId, deviceId)
+                        runCatching { vault.removeSessionIfActive(binding) { true } }
+                            .onFailure { cleanupOk = false }
+                    }
                 }
-                runCatching { ownerService.signOutIssuer(target.issuer) }
+            }
+            if (!issuerStillOccupied) {
+                if (!ownerService.signOutIssuer(target.issuer)) cleanupOk = false
+            }
+            if (!cleanupOk) {
+                main.execute {
+                    if (!closed) notice = R.string.session_not_wiped
+                }
             }
         }
     }
@@ -1495,31 +1785,56 @@ class SessionController internal constructor(
     private fun retireDedicatedSpaceWithoutIntents(owner: AcceptedOwner, organisationId: String, issuerCanonical: String) {
         val ownerService = service ?: return
         teardownActiveSpaceBeforeEnter()
-        workers.execute {
+        val snapshotSpaces = knownSpaces
+        spaceTransitionQueue.execute {
+            var ok = true
             runCatching {
                 rustSessionVault?.retireAndWipe(owner.session.issuer, listOf(organisationId), synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
-            }
-            runCatching { ownerService.signOutIssuer(owner.session.issuer) }
+            }.onFailure { ok = false }
+            if (!ownerService.signOutIssuer(owner.session.issuer)) ok = false
+            val fallbackCandidate = if (ok) {
+                snapshotSpaces.firstOrNull { candidate ->
+                    val candCanon = candidate.canonicalIssuerOrNull(issuerLoopback)
+                    candCanon != null && candCanon != issuerCanonical &&
+                        candidate.organisationId != organisationId &&
+                        !candidate.needsReauth &&
+                        ownerService.hasStoredGrant(candidate.issuer)
+                }
+            } else null
             main.execute {
                 if (closed) return@execute
-                finishDedicatedSpaceSignOutOnMain(owner, organisationId, issuerCanonical)
+                if (!ok) {
+                    notice = R.string.session_not_wiped
+                    publishSignOutFinishing(false)
+                }
+                recordRetiredSpaceSaveKey(issuerCanonical, organisationId)
+                finishDedicatedSpaceSignOutOnMain(owner, organisationId, issuerCanonical, fallbackCandidate)
             }
         }
     }
 
-    private fun finishDedicatedSpaceSignOutOnMain(retiredOwner: AcceptedOwner, organisationId: String, issuerCanonical: String) {
+    private fun finishDedicatedSpaceSignOutOnMain(
+        retiredOwner: AcceptedOwner,
+        organisationId: String,
+        issuerCanonical: String,
+        fallbackCandidate: KnownSpace?,
+    ) {
         val remaining = orderKnownSpaces(
-            knownSpaces.filterNot { it.organisationId == organisationId || it.canonicalIssuer == issuerCanonical }
+            knownSpaces.filterNot {
+                it.organisationId == organisationId || it.canonicalIssuerOrNull(issuerLoopback) == issuerCanonical
+            }
         )
         knownSpaces = remaining
         if (generation !== retiredOwner && generation != null) {
             persistKnownSpacesAsync(remaining, activeSpaceIssuer, activeMemberOrganisation?.id)
             return
         }
-        val nextSpace = remaining.firstOrNull { !it.needsReauth && service?.hasStoredGrant(it.issuer) == true }
-        if (nextSpace != null) {
-            persistKnownSpacesAsync(remaining, nextSpace.canonicalIssuer, nextSpace.organisationId)
-            executeSwitchSpace(nextSpace)
+        if (fallbackCandidate != null && remaining.any {
+                runCatching { it.spaceKey == fallbackCandidate.spaceKey }.getOrDefault(false)
+            }) {
+            val nextCanon = fallbackCandidate.canonicalIssuerOrNull(issuerLoopback)
+            persistKnownSpacesAsync(remaining, nextCanon, fallbackCandidate.organisationId)
+            executeSwitchSpace(fallbackCandidate)
             return
         }
         // No remaining stored space: transition cleanly to the signed-out shell.
@@ -1538,7 +1853,7 @@ class SessionController internal constructor(
         endCore()
         phase = SessionPhase.SignedOut
         member = MemberState.Loading
-        notice = null
+        if (notice != R.string.session_not_wiped) notice = null
     }
 
     private fun signOutOriginMatches(endpoint: String, server: String, origin: String): Boolean =
@@ -1577,10 +1892,29 @@ class SessionController internal constructor(
                                     runCatching { signOut() }
                                     if (phase is SessionPhase.SignedIn && (generation === owner || generation == null)) {
                                         // A marker/storage refusal must never leave a deleted account usable.
+                                        val svc = service
+                                        synchronized(directoryBarrierLock) { directoryEpoch.incrementAndGet() }
+                                        if (svc?.supportsMultiIssuer == true) {
+                                            synchronized(vaultStateLock) {
+                                                grantRemovalPending = true
+                                                globalWipeFailed = true
+                                                markVaultUnwipedLocked(emptyList(), null)
+                                            }
+                                            knownSpaces = emptyList()
+                                            signedOutSpaceKeys.clear()
+                                        }
                                         try { leaveEndedSession() }
                                         catch (_: java.util.concurrent.RejectedExecutionException) { /* Local fencing precedes cleanup. */ }
-                                        try { workers.execute { runCatching { owner.signOut() } } }
-                                        catch (_: java.util.concurrent.RejectedExecutionException) { /* Already fenced locally. */ }
+                                        try {
+                                            workers.execute {
+                                                if (svc?.supportsMultiIssuer == true) {
+                                                    runCatching { wipeVaultBlocking(clearPushDeviceId = true) }
+                                                    runCatching { svc.signOutAllStrict() }
+                                                } else {
+                                                    runCatching { owner.signOut() }
+                                                }
+                                            }
+                                        } catch (_: java.util.concurrent.RejectedExecutionException) { /* Already fenced locally. */ }
                                     }
                                     outcome
                                 }
@@ -1865,20 +2199,28 @@ class SessionController internal constructor(
         // Read-only: signing out never mints a local device ID.
         val logoutAccount = if (retainedMatrixSession == null) vaultAccount(activeMemberOrganisation, owner) else null
         val issuerAtSignOut = owner.session.issuer
-        val issuerCanonicalAtSignOut = runCatching { OidcIssuerKey.canonicalize(issuerAtSignOut) }
-            .getOrDefault(issuerAtSignOut.trim())
-        val additionalStoredIssuers = if (service?.supportsMultiIssuer == true) {
-            (knownSpaces.map { it.canonicalIssuer } + service.storedIssuers())
-                .distinct()
-                .filter { it != issuerCanonicalAtSignOut }
-        } else emptyList()
+        val multiIssuer = service?.supportsMultiIssuer == true
         val subjectAtSignOut = owner.authenticatedSubject()
         val legacyOrganisations = activeMemberProfile?.organisations?.map { it.id }.orEmpty()
-        if (signOutIntents != null && !synchronized(vaultStateLock) {
+        // Multi-issuer full sign-out persists a durable GLOBAL retirement marker (issuer = null)
+        // BEFORE transitioning to SignedOut so cold-start recovery always wipes ALL issuers/vaults.
+        if (multiIssuer) {
+            if (!synchronized(vaultStateLock) {
+                grantRemovalPending = true
+                markVaultUnwipedLocked(legacyOrganisations, null)
+            }) { notice = R.string.session_not_wiped; return }
+        } else if (signOutIntents != null && !synchronized(vaultStateLock) {
             grantRemovalPending = true
             markVaultUnwipedLocked(legacyOrganisations, issuerAtSignOut)
         }) { notice = R.string.session_not_wiped; return }
+        // Deletion barrier: prevent any queued directory write from recreating known-spaces.bin after sign-out.
+        synchronized(directoryBarrierLock) { directoryEpoch.incrementAndGet() }
+        spaceSwitchTicket = Any()
+        val retiredKeys = knownSpaces.mapNotNull { runCatching { it.spaceKey }.getOrNull() }
+        if (retiredKeys.isNotEmpty()) retiredSpaceSaveKeys = (retiredSpaceSaveKeys + retiredKeys).distinct().takeLast(64)
         knownSpaces = emptyList()
+        signedOutSpaceKeys.clear()
+        directoryPersistenceError = false
         pendingSpaceSwitchConfirmation = null
         pendingSpaceReauth = null
         spaceReauthNotice = null
@@ -1906,7 +2248,8 @@ class SessionController internal constructor(
             disconnectVoiceCallForSessionBoundary()
             // Decided before sign-in is possible again: a replacement's first open or seal of this issuer runs
             // it first, so the clean-up below can never wipe what a newer session stores.
-            val retirement = beginVaultRetirement(issuerAtSignOut, legacyOrganisations, retiringFence, logoutAccount,
+            // For multi-issuer full sign-out, pass issuer = null so globalWipe wipes EVERY issuer's KDV2 entry!
+            val retirement = beginVaultRetirement(if (multiIssuer) null else issuerAtSignOut, legacyOrganisations, retiringFence, logoutAccount,
                 sealSignOut = signOutIntents?.let { intents -> { installation, records ->
                     for ((account, record) in records) {
                         val endpoint = advertisedSignOut["$issuerAtSignOut\n${account.serverName}"]
@@ -1965,8 +2308,9 @@ class SessionController internal constructor(
                 try {
                     // Without replay storage, forget the disk grant first. The delayed fallback worker
                     // still retires only its own vault generation and preserves replacement identifiers.
-                    val forgottenBeforeWipe = signOutIntents == null && runCatching { owner.forgetLocalGrantForSignOut() }.isSuccess
-                    if (signOutIntents == null && !forgottenBeforeWipe) synchronized(vaultStateLock) {
+                    val forgottenBeforeWipe = signOutIntents == null && !multiIssuer &&
+                        runCatching { owner.forgetLocalGrantForSignOut() }.isSuccess
+                    if (signOutIntents == null && !multiIssuer && !forgottenBeforeWipe) synchronized(vaultStateLock) {
                         grantRemovalPending = true
                         markVaultUnwipedLocked(legacyOrganisations, issuerAtSignOut)
                     }
@@ -1975,30 +2319,44 @@ class SessionController internal constructor(
                             retiringEpoch = retiringEpoch)
                     }
                     wiped = wipe()
-                    if (!wiped && signOutIntents != null && retirement != null) retryVaultSignOut = wipe
-                    grantForgotten = if (signOutIntents == null) forgottenBeforeWipe
-                        else wiped && runCatching { owner.forgetLocalGrantForSignOut() }.isSuccess
-                    synchronized(vaultStateLock) {
-                        if (grantForgotten) {
-                            val markerHeldForGrant = grantRemovalPending
-                            grantRemovalPending = false
-                            if (markerHeldForGrant && wiped && !globalWipeFailed && pendingMarkerRetirements.isEmpty())
-                                clearVaultUnwipedMarkerLocked()
+                    if (!wiped && (signOutIntents != null || multiIssuer) && retirement != null) retryVaultSignOut = wipe
+                    grantForgotten = when {
+                        multiIssuer && signOutIntents != null ->
+                            wiped && runCatching { owner.forgetLocalGrantForSignOut() }.isSuccess
+                        multiIssuer ->
+                            wiped && (service?.signOutAllStrict() == true)
+                        signOutIntents == null -> forgottenBeforeWipe
+                        else -> wiped && runCatching { owner.forgetLocalGrantForSignOut() }.isSuccess
+                    }
+                    if (!multiIssuer || signOutIntents == null) {
+                        synchronized(vaultStateLock) {
+                            if (grantForgotten) {
+                                val markerHeldForGrant = grantRemovalPending
+                                grantRemovalPending = false
+                                if (markerHeldForGrant && wiped && !globalWipeFailed && pendingMarkerRetirements.isEmpty())
+                                    clearVaultUnwipedMarkerLocked()
+                            }
                         }
                     }
                 } finally { releaseReservation?.invoke() }
                 if (signOutIntents != null) revokeDevice()
+                var allMultiGrantsWiped = true
                 if (signOutIntents != null) {
                     if (grantForgotten && !pendingSignOutOwners.replace(owner, false, true)) owner.signOut()
-                    val complete = grantForgotten && replaySignOuts(owner)
-                    if (service?.supportsMultiIssuer == true) {
-                        for (otherIssuer in additionalStoredIssuers) {
-                            runCatching {
-                                rustSessionVault?.retireAndWipe(otherIssuer, emptyList(), synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
+                    val replayed = grantForgotten && replaySignOuts(owner)
+                    if (multiIssuer) {
+                        allMultiGrantsWiped = service?.signOutAllStrict() == true
+                        synchronized(vaultStateLock) {
+                            if (grantForgotten && allMultiGrantsWiped && wiped && !globalWipeFailed && pendingMarkerRetirements.isEmpty()) {
+                                grantRemovalPending = false
+                                clearVaultUnwipedMarkerLocked()
+                            } else {
+                                grantRemovalPending = true
+                                markVaultUnwipedLocked(legacyOrganisations, null)
                             }
                         }
-                        runCatching { service?.signOutAll() }
                     }
+                    val complete = replayed && allMultiGrantsWiped
                     main.execute {
                         fullSignOutRunning = false
                         if (!closed) publishSignOutFinishing(complete)
@@ -2010,26 +2368,18 @@ class SessionController internal constructor(
                         MatrixRoomClient.logoutStandalone(sessionFromVault.homeserverOrigin, sessionFromVault.accessToken,
                             DevelopmentBuild.loopback, matrixHttpStub)
                     }
-                    if (service?.supportsMultiIssuer == true) {
-                        for (otherIssuer in additionalStoredIssuers) {
-                            runCatching {
-                                rustSessionVault?.retireAndWipe(otherIssuer, emptyList(), synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
-                            }
-                        }
-                    }
                 }
                 retirement?.forgetLogoutSession()
                 runCatching { matrixToLogout?.close() }
-                if (!wiped || !exchangeRetired || !grantForgotten) {
+                if (!wiped || !exchangeRetired || !grantForgotten || !allMultiGrantsWiped) {
                     main.execute {
                         if (!closed && phase == SessionPhase.SignedOut) {
                             notice = R.string.session_not_wiped
                         }
                     }
                 }
-                if (signOutIntents == null) {
-                    val svc = service
-                    if (svc?.supportsMultiIssuer == true) svc.signOutAll() else owner.signOut()
+                if (signOutIntents == null && !multiIssuer) {
+                    owner.signOut()
                 }
             }
         } catch (error: Exception) { releaseReservation?.invoke(); throw error }
@@ -2093,8 +2443,9 @@ class SessionController internal constructor(
 
     private fun leaveEndedSession() {
         val endedIssuer = generation?.session?.issuer
-        if (endedIssuer != null && service?.supportsMultiIssuer == true) {
-            val endedCanonical = runCatching { OidcIssuerKey.canonicalize(endedIssuer) }.getOrDefault(endedIssuer.trim())
+        val multiIssuer = service?.supportsMultiIssuer == true
+        val endedCanonical = endedIssuer?.let(::canonicalIssuerOf)
+        if (endedCanonical != null && multiIssuer) {
             updateKnownSpacesForIssuerReauth(endedCanonical, needsReauth = true)
         }
         pendingSpaceSwitchConfirmation = null
@@ -2105,7 +2456,7 @@ class SessionController internal constructor(
         val retiringFence: SessionFence
         synchronized(vaultStateLock) {
             retiringEpoch = sessionLifecycleEpoch.incrementAndGet()
-            registeredPushDeviceId = null
+            if (!multiIssuer) registeredPushDeviceId = null
             generation = null
             retiringFence = rotateSessionFence()
         }
@@ -2131,10 +2482,13 @@ class SessionController internal constructor(
         phase = SessionPhase.SignedOut
         member = MemberState.Loading
         notice = R.string.session_ended
+        val svc = service
         if (matrixToClose != null || rustSessionVault != null || sessionStateDir != null) {
             workers.execute {
                 runCatching { matrixToClose?.close() }
-                if (!wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence, retirement = retirement,
+                // Preserve shared push device ID when healthy sibling issuers remain stored.
+                val hasSiblingGrants = multiIssuer && svc?.storedIssuers().orEmpty().any { it != endedCanonical }
+                if (!wipeVaultBlocking(clearPushDeviceId = !hasSiblingGrants, retiringFence = retiringFence, retirement = retirement,
                         retiringEpoch = retiringEpoch) || !exchangeRetired) {
                     main.execute {
                         if (!closed && phase == SessionPhase.SignedOut) {
@@ -3166,7 +3520,18 @@ class SessionController internal constructor(
                 if (!closed && phase is SessionPhase.SignedIn) {
                     pendingInviteTarget = null
                     if (joinedOrgId != null) {
-                        selectOrganisation(organisationId = joinedOrgId)
+                        if (voiceCallSnapshot.isActive) {
+                            val label = knownSpaces.firstOrNull { it.organisationId == joinedOrgId }?.name
+                                ?: activeMemberOrganisation?.name
+                                ?: joinedOrgId
+                            pendingSpaceSwitchConfirmation = PendingSpaceSwitch(
+                                targetName = label,
+                                activeCallChannelName = voiceCallSnapshot.target?.channelName,
+                                action = PendingCallLeaveAction.AcceptInviteWorkspace(joinedOrgId),
+                            )
+                        } else {
+                            selectOrganisation(organisationId = joinedOrgId)
+                        }
                     } else {
                         loadMember(refreshFirst = false)
                     }
@@ -3680,6 +4045,39 @@ class SessionController internal constructor(
         voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
     }
 
+    /**
+     * Disconnects the active voice/video call and invokes [onComplete] on the main thread ONLY
+     * AFTER serial media teardown (camera off + LiveKit disconnect + Telecom/FGS end) completes.
+     */
+    private fun disconnectVoiceCallWithBarrier(onComplete: () -> Unit) {
+        activeVoiceGrantContext = null
+        runCatching { voiceRoomAccessClient?.close() }
+        voiceRoomAccessClient = null
+        val session = voiceCallSession
+        if (session == null) {
+            voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
+            onComplete()
+            return
+        }
+        session.disconnectForSessionEndAsync {
+            runCatching {
+                main.execute {
+                    val latest = voiceCallSession?.snapshot() ?: VoiceCallSnapshot()
+                    if (latest.seq >= voiceCallAppliedSeq) {
+                        voiceCallAppliedSeq = latest.seq
+                    }
+                    voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
+                    if (!closed) onComplete()
+                }
+            }
+        }
+        val latest = session.snapshot()
+        if (latest.seq >= voiceCallAppliedSeq) {
+            voiceCallAppliedSeq = latest.seq
+        }
+        voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
+    }
+
     /** Returns true when a channel is confidential or sticky-quarantined in this session. */
     fun isChannelConfidentialOrQuarantined(
         organisationId: String,
@@ -3911,10 +4309,13 @@ class SessionController internal constructor(
     internal fun maintainStoredMatrixSessions(jobFence: SessionFence = SessionFence(), onComplete: () -> Unit = {}) {
         requireMain()
         val owner = generation
-        if (!matrixSessionExchange.isEnabled || owner == null || rustSessionVault == null) { onComplete(); return }
+        val vault = rustSessionVault
+        if (!matrixSessionExchange.isEnabled || owner == null || vault == null) { onComplete(); return }
         val parent = activeSessionFence
         val organisations = activeMemberProfile?.organisations.orEmpty()
             .filter { !resumed || it.id != activeMemberOrganisation?.id }
+        val subject = owner.authenticatedSubject()
+        val domain = deployment.coreApiOrigin?.let { MatrixRoomClient.deriveMatrixDomain(it, DevelopmentBuild.loopback) }
         workers.execute {
             try {
                 jobFence.checkActive()
@@ -3927,6 +4328,30 @@ class SessionController internal constructor(
                     try {
                         child.checkActive()
                         val device = synchronized(vaultStateLock) { storedVaultDeviceIdLocked() } ?: continue
+                        // F7 active-space-only sync: inspect sealed local KDV2 metadata BEFORE
+                        // constructing any transport or calling Core tenant resolution. Zero Core
+                        // or Matrix network traffic for inactive spaces outside the 20h renewal window!
+                        if (subject != null && domain != null) {
+                            val rememberedSlug = matrixSessionExchange.client?.store?.let { store ->
+                                rememberedTenant(owner, exchangeTenantKey(owner.session.issuer, subject, org.id), org.id, store) {
+                                    exchangeScopeFor(owner)
+                                }
+                            }
+                            val candidateSlugs = listOfNotNull(rememberedSlug, org.slug).distinct()
+                            var foundLocalRecord = false
+                            val dueLocally = candidateSlugs.any { slug ->
+                                val server = "$slug.$domain"
+                                val account = runCatching { VaultAccount(server, "@$subject:$server") }.getOrNull() ?: return@any false
+                                val binding = SessionVaultBinding(owner.session.issuer, account, org.id, device)
+                                val record = runCatching {
+                                    vault.open(binding) { !child.isInvalidated && !owner.isRetired && generation === owner }?.session
+                                }.getOrNull()
+                                if (record != null) foundLocalRecord = true
+                                record != null && record.deviceId.startsWith("KDR") &&
+                                    (clockUnixSeconds() * 1000L - record.issuedAtMs >= MatrixReexchangeJobService.INTERVAL_MS)
+                            }
+                            if ((foundLocalRecord || service?.supportsMultiIssuer == true) && !dueLocally) continue
+                        }
                         val transport = buildMatrixTransport(
                             org.id,
                             child,
@@ -4002,9 +4427,16 @@ class SessionController internal constructor(
     }
 
     private fun stopWorkspaceMessages() {
+        // Synchronously invalidate the workspace child fence BEFORE unregistering from its parent
+        // so no in-flight sync/exchange callback can publish after space teardown begins.
+        workspaceMatrixScope?.second?.invalidate()
         workspaceFenceRegistration?.let { (sessionFence, registration) -> sessionFence.unregisterCancellation(registration) }
         workspaceFenceRegistration = null
-        val previous = workspaceMatrixTransport ?: return
+        val previous = workspaceMatrixTransport ?: run {
+            workspaceMatrixScope = null
+            workspaceMessages = WorkspaceMessagesState.Idle
+            return
+        }
         workspaceMatrixTransport = null
         workspaceMatrixScope = null
         workspaceMessages = WorkspaceMessagesState.Idle
@@ -4092,9 +4524,9 @@ class SessionController internal constructor(
                 }
             },
             onSessionEstablished = { established ->
-                if (!conversationFence.isInvalidated && !owner.isRetired) {
+                if (!conversationFence.isInvalidated && !owner.isRetired && generation === owner) {
                     telecomCoordinator.matrixPusher?.let { matrixSessionExchange.client?.setPusher(established, it, conversationFence) }
-                    if (recordActiveSession) {
+                    if (recordActiveSession && activeMemberOrganisation?.id == organisationId) {
                         activeMatrixSession = established
                     }
                     onConversationSessionEstablished?.invoke(established)
@@ -5081,11 +5513,13 @@ class SessionController internal constructor(
         } catch (_: TokenStoreException) {
             return SignOutRecovery(false)
         }
+        val isGlobalRecovery: Boolean
         val preserveActiveSession = synchronized(vaultStateLock) {
             val scopes = try { readRecoveryMarkerLocked() } catch (_: TokenStoreException) { return SignOutRecovery(false) }
-            val grantRetired = detached != null || scopes.containsKey(null) || scopes.isEmpty() ||
+            isGlobalRecovery = scopes.containsKey(null)
+            val grantRetired = detached != null || isGlobalRecovery || scopes.isEmpty() ||
                 (accepted != null && scopes.containsKey(accepted.session.issuer))
-            val preserve = accepted != null && !grantRetired
+            val preserve = !isGlobalRecovery && accepted != null && !grantRetired
             grantRemovalPending = !preserve
             if (accepted != null && grantRetired) pendingSignOutOwners[accepted] = false
             // A captured retirement already carries the issuer and local identifier cleanup.
@@ -5108,7 +5542,14 @@ class SessionController internal constructor(
                 issuerFilter = accepted.session.issuer))
             return SignOutRecovery(false)
         try {
-            if (accepted?.finishRecoveredSignOut() != true) recoveryService.forgetStoredGrantForSignOut()
+            if (isGlobalRecovery && recoveryService.supportsMultiIssuer) {
+                // Global sign-out recovery: revoke the recovered owner if present AND wipe EVERY
+                // stored issuer grant, key, legacy file, and known-spaces.bin regardless of directory integrity.
+                accepted?.finishRecoveredSignOut()
+                if (!recoveryService.signOutAllStrict()) return SignOutRecovery(false)
+            } else if (accepted?.finishRecoveredSignOut() != true) {
+                recoveryService.forgetStoredGrantForSignOut()
+            }
         } catch (_: TokenStoreException) { return SignOutRecovery(false) }
         if (accepted != null) pendingSignOutOwners.remove(accepted, false)
         val cleared = synchronized(vaultStateLock) {
@@ -5193,6 +5634,8 @@ class SessionController internal constructor(
         runCatching { voiceRoomAccessClient?.close() }
         voiceRoomAccessClient = null
         voiceCallSnapshot = VoiceCallSnapshot()
+        synchronized(directoryBarrierLock) { directoryEpoch.incrementAndGet() }
+        spaceSwitchTicket = Any()
         pendingSpaceSwitchConfirmation = null
         pendingSpaceReauth = null
         spaceReauthNotice = null
@@ -5343,4 +5786,38 @@ class SessionController internal constructor(
 /** Flushes [directory]'s entries (a created, replaced or deleted file's link) to the storage device. */
 internal fun syncDirectoryChannel(directory: java.nio.file.Path) {
     java.nio.channels.FileChannel.open(directory, java.nio.file.StandardOpenOption.READ).use { it.force(true) }
+}
+
+/**
+ * Lightweight FIFO serial executor running on top of a delegate [Executor].
+ * Guarantees strict in-order execution while remaining 100% deterministic under controlled/manual
+ * test executors (no hidden thread pools).
+ */
+internal class SerialExecutor(private val delegate: Executor) : Executor {
+    private val lock = Any()
+    private val queue = ArrayDeque<Runnable>()
+    private var active: Runnable? = null
+
+    override fun execute(command: Runnable) {
+        val nextToRun: Runnable? = synchronized(lock) {
+            queue.addLast(Runnable {
+                try {
+                    command.run()
+                } finally {
+                    scheduleNext()
+                }
+            })
+            if (active == null) {
+                queue.removeFirst().also { active = it }
+            } else null
+        }
+        nextToRun?.let { delegate.execute(it) }
+    }
+
+    private fun scheduleNext() {
+        val next: Runnable? = synchronized(lock) {
+            queue.removeFirstOrNull().also { active = it }
+        }
+        next?.let { delegate.execute(it) }
+    }
 }

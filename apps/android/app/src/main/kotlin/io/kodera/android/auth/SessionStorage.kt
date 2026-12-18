@@ -113,6 +113,7 @@ internal object SessionStorage {
         knownSpacesKeys = knownSpacesKeys(),
         legacyFile = sessionFile(filesDir),
         legacyKeys = KeystoreSessionKeys(KEY_ALIAS),
+        loopback = io.kodera.android.DevelopmentBuild.loopback,
     )
 
     fun rustVault(context: Context, intents: io.kodera.android.client.SignOutIntentStore? = null): RustSessionVault =

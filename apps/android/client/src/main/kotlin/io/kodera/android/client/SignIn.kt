@@ -186,6 +186,11 @@ interface SignInService : AccessTokenProvider {
     fun signOutIssuer(issuer: String): Boolean = false
     /** Wipes every stored issuer grant, key, and local space directory, revoking stored grants. */
     fun signOutAll() { signOut() }
+    /**
+     * Strict full sign-out returning `true` ONLY when every stored grant, key, legacy copy, and
+     * local space directory was durably wiped. Never swallows storage/unlink failures.
+     */
+    fun signOutAllStrict(): Boolean = try { signOutAll(); true } catch (_: TokenStoreException) { false }
     /** Canonical issuers currently holding stored grants on this device. */
     fun storedIssuers(): Set<String> = emptySet()
     /** Whether a session is held in memory right now. Never blocks, never touches the store. */

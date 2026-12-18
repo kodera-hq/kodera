@@ -723,7 +723,10 @@
     <string name="space_join_action">Rejoindre un espace</string>
     <string name="space_active_status">Espace actuel</string>
     <string name="space_needs_reauth_status">Connexion requise</string>
-    <string name="space_unread_count">%1$d non lus</string>
+    <plurals name="space_unread_count">
+        <item quantity="one">%1$d non lu</item>
+        <item quantity="other">%1$d non lus</item>
+    </plurals>
     <string name="space_leave_call_title">Quitter l’appel ?</string>
     <string name="space_leave_call_body">Passer à %1$s mettra fin à votre appel en cours.</string>
     <string name="space_leave_call_confirm">Quitter et changer</string>

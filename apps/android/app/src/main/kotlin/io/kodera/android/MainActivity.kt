@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,6 +43,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
@@ -70,8 +72,11 @@ import io.kodera.android.session.WorkspaceViewState
 import io.kodera.android.settings.UiPreferencesRepository
 import io.kodera.android.ui.kit.KBanner
 import io.kodera.android.ui.kit.KBannerTone
+import io.kodera.android.ui.screens.LeaveCallGuardSheet
+import io.kodera.android.ui.screens.VoiceCallBar
 import io.kodera.android.ui.screens.VoiceCallPipOverlay
 import io.kodera.android.ui.screens.VoiceVideoSurfaceRenderer
+import io.kodera.android.ui.screens.nextVoiceAudioRoute
 import io.kodera.android.ui.theme.KoderaTheme
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.LocalUiPreferences
@@ -315,6 +320,7 @@ class MainActivity : ComponentActivity() {
             KoderaTheme(themeOverride = activeTheme) {
                 CompositionLocalProvider(LocalUiPreferences provides uiPreferences) {
                     val router = rememberAppRouter()
+                    val authenticatedStateHolder = rememberSaveableStateHolder()
                     var joinPrefillCount by rememberSaveable { mutableIntStateOf(0) }
                     var joinSpaceOpen by rememberSaveable { mutableStateOf(false) }
                     val loaded = session.workspace as? WorkspaceViewState.Loaded
@@ -382,48 +388,74 @@ class MainActivity : ComponentActivity() {
                         )
                     } else {
                     SignInBackHandler(session.phase, session::cancelSignIn)
+                    BackHandler(enabled = session.phase is SessionPhase.SignedIn && session.spaceReauthInProgress) {
+                        session.cancelAdditionalSignIn()
+                    }
                     when (session.phase) {
                         SessionPhase.Restoring -> RestoringScreen()
                         is SessionPhase.SignedIn -> {
                             if (joinSpaceOpen) {
-                                JoinWorkspaceScreen(
-                                    state = model.state,
-                                    signIn = SignInPanel(
-                                        configured = session.signInConfigured,
-                                        canSignIn = session.signInConfigured && !session.spaceReauthInProgress,
-                                        signingIn = session.spaceReauthInProgress,
-                                        cancelling = session.cancellingSignIn,
-                                        developmentIssuer = session.developmentIssuer,
-                                        notice = session.spaceReauthNotice,
-                                    ),
-                                    busyStart = EntryStart.MANUAL,
-                                    onBack = {
-                                        joinSpaceOpen = false
-                                        session.dismissSpaceReauth()
-                                        model.clear()
-                                    },
-                                    onSlugChanged = model::updateSlug,
-                                    onLookup = { model.lookup(session::dismissSpaceReauth) },
-                                    onClear = model::clear,
-                                    onCancel = model::cancelLookup,
-                                    onSelect = model::select,
-                                    onSignIn = { issuer, organisationId, organisationSlug ->
-                                        session.signInAdditionalSpace(
-                                            issuer = issuer,
-                                            organisationId = organisationId,
-                                            organisationSlug = organisationSlug,
-                                            onSuccess = {
+                                session.pendingSpaceSwitchConfirmation?.let { pending ->
+                                    LeaveCallGuardSheet(
+                                        pending = pending,
+                                        onConfirmLeaveAndSwitch = session::confirmLeaveCallAndSwitchSpace,
+                                        onCancel = session::cancelPendingSpaceSwitch,
+                                    )
+                                }
+                                Column(Modifier.fillMaxSize()) {
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        JoinWorkspaceScreen(
+                                            state = model.state,
+                                            signIn = SignInPanel(
+                                                configured = session.signInConfigured,
+                                                canSignIn = session.signInConfigured && !session.spaceReauthInProgress,
+                                                signingIn = session.spaceReauthInProgress,
+                                                cancelling = session.cancellingSignIn,
+                                                developmentIssuer = session.developmentIssuer,
+                                                notice = session.spaceReauthNotice,
+                                            ),
+                                            busyStart = EntryStart.MANUAL,
+                                            onBack = {
                                                 joinSpaceOpen = false
+                                                session.dismissSpaceReauth()
                                                 model.clear()
                                             },
+                                            onSlugChanged = model::updateSlug,
+                                            onLookup = { model.lookup(session::dismissSpaceReauth) },
+                                            onClear = model::clear,
+                                            onCancel = model::cancelLookup,
+                                            onSelect = model::select,
+                                            onSignIn = { issuer, organisationId, organisationSlug ->
+                                                session.signInAdditionalSpace(
+                                                    issuer = issuer,
+                                                    organisationId = organisationId,
+                                                    organisationSlug = organisationSlug,
+                                                    onSuccess = {
+                                                        joinSpaceOpen = false
+                                                        model.clear()
+                                                    },
+                                                )
+                                            },
+                                            onCancelSignIn = session::cancelAdditionalSignIn,
+                                            onSelectRecent = { model.selectRecentWorkspace(it, session::dismissSpaceReauth) },
+                                            onClearRecents = model::clearRecentWorkspaces,
+                                            signOutFinishing = session.signOutFinishing,
+                                            onSignOutRetry = session::retrySignOuts,
                                         )
-                                    },
-                                    onCancelSignIn = session::cancelSignIn,
-                                    onSelectRecent = { model.selectRecentWorkspace(it, session::dismissSpaceReauth) },
-                                    onClearRecents = model::clearRecentWorkspaces,
-                                    signOutFinishing = session.signOutFinishing,
-                                    onSignOutRetry = session::retrySignOuts,
-                                )
+                                    }
+                                    if (voiceSnapshot.isActive) {
+                                        VoiceCallBar(
+                                            snapshot = voiceSnapshot,
+                                            onExpand = {
+                                                joinSpaceOpen = false
+                                                expandVoiceSheetRequest++
+                                            },
+                                            onToggleMute = session::toggleVoiceMute,
+                                            onCycleAudioRoute = { session.setVoiceAudioRoute(nextVoiceAudioRoute(voiceSnapshot)) },
+                                            onLeave = session::leaveVoiceChannel,
+                                        )
+                                    }
+                                }
                             } else {
                             key(session.navigationFenceId) {
                                 val proximityTextChannel = session.proximityTextChannel
@@ -499,6 +531,8 @@ class MainActivity : ComponentActivity() {
                                         )
                                     },
                                     onDismissSpaceReauth = session::dismissSpaceReauth,
+                                    saveableStateHolder = authenticatedStateHolder,
+                                    retiredSpaceSaveKeys = session.retiredSpaceSaveKeys,
                                 )
                             }
                             }

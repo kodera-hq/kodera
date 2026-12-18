@@ -967,6 +967,14 @@ class VoiceCallSession private constructor(
 
     /** Called on sign-out, workspace sign-out, organisation switch, or session expiry. */
     fun disconnectForSessionEnd() {
+        disconnectForSessionEndAsync(onComplete = null)
+    }
+
+    /**
+     * Tears down the active voice/video session and invokes [onComplete] ONLY AFTER Telecom/FGS
+     * end AND serial [mediaExecutor] camera shutdown + room disconnect have completed.
+     */
+    fun disconnectForSessionEndAsync(onComplete: (() -> Unit)?) {
         val prevCallId: String?
         val prevHandle: Any?
         synchronized(lock) {
@@ -987,7 +995,7 @@ class VoiceCallSession private constructor(
                 publishLocked(VoiceCallSnapshot())
             }
         }
-        teardownHandleAsync(prevCallId, prevHandle)
+        teardownHandleAsync(prevCallId, prevHandle, onComplete)
     }
 
     override fun close() {
@@ -1824,15 +1832,27 @@ class VoiceCallSession private constructor(
         }
     }
 
-    private fun teardownHandleAsync(callId: String?, handle: Any?) {
+    private fun teardownHandleAsync(callId: String?, handle: Any?, onComplete: (() -> Unit)? = null) {
         if (callId != null) {
             runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
             runCatching { systemBridge.endVoiceRoomCall(callId) }
         }
-        if (handle != null) {
-            enqueueMedia {
-                runCatching { mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT) }
-                runCatching { mediaEngine.disconnect(handle) }
+        if (handle != null || onComplete != null) {
+            val submitted = runCatching {
+                mediaExecutor.execute {
+                    try {
+                        if (handle != null) {
+                            runCatching { mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT) }
+                            runCatching { mediaEngine.disconnect(handle) }
+                        }
+                    } finally {
+                        onComplete?.let { cb -> runCatching { cb() } }
+                    }
+                }
+                true
+            }.getOrDefault(false)
+            if (!submitted) {
+                onComplete?.let { cb -> runCatching { cb() } }
             }
         }
     }

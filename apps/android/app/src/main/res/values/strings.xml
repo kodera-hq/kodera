@@ -723,7 +723,10 @@
     <string name="space_join_action">Join a workspace</string>
     <string name="space_active_status">Current workspace</string>
     <string name="space_needs_reauth_status">Sign-in required</string>
-    <string name="space_unread_count">%1$d unread</string>
+    <plurals name="space_unread_count">
+        <item quantity="one">%1$d unread</item>
+        <item quantity="other">%1$d unread</item>
+    </plurals>
     <string name="space_leave_call_title">Leave call?</string>
     <string name="space_leave_call_body">Switching to %1$s will disconnect your current call.</string>
     <string name="space_leave_call_confirm">Leave &amp; switch</string>

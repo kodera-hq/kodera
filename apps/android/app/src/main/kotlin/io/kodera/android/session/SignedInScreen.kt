@@ -19,6 +19,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.draw.alpha
@@ -29,7 +30,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -121,6 +121,7 @@ import io.kodera.android.ui.kit.KIconSize
 import io.kodera.android.ui.kit.KMarkTile
 import io.kodera.android.ui.kit.KMarkTileSize
 import io.kodera.android.ui.kit.kHitTarget
+import io.kodera.android.ui.screens.AdaptiveLayoutMetrics
 import io.kodera.android.ui.screens.AdaptiveLayoutMode
 import io.kodera.android.ui.screens.ChannelListScreen
 import io.kodera.android.ui.screens.AppearanceSheet
@@ -130,6 +131,7 @@ import io.kodera.android.ui.screens.InviteSheet
 import io.kodera.android.ui.screens.LeaveCallGuardSheet
 import io.kodera.android.ui.screens.SpaceRail
 import io.kodera.android.ui.screens.SpaceReauthSheet
+import io.kodera.android.ui.screens.SpaceSwitcherRecoverySheet
 import io.kodera.android.ui.screens.SplitViewEmptyConversationPane
 import io.kodera.android.ui.screens.VoiceCallBar
 import io.kodera.android.ui.screens.VoiceCallEndedBanner
@@ -230,6 +232,8 @@ fun SignedInScreen(
     @StringRes spaceReauthNotice: Int? = null,
     onSignInSpaceReauth: ((KnownSpace) -> Unit)? = null,
     onDismissSpaceReauth: () -> Unit = {},
+    saveableStateHolder: SaveableStateHolder? = null,
+    retiredSpaceSaveKeys: List<String> = emptyList(),
 ) {
     val context = LocalContext.current
     val safetyController = SessionController.safetyController(member, workspace)
@@ -348,16 +352,99 @@ fun SignedInScreen(
                     },
                 )
             }
+            val tabState = saveableStateHolder ?: rememberSaveableStateHolder()
+            LaunchedEffect(retiredSpaceSaveKeys) {
+                for (retired in retiredSpaceSaveKeys) {
+                    for (tab in WorkspaceTab.entries) {
+                        tabState.removeState("$retired:${tab.name}")
+                    }
+                }
+            }
             val presentation = shellPresentation(member, workspace)
             if (presentation == null) {
-                BlockingStateScreen(member, workspace, onRetry,
-                    if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
+                var recoverySwitcherOpen by rememberSaveable { mutableStateOf(false) }
+                if (recoverySwitcherOpen && onSelectSpace != null) {
+                    SpaceSwitcherRecoverySheet(
+                        spaces = spaces,
+                        activeSpaceKey = activeSpaceKey,
+                        onSelectSpace = onSelectSpace,
+                        onJoinSpace = onJoinSpace,
+                        onDismiss = { recoverySwitcherOpen = false },
+                    )
+                }
+                if (spaces.size > 1 && onSelectSpace != null) {
+                    val blockingPalette = LocalKoderaPalette.current
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        val mode = resolveAdaptiveLayoutMode(maxWidth)
+                        Column(Modifier.fillMaxSize()) {
+                            Row(Modifier.weight(1f).fillMaxWidth()) {
+                                if (mode != AdaptiveLayoutMode.COMPACT) {
+                                    SpaceRail(
+                                        spaces = spaces,
+                                        activeSpaceKey = activeSpaceKey,
+                                        onSelectSpace = onSelectSpace,
+                                        onJoinSpace = onJoinSpace,
+                                        width = if (mode == AdaptiveLayoutMode.EXPANDED) {
+                                            AdaptiveLayoutMetrics.ExpandedRailWidth
+                                        } else {
+                                            AdaptiveLayoutMetrics.MediumRailWidth
+                                        },
+                                    )
+                                    VerticalDivider(color = blockingPalette.borderSoft)
+                                }
+                                Column(Modifier.weight(1f).fillMaxHeight()) {
+                                    if (mode == AdaptiveLayoutMode.COMPACT) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                                                .padding(horizontal = KoderaTokens.Space.s4, vertical = KoderaTokens.Space.s2),
+                                        ) {
+                                            KButton(
+                                                label = stringResource(R.string.space_switcher_heading),
+                                                onClick = { recoverySwitcherOpen = true },
+                                                variant = KButtonVariant.Secondary,
+                                                fullWidth = true,
+                                            )
+                                        }
+                                    }
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        BlockingStateScreen(member, workspace, onRetry,
+                                            if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
+                                    }
+                                }
+                            }
+                            if (voiceCall.isActive) {
+                                VoiceCallBar(
+                                    snapshot = voiceCall,
+                                    onExpand = { voiceSheetOpen = true },
+                                    onToggleMute = onToggleVoiceMute,
+                                    onCycleAudioRoute = { onSelectVoiceAudioRoute(nextVoiceAudioRoute(voiceCall)) },
+                                    onLeave = onLeaveVoiceChannel,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Column(Modifier.fillMaxSize()) {
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            BlockingStateScreen(member, workspace, onRetry,
+                                if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
+                        }
+                        if (voiceCall.isActive) {
+                            VoiceCallBar(
+                                snapshot = voiceCall,
+                                onExpand = { voiceSheetOpen = true },
+                                onToggleMute = onToggleVoiceMute,
+                                onCycleAudioRoute = { onSelectVoiceAudioRoute(nextVoiceAudioRoute(voiceCall)) },
+                                onLeave = onLeaveVoiceChannel,
+                            )
+                        }
+                    }
+                }
                 return@Box
             }
-            val stateHolderKey = activeSpaceIssuer.orEmpty() to presentation.workspace.snapshot.organisationId
-            val tabState = key(stateHolderKey) {
-                rememberSaveableStateHolder()
-            }
+            val spaceStatePrefix = "${activeSpaceIssuer.orEmpty()}|${presentation.workspace.snapshot.organisationId}"
             val actionsEnabled = member is MemberState.Loaded && (workspace as? WorkspaceViewState.Loaded)?.snapshot?.let {
                 it.state == WorkspaceState.INITIALISED && it.setup.state == WorkspaceSetupState.READY
             } == true
@@ -389,40 +476,42 @@ fun SignedInScreen(
             } else {
                 @Composable
                 fun ConversationPane(targetConversation: ChannelConversationController) {
-                    CompositionLocalProvider(
-                        LocalSafetyReportActions provides reportActions,
-                        LocalAbuseReportAttempts provides safetyController?.let { it::abuseReportAttempt },
-                    ) {
-                        val liveChannelCanInvite = if (targetConversation.scope.isDirectMessage) {
-                            false
-                        } else {
-                            val snapshot = presentation.workspace.snapshot
-                            val liveChannel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels })
-                                .firstOrNull { it.id == targetConversation.scope.channelId }
-                            liveChannel?.effectiveCanInvite ?: targetConversation.scope.canInvite
-                        }
-                        ChannelConversationScreen(
-                            controller = targetConversation,
-                            onBack = {
-                                pendingSearchFocusEventId = null
-                                navigateBack()
-                            },
-                            confidentialController = activeConfidentialConversation?.takeIf {
-                                it.scope.key == targetConversation.scope.key
-                            },
-                            focusEventId = pendingSearchFocusEventId
-                                ?: (router.route as? AppRoute.Conversation)?.focusEventId,
-                            canInvite = liveChannelCanInvite,
-                            onInvite = productionInviteController
-                                ?.takeIf { liveChannelCanInvite }
-                                ?.let {
-                                    {
-                                        activeInviteChannelId = targetConversation.scope.channelId
-                                        activeInviteChannelName = targetConversation.scope.channelName
-                                        inviteSheetOpen = true
-                                    }
+                    tabState.SaveableStateProvider("$spaceStatePrefix:conv:${targetConversation.scope.key}") {
+                        CompositionLocalProvider(
+                            LocalSafetyReportActions provides reportActions,
+                            LocalAbuseReportAttempts provides safetyController?.let { it::abuseReportAttempt },
+                        ) {
+                            val liveChannelCanInvite = if (targetConversation.scope.isDirectMessage) {
+                                false
+                            } else {
+                                val snapshot = presentation.workspace.snapshot
+                                val liveChannel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels })
+                                    .firstOrNull { it.id == targetConversation.scope.channelId }
+                                liveChannel?.effectiveCanInvite ?: targetConversation.scope.canInvite
+                            }
+                            ChannelConversationScreen(
+                                controller = targetConversation,
+                                onBack = {
+                                    pendingSearchFocusEventId = null
+                                    navigateBack()
                                 },
-                        )
+                                confidentialController = activeConfidentialConversation?.takeIf {
+                                    it.scope.key == targetConversation.scope.key
+                                },
+                                focusEventId = pendingSearchFocusEventId
+                                    ?: (router.route as? AppRoute.Conversation)?.focusEventId,
+                                canInvite = liveChannelCanInvite,
+                                onInvite = productionInviteController
+                                    ?.takeIf { liveChannelCanInvite }
+                                    ?.let {
+                                        {
+                                            activeInviteChannelId = targetConversation.scope.channelId
+                                            activeInviteChannelName = targetConversation.scope.channelName
+                                            inviteSheetOpen = true
+                                        }
+                                    },
+                            )
+                        }
                     }
                 }
 
@@ -453,7 +542,7 @@ fun SignedInScreen(
                         Modifier.fillMaxSize()
                     }
                     when (selectedTab) {
-                        WorkspaceTab.CHANNELS -> tabState.SaveableStateProvider(WorkspaceTab.CHANNELS.name) {
+                        WorkspaceTab.CHANNELS -> tabState.SaveableStateProvider("$spaceStatePrefix:${WorkspaceTab.CHANNELS.name}") {
                             val openProximity = { selectTab(WorkspaceTab.PROXIMITY) }
                             ChannelListScreen(
                                 organisationName = presentation.member.organisation,
@@ -491,7 +580,7 @@ fun SignedInScreen(
                                 onJoinSpace = onJoinSpace,
                             )
                         }
-                        WorkspaceTab.MESSAGES -> tabState.SaveableStateProvider(WorkspaceTab.MESSAGES.name) {
+                        WorkspaceTab.MESSAGES -> tabState.SaveableStateProvider("$spaceStatePrefix:${WorkspaceTab.MESSAGES.name}") {
                             DirectMessagesScreen(
                                 controller = directMessagesController,
                                 actionsEnabled = actionsEnabled,
@@ -502,7 +591,7 @@ fun SignedInScreen(
                                 modifier = listModifier,
                             )
                         }
-                        WorkspaceTab.PROXIMITY -> tabState.SaveableStateProvider(WorkspaceTab.PROXIMITY.name) {
+                        WorkspaceTab.PROXIMITY -> tabState.SaveableStateProvider("$spaceStatePrefix:${WorkspaceTab.PROXIMITY.name}") {
                             ShellColumn {
                                 if (presentation.workspace.snapshot.id != null &&
                                     voluntaryProximityController != null && (voluntaryProximityController.organisationId == null ||
@@ -527,7 +616,7 @@ fun SignedInScreen(
                                 }
                             }
                         }
-                        WorkspaceTab.PROFILE -> tabState.SaveableStateProvider(WorkspaceTab.PROFILE.name) {
+                        WorkspaceTab.PROFILE -> tabState.SaveableStateProvider("$spaceStatePrefix:${WorkspaceTab.PROFILE.name}") {
                             CompositionLocalProvider(LocalAccountDeletionAttempts provides
                                 safetyController?.takeIf { onRequestAccountDeletion == null }?.let { it::accountDeletionAttempt }) {
                                 YouScreen(
@@ -592,7 +681,8 @@ fun SignedInScreen(
                             }
                         }
                         AdaptiveLayoutMode.MEDIUM -> {
-                            val railSpaces = if (spaces.isNotEmpty()) spaces else listOf(
+                            val isFallbackRail = spaces.isEmpty()
+                            val railSpaces = if (!isFallbackRail) spaces else listOf(
                                 KnownSpace(
                                     organisationId = presentation.workspace.snapshot.organisationId,
                                     slug = "workspace",
@@ -601,7 +691,8 @@ fun SignedInScreen(
                                     realm = "",
                                 )
                             )
-                            val effectiveActiveKey = activeSpaceKey ?: railSpaces.firstOrNull()?.spaceKey
+                            val effectiveActiveKey = activeSpaceKey
+                                ?: railSpaces.firstOrNull()?.let { runCatching { it.spaceKey }.getOrNull() }
                             Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
                                 Column(modifier = Modifier.fillMaxSize().testTag("adaptive_medium_shell")) {
                                     Row(
@@ -615,7 +706,7 @@ fun SignedInScreen(
                                             // Medium tablet 2-pane when conversation open: List + Conversation detail
                                             Column(
                                                 modifier = Modifier
-                                                    .width(280.dp)
+                                                    .width(AdaptiveLayoutMetrics.MediumListWidth)
                                                     .fillMaxHeight()
                                                     .testTag("medium_list_pane"),
                                             ) {
@@ -640,7 +731,8 @@ fun SignedInScreen(
                                                 activeSpaceKey = effectiveActiveKey,
                                                 onSelectSpace = { onSelectSpace?.invoke(it) },
                                                 onJoinSpace = onJoinSpace,
-                                                width = 64.dp,
+                                                width = AdaptiveLayoutMetrics.MediumRailWidth,
+                                                isPlaceholder = isFallbackRail,
                                             )
                                             VerticalDivider(color = palette.borderSoft)
                                             Column(
@@ -661,7 +753,8 @@ fun SignedInScreen(
                             }
                         }
                         AdaptiveLayoutMode.EXPANDED -> {
-                            val railSpaces = if (spaces.isNotEmpty()) spaces else listOf(
+                            val isFallbackRail = spaces.isEmpty()
+                            val railSpaces = if (!isFallbackRail) spaces else listOf(
                                 KnownSpace(
                                     organisationId = presentation.workspace.snapshot.organisationId,
                                     slug = "workspace",
@@ -670,7 +763,8 @@ fun SignedInScreen(
                                     realm = "",
                                 )
                             )
-                            val effectiveActiveKey = activeSpaceKey ?: railSpaces.firstOrNull()?.spaceKey
+                            val effectiveActiveKey = activeSpaceKey
+                                ?: railSpaces.firstOrNull()?.let { runCatching { it.spaceKey }.getOrNull() }
                             Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
                                 Column(modifier = Modifier.fillMaxSize().testTag("adaptive_expanded_shell")) {
                                     Row(
@@ -686,13 +780,14 @@ fun SignedInScreen(
                                             activeSpaceKey = effectiveActiveKey,
                                             onSelectSpace = { onSelectSpace?.invoke(it) },
                                             onJoinSpace = onJoinSpace,
-                                            width = 72.dp,
+                                            width = AdaptiveLayoutMetrics.ExpandedRailWidth,
+                                            isPlaceholder = isFallbackRail,
                                         )
                                         VerticalDivider(color = palette.borderSoft)
                                         // Pane 2: Channel / DM / Tab List (300.dp)
                                         Column(
                                             modifier = Modifier
-                                                .width(300.dp)
+                                                .width(AdaptiveLayoutMetrics.ExpandedListWidth)
                                                 .fillMaxHeight()
                                                 .testTag("expanded_list_pane"),
                                         ) {

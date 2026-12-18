@@ -332,4 +332,120 @@ class SessionStorageTests {
         }
     }
 
+    @Test fun migrationWriteFailurePreservesLegacyGrantUntilDurableRetrySucceeds() {
+        val root = Files.createTempDirectory("kodera-oidc-migrate-fail").toFile()
+        try {
+            val issuer = url("https", "id.kodera.test/realms/community")
+            val legacyKeys = SoftwareKeyRing()
+            val legacyFile = SessionStorage.sessionFile(root)
+            val legacyBytes = """{"version":1,"issuer":"$issuer","state":"legacy-recoverable"}""".toByteArray()
+            EncryptedFileTokenStore(legacyFile, legacyKeys).save(legacyBytes)
+
+            var failSync = true
+            val issuerKeys = HashMap<String, SoftwareKeyRing>()
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { hash -> issuerKeys.getOrPut(hash) { SoftwareKeyRing() } },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = SoftwareKeyRing(),
+                legacyFile = legacyFile,
+                legacyKeys = legacyKeys,
+                syncDir = { if (failSync) throw java.io.IOException("injected disk sync failure") },
+            )
+            // First migration attempt fails transiently -> legacy file and key MUST remain untouched!
+            try {
+                store.migrateLegacyIfNeeded()
+                fail("Expected transient TokenStoreException")
+            } catch (error: TokenStoreException) {
+                assertTrue("Write/sync failure must be classified transient", error.isTransient)
+            }
+            assertTrue("Legacy file preserved on interrupted migration", legacyFile.isFile)
+            assertNotNull("Legacy key preserved on interrupted migration", legacyKeys.existing())
+            assertArrayEquals(legacyBytes, EncryptedFileTokenStore(legacyFile, legacyKeys).load())
+
+            // Once storage recovers, retrying migration succeeds cleanly and retires legacy.
+            failSync = false
+            store.migrateLegacyIfNeeded()
+            assertFalse(legacyFile.exists())
+            assertArrayEquals(legacyBytes, store.load(issuer))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun malformedDirectoryEntryAndLongEmojiOrgNameDoNotLockOutSiblingSpaces() {
+        val root = Files.createTempDirectory("kodera-known-spaces-fault-iso").toFile()
+        try {
+            val knownKeys = SoftwareKeyRing()
+            val knownFile = SessionStorage.knownSpacesFile(root)
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { SoftwareKeyRing() },
+                knownSpacesFile = knownFile,
+                knownSpacesKeys = knownKeys,
+            )
+            val issuerA = url("https", "id.kodera.test/realms/community")
+            val issuerB = url("https", "id.kodera.test/realms/beta-sa")
+            // 150 rocket emojis = 300 UTF-16 code units, 150 Unicode scalars (valid per Core /me <= 200 scalars).
+            val emojiOrgName = "\uD83D\uDE80".repeat(150)
+            val rawJson = """
+                {
+                  "version": 2,
+                  "active_issuer": "$issuerA",
+                  "active_organisation_id": "01935800-0000-7000-8000-000000000001",
+                  "spaces": [
+                    {
+                      "organisation_id": "01935800-0000-7000-8000-000000000001",
+                      "slug": "community",
+                      "name": "$emojiOrgName",
+                      "issuer": "$issuerA",
+                      "realm": "community",
+                      "is_default_community": true,
+                      "last_known_unread_count": 0,
+                      "needs_reauth": false
+                    },
+                    {
+                      "organisation_id": "01935800-0000-7000-8000-000000000099",
+                      "slug": "tampered-org",
+                      "name": "Tampered",
+                      "issuer": "$issuerB",
+                      "realm": "beta-sa",
+                      "is_default_community": false,
+                      "last_known_unread_count": 0,
+                      "needs_reauth": false,
+                      "capabilities": ["admin"]
+                    },
+                    {
+                      "organisation_id": "01935800-0000-7000-8000-000000000002",
+                      "slug": "beta-org",
+                      "name": "Beta Healthy",
+                      "issuer": "$issuerB",
+                      "realm": "beta-sa",
+                      "is_default_community": false,
+                      "last_known_unread_count": 2,
+                      "needs_reauth": false
+                    }
+                  ],
+                  "signed_out_space_keys": [],
+                  "known_issuers": ["$issuerA", "$issuerB"]
+                }
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            // Seal the raw payload directly with the known-spaces key + AAD to simulate persisted disk data.
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, knownKeys.getOrCreate())
+            cipher.updateAAD("io.kodera.app known-spaces v1".toByteArray(Charsets.US_ASCII))
+            val sealed = byteArrayOf(1, 12) + cipher.iv + cipher.doFinal(rawJson)
+            knownFile.parentFile?.mkdirs()
+            knownFile.writeBytes(sealed)
+
+            val loaded = store.loadKnownSpaces()
+            // Only the tampered entry with unexpected "capabilities" is skipped; both emoji org AND sibling survive!
+            assertEquals(listOf("community", "beta-org"), loaded.spaces.map { it.slug })
+            assertEquals(emojiOrgName, loaded.spaces.first().name)
+            assertEquals("Beta Healthy", loaded.spaces.last().name)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
 }
