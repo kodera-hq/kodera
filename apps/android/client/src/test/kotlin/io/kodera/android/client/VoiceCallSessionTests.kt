@@ -1359,4 +1359,289 @@ class VoiceCallSessionTests {
             }
         }
     }
+
+    @Test
+    fun terminalRemovalDuringInFlightConnectNotifiesTeardownAndPropagatesFailure() {
+        for (shouldThrow in listOf(true, false)) {
+            val connectEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseConnect = java.util.concurrent.CountDownLatch(1)
+            val callbacksRef = java.util.concurrent.atomic.AtomicReference<VoiceMediaCallbacks?>(null)
+            val disconnectAttempted = java.util.concurrent.atomic.AtomicInteger(0)
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult {
+                    callbacksRef.set(callbacks)
+                    connectEntered.countDown()
+                    assertTrue(releaseConnect.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    return VoiceMediaConnectResult(handle = Any(), microphonePublished = false)
+                }
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) {
+                    disconnectAttempted.incrementAndGet()
+                    if (shouldThrow) throw IllegalStateException("terminal removal disconnect boom")
+                }
+            }
+            val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+            val session = VoiceCallSession(
+                grantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+                mediaEngine = mediaEngine,
+                systemBridge = FakeVoiceBridge(),
+                workerExecutor = java.util.concurrent.Executor { it.run() },
+                callIdGenerator = { "call-term-remove-$shouldThrow" },
+            )
+            val teardownFutureRef = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CompletableFuture<Boolean>?>(null)
+            session.onTeardownStarted = { f -> teardownFutureRef.set(f) }
+            try {
+                session.join(
+                    VoiceCallTarget(
+                        organisationId = "11111111-1111-4111-8111-111111111111",
+                        channelId = "vc-1",
+                        channelName = "Voice Room",
+                        matrixRoomId = "!room:kodera.test",
+                        isConfidential = false,
+                    )
+                )
+                assertTrue(connectEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                checkNotNull(callbacksRef.get()).onDisconnected(VoiceMediaDisconnectReason.PARTICIPANT_REMOVED)
+                val future = teardownFutureRef.get()
+                assertTrue("onTeardownStarted MUST fire on terminal removal during in-flight connect", future != null)
+                assertFalse("Teardown future MUST remain incomplete until connect() exits", future!!.isDone)
+                assertEquals(VoiceSessionPhase.ENDED, session.snapshot().phase)
+
+                releaseConnect.countDown()
+                val result = future.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(1, disconnectAttempted.get())
+                assertEquals("shouldThrow=$shouldThrow", !shouldThrow, result)
+            } finally {
+                releaseConnect.countDown()
+                session.close()
+            }
+        }
+    }
+
+    @Test
+    fun confidentialityBoundaryDuringInFlightConnectNotifiesTeardownAndPropagatesFailure() {
+        for (shouldThrow in listOf(true, false)) {
+            val connectEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseConnect = java.util.concurrent.CountDownLatch(1)
+            val disconnectAttempted = java.util.concurrent.atomic.AtomicInteger(0)
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult {
+                    connectEntered.countDown()
+                    assertTrue(releaseConnect.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    return VoiceMediaConnectResult(handle = Any(), microphonePublished = false)
+                }
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) {
+                    disconnectAttempted.incrementAndGet()
+                    if (shouldThrow) throw IllegalStateException("confidential disconnect boom")
+                }
+            }
+            val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+            val session = VoiceCallSession(
+                grantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+                mediaEngine = mediaEngine,
+                systemBridge = FakeVoiceBridge(),
+                workerExecutor = java.util.concurrent.Executor { it.run() },
+                callIdGenerator = { "call-conf-$shouldThrow" },
+            )
+            val teardownFutureRef = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CompletableFuture<Boolean>?>(null)
+            session.onTeardownStarted = { f -> teardownFutureRef.set(f) }
+            try {
+                session.join(
+                    VoiceCallTarget(
+                        organisationId = "11111111-1111-4111-8111-111111111111",
+                        channelId = "vc-1",
+                        channelName = "Voice Room",
+                        matrixRoomId = "!room:kodera.test",
+                        isConfidential = false,
+                    )
+                )
+                assertTrue(connectEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                session.disconnectForConfidentialBoundary("11111111-1111-4111-8111-111111111111", "vc-1")
+                val future = teardownFutureRef.get()
+                assertTrue("onTeardownStarted MUST fire on confidentiality boundary during in-flight connect", future != null)
+                assertFalse("Teardown future MUST remain incomplete until connect() exits", future!!.isDone)
+                assertEquals(VoiceCallProblem.CONFIDENTIAL_UNAVAILABLE, session.snapshot().problem)
+
+                releaseConnect.countDown()
+                val result = future.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(1, disconnectAttempted.get())
+                assertEquals("shouldThrow=$shouldThrow", !shouldThrow, result)
+            } finally {
+                releaseConnect.countDown()
+                session.close()
+            }
+        }
+    }
+
+    @Test
+    fun hangUpDuringReconnectCleanupTracksBlockedAndThrowingDisconnect() {
+        // Sub-case A: Reconnect cleanup is STILL BLOCKED when hang-up occurs, then throws!
+        // Sub-case B: Reconnect cleanup ALREADY THREW before hang-up occurs!
+        for (throwBeforeHangUp in listOf(false, true)) {
+            val connectedLatch = java.util.concurrent.CountDownLatch(1)
+            val disconnectEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseDisconnect = java.util.concurrent.CountDownLatch(1)
+            val disconnectFinished = java.util.concurrent.CountDownLatch(1)
+            val callbacksRef = java.util.concurrent.atomic.AtomicReference<VoiceMediaCallbacks?>(null)
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult {
+                    callbacksRef.set(callbacks)
+                    return VoiceMediaConnectResult(handle = Any(), microphonePublished = false)
+                }
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) {
+                    disconnectEntered.countDown()
+                    if (!throwBeforeHangUp) {
+                        assertTrue(releaseDisconnect.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    try {
+                        throw IllegalStateException("reconnect cleanup disconnect boom")
+                    } finally {
+                        disconnectFinished.countDown()
+                    }
+                }
+            }
+            val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+            val session = VoiceCallSession(
+                grantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+                mediaEngine = mediaEngine,
+                systemBridge = FakeVoiceBridge(),
+                workerExecutor = java.util.concurrent.Executor { it.run() },
+                scheduleDelay = { _, _ -> AutoCloseable {} },
+                callIdGenerator = { "call-reconn-$throwBeforeHangUp" },
+            )
+            val observer = session.observe { snap ->
+                if (snap.phase == VoiceSessionPhase.CONNECTED) connectedLatch.countDown()
+            }
+            val teardownFutureRef = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CompletableFuture<Boolean>?>(null)
+            session.onTeardownStarted = { f -> teardownFutureRef.set(f) }
+            try {
+                session.join(
+                    VoiceCallTarget(
+                        organisationId = "11111111-1111-4111-8111-111111111111",
+                        channelId = "vc-1",
+                        channelName = "Voice Room",
+                        matrixRoomId = "!room:kodera.test",
+                        isConfidential = false,
+                    )
+                )
+                assertTrue(connectedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                // Trigger non-terminal CONNECTION_LOST -> reconnect cleanup queues disconnect(handle1)
+                checkNotNull(callbacksRef.get()).onDisconnected(VoiceMediaDisconnectReason.CONNECTION_LOST)
+                assertTrue(disconnectEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                if (throwBeforeHangUp) {
+                    assertTrue(disconnectFinished.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                }
+                // User hangs up during reconnect cleanup!
+                val leaveOutcome = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
+                val leaveLatch = java.util.concurrent.CountDownLatch(1)
+                assertTrue(session.leaveAsync { ok -> leaveOutcome.set(ok); leaveLatch.countDown() })
+                val teardownFuture = teardownFutureRef.get()
+                assertTrue("onTeardownStarted MUST fire on hang-up during reconnect cleanup", teardownFuture != null)
+                if (!throwBeforeHangUp) {
+                    assertFalse("Teardown future MUST wait while reconnect cleanup disconnect is blocked", teardownFuture!!.isDone)
+                    assertEquals(1L, leaveLatch.count)
+                    releaseDisconnect.countDown()
+                }
+                assertTrue(leaveLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(false, teardownFuture!!.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(false, leaveOutcome.get())
+            } finally {
+                observer.close()
+                releaseDisconnect.countDown()
+                session.close()
+            }
+        }
+    }
+
+    @Test
+    fun onTeardownStartedRunsSynchronouslyBeforeInactiveSnapshotPublicationAndMediaExecution() {
+        for (trigger in listOf("REMOTE_REMOVED", "CONFIDENTIAL", "EXPLICIT_LEAVE")) {
+            val mediaQueue = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+            val pauseMedia = java.util.concurrent.atomic.AtomicBoolean(false)
+            val callbacksRef = java.util.concurrent.atomic.AtomicReference<VoiceMediaCallbacks?>(null)
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult {
+                    callbacksRef.set(callbacks)
+                    return VoiceMediaConnectResult(handle = Any(), microphonePublished = false)
+                }
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) = Unit
+            }
+            val controlledMediaExecutor = java.util.concurrent.Executor { task ->
+                if (pauseMedia.get()) {
+                    mediaQueue.add(task)
+                } else {
+                    task.run()
+                }
+            }
+            val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+            val session = VoiceCallSession(
+                grantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+                mediaEngine = mediaEngine,
+                systemBridge = FakeVoiceBridge(),
+                workerExecutor = java.util.concurrent.Executor { it.run() },
+                mediaExecutor = controlledMediaExecutor,
+                callIdGenerator = { "call-order-$trigger" },
+            )
+            val registeredFuture = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CompletableFuture<Boolean>?>(null)
+            val sawInactiveAfterTeardownRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
+            val sawInactiveBeforeTeardownRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
+            val futureWasPendingAtInactivePublish = java.util.concurrent.atomic.AtomicBoolean(false)
+            var wasConnected = false
+            session.onTeardownStarted = { f -> registeredFuture.set(f) }
+            val obs = session.observe { snap ->
+                if (snap.phase == VoiceSessionPhase.CONNECTED) {
+                    wasConnected = true
+                } else if (wasConnected && !snap.isActive) {
+                    val f = registeredFuture.get()
+                    if (f != null) {
+                        sawInactiveAfterTeardownRegistered.set(true)
+                        futureWasPendingAtInactivePublish.set(!f.isDone)
+                    } else {
+                        sawInactiveBeforeTeardownRegistered.set(true)
+                    }
+                }
+            }
+            try {
+                session.join(
+                    VoiceCallTarget(
+                        organisationId = "11111111-1111-4111-8111-111111111111",
+                        channelId = "vc-1",
+                        channelName = "Voice Room",
+                        matrixRoomId = "!room:kodera.test",
+                        isConfidential = false,
+                    )
+                )
+                assertEquals(VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+                // Pause mediaExecutor so we observe the exact window between snapshot publication
+                // and media-executor teardown execution!
+                pauseMedia.set(true)
+                when (trigger) {
+                    "REMOTE_REMOVED" -> checkNotNull(callbacksRef.get()).onDisconnected(VoiceMediaDisconnectReason.PARTICIPANT_REMOVED)
+                    "CONFIDENTIAL" -> session.disconnectForConfidentialBoundary("11111111-1111-4111-8111-111111111111", "vc-1")
+                    "EXPLICIT_LEAVE" -> session.leave()
+                }
+                assertFalse("Trigger $trigger published inactive snapshot BEFORE onTeardownStarted!", sawInactiveBeforeTeardownRegistered.get())
+                assertTrue("Trigger $trigger must register teardown BEFORE publishing inactive snapshot", sawInactiveAfterTeardownRegistered.get())
+                assertTrue("Trigger $trigger teardown future must still be pending before mediaExecutor runs", futureWasPendingAtInactivePublish.get())
+                val future = checkNotNull(registeredFuture.get())
+                assertFalse("Future stays pending while mediaExecutor is paused", future.isDone)
+
+                // Drain paused mediaExecutor tasks -> teardown completes cleanly!
+                while (true) {
+                    (mediaQueue.poll() ?: break).run()
+                }
+                assertTrue("Teardown settles true after mediaExecutor drains", future.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            } finally {
+                obs.close()
+                session.close()
+            }
+        }
+    }
 }

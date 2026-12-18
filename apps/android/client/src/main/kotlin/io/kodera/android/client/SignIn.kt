@@ -63,6 +63,13 @@ class SignInConfiguration(clientId: String, admittedIssuerOrigins: Set<String>, 
 /** A signed-in session as the interface sees it. It carries no token. */
 data class Session(val issuer: String, val realm: String)
 
+/** Outcome of hot-switching the active in-memory owner to another stored issuer. */
+sealed class IssuerSwitchOutcome {
+    data class Switched(val owner: AcceptedOwner) : IssuerSwitchOutcome()
+    object ReauthRequired : IssuerSwitchOutcome()
+    object TransientStorageFailure : IssuerSwitchOutcome()
+}
+
 /**
  * An accepted grant lifetime, issued atomically by its concrete sign-in service. Equal public
  * sessions are not equal owners. No token is exposed; retirement is permanent, including failed wipes.
@@ -207,6 +214,15 @@ interface SignInService : AccessTokenProvider {
      */
     fun switchIssuerAccepted(issuer: String, shouldCommit: () -> Boolean): AcceptedOwner? =
         if (shouldCommit()) switchIssuerAccepted(issuer) else null
+    /**
+     * Hot-switches only if [shouldCommit] still holds under the service lock, distinguishing a
+     * transient storage outage ([IssuerSwitchOutcome.TransientStorageFailure] — zero mutations,
+     * caller must NOT mark the issuer `needsReauth`) from an absent/corrupt/unusable grant
+     * ([IssuerSwitchOutcome.ReauthRequired]).
+     */
+    fun switchIssuerResult(issuer: String, shouldCommit: () -> Boolean = { true }): IssuerSwitchOutcome =
+        switchIssuerAccepted(issuer, shouldCommit)?.let(IssuerSwitchOutcome::Switched)
+            ?: IssuerSwitchOutcome.ReauthRequired
     /**
      * Lock-free global sign-out fence counter readable from the main thread before dispatching
      * additional sign-in onto a worker.

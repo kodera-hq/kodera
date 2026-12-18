@@ -2046,9 +2046,10 @@ class MultiSpaceControllerTests {
         val service = KoderaSignInService(config, store, TestBackend())
         val root = Files.createTempDirectory("kodera-failed-ded-signout").toFile()
         val sessionDir = SessionStorage.sessionDirectory(root)
+        val vaultKeys = HashMap<String, SoftwareKeys>()
         val vault = RustSessionVault(
             directory = SessionStorage.vaultV2Directory(root),
-            issuerKeys = { SoftwareKeys() },
+            issuerKeys = { h -> vaultKeys.getOrPut(h) { SoftwareKeys() } },
             legacyFile = SessionStorage.rustVaultFile(root),
             legacyKeys = SoftwareKeys(),
             sync = {},
@@ -3128,9 +3129,10 @@ class MultiSpaceControllerTests {
             keys = flakyIntentKeys,
             client = exchangeClient,
         )
+        val vaultKeys = HashMap<String, SoftwareKeys>()
         val vault = RustSessionVault(
             directory = SessionStorage.vaultV2Directory(root),
-            issuerKeys = { SoftwareKeys() },
+            issuerKeys = { h -> vaultKeys.getOrPut(h) { SoftwareKeys() } },
             legacyFile = SessionStorage.rustVaultFile(root),
             legacyKeys = SoftwareKeys(),
             sync = {},
@@ -3458,16 +3460,33 @@ class MultiSpaceControllerTests {
         val store = InMemoryOidcSessionStore()
         val appClient = "test-mobile-client"
         val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
-        val service = KoderaSignInService(config, store, TestBackend())
+        val refreshSeq = AtomicInteger(0)
+        val idTokenBackend = object : AuthorizationBackend {
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant =
+                StoredGrant(issuer.issuer, "grant-${issuer.realm}", subject = "sub-${issuer.realm}")
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken {
+                val seq = refreshSeq.incrementAndGet()
+                val rotated = StoredGrant(grant.issuer, "${grant.state}-r$seq", subject = grant.subject)
+                return FreshToken("tok-${rotated.state}", rotated, idToken = "id-tok-${rotated.state}")
+            }
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+            override fun authenticatedSubject(grant: StoredGrant): String =
+                grant.subject ?: "sub-${grant.state}"
+        }
+        val service = KoderaSignInService(config, store, idTokenBackend)
         val immediate = Executor { it.run() }
 
+        val exchangeCalls = AtomicInteger(0)
         val exchangeClient = MatrixSessionExchangeClient(
             httpStub = MatrixHttpStub { req ->
                 when {
-                    req.url.contains("/_kodera/session/exchange") -> io.kodera.android.client.MatrixHttpReply(
-                        200,
-                        """{"access_token":"syt_comm_exch","device_id":"KDR_COMM","user_id":"@sub-grant-for-community:community.kodera.test","homeserver":"${url(ConnectionPolicy.HTTPS, "community.kodera.test")}","expires_in_ms":86400000}""".toByteArray(),
-                    )
+                    req.url.endsWith("/_kodera/matrix/session") -> {
+                        exchangeCalls.incrementAndGet()
+                        io.kodera.android.client.MatrixHttpReply(
+                            200,
+                            """{"user_id":"@sub-community:community.kodera.test","device_id":"KDRAAAAAAAAAAAAAAAAAAAAAAAAAA","access_token":"syt_comm_exch","refresh_token":"syr_comm_exch","expires_in_ms":86400000}""".toByteArray(),
+                        )
+                    }
                     else -> throw java.io.IOException("beta homeserver offline")
                 }
             },
@@ -3480,9 +3499,10 @@ class MultiSpaceControllerTests {
             keys = SoftwareKeys(),
             client = exchangeClient,
         )
+        val vaultKeys = HashMap<String, SoftwareKeys>()
         val vault = RustSessionVault(
             directory = SessionStorage.vaultV2Directory(root),
-            issuerKeys = { SoftwareKeys() },
+            issuerKeys = { h -> vaultKeys.getOrPut(h) { SoftwareKeys() } },
             legacyFile = SessionStorage.rustVaultFile(root),
             legacyKeys = SoftwareKeys(),
             sync = {},
@@ -3510,7 +3530,7 @@ class MultiSpaceControllerTests {
                 io.kodera.android.client.TenantResolution.Tenant(
                     io.kodera.android.client.ResolvedTenant(
                         slug = "community",
-                        exchangeUrl = url(ConnectionPolicy.HTTPS, "community.kodera.test/_kodera/session/exchange"),
+                        exchangeUrl = url(ConnectionPolicy.HTTPS, "community.kodera.test/_kodera/matrix/session"),
                     )
                 )
             },
@@ -3545,6 +3565,22 @@ class MultiSpaceControllerTests {
             }
             controller.openChannel(textChan, orgCommunity.id)
 
+            // Explicitly verify Community's exchange HTTP request actually ran AND issued a vaulted session!
+            assertTrue(
+                "Community Matrix exchange request MUST execute (>= 1 call)",
+                exchangeCalls.get() >= 1,
+            )
+            val deviceId = SessionStorage.vaultDeviceIdFile(sessionDir).readText().trim()
+            val vaulted = vault.open(
+                SessionVaultBinding(
+                    issuerCommunity,
+                    io.kodera.android.domain.VaultAccount("community.kodera.test", "@sub-community:community.kodera.test"),
+                    orgCommunity.id,
+                    deviceId,
+                )
+            ) { true }
+            assertNotNull("Community Matrix session MUST be issued and sealed in vault", vaulted)
+
             // Beta's sign-out intent is STILL sealed on disk -> Community's issuer-filtered exchange
             // MUST NOT clear signOutFinishing!
             assertTrue("Beta intent remains pending", intents.pending(issuerBeta).isNotEmpty())
@@ -3555,6 +3591,565 @@ class MultiSpaceControllerTests {
         } finally {
             controller.close()
             root.deleteRecursively()
+        }
+    }
+
+    @Test fun refusedRefreshSiblingFallbackGatesOnBlockedAndThrowingVoiceDisconnect() {
+        val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val immediate = Executor { it.run() }
+
+        // Part A: Blocked disconnect on refused-refresh retires Community immediately and holds Beta
+        // activation until media teardown completes cleanly!
+        run {
+            val disconnectEntered = java.util.concurrent.CountDownLatch(1)
+            val allowDisconnect = java.util.concurrent.CountDownLatch(1)
+            val disconnects = AtomicInteger(0)
+            var refuseCommunityRefresh = false
+            val backend = object : AuthorizationBackend {
+                override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                    StoredGrant(issuer.issuer, "grant-${issuer.realm}", subject = "sub-${issuer.realm}")
+                override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken {
+                    if (refuseCommunityRefresh && grant.issuer == issuerCommunity) {
+                        throw io.kodera.android.client.BackendException(io.kodera.android.client.BackendFailure.REFUSED)
+                    }
+                    return FreshToken("tok-${grant.state}", grant)
+                }
+                override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+                override fun authenticatedSubject(grant: StoredGrant): String = "sub-${grant.state}"
+            }
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks) =
+                    VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) {
+                    disconnectEntered.countDown()
+                    allowDisconnect.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    disconnects.incrementAndGet()
+                }
+            }
+            val mainTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+            val mainArrived = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+            val mainExec = Executor {
+                mainTasks.add(it)
+                mainArrived.get()?.countDown()
+            }
+            fun drainMain() { while (true) { (mainTasks.poll() ?: break).run() } }
+            fun awaitMain(desc: String, cond: () -> Boolean) {
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                while (System.nanoTime() < deadline) {
+                    val latch = java.util.concurrent.CountDownLatch(1)
+                    mainArrived.set(latch)
+                    drainMain()
+                    if (cond()) { mainArrived.set(null); return }
+                    latch.await((deadline - System.nanoTime()).coerceAtLeast(1L), java.util.concurrent.TimeUnit.NANOSECONDS)
+                }
+                mainArrived.set(null)
+                org.junit.Assert.fail("Timed out waiting for $desc")
+            }
+            val store = InMemoryOidcSessionStore()
+            val service = KoderaSignInService(config, store, backend)
+            val testMainThread = Thread.currentThread()
+            val controller = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = service,
+                main = mainExec,
+                onMainThread = { Thread.currentThread() === testMainThread },
+                workers = immediate,
+                fetchMember = {
+                    val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                    val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                    MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+                },
+                fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                voiceMediaEngine = mediaEngine,
+                voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+            )
+            try {
+                controller.onForeground()
+                controller.start(); drainMain()
+                controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug); drainMain()
+                controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug); drainMain()
+                val commSpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+                controller.requestSwitchSpace(commSpace); drainMain()
+
+                controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+                awaitMain("call connected") {
+                    controller.voiceCallSnapshot.isActive && controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+                }
+
+                // Refuse Community's refresh -> Community retires immediately, Beta MUST wait on disconnect!
+                refuseCommunityRefresh = true
+                try {
+                    checkNotNull(service.captureAcceptedOwner()).refresh()
+                } catch (_: io.kodera.android.client.AccessTokenException) { }
+                drainMain()
+
+                assertTrue("Voice disconnect started", disconnectEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertTrue("Ended session retired immediately (not SignedIn)", controller.phase !is SessionPhase.SignedIn)
+                assertEquals("Beta owner NOT switched while disconnect blocked", null, service.captureAcceptedOwner())
+                assertEquals(0, disconnects.get())
+
+                allowDisconnect.countDown()
+                awaitMain("Beta activates after disconnect finishes cleanly") {
+                    (controller.phase as? SessionPhase.SignedIn)?.session?.issuer == issuerBeta
+                }
+                assertEquals(1, disconnects.get())
+                assertTrue("Refused Community marked needsReauth", controller.knownSpaces.first { it.issuer == issuerCommunity }.needsReauth)
+            } finally {
+                allowDisconnect.countDown()
+                controller.close()
+            }
+        }
+
+        // Part B: Throwing disconnect on refused-refresh retires Community immediately and NEVER activates Beta!
+        run {
+            val disconnectAttempted = java.util.concurrent.CountDownLatch(1)
+            var refuseCommunityRefresh = false
+            val backend = object : AuthorizationBackend {
+                override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                    StoredGrant(issuer.issuer, "grant-${issuer.realm}", subject = "sub-${issuer.realm}")
+                override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken {
+                    if (refuseCommunityRefresh && grant.issuer == issuerCommunity) {
+                        throw io.kodera.android.client.BackendException(io.kodera.android.client.BackendFailure.REFUSED)
+                    }
+                    return FreshToken("tok-${grant.state}", grant)
+                }
+                override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+                override fun authenticatedSubject(grant: StoredGrant): String = "sub-${grant.state}"
+            }
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks) =
+                    VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) {
+                    disconnectAttempted.countDown()
+                    throw IllegalStateException("refused-refresh disconnect boom")
+                }
+            }
+            val mainTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+            val mainArrived = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+            val mainExec = Executor {
+                mainTasks.add(it)
+                mainArrived.get()?.countDown()
+            }
+            fun drainMain() { while (true) { (mainTasks.poll() ?: break).run() } }
+            fun awaitMain(desc: String, cond: () -> Boolean) {
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                while (System.nanoTime() < deadline) {
+                    val latch = java.util.concurrent.CountDownLatch(1)
+                    mainArrived.set(latch)
+                    drainMain()
+                    if (cond()) { mainArrived.set(null); return }
+                    latch.await((deadline - System.nanoTime()).coerceAtLeast(1L), java.util.concurrent.TimeUnit.NANOSECONDS)
+                }
+                mainArrived.set(null)
+                org.junit.Assert.fail("Timed out waiting for $desc")
+            }
+            val store = InMemoryOidcSessionStore()
+            val service = KoderaSignInService(config, store, backend)
+            val testMainThread = Thread.currentThread()
+            val controller = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = service,
+                main = mainExec,
+                onMainThread = { Thread.currentThread() === testMainThread },
+                workers = immediate,
+                fetchMember = {
+                    val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                    val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                    MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+                },
+                fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                voiceMediaEngine = mediaEngine,
+                voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+            )
+            try {
+                controller.onForeground()
+                controller.start(); drainMain()
+                controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug); drainMain()
+                controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug); drainMain()
+                val commSpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+                controller.requestSwitchSpace(commSpace); drainMain()
+
+                controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+                awaitMain("call connected") {
+                    controller.voiceCallSnapshot.isActive && controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+                }
+
+                refuseCommunityRefresh = true
+                try {
+                    checkNotNull(service.captureAcceptedOwner()).refresh()
+                } catch (_: io.kodera.android.client.AccessTokenException) { }
+                drainMain()
+                assertTrue(disconnectAttempted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                awaitMain("SignedOut fail-closed after throwing disconnect") {
+                    controller.phase == SessionPhase.SignedOut
+                }
+                assertNull("Beta MUST NEVER be activated when voice teardown throws", service.captureAcceptedOwner())
+                assertEquals(io.kodera.android.R.string.voice_call_error_unavailable, controller.spaceReauthNotice)
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
+    @Test fun dedicatedWorkspaceSignOutFallbackGatesOnBlockedAndThrowingVoiceDisconnect() {
+        val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val immediate = Executor { it.run() }
+
+        // Test BOTH with-intents and without-intents dedicated workspace sign-out paths!
+        for (withIntents in listOf(false, true)) {
+            // Part A: Blocked disconnect retires Beta immediately and holds Community fallback until clean teardown!
+            run {
+                val root = Files.createTempDirectory("kodera-ded-signout-blocked-$withIntents").toFile()
+                val disconnectEntered = java.util.concurrent.CountDownLatch(1)
+                val allowDisconnect = java.util.concurrent.CountDownLatch(1)
+                val disconnects = AtomicInteger(0)
+                val mediaEngine = object : VoiceMediaEngine {
+                    override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks) =
+                        VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+                    override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                    override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                    override fun disconnect(handle: Any) {
+                        disconnectEntered.countDown()
+                        allowDisconnect.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        disconnects.incrementAndGet()
+                    }
+                }
+                val mainTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+                val mainArrived = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+                val mainExec = Executor {
+                    mainTasks.add(it)
+                    mainArrived.get()?.countDown()
+                }
+                fun drainMain() { while (true) { (mainTasks.poll() ?: break).run() } }
+                fun awaitMain(desc: String, cond: () -> Boolean) {
+                    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                    while (System.nanoTime() < deadline) {
+                        val latch = java.util.concurrent.CountDownLatch(1)
+                        mainArrived.set(latch)
+                        drainMain()
+                        if (cond()) { mainArrived.set(null); return }
+                        latch.await((deadline - System.nanoTime()).coerceAtLeast(1L), java.util.concurrent.TimeUnit.NANOSECONDS)
+                    }
+                    mainArrived.set(null)
+                    org.junit.Assert.fail("Timed out waiting for $desc (withIntents=$withIntents)")
+                }
+                val store = InMemoryOidcSessionStore()
+                val service = KoderaSignInService(config, store, TestBackend())
+                val vault = if (withIntents) {
+                    RustSessionVault(
+                        directory = SessionStorage.vaultV2Directory(root),
+                        issuerKeys = { SoftwareKeys() },
+                        legacyFile = SessionStorage.rustVaultFile(root),
+                        legacyKeys = SoftwareKeys(),
+                        sync = {},
+                    )
+                } else null
+                val intents = if (withIntents) {
+                    SignOutIntentStore(
+                        directory = SessionStorage.signOutDirectory(root),
+                        keys = SoftwareKeys(),
+                        client = MatrixSessionExchangeClient(
+                            httpStub = MatrixHttpStub { io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray()) },
+                            clockMillis = { 1_000_000L },
+                            sleep = { _, _ -> },
+                            jitter = { 0.0 },
+                        ),
+                    )
+                } else null
+                val testMainThread = Thread.currentThread()
+                val controller = SessionController(
+                    deployment = Deployment(null, config, coreOrigin, null, null),
+                    backend = null,
+                    service = service,
+                    main = mainExec,
+                    onMainThread = { Thread.currentThread() === testMainThread },
+                    workers = immediate,
+                    fetchMember = {
+                        val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                        val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                        MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+                    },
+                    fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                    rustSessionVault = vault,
+                    sessionStateDir = SessionStorage.sessionDirectory(root),
+                    signOutIntents = intents,
+                    voiceMediaEngine = mediaEngine,
+                    voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+                )
+                try {
+                    controller.onForeground()
+                    controller.start(); drainMain()
+                    controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug); drainMain()
+                    controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug); drainMain()
+                    assertEquals(issuerBeta, (controller.phase as SessionPhase.SignedIn).session.issuer)
+
+                    controller.enterVoiceChannel(voiceChan, orgBeta.id, microphoneDenied = false)
+                    awaitMain("call connected on Beta") {
+                        controller.voiceCallSnapshot.isActive && controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+                    }
+
+                    // Sign out dedicated workspace Beta while voice disconnect is blocked!
+                    controller.signOutWorkspace(orgBeta.id, issuerBeta)
+                    drainMain()
+
+                    assertTrue("Voice disconnect started", disconnectEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    assertFalse("Beta OIDC grant retired immediately", store.hasStoredGrant(issuerBeta))
+                    assertTrue("Beta retired from UI immediately (not SignedIn)", controller.phase !is SessionPhase.SignedIn)
+                    assertNull("Community NOT activated while disconnect blocked", service.captureAcceptedOwner())
+                    assertEquals(0, disconnects.get())
+
+                    allowDisconnect.countDown()
+                    awaitMain("Community activates after disconnect finishes cleanly") {
+                        (controller.phase as? SessionPhase.SignedIn)?.session?.issuer == issuerCommunity
+                    }
+                    assertEquals(1, disconnects.get())
+                } finally {
+                    allowDisconnect.countDown()
+                    controller.close()
+                    root.deleteRecursively()
+                }
+            }
+
+            // Part B: Throwing disconnect on dedicated workspace sign-out retires Beta immediately and NEVER activates Community!
+            run {
+                val root = Files.createTempDirectory("kodera-ded-signout-throw-$withIntents").toFile()
+                val disconnectAttempted = java.util.concurrent.CountDownLatch(1)
+                val mediaEngine = object : VoiceMediaEngine {
+                    override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks) =
+                        VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+                    override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                    override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                    override fun disconnect(handle: Any) {
+                        disconnectAttempted.countDown()
+                        throw IllegalStateException("dedicated sign-out disconnect boom")
+                    }
+                }
+                val mainTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+                val mainArrived = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+                val mainExec = Executor {
+                    mainTasks.add(it)
+                    mainArrived.get()?.countDown()
+                }
+                fun drainMain() { while (true) { (mainTasks.poll() ?: break).run() } }
+                fun awaitMain(desc: String, cond: () -> Boolean) {
+                    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                    while (System.nanoTime() < deadline) {
+                        val latch = java.util.concurrent.CountDownLatch(1)
+                        mainArrived.set(latch)
+                        drainMain()
+                        if (cond()) { mainArrived.set(null); return }
+                        latch.await((deadline - System.nanoTime()).coerceAtLeast(1L), java.util.concurrent.TimeUnit.NANOSECONDS)
+                    }
+                    mainArrived.set(null)
+                    org.junit.Assert.fail("Timed out waiting for $desc (withIntents=$withIntents)")
+                }
+                val store = InMemoryOidcSessionStore()
+                val service = KoderaSignInService(config, store, TestBackend())
+                val vault = if (withIntents) {
+                    RustSessionVault(
+                        directory = SessionStorage.vaultV2Directory(root),
+                        issuerKeys = { SoftwareKeys() },
+                        legacyFile = SessionStorage.rustVaultFile(root),
+                        legacyKeys = SoftwareKeys(),
+                        sync = {},
+                    )
+                } else null
+                val intents = if (withIntents) {
+                    SignOutIntentStore(
+                        directory = SessionStorage.signOutDirectory(root),
+                        keys = SoftwareKeys(),
+                        client = MatrixSessionExchangeClient(
+                            httpStub = MatrixHttpStub { io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray()) },
+                            clockMillis = { 1_000_000L },
+                            sleep = { _, _ -> },
+                            jitter = { 0.0 },
+                        ),
+                    )
+                } else null
+                val testMainThread = Thread.currentThread()
+                val controller = SessionController(
+                    deployment = Deployment(null, config, coreOrigin, null, null),
+                    backend = null,
+                    service = service,
+                    main = mainExec,
+                    onMainThread = { Thread.currentThread() === testMainThread },
+                    workers = immediate,
+                    fetchMember = {
+                        val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                        val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                        MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+                    },
+                    fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                    rustSessionVault = vault,
+                    sessionStateDir = SessionStorage.sessionDirectory(root),
+                    signOutIntents = intents,
+                    voiceMediaEngine = mediaEngine,
+                    voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+                )
+                try {
+                    controller.onForeground()
+                    controller.start(); drainMain()
+                    controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug); drainMain()
+                    controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug); drainMain()
+
+                    controller.enterVoiceChannel(voiceChan, orgBeta.id, microphoneDenied = false)
+                    awaitMain("call connected on Beta") {
+                        controller.voiceCallSnapshot.isActive && controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+                    }
+
+                    controller.signOutWorkspace(orgBeta.id, issuerBeta)
+                    drainMain()
+
+                    assertTrue(disconnectAttempted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    awaitMain("SignedOut fail-closed after throwing disconnect") {
+                        controller.phase == SessionPhase.SignedOut
+                    }
+                    assertFalse("Beta OIDC grant retired immediately", store.hasStoredGrant(issuerBeta))
+                    assertNull("Community MUST NEVER be activated when voice teardown throws", service.captureAcceptedOwner())
+                    assertEquals(io.kodera.android.R.string.voice_call_error_unavailable, controller.spaceReauthNotice)
+                } finally {
+                    controller.close()
+                    root.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    @Test fun transientStorageFailureDuringSpaceSwitchPerformsZeroMutationsAndKeepsIssuerHealthy() {
+        val delegate = InMemoryOidcSessionStore()
+        var failBetaLoadTransient = false
+        var failDirectoryLoadTransient = false
+        val saveCalls = AtomicInteger(0)
+        val saveKnownSpacesCalls = AtomicInteger(0)
+        val setActiveIssuerCalls = AtomicInteger(0)
+        val wipeIssuerCalls = AtomicInteger(0)
+        val wipeAllCalls = AtomicInteger(0)
+
+        val spyStore = object : OidcSessionStore by delegate {
+            override fun load(issuer: String): ByteArray? {
+                if (failBetaLoadTransient && issuer == issuerBeta) {
+                    throw io.kodera.android.client.TokenStoreException("transient keystore lock", isTransient = true)
+                }
+                return delegate.load(issuer)
+            }
+
+            override fun loadKnownSpacesChecked(): io.kodera.android.client.KnownSpaceDirectoryLoad {
+                if (failDirectoryLoadTransient) {
+                    return io.kodera.android.client.KnownSpaceDirectoryLoad.TransientFailure(
+                        io.kodera.android.client.TokenStoreException("transient directory lock", isTransient = true)
+                    )
+                }
+                return delegate.loadKnownSpacesChecked()
+            }
+
+            override fun save(issuer: String, data: ByteArray) {
+                saveCalls.incrementAndGet()
+                delegate.save(issuer, data)
+            }
+
+            override fun saveKnownSpaces(directory: io.kodera.android.client.KnownSpaceDirectory) {
+                saveKnownSpacesCalls.incrementAndGet()
+                delegate.saveKnownSpaces(directory)
+            }
+
+            override fun setActiveIssuer(issuer: String?) {
+                setActiveIssuerCalls.incrementAndGet()
+                delegate.setActiveIssuer(issuer)
+            }
+
+            override fun wipe(issuer: String) {
+                wipeIssuerCalls.incrementAndGet()
+                delegate.wipe(issuer)
+            }
+
+            override fun wipeAll() {
+                wipeAllCalls.incrementAndGet()
+                delegate.wipeAll()
+            }
+        }
+
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, spyStore, TestBackend())
+        val immediate = Executor { it.run() }
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediate,
+            onMainThread = { true },
+            workers = immediate,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+            val commSpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+            val betaSpace = controller.knownSpaces.first { it.organisationId == orgBeta.id }
+            controller.requestSwitchSpace(commSpace)
+            assertEquals(issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
+
+            // Test BOTH transient load(target) AND transient loadKnownSpacesChecked() outages!
+            for (mode in listOf("TRANSIENT_GRANT_LOAD", "TRANSIENT_DIRECTORY_SNAPSHOT")) {
+                saveCalls.set(0)
+                saveKnownSpacesCalls.set(0)
+                setActiveIssuerCalls.set(0)
+                wipeIssuerCalls.set(0)
+                wipeAllCalls.set(0)
+
+                failBetaLoadTransient = (mode == "TRANSIENT_GRANT_LOAD")
+                failDirectoryLoadTransient = (mode == "TRANSIENT_DIRECTORY_SNAPSHOT")
+
+                controller.requestSwitchSpace(betaSpace)
+
+                assertEquals("$mode: ZERO save() mutations", 0, saveCalls.get())
+                assertEquals("$mode: ZERO saveKnownSpaces() mutations", 0, saveKnownSpacesCalls.get())
+                assertEquals("$mode: ZERO setActiveIssuer() mutations", 0, setActiveIssuerCalls.get())
+                assertEquals("$mode: ZERO wipe(issuer) mutations", 0, wipeIssuerCalls.get())
+                assertEquals("$mode: ZERO wipeAll() mutations", 0, wipeAllCalls.get())
+                assertFalse(
+                    "$mode: Beta MUST NOT be marked needsReauth on transient storage failure",
+                    controller.knownSpaces.first { it.organisationId == orgBeta.id }.needsReauth,
+                )
+                assertNull("$mode: pendingSpaceReauth MUST remain null", controller.pendingSpaceReauth)
+                assertEquals(
+                    "$mode: transient storage notice surfaced",
+                    io.kodera.android.R.string.signin_storage,
+                    controller.spaceReauthNotice,
+                )
+                assertEquals(
+                    "$mode: active space stays on Community",
+                    issuerCommunity,
+                    (controller.phase as SessionPhase.SignedIn).session.issuer,
+                )
+            }
+
+            // Once transient storage outage clears, switching to Beta succeeds cleanly!
+            failBetaLoadTransient = false
+            failDirectoryLoadTransient = false
+            controller.requestSwitchSpace(betaSpace)
+            assertEquals(issuerBeta, (controller.phase as SessionPhase.SignedIn).session.issuer)
+            assertNull(controller.spaceReauthNotice)
+            assertNull(controller.pendingSpaceReauth)
+        } finally {
+            controller.close()
         }
     }
 }

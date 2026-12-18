@@ -379,6 +379,24 @@ class VoiceCallSession private constructor(
     private val connectInFlightGenerations = HashSet<Long>()
     /** Stale-generation connects whose post-connect disconnect/camera-off failed (fail closed). */
     private val failedStaleConnectGenerations = HashSet<Long>()
+    /** Non-terminal handle cleanups (reconnect / room switch) whose outcome must feed into subsequent hang-up teardown. */
+    private val pendingHandleCleanups = ArrayList<java.util.concurrent.CompletableFuture<Boolean>>()
+    /** Latched if any non-terminal handle cleanup failed (camera-off false, disconnect threw, or executor rejected). */
+    private var backgroundCleanupFailed = false
+
+    private data class DepartingCall(
+        val callId: String?,
+        val handle: Any?,
+        val trackedGenerations: Set<Long>,
+        val hadInFlightConnect: Boolean,
+        val priorCleanups: List<java.util.concurrent.CompletableFuture<Boolean>>,
+        val priorBackgroundFailed: Boolean,
+        val priorFailedStaleConnects: Boolean,
+    ) {
+        val needsMediaTeardown: Boolean
+            get() = handle != null || hadInFlightConnect || priorCleanups.isNotEmpty() ||
+                priorBackgroundFailed || priorFailedStaleConnects
+    }
 
     /** Desired user mute choice, tracked independently of connection phase. */
     private var localMuted = false
@@ -428,6 +446,7 @@ class VoiceCallSession private constructor(
     ) {
         val prevCallId: String?
         val prevHandle: Any?
+        val prevCleanup: java.util.concurrent.CompletableFuture<Boolean>?
         val newGen: Long
         val newCallId: String
         val startingMuted: Boolean
@@ -457,6 +476,7 @@ class VoiceCallSession private constructor(
             prevCallId = activeCallId
             prevHandle = activeMediaHandle
             activeMediaHandle = null
+            prevCleanup = if (prevHandle != null) registerPendingHandleCleanupLocked() else null
             generation += 1
             connectionEpoch += 1
             newGen = generation
@@ -499,11 +519,8 @@ class VoiceCallSession private constructor(
             runCatching { systemBridge.setVoiceRoomVideoActive(prevCallId, false) }
             runCatching { systemBridge.endVoiceRoomCall(prevCallId) }
         }
-        if (prevHandle != null) {
-            enqueueMedia {
-                runCatching { mediaEngine.setCameraEnabled(prevHandle, false, VoiceCameraFacing.FRONT) }
-                runCatching { mediaEngine.disconnect(prevHandle) }
-            }
+        if (prevHandle != null && prevCleanup != null) {
+            runTrackedHandleCleanup(prevHandle, prevCleanup)
         }
         startSystemBridgeCall(newGen, newCallId, target)
         grantExecutor.execute {
@@ -570,32 +587,21 @@ class VoiceCallSession private constructor(
      * matching active call existed.
      */
     fun leaveCallAsync(callId: String, onComplete: ((Boolean) -> Unit)?): Boolean {
-        val prevCallId: String?
-        val prevHandle: Any?
-        val leftGen: Long
-        val hadInFlightConnect: Boolean
+        val departing: DepartingCall
+        val completion: java.util.concurrent.CompletableFuture<Boolean>?
         synchronized(lock) {
             if (closed || activeCallId != callId || (!snapshot.isActive && snapshot.phase != VoiceSessionPhase.ENDED)) {
                 return false
             }
-            cancelPendingReconnectLocked()
-            leftGen = generation
-            hadInFlightConnect = leftGen in connectInFlightGenerations
-            generation += 1
-            connectionEpoch += 1
-            localMuted = false
-            held = false
-            desiredCameraOn = false
-            desiredCameraFacing = VoiceCameraFacing.FRONT
-            lastAppliedCameraOn = false
-            cameraIntentGeneration += 1
-            prevCallId = activeCallId
-            prevHandle = activeMediaHandle
-            activeCallId = null
-            activeMediaHandle = null
-            publishLocked(VoiceCallSnapshot())
+            departing = captureDepartingCallLocked(resetLocalMuted = true)
+            completion = prepareTeardownAndPublishLocked(
+                departing = departing,
+                nextSnapshot = VoiceCallSnapshot(),
+                publishSnapshot = true,
+                onComplete = onComplete,
+            )
         }
-        teardownHandleAsync(prevCallId, prevHandle, leftGen, hadInFlightConnect, onComplete)
+        executeTeardownAsync(departing, completion)
         return true
     }
 
@@ -945,33 +951,25 @@ class VoiceCallSession private constructor(
      * or quarantined live, surfacing [VoiceCallProblem.CONFIDENTIAL_UNAVAILABLE].
      */
     fun disconnectForConfidentialBoundary(organisationId: String, channelId: String) {
-        val prevCallId: String?
-        val prevHandle: Any?
+        val departing: DepartingCall
+        val completion: java.util.concurrent.CompletableFuture<Boolean>?
         synchronized(lock) {
             val currentTarget = snapshot.target
             if (!snapshot.isActive || currentTarget == null) return
             if (currentTarget.organisationId != organisationId || currentTarget.channelId != channelId) return
-            cancelPendingReconnectLocked()
-            generation += 1
-            connectionEpoch += 1
-            held = false
-            desiredCameraOn = false
-            desiredCameraFacing = VoiceCameraFacing.FRONT
-            lastAppliedCameraOn = false
-            cameraIntentGeneration += 1
-            prevCallId = activeCallId
-            prevHandle = activeMediaHandle
-            activeCallId = null
-            activeMediaHandle = null
-            publishLocked(
-                VoiceCallSnapshot(
+            departing = captureDepartingCallLocked(resetLocalMuted = false)
+            completion = prepareTeardownAndPublishLocked(
+                departing = departing,
+                nextSnapshot = VoiceCallSnapshot(
                     phase = VoiceSessionPhase.ENDED,
                     target = currentTarget.copy(isConfidential = true),
                     problem = VoiceCallProblem.CONFIDENTIAL_UNAVAILABLE,
-                )
+                ),
+                publishSnapshot = true,
+                onComplete = null,
             )
         }
-        teardownHandleAsync(prevCallId, prevHandle)
+        executeTeardownAsync(departing, completion)
     }
 
     /** Clears an ended/error banner back to [VoiceSessionPhase.IDLE]. */
@@ -994,30 +992,19 @@ class VoiceCallSession private constructor(
      * Returns `true` when a live/ended call was left (and [onComplete] will fire), `false` if already IDLE.
      */
     fun leaveAsync(onComplete: ((Boolean) -> Unit)?): Boolean {
-        val prevCallId: String?
-        val prevHandle: Any?
-        val leftGen: Long
-        val hadInFlightConnect: Boolean
+        val departing: DepartingCall
+        val completion: java.util.concurrent.CompletableFuture<Boolean>?
         synchronized(lock) {
             if (!snapshot.isActive && snapshot.phase != VoiceSessionPhase.ENDED) return false
-            cancelPendingReconnectLocked()
-            leftGen = generation
-            hadInFlightConnect = leftGen in connectInFlightGenerations
-            generation += 1
-            connectionEpoch += 1
-            localMuted = false
-            held = false
-            desiredCameraOn = false
-            desiredCameraFacing = VoiceCameraFacing.FRONT
-            lastAppliedCameraOn = false
-            cameraIntentGeneration += 1
-            prevCallId = activeCallId
-            prevHandle = activeMediaHandle
-            activeCallId = null
-            activeMediaHandle = null
-            publishLocked(VoiceCallSnapshot())
+            departing = captureDepartingCallLocked(resetLocalMuted = true)
+            completion = prepareTeardownAndPublishLocked(
+                departing = departing,
+                nextSnapshot = VoiceCallSnapshot(),
+                publishSnapshot = true,
+                onComplete = onComplete,
+            )
         }
-        teardownHandleAsync(prevCallId, prevHandle, leftGen, hadInFlightConnect, onComplete)
+        executeTeardownAsync(departing, completion)
         return true
     }
 
@@ -1033,31 +1020,18 @@ class VoiceCallSession private constructor(
      * Passes `true` when media teardown completed cleanly, or `false` (fail closed) on error or rejection.
      */
     fun disconnectForSessionEndAsync(onComplete: ((Boolean) -> Unit)?) {
-        val prevCallId: String?
-        val prevHandle: Any?
-        val leftGen: Long
-        val hadInFlightConnect: Boolean
+        val departing: DepartingCall
+        val completion: java.util.concurrent.CompletableFuture<Boolean>?
         synchronized(lock) {
-            cancelPendingReconnectLocked()
-            leftGen = generation
-            hadInFlightConnect = leftGen in connectInFlightGenerations
-            generation += 1
-            connectionEpoch += 1
-            localMuted = false
-            held = false
-            desiredCameraOn = false
-            desiredCameraFacing = VoiceCameraFacing.FRONT
-            lastAppliedCameraOn = false
-            cameraIntentGeneration += 1
-            prevCallId = activeCallId
-            prevHandle = activeMediaHandle
-            activeCallId = null
-            activeMediaHandle = null
-            if (snapshot.phase != VoiceSessionPhase.IDLE) {
-                publishLocked(VoiceCallSnapshot())
-            }
+            departing = captureDepartingCallLocked(resetLocalMuted = true)
+            completion = prepareTeardownAndPublishLocked(
+                departing = departing,
+                nextSnapshot = VoiceCallSnapshot(),
+                publishSnapshot = snapshot.phase != VoiceSessionPhase.IDLE,
+                onComplete = onComplete,
+            )
         }
-        teardownHandleAsync(prevCallId, prevHandle, leftGen, hadInFlightConnect, onComplete)
+        executeTeardownAsync(departing, completion)
     }
 
     override fun close() {
@@ -1330,6 +1304,7 @@ class VoiceCallSession private constructor(
             val connectResult = try {
                 mediaEngine.connect(grant, publishMicrophone = false, callbacks = callbacks)
             } catch (_: Exception) {
+                synchronized(lock) { connectInFlightGenerations -= gen }
                 if (!isCurrentGeneration(gen)) return
                 if (isReconnect) {
                     scheduleReconnectOrGiveUp(gen, callId, target, VoiceCallProblem.CONNECTION_LOST, null)
@@ -1781,7 +1756,9 @@ class VoiceCallSession private constructor(
         explicitHandle: Any? = null,
     ) {
         var releaseHandle: Any? = null
-        var gaveUp = false
+        var releaseCleanup: java.util.concurrent.CompletableFuture<Boolean>? = null
+        var departing: DepartingCall? = null
+        var completion: java.util.concurrent.CompletableFuture<Boolean>? = null
         synchronized(lock) {
             if (closed || generation != gen) return
             cancelPendingReconnectLocked()
@@ -1792,18 +1769,15 @@ class VoiceCallSession private constructor(
                 activeMediaHandle = null
             }
             if (attemptIndex >= REJOIN_ATTEMPTS) {
-                generation += 1
-                connectionEpoch += 1
-                activeCallId = null
-                activeMediaHandle = null
-                held = false
-                desiredCameraOn = false
-                desiredCameraFacing = VoiceCameraFacing.FRONT
-                lastAppliedCameraOn = false
-                cameraIntentGeneration += 1
-                gaveUp = true
-                publishLocked(
-                    snapshot.copy(
+                val captured = captureDepartingCallLocked(
+                    resetLocalMuted = false,
+                    explicitCallId = callId,
+                    explicitHandle = releaseHandle,
+                )
+                departing = captured
+                completion = prepareTeardownAndPublishLocked(
+                    departing = captured,
+                    nextSnapshot = snapshot.copy(
                         phase = VoiceSessionPhase.ENDED,
                         callId = null,
                         connectionEpoch = connectionEpoch,
@@ -1812,11 +1786,16 @@ class VoiceCallSession private constructor(
                         cameraFacing = VoiceCameraFacing.FRONT,
                         videos = emptyList(),
                         pinnedVideoKey = null,
-                    )
+                    ),
+                    publishSnapshot = true,
+                    onComplete = null,
                 )
             } else {
                 // P0-01 & P0-02 privacy invariants: never carry camera intent or permission tokens
                 // across a disconnection or automatic rejoin; require an explicit fresh user action.
+                if (releaseHandle != null) {
+                    releaseCleanup = registerPendingHandleCleanupLocked()
+                }
                 connectionEpoch += 1
                 desiredCameraOn = false
                 desiredCameraFacing = VoiceCameraFacing.FRONT
@@ -1840,14 +1819,18 @@ class VoiceCallSession private constructor(
                 pendingReconnect = effectiveScheduleDelay(delayMs) {
                     grantExecutor.execute {
                         if (isCurrentGeneration(gen)) {
-                            val staleHandle = synchronized(lock) {
-                                activeMediaHandle.also { activeMediaHandle = null }
-                            }
-                            if (staleHandle != null) {
-                                enqueueMedia {
-                                    runCatching { mediaEngine.setCameraEnabled(staleHandle, false, VoiceCameraFacing.FRONT) }
-                                    runCatching { mediaEngine.disconnect(staleHandle) }
+                            var staleHandle: Any? = null
+                            var staleCleanup: java.util.concurrent.CompletableFuture<Boolean>? = null
+                            synchronized(lock) {
+                                staleHandle = activeMediaHandle.also { activeMediaHandle = null }
+                                if (staleHandle != null) {
+                                    staleCleanup = registerPendingHandleCleanupLocked()
                                 }
+                            }
+                            val h = staleHandle
+                            val c = staleCleanup
+                            if (h != null && c != null) {
+                                runTrackedHandleCleanup(h, c)
                             }
                             performGrantAndConnect(gen, callId, target, isReconnect = true)
                         }
@@ -1855,15 +1838,15 @@ class VoiceCallSession private constructor(
                 }
             }
         }
-        if (gaveUp) {
-            teardownHandleAsync(callId, releaseHandle)
+        val givenUp = departing
+        if (givenUp != null) {
+            executeTeardownAsync(givenUp, completion)
         } else {
             runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
-            if (releaseHandle != null) {
-                enqueueMedia {
-                    runCatching { mediaEngine.setCameraEnabled(releaseHandle, false, VoiceCameraFacing.FRONT) }
-                    runCatching { mediaEngine.disconnect(releaseHandle) }
-                }
+            val h = releaseHandle
+            val c = releaseCleanup
+            if (h != null && c != null) {
+                runTrackedHandleCleanup(h, c)
             }
         }
     }
@@ -1876,98 +1859,228 @@ class VoiceCallSession private constructor(
         videoProblem: VoiceVideoProblem? = null,
         explicitHandle: Any? = null,
     ) {
-        val prevHandle: Any?
-        val shouldTeardown = synchronized(lock) {
-            if (closed || generation != gen) {
-                prevHandle = null
-                false
-            } else {
-                cancelPendingReconnectLocked()
-                // Increment generation so any in-flight connect() or queued callback for gen
-                // can NEVER resurrect this ended call as CONNECTED!
-                generation += 1
-                connectionEpoch += 1
-                activeCallId = null
-                prevHandle = explicitHandle ?: activeMediaHandle
-                activeMediaHandle = null
-                held = false
-                desiredCameraOn = false
-                desiredCameraFacing = VoiceCameraFacing.FRONT
-                lastAppliedCameraOn = false
-                cameraIntentGeneration += 1
-                publishLocked(
-                    VoiceCallSnapshot(
+        var departing: DepartingCall? = null
+        var completion: java.util.concurrent.CompletableFuture<Boolean>? = null
+        synchronized(lock) {
+            if (!closed && generation == gen) {
+                // Increment generation via captureDepartingCallLocked so any in-flight connect()
+                // or queued callback for gen can NEVER resurrect this ended call as CONNECTED!
+                val captured = captureDepartingCallLocked(
+                    resetLocalMuted = false,
+                    explicitCallId = callId,
+                    explicitHandle = explicitHandle,
+                )
+                departing = captured
+                completion = prepareTeardownAndPublishLocked(
+                    departing = captured,
+                    nextSnapshot = VoiceCallSnapshot(
                         phase = VoiceSessionPhase.ENDED,
                         target = target,
                         problem = problem,
                         videoProblem = videoProblem,
                         audioRoute = snapshot.audioRoute,
                         availableRoutes = snapshot.availableRoutes,
-                    )
+                    ),
+                    publishSnapshot = true,
+                    onComplete = null,
                 )
-                true
             }
         }
-        if (shouldTeardown) {
-            teardownHandleAsync(callId, prevHandle)
+        val captured = departing
+        if (captured != null) {
+            executeTeardownAsync(captured, completion)
         }
     }
 
-    private fun teardownHandleAsync(
-        callId: String?,
-        handle: Any?,
-        leftGeneration: Long? = null,
-        hadInFlightConnect: Boolean = false,
-        onComplete: ((Boolean) -> Unit)? = null,
-    ) {
-        if (callId != null) {
-            runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
-            runCatching { systemBridge.endVoiceRoomCall(callId) }
+    /** Callers hold [lock]. Captures all departing call/connect/cleanup state and advances generation. */
+    private fun captureDepartingCallLocked(
+        resetLocalMuted: Boolean,
+        explicitCallId: String? = null,
+        explicitHandle: Any? = null,
+    ): DepartingCall {
+        cancelPendingReconnectLocked()
+        val leftGen = generation
+        val inFlight = connectInFlightGenerations.toSet()
+        val trackedGens = LinkedHashSet<Long>(inFlight.size + 1).apply {
+            addAll(inFlight)
+            add(leftGen)
         }
-        val needsMediaTeardown = handle != null || hadInFlightConnect
-        val listener = if (needsMediaTeardown) onTeardownStarted else null
-        if (needsMediaTeardown || onComplete != null) {
-            val completion = java.util.concurrent.CompletableFuture<Boolean>()
-            if (onComplete != null) {
-                completion.whenComplete { ok, _ ->
-                    runCatching { onComplete(ok == true) }
-                }
-            }
-            if (listener != null) {
-                runCatching { listener(completion) }
-            }
-            val submitted = runCatching {
-                mediaExecutor.execute {
-                    var teardownSucceeded = true
-                    try {
-                        if (handle != null) {
-                            val cameraOffOk = try {
-                                mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT)
-                            } catch (_: Throwable) {
-                                false
-                            }
-                            if (!cameraOffOk) teardownSucceeded = false
-                            try {
-                                mediaEngine.disconnect(handle)
-                            } catch (_: Throwable) {
-                                teardownSucceeded = false
-                            }
-                        }
-                        if (leftGeneration != null) {
-                            val staleConnectFailed = synchronized(lock) {
-                                failedStaleConnectGenerations.remove(leftGeneration)
-                            }
-                            if (staleConnectFailed) teardownSucceeded = false
-                        }
-                    } finally {
-                        completion.complete(teardownSucceeded)
+        val hadInFlightConnect = inFlight.isNotEmpty()
+        val priorCleanups = pendingHandleCleanups.toList()
+        val priorBackgroundFailed = backgroundCleanupFailed
+        backgroundCleanupFailed = false
+        val priorFailedStaleConnects = failedStaleConnectGenerations.isNotEmpty()
+        val prevCallId = explicitCallId ?: activeCallId
+        val prevHandle = explicitHandle ?: activeMediaHandle
+        generation += 1
+        connectionEpoch += 1
+        if (resetLocalMuted) localMuted = false
+        held = false
+        desiredCameraOn = false
+        desiredCameraFacing = VoiceCameraFacing.FRONT
+        lastAppliedCameraOn = false
+        cameraIntentGeneration += 1
+        activeCallId = null
+        activeMediaHandle = null
+        return DepartingCall(
+            callId = prevCallId,
+            handle = prevHandle,
+            trackedGenerations = trackedGens,
+            hadInFlightConnect = hadInFlightConnect,
+            priorCleanups = priorCleanups,
+            priorBackgroundFailed = priorBackgroundFailed,
+            priorFailedStaleConnects = priorFailedStaleConnects,
+        )
+    }
+
+    /**
+     * Callers hold [lock]. Allocates the teardown completion future and notifies [onTeardownStarted]
+     * SYNCHRONOUSLY BEFORE publishing the inactive [nextSnapshot], eliminating any cross-thread
+     * window where observers see `IDLE`/`ENDED` before the teardown barrier is registered!
+     */
+    private fun prepareTeardownAndPublishLocked(
+        departing: DepartingCall,
+        nextSnapshot: VoiceCallSnapshot,
+        publishSnapshot: Boolean,
+        onComplete: ((Boolean) -> Unit)?,
+    ): java.util.concurrent.CompletableFuture<Boolean>? {
+        val listener = if (departing.needsMediaTeardown) onTeardownStarted else null
+        val completion = if (departing.needsMediaTeardown || onComplete != null) {
+            java.util.concurrent.CompletableFuture<Boolean>().also { future ->
+                if (onComplete != null) {
+                    future.whenComplete { ok, _ ->
+                        runCatching { onComplete(ok == true) }
                     }
                 }
-                true
-            }.getOrDefault(false)
-            if (!submitted) {
-                // Fail closed when a live handle or in-flight connect exists and teardown could not be scheduled.
-                completion.complete(handle == null && !hadInFlightConnect)
+                if (listener != null) {
+                    runCatching { listener(future) }
+                }
+            }
+        } else null
+        if (publishSnapshot) {
+            publishLocked(nextSnapshot)
+        }
+        return completion
+    }
+
+    /** Callers hold [lock]. Registers a non-terminal handle cleanup future before releasing [lock]. */
+    private fun registerPendingHandleCleanupLocked(): java.util.concurrent.CompletableFuture<Boolean> {
+        val future = java.util.concurrent.CompletableFuture<Boolean>()
+        pendingHandleCleanups += future
+        return future
+    }
+
+    /** Runs a tracked non-terminal handle cleanup on [mediaExecutor] without swallowing failures. */
+    private fun runTrackedHandleCleanup(
+        handle: Any,
+        cleanup: java.util.concurrent.CompletableFuture<Boolean>,
+    ) {
+        val submitted = runCatching {
+            mediaExecutor.execute {
+                var ok = true
+                try {
+                    val cameraOffOk = try {
+                        mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!cameraOffOk) ok = false
+                    try {
+                        mediaEngine.disconnect(handle)
+                    } catch (_: Throwable) {
+                        ok = false
+                    }
+                } finally {
+                    synchronized(lock) {
+                        pendingHandleCleanups.remove(cleanup)
+                        if (!ok) backgroundCleanupFailed = true
+                    }
+                    cleanup.complete(ok)
+                }
+            }
+            true
+        }.getOrDefault(false)
+        if (!submitted) {
+            synchronized(lock) {
+                pendingHandleCleanups.remove(cleanup)
+                backgroundCleanupFailed = true
+            }
+            cleanup.complete(false)
+        }
+    }
+
+    private fun executeTeardownAsync(
+        departing: DepartingCall,
+        completion: java.util.concurrent.CompletableFuture<Boolean>?,
+    ) {
+        if (departing.callId != null) {
+            runCatching { systemBridge.setVoiceRoomVideoActive(departing.callId, false) }
+            runCatching { systemBridge.endVoiceRoomCall(departing.callId) }
+        }
+        if (completion == null) return
+        if (!departing.needsMediaTeardown) {
+            completion.complete(true)
+            return
+        }
+        val handle = departing.handle
+        val priorCleanups = departing.priorCleanups
+        val directOkFuture = java.util.concurrent.CompletableFuture<Boolean>()
+        val submitted = runCatching {
+            mediaExecutor.execute {
+                var teardownSucceeded = !departing.priorBackgroundFailed && !departing.priorFailedStaleConnects
+                try {
+                    if (handle != null) {
+                        val cameraOffOk = try {
+                            mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT)
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        if (!cameraOffOk) teardownSucceeded = false
+                        try {
+                            mediaEngine.disconnect(handle)
+                        } catch (_: Throwable) {
+                            teardownSucceeded = false
+                        }
+                    }
+                    val staleOrBackgroundFailed = synchronized(lock) {
+                        var failed = false
+                        for (gen in departing.trackedGenerations) {
+                            if (failedStaleConnectGenerations.remove(gen)) failed = true
+                        }
+                        if (failedStaleConnectGenerations.isNotEmpty()) {
+                            failed = true
+                            failedStaleConnectGenerations.clear()
+                        }
+                        if (backgroundCleanupFailed) {
+                            failed = true
+                            backgroundCleanupFailed = false
+                        }
+                        failed
+                    }
+                    if (staleOrBackgroundFailed) teardownSucceeded = false
+                } finally {
+                    directOkFuture.complete(teardownSucceeded)
+                }
+            }
+            true
+        }.getOrDefault(false)
+        if (!submitted) {
+            // Fail closed when any live handle, in-flight connect, or prior cleanup/failure was pending.
+            directOkFuture.complete(!departing.needsMediaTeardown)
+        }
+        if (priorCleanups.isEmpty()) {
+            directOkFuture.whenComplete { ok, _ ->
+                completion.complete(ok == true)
+            }
+        } else {
+            val allFutures = (priorCleanups + directOkFuture).toTypedArray()
+            java.util.concurrent.CompletableFuture.allOf(*allFutures).whenComplete { _, err ->
+                val allOk = err == null &&
+                    directOkFuture.getNow(false) == true &&
+                    priorCleanups.all { it.getNow(false) == true } &&
+                    !departing.priorBackgroundFailed &&
+                    !departing.priorFailedStaleConnects
+                completion.complete(allOk)
             }
         }
     }

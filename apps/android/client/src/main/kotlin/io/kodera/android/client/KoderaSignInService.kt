@@ -534,10 +534,16 @@ class KoderaSignInService private constructor(
     override fun switchIssuerAccepted(issuer: String): AcceptedOwner? =
         switchIssuerAccepted(issuer) { true }
 
-    override fun switchIssuerAccepted(issuer: String, shouldCommit: () -> Boolean): AcceptedOwner? {
-        val multi = multiIssuerStore ?: return null
-        val targetAdmitted = try { configuration.admit(issuer) } catch (_: SignInException) { return null }
-        val targetCanonical = canonicalIssuerOrNull(targetAdmitted.issuer) ?: return null
+    override fun switchIssuerAccepted(issuer: String, shouldCommit: () -> Boolean): AcceptedOwner? =
+        (switchIssuerResult(issuer, shouldCommit) as? IssuerSwitchOutcome.Switched)?.owner
+
+    override fun switchIssuerResult(issuer: String, shouldCommit: () -> Boolean): IssuerSwitchOutcome {
+        val multi = multiIssuerStore ?: return IssuerSwitchOutcome.ReauthRequired
+        val targetAdmitted = try { configuration.admit(issuer) } catch (_: SignInException) {
+            return IssuerSwitchOutcome.ReauthRequired
+        }
+        val targetCanonical = canonicalIssuerOrNull(targetAdmitted.issuer)
+            ?: return IssuerSwitchOutcome.ReauthRequired
         val startedGlobalRetirement = globalRetirementGeneration.get()
 
         // Phase 1 (strictly read-only): Load candidate grant and capture (originalOwner,
@@ -545,27 +551,34 @@ class KoderaSignInService private constructor(
         // backend.authenticatedSubject() so concurrent readers like hasStoredGrant() never block!
         val phase1: Triple<StoredGrant, AcceptedOwner?, Long> = synchronized(lock) {
             if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
-                return null
+                return IssuerSwitchOutcome.ReauthRequired
             }
             if (targetCanonical in pendingRetireIssuers) {
                 // Only retry pending retirements if directory snapshot is healthy (ZERO mutations on transient outage).
-                val check = try { multi.loadKnownSpacesChecked() } catch (_: TokenStoreException) { null }
-                if (check != null && check !is KnownSpaceDirectoryLoad.TransientFailure) {
-                    retryPendingRetireIssuersLocked(multi)
+                val check = try {
+                    multi.loadKnownSpacesChecked()
+                } catch (error: TokenStoreException) {
+                    return if (error.isTransient) IssuerSwitchOutcome.TransientStorageFailure
+                    else IssuerSwitchOutcome.ReauthRequired
                 }
-                return null
+                if (check is KnownSpaceDirectoryLoad.TransientFailure) {
+                    return IssuerSwitchOutcome.TransientStorageFailure
+                }
+                retryPendingRetireIssuersLocked(multi)
+                return IssuerSwitchOutcome.ReauthRequired
             }
             val currentOwner = acceptedOwner
             val currentCanonical = canonicalIssuerOrNull(admitted?.issuer)
             if (currentOwner != null && !currentOwner.isRetired && currentCanonical == targetCanonical) {
-                return currentOwner
+                return IssuerSwitchOutcome.Switched(currentOwner)
             }
             val data = try {
                 multi.load(targetCanonical)
             } catch (error: TokenStoreException) {
-                if (!error.isTransient) runCatching { multi.wipe(targetCanonical) }
-                return null
-            } ?: return null
+                if (error.isTransient) return IssuerSwitchOutcome.TransientStorageFailure
+                runCatching { multi.wipe(targetCanonical) }
+                return IssuerSwitchOutcome.ReauthRequired
+            } ?: return IssuerSwitchOutcome.ReauthRequired
             val envelope = decodeEnvelope(data)
             val envelopeCanonical = canonicalIssuerOrNull(envelope?.first)
             val restored = if (envelope != null && envelopeCanonical == targetCanonical) {
@@ -573,7 +586,7 @@ class KoderaSignInService private constructor(
             } else null
             if (envelope == null || restored == null) {
                 runCatching { multi.wipe(targetCanonical) }
-                return null
+                return IssuerSwitchOutcome.ReauthRequired
             }
             Triple(StoredGrant(envelope.first, envelope.second), currentOwner, generation)
         }
@@ -588,25 +601,26 @@ class KoderaSignInService private constructor(
         return refreshing.withLock {
             synchronized(lock) {
                 if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
-                    return@synchronized null
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
                 if (acceptedOwner !== originalOwner || generation != originalGeneration) {
-                    return@synchronized null
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
                 if (targetCanonical in pendingRetireIssuers) {
-                    return@synchronized null
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
                 val currentOwner = acceptedOwner
                 val currentCanonical = canonicalIssuerOrNull(admitted?.issuer)
                 if (currentOwner != null && !currentOwner.isRetired && currentCanonical == targetCanonical) {
-                    return@synchronized currentOwner
+                    return@synchronized IssuerSwitchOutcome.Switched(currentOwner)
                 }
                 val data = try {
                     multi.load(targetCanonical)
                 } catch (error: TokenStoreException) {
-                    if (!error.isTransient) runCatching { multi.wipe(targetCanonical) }
-                    return@synchronized null
-                } ?: return@synchronized null
+                    if (error.isTransient) return@synchronized IssuerSwitchOutcome.TransientStorageFailure
+                    runCatching { multi.wipe(targetCanonical) }
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
+                } ?: return@synchronized IssuerSwitchOutcome.ReauthRequired
                 val envelope = decodeEnvelope(data)
                 val envelopeCanonical = canonicalIssuerOrNull(envelope?.first)
                 val restored = if (envelope != null && envelopeCanonical == targetCanonical) {
@@ -614,30 +628,31 @@ class KoderaSignInService private constructor(
                 } else null
                 if (envelope == null || restored == null) {
                     runCatching { multi.wipe(targetCanonical) }
-                    return@synchronized null
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
                 val restoredGrant = StoredGrant(envelope.first, envelope.second)
                 if (restoredGrant != candidateGrant) {
-                    return@synchronized null
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
                 if (globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
-                    return@synchronized null
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
                 // Snapshot complete previous active pointer (issuer + organisationId) BEFORE ANY
                 // mutating store op (including retryPendingRetireIssuersLocked!). Abort immediately
                 // on transient failure with ZERO mutations!
                 val previousDir: KnownSpaceDirectory? = when (val previousLoad = try {
                     multi.loadKnownSpacesChecked()
-                } catch (_: TokenStoreException) {
-                    return@synchronized null
+                } catch (error: TokenStoreException) {
+                    return@synchronized if (error.isTransient) IssuerSwitchOutcome.TransientStorageFailure
+                    else IssuerSwitchOutcome.ReauthRequired
                 }) {
-                    is KnownSpaceDirectoryLoad.TransientFailure -> return@synchronized null
+                    is KnownSpaceDirectoryLoad.TransientFailure -> return@synchronized IssuerSwitchOutcome.TransientStorageFailure
                     is KnownSpaceDirectoryLoad.Loaded -> previousLoad.directory
                     KnownSpaceDirectoryLoad.Absent -> null
                 }
                 retryPendingRetireIssuersLocked(multi)
                 if (targetCanonical in pendingRetireIssuers || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
-                    return@synchronized null
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
                 fun restorePreviousActivePointerLocked() {
                     try {
@@ -652,14 +667,15 @@ class KoderaSignInService private constructor(
                 }
                 try {
                     multi.setActiveIssuer(targetCanonical)
-                } catch (_: TokenStoreException) {
+                } catch (error: TokenStoreException) {
                     // Roll back in case setActiveIssuer failed AFTER atomic rename (e.g. post-rename syncDir).
                     restorePreviousActivePointerLocked()
-                    return@synchronized null
+                    return@synchronized if (error.isTransient) IssuerSwitchOutcome.TransientStorageFailure
+                    else IssuerSwitchOutcome.ReauthRequired
                 }
                 if (globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                     restorePreviousActivePointerLocked()
-                    return@synchronized null
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
                 val nextGen = generation + 1
                 val candidateOwner = AcceptedOwner(Session(restored.issuer, restored.realm), this, nextGen, resolvedSub)
@@ -677,7 +693,7 @@ class KoderaSignInService private constructor(
                         grant = null
                         admitted = null
                     }
-                    return@synchronized null
+                    return@synchronized IssuerSwitchOutcome.ReauthRequired
                 }
                 currentOwner?.retire()
                 signOutDetachedOwner = null
@@ -686,7 +702,7 @@ class KoderaSignInService private constructor(
                 grant = restoredGrant
                 admitted = restored
                 // Do NOT clear pendingRetireIssuers when activating a sibling issuer!
-                candidateOwner
+                IssuerSwitchOutcome.Switched(candidateOwner)
             }
         }
     }
