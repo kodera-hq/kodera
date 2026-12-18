@@ -294,7 +294,7 @@ data class AttachmentDownloadMetadata(
     val filename: String,
     val contentType: AttachmentMimeType,
     val sizeBytes: Int,
-    val sha256: String?,
+    val sha256: String,
     val downloadUrl: String,
     val expiresAt: String?,
     val disposition: String? = null,
@@ -431,9 +431,9 @@ interface ChannelConversationTransport {
     ): AttachmentDownloadMetadata = throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
     fun downloadAttachmentBytes(
         downloadUrl: String,
+        expectedSha256: String,
         maxBytes: Int = AttachmentMetadataRef.MAX_SIZE_BYTES,
         expectedSizeBytes: Int? = null,
-        expectedSha256: String? = null,
         downloadFence: SessionFence? = null,
     ): ByteArray = throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
     fun cancelAttachmentUpload(
@@ -802,13 +802,16 @@ class MatrixRoomClient private constructor(
     /**
      * Creates a direct conversation room compliant with Kodera's Synapse policy:
      * `POST /_matrix/client/v3/createRoom` with `preset: "private_chat"`, `visibility: "private"`,
-     * `is_direct: true` (and NO `initial_state`), followed by setting `m.room.history_visibility`
-     * to `"invited"` via `PUT /_matrix/client/v3/rooms/{roomId}/state/m.room.history_visibility/`.
+     * `is_direct: true` (and NO `initial_state`). When [setHistoryVisibility] is true, also issues
+     * `PUT /_matrix/client/v3/rooms/{roomId}/state/m.room.history_visibility/` (`"invited"`).
+     * Authenticated-retry callers should pass `setHistoryVisibility = false` and invoke
+     * [setRoomHistoryVisibility] in its own retry block so a 401 on the PUT never recreates the room.
      */
     fun createDirectRoom(
         homeserverOrigin: String,
         matrixAccessToken: String,
         inviteUserIds: List<String>,
+        setHistoryVisibility: Boolean = true,
         beforeDispatch: (() -> Unit)? = null,
     ): String {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
@@ -835,8 +838,34 @@ class MatrixRoomClient private constructor(
         if (roomId == null || !DirectConversations.isMatrixRoomId(roomId)) {
             throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
         }
+        if (setHistoryVisibility) {
+            setRoomHistoryVisibility(
+                homeserverOrigin = homeserverOrigin,
+                matrixAccessToken = matrixAccessToken,
+                roomId = roomId,
+                historyVisibility = "invited",
+                beforeDispatch = beforeDispatch,
+            )
+        }
+        return roomId
+    }
+
+    /** Sets `m.room.history_visibility` on [roomId] via `PUT /_matrix/client/v3/rooms/{roomId}/state/m.room.history_visibility/`. */
+    fun setRoomHistoryVisibility(
+        homeserverOrigin: String,
+        matrixAccessToken: String,
+        roomId: String,
+        historyVisibility: String = "invited",
+        beforeDispatch: (() -> Unit)? = null,
+    ) {
+        validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
+        if (!DirectConversations.isMatrixRoomId(roomId) ||
+            historyVisibility !in setOf("invited", "joined", "shared", "world_readable")
+        ) {
+            throw MatrixClientException(MatrixClientError.INVALID_INPUT)
+        }
         val historyPayload = JsonObject().apply {
-            addProperty("history_visibility", "invited")
+            addProperty("history_visibility", historyVisibility)
         }
         val encodedRoom = percentEncodeSegment(roomId)
         matrixJsonRequest(
@@ -846,7 +875,6 @@ class MatrixRoomClient private constructor(
             jsonBody = historyPayload.toString().toByteArray(Charsets.UTF_8),
             beforeDispatch = beforeDispatch,
         )
-        return roomId
     }
 
     /**
@@ -904,12 +932,12 @@ class MatrixRoomClient private constructor(
 
         val activeDirectRoomIds = directRoomPeers.keys
             .filter { it !in leftRooms }
-            .take(MAX_DIRECT_OVERVIEW_ROOMS)
 
-        val joined: Map<String, JsonValue> = if (activeDirectRoomIds.isEmpty()) {
-            emptyMap()
-        } else {
-            val roomsFilter = percentEncodeSegment(directRoomsSyncFilterJson(activeDirectRoomIds))
+        val joined = LinkedHashMap<String, JsonValue>()
+        for (roomBatch in activeDirectRoomIds.chunked(DIRECT_OVERVIEW_ROOM_BATCH_SIZE)) {
+            fence.checkActive()
+            extraFence?.checkActive()
+            val roomsFilter = percentEncodeSegment(directRoomsSyncFilterJson(roomBatch))
             val roomsRoot = matrixJsonRequest(
                 url = "$homeserverOrigin/_matrix/client/v3/sync?filter=$roomsFilter&timeout=0",
                 method = "GET",
@@ -920,7 +948,8 @@ class MatrixRoomClient private constructor(
                 beforeDispatch = beforeDispatch,
             )
             val roomsObj = (roomsRoot["rooms"] as? JsonValue.ObjectValue)?.fields
-            (roomsObj?.get("join") as? JsonValue.ObjectValue)?.fields.orEmpty()
+            val batchJoined = (roomsObj?.get("join") as? JsonValue.ObjectValue)?.fields.orEmpty()
+            joined.putAll(batchJoined)
         }
 
         val summaries = ArrayList<DirectSummary>()
@@ -1960,14 +1989,14 @@ class MatrixRoomClient private constructor(
 
     /**
      * Downloads attachment bytes from a validated HTTPS presigned URL with strict byte cap,
-     * zero Authorization/Cookie headers, zero redirect following, and optional Core-confirmed
-     * byte-length & SHA-256 integrity verification.
+     * zero Authorization/Cookie headers, zero redirect following, and mandatory Core-confirmed
+     * SHA-256 integrity verification (plus optional byte-length verification).
      */
     fun downloadAttachmentBytes(
         downloadUrl: String,
+        expectedSha256: String,
         maxBytes: Int = AttachmentMetadataRef.MAX_SIZE_BYTES,
         expectedSizeBytes: Int? = null,
-        expectedSha256: String? = null,
         extraFence: SessionFence? = null,
     ): ByteArray {
         fence.checkActive()
@@ -1978,10 +2007,8 @@ class MatrixRoomClient private constructor(
         if (expectedSizeBytes != null && expectedSizeBytes !in 1..AttachmentMetadataRef.MAX_SIZE_BYTES) {
             throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         }
-        val normalizedSha = expectedSha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-        if (normalizedSha != null && (normalizedSha.length != 64 || !normalizedSha.all { it in '0'..'9' || it in 'a'..'f' })) {
-            throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
-        }
+        val normalizedSha = normalizeSha256Hex(expectedSha256)
+            ?: throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
         val effectiveMaxBytes = if (expectedSizeBytes != null) minOf(maxBytes, expectedSizeBytes) else maxBytes
         val validatedUrl = safeDownloadUrl(downloadUrl, loopback)
             ?: throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
@@ -2023,7 +2050,7 @@ class MatrixRoomClient private constructor(
         if (expectedSizeBytes != null && bytes.size != expectedSizeBytes) {
             throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
         }
-        if (normalizedSha != null && sha256LowercaseHex(bytes) != normalizedSha) {
+        if (sha256LowercaseHex(bytes) != normalizedSha) {
             throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
         }
         return bytes
@@ -2273,7 +2300,7 @@ class MatrixRoomClient private constructor(
             "\"room\":{\"timeline\":{\"limit\":0,\"lazy_load_members\":true}," +
             "\"state\":{\"not_types\":[\"*\"]},\"ephemeral\":{\"not_types\":[\"*\"]}," +
             "\"account_data\":{\"not_types\":[\"*\"]}}}"
-        internal const val MAX_DIRECT_OVERVIEW_ROOMS: Int = 200
+        internal const val DIRECT_OVERVIEW_ROOM_BATCH_SIZE: Int = 50
         internal fun directRoomsSyncFilterJson(roomIds: List<String>): String = JsonObject().apply {
             add("presence", JsonObject().apply { add("not_types", JsonArray().apply { add("*") }) })
             add("account_data", JsonObject().apply { add("not_types", JsonArray().apply { add("*") }) })
@@ -2593,14 +2620,15 @@ class MatrixRoomClient private constructor(
             val rawMime = (root["contentType"] as? JsonValue.StringValue)?.value
             val mime = rawMime?.let(AttachmentMimeType::fromWire)
             val sizeLong = try { root["sizeBytes"]?.integerValue() } catch (_: Exception) { null }
-            val sha256 = (root["sha256"] as? JsonValue.StringValue)?.value
+            val rawSha256 = (root["sha256"] as? JsonValue.StringValue)?.value
+            val normalizedSha256 = rawSha256?.let(::normalizeSha256Hex)
             val rawDownloadUrl = (root["downloadUrl"] as? JsonValue.StringValue)?.value
             val safeUrl = safeDownloadUrl(rawDownloadUrl, loopback)
             val expiresAt = (root["expiresAt"] as? JsonValue.StringValue)?.value
             val disposition = (root["disposition"] as? JsonValue.StringValue)?.value
             if (id != expectedId || filename == null || mime == null ||
                 sizeLong == null || sizeLong !in 1L..AttachmentMetadataRef.MAX_SIZE_BYTES.toLong() ||
-                safeUrl == null
+                normalizedSha256 == null || safeUrl == null
             ) {
                 throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
             }
@@ -2613,11 +2641,16 @@ class MatrixRoomClient private constructor(
                 filename = cleanedName,
                 contentType = mime,
                 sizeBytes = sizeLong.toInt(),
-                sha256 = sha256,
+                sha256 = normalizedSha256,
                 downloadUrl = safeUrl,
                 expiresAt = expiresAt,
                 disposition = disposition,
             )
+        }
+
+        private fun normalizeSha256Hex(raw: String): String? {
+            val trimmed = raw.trim().lowercase()
+            return if (trimmed.length == 64 && trimmed.all { it in '0'..'9' || it in 'a'..'f' }) trimmed else null
         }
 
         private fun parseDirectMapFromObject(obj: Map<String, JsonValue>): DirectMap {
@@ -4488,15 +4521,15 @@ class MatrixChannelConversationTransport private constructor(
 
     override fun downloadAttachmentBytes(
         downloadUrl: String,
+        expectedSha256: String,
         maxBytes: Int,
         expectedSizeBytes: Int?,
-        expectedSha256: String?,
         downloadFence: SessionFence?,
     ): ByteArray = roomClient.downloadAttachmentBytes(
         downloadUrl = downloadUrl,
+        expectedSha256 = expectedSha256,
         maxBytes = maxBytes,
         expectedSizeBytes = expectedSizeBytes,
-        expectedSha256 = expectedSha256,
         extraFence = downloadFence,
     )
 
@@ -4577,10 +4610,27 @@ class MatrixChannelConversationTransport private constructor(
             )
         }
 
-    override fun createDirectRoom(inviteUserIds: List<String>): String =
-        withAuthenticatedRetry { origin, token, _, guard ->
-            roomClient.createDirectRoom(origin, token, inviteUserIds, guard)
+    override fun createDirectRoom(inviteUserIds: List<String>): String {
+        val roomId = withAuthenticatedRetry { origin, token, _, guard ->
+            roomClient.createDirectRoom(
+                homeserverOrigin = origin,
+                matrixAccessToken = token,
+                inviteUserIds = inviteUserIds,
+                setHistoryVisibility = false,
+                beforeDispatch = guard,
+            )
         }
+        withAuthenticatedRetry { origin, token, _, guard ->
+            roomClient.setRoomHistoryVisibility(
+                homeserverOrigin = origin,
+                matrixAccessToken = token,
+                roomId = roomId,
+                historyVisibility = "invited",
+                beforeDispatch = guard,
+            )
+        }
+        return roomId
+    }
 
     override fun syncDirectOverview(
         since: String?,

@@ -662,6 +662,7 @@
     <string name="attachment_preview_save">Enregistrer sur l’appareil</string>
     <string name="attachment_preview_saved">Enregistré sur l’appareil.</string>
     <string name="attachment_preview_save_error">Impossible d’enregistrer ce fichier.</string>
+    <string name="conversation_cancel_upload">Annuler l’envoi</string>
     <string name="search_conversation_action">Rechercher dans les messages</string>
     <string name="search_conversation_placeholder">Rechercher dans la conversation</string>
     <string name="search_workspace_action">Rechercher dans l’espace</string>

@@ -86,10 +86,12 @@ internal fun WorkspaceSearchSheet(
         }
     }
 
-    val matchedDirects = remember(directs, terms) {
+    val matchedDirects = remember(directs, terms, organisationId, isScopePlaintextAllowed) {
         if (terms.isEmpty()) emptyList()
         else directs.filter { dm ->
-            val hay = MessageSearchMatcher.foldForSearch("${dm.name} ${dm.lastPreview.orEmpty()}")
+            val previewAllowed = organisationId != null && isScopePlaintextAllowed("$organisationId:dm:${dm.roomId}", null)
+            val safePreview = if (previewAllowed) dm.lastPreview.orEmpty() else ""
+            val hay = MessageSearchMatcher.foldForSearch("${dm.name} $safePreview")
             terms.all { hay.contains(it) }
         }
     }
@@ -198,9 +200,11 @@ internal fun WorkspaceSearchSheet(
                                 KSectionHeader(stringResource(R.string.search_section_directs))
                             }
                             items(matchedDirects, key = { "dm:${it.roomId}" }) { dm ->
+                                val previewAllowed = organisationId != null &&
+                                    isScopePlaintextAllowed("$organisationId:dm:${dm.roomId}", null)
                                 SearchResultRow(
                                     title = dm.name,
-                                    subtitle = dm.lastPreview?.let { MessageSearchMatcher.excerptOf(it, 96) },
+                                    subtitle = if (previewAllowed) dm.lastPreview?.let { MessageSearchMatcher.excerptOf(it, 96) } else null,
                                     leading = {
                                         KAvatar(name = dm.name, identity = dm.roomId, size = KAvatarSize.Sm, decorative = true)
                                     },

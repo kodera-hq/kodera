@@ -71,7 +71,7 @@ class ProductionInviteController internal constructor(
     var incomingState by mutableStateOf<IncomingInvitePreviewState>(IncomingInvitePreviewState.Idle)
         private set
 
-    private val isActive: Boolean get() = !closed && !fence.isInvalidated
+    val isActive: Boolean get() = !closed && !fence.isInvalidated
 
     fun resetNotices() {
         statusNoticeRes = null

@@ -142,7 +142,12 @@ internal class FailedSendStoreTests {
         val sentAttachments = mutableListOf<List<AttachmentMetadataRef>>()
         var failSend = true
         val transport = object : ChannelConversationTransport by ConversationCallTransport() {
-            override fun uploadAttachment(organisationId: String, channelId: String, payload: AttachmentUploadPayload): AttachmentMetadataRef {
+            override fun uploadAttachment(
+                organisationId: String,
+                channelId: String,
+                payload: AttachmentUploadPayload,
+                uploadFence: io.kodera.android.client.SessionFence?,
+            ): AttachmentMetadataRef {
                 uploads++
                 return AttachmentMetadataRef.create("11111111-1111-4111-8111-111111111111", payload.filename, payload.contentType, payload.sizeBytes)
             }
@@ -172,7 +177,12 @@ internal class FailedSendStoreTests {
         var failSecond = true
         var sentRefs = emptyList<AttachmentMetadataRef>()
         val transport = object : ChannelConversationTransport by ConversationCallTransport() {
-            override fun uploadAttachment(organisationId: String, channelId: String, payload: AttachmentUploadPayload): AttachmentMetadataRef {
+            override fun uploadAttachment(
+                organisationId: String,
+                channelId: String,
+                payload: AttachmentUploadPayload,
+                uploadFence: io.kodera.android.client.SessionFence?,
+            ): AttachmentMetadataRef {
                 uploads += payload.filename
                 assertArrayEquals(byteArrayOf(1, 2), payload.dataBytes())
                 if (payload.filename == "second.txt" && failSecond) throw MatrixClientException(MatrixClientError.TRANSPORT)

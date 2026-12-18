@@ -537,8 +537,11 @@ class ChannelConversationController internal constructor(
     }
 
     private var previewDownloadFence: SessionFence? = null
+    private var previewDownloadRegistration: Long? = null
+    private val inFlightUploadFences = HashMap<String, Pair<SessionFence, Long?>>()
+    private val cancelledUploadTransactions = HashSet<String>()
 
-    /** Resolves and downloads an ordinary attachment with bounded bytes, integrity checks, and dismiss cancellation (`B5`). */
+    /** Resolves and downloads an ordinary attachment with bounded bytes, mandatory SHA-256 verification, and dismiss cancellation (`B5`). */
     fun openAttachmentPreview(ref: AttachmentMetadataRef) {
         if (isCleared || isConfidential != false || isQuarantined) return
         val activeTransport = transport
@@ -547,28 +550,47 @@ class ChannelConversationController internal constructor(
             return
         }
         val downloadFence = SessionFence()
+        val registration = fence.registerCancellation { downloadFence.invalidate() }
+        val previousReg: Long?
         synchronized(lock) {
+            previousReg = previewDownloadRegistration
             previewDownloadFence?.invalidate()
             previewDownloadFence = downloadFence
+            previewDownloadRegistration = registration
         }
-        fence.registerCancellation { downloadFence.invalidate() }
+        fence.unregisterCancellation(previousReg)
         attachmentPreviewState = AttachmentPreviewState.Loading(ref)
         workerExecutor.execute {
-            if (isCleared || downloadFence.isInvalidated) return@execute
-            val result = runCatching {
-                val metadata = activeTransport.resolveAttachmentDownload(scope.organisationId, ref.id)
-                downloadFence.checkActive()
-                if (ref.sizeBytes > 0 && metadata.sizeBytes != ref.sizeBytes) {
-                    throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+            if (isCleared || downloadFence.isInvalidated) {
+                fence.unregisterCancellation(registration)
+                return@execute
+            }
+            val result = try {
+                runCatching {
+                    val metadata = activeTransport.resolveAttachmentDownload(scope.organisationId, ref.id)
+                    downloadFence.checkActive()
+                    if (ref.sizeBytes > 0 && metadata.sizeBytes != ref.sizeBytes) {
+                        throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+                    }
+                    val bytes = activeTransport.downloadAttachmentBytes(
+                        downloadUrl = metadata.downloadUrl,
+                        expectedSha256 = metadata.sha256,
+                        maxBytes = minOf(AttachmentMetadataRef.MAX_SIZE_BYTES, metadata.sizeBytes),
+                        expectedSizeBytes = metadata.sizeBytes,
+                        downloadFence = downloadFence,
+                    )
+                    metadata to bytes
                 }
-                val bytes = activeTransport.downloadAttachmentBytes(
-                    downloadUrl = metadata.downloadUrl,
-                    maxBytes = minOf(AttachmentMetadataRef.MAX_SIZE_BYTES, metadata.sizeBytes),
-                    expectedSizeBytes = metadata.sizeBytes,
-                    expectedSha256 = metadata.sha256,
-                    downloadFence = downloadFence,
-                )
-                metadata to bytes
+            } finally {
+                val regToUnregister = synchronized(lock) {
+                    if (previewDownloadFence === downloadFence) {
+                        previewDownloadFence = null
+                        previewDownloadRegistration.also { previewDownloadRegistration = null }
+                    } else {
+                        registration
+                    }
+                }
+                fence.unregisterCancellation(regToUnregister)
             }
             mainExecutor.execute {
                 if (isCleared || downloadFence.isInvalidated) return@execute
@@ -587,21 +609,35 @@ class ChannelConversationController internal constructor(
     }
 
     fun dismissAttachmentPreview() {
-        synchronized(lock) {
+        val reg = synchronized(lock) {
             previewDownloadFence?.invalidate()
             previewDownloadFence = null
+            previewDownloadRegistration.also { previewDownloadRegistration = null }
         }
+        fence.unregisterCancellation(reg)
         attachmentPreviewState = null
     }
 
-    /** Cancels a pending uploaded attachment on Core (`DELETE .../attachments/{id}`). */
-    fun cancelPendingAttachmentUpload(attachmentId: String) {
-        if (isCleared) return
-        val activeTransport = transport ?: return
-        workerExecutor.execute {
-            if (isCleared) return@execute
-            runCatching { activeTransport.cancelAttachmentUpload(scope.organisationId, attachmentId) }
+    /**
+     * Cancels an in-flight attachment send by invalidating its per-send [SessionFence]
+     * (aborting the HTTP PUT and triggering Core pending-ticket `DELETE` cleanup) and
+     * removing the unsent optimistic row from the timeline.
+     */
+    fun cancelInFlightUpload(transactionId: String): Boolean {
+        if (isCleared) return false
+        val entry = synchronized(lock) {
+            val active = inFlightUploadFences.remove(transactionId) ?: return false
+            cancelledUploadTransactions.add(transactionId)
+            active
         }
+        entry.first.invalidate()
+        fence.unregisterCancellation(entry.second)
+        failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
+        messages = synchronized(lock) {
+            reducer.removeCancelledOptimisticSend(transactionId)
+            timelineSnapshot()
+        }
+        return true
     }
 
     /** Client-side search over loaded messages (`B7`), strictly local-only. */
@@ -1029,9 +1065,18 @@ class ChannelConversationController internal constructor(
     fun clear() {
         cleared = true
         fence.invalidate()
+        val regsToUnregister = ArrayList<Long?>()
         synchronized(lock) {
             previewDownloadFence?.invalidate()
             previewDownloadFence = null
+            regsToUnregister += previewDownloadRegistration
+            previewDownloadRegistration = null
+            for ((uploadFence, reg) in inFlightUploadFences.values) {
+                uploadFence.invalidate()
+                regsToUnregister += reg
+            }
+            inFlightUploadFences.clear()
+            cancelledUploadTransactions.clear()
             bootstrapInFlight = false
             backgroundedDuringBootstrap = false
             syncInFlight = false
@@ -1039,6 +1084,7 @@ class ChannelConversationController internal constructor(
             roomId = null
             sinceToken = null
         }
+        regsToUnregister.forEach(fence::unregisterCancellation)
         isSyncing = false
         messages = emptyList()
         composerText = ""
@@ -1067,32 +1113,76 @@ class ChannelConversationController internal constructor(
             return
         }
 
+        val uploadFence = SessionFence()
+        val uploadReg = fence.registerCancellation { uploadFence.invalidate() }
+        synchronized(lock) {
+            cancelledUploadTransactions.remove(transactionId)
+            inFlightUploadFences.put(transactionId, uploadFence to uploadReg)?.let { (oldFence, oldReg) ->
+                oldFence.invalidate()
+                fence.unregisterCancellation(oldReg)
+            }
+        }
+
         workerExecutor.execute {
-            if (isCleared) return@execute
+            if (isCleared || uploadFence.isInvalidated) {
+                val reg = synchronized(lock) {
+                    if (inFlightUploadFences[transactionId]?.first === uploadFence) {
+                        inFlightUploadFences.remove(transactionId)?.second
+                    } else {
+                        uploadReg
+                    }
+                }
+                fence.unregisterCancellation(reg)
+                return@execute
+            }
             val completedRefs = ArrayList(uploadedRefs)
             val remaining = ArrayList(stagedPayloads)
-            val result = runCatching {
-                while (remaining.isNotEmpty()) {
-                    fence.checkActive()
-                    val next = remaining[0]
-                    val uploaded = if (scope.directRoomId != null) {
-                        activeTransport.uploadRoomAttachment(scope.organisationId, currentRoom, next)
-                    } else {
-                        activeTransport.uploadAttachment(scope.organisationId, scope.channelId, next)
+            val result = try {
+                runCatching {
+                    while (remaining.isNotEmpty()) {
+                        fence.checkActive()
+                        uploadFence.checkActive()
+                        val next = remaining[0]
+                        val uploaded = if (scope.directRoomId != null) {
+                            activeTransport.uploadRoomAttachment(scope.organisationId, currentRoom, next, uploadFence)
+                        } else {
+                            activeTransport.uploadAttachment(scope.organisationId, scope.channelId, next, uploadFence)
+                        }
+                        completedRefs.add(uploaded)
+                        remaining.removeAt(0)
                     }
-                    completedRefs.add(uploaded)
-                    remaining.removeAt(0)
+                    fence.checkActive()
+                    uploadFence.checkActive()
+                    activeTransport.sendMessage(
+                        roomId = currentRoom,
+                        transactionId = transactionId,
+                        body = body,
+                        replyToEventId = replyToEventId,
+                        attachments = completedRefs,
+                    )
                 }
-                fence.checkActive()
-                activeTransport.sendMessage(
-                    roomId = currentRoom,
-                    transactionId = transactionId,
-                    body = body,
-                    replyToEventId = replyToEventId,
-                    attachments = completedRefs,
-                )
+            } finally {
+                val reg = synchronized(lock) {
+                    if (inFlightUploadFences[transactionId]?.first === uploadFence) {
+                        inFlightUploadFences.remove(transactionId)?.second
+                    } else {
+                        uploadReg
+                    }
+                }
+                fence.unregisterCancellation(reg)
             }
             mainExecutor.execute {
+                val wasCancelledByUser = synchronized(lock) { cancelledUploadTransactions.remove(transactionId) }
+                if (wasCancelledByUser) {
+                    failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
+                    if (!isCleared) {
+                        messages = synchronized(lock) {
+                            reducer.removeCancelledOptimisticSend(transactionId)
+                            timelineSnapshot()
+                        }
+                    }
+                    return@execute
+                }
                 // A confirmed success resolves this transaction even after the view detached.
                 result.onSuccess {
                     failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
@@ -1480,6 +1570,7 @@ fun ChannelConversationScreen(
                                 zoneId = currentZoneId,
                                 failedSendHintRes = controller.failedSendHintRes,
                                 onDeleteSend = controller::deleteFailedMessage,
+                                onCancelUpload = controller::cancelInFlightUpload,
                                 onOpenAttachment = controller::openAttachmentPreview,
                                 onReply = {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1923,6 +2014,7 @@ private fun ConversationMessageItem(
     canRetrySend: Boolean,
     failedSendHintRes: Int?,
     onDeleteSend: (String) -> Boolean,
+    onCancelUpload: (String) -> Boolean = { false },
     onOpenAttachment: (AttachmentMetadataRef) -> Unit = {},
     onReply: () -> Unit,
     onOpenActions: () -> Unit,
@@ -2042,6 +2134,16 @@ private fun ConversationMessageItem(
                         }
                         if (message.deliveryStatus == MatrixDeliveryStatus.SENDING) {
                             Text(stringResource(R.string.conversation_delivery_sending), style = NativeTypography.mobile.caption, color = palette.ink3)
+                            val sendingTxnId = message.transactionId
+                            if (sendingTxnId != null && message.attachments.isNotEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.conversation_cancel_upload),
+                                    style = NativeTypography.mobile.caption,
+                                    color = palette.accentInk,
+                                    modifier = Modifier
+                                        .clickable(role = Role.Button) { onCancelUpload(sendingTxnId) },
+                                )
+                            }
                         }
                     }
                 }

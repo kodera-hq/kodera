@@ -662,6 +662,7 @@
     <string name="attachment_preview_save">Save to device</string>
     <string name="attachment_preview_saved">Saved to device.</string>
     <string name="attachment_preview_save_error">Couldn’t save this file.</string>
+    <string name="conversation_cancel_upload">Cancel upload</string>
     <string name="search_conversation_action">Search messages</string>
     <string name="search_conversation_placeholder">Search in conversation</string>
     <string name="search_workspace_action">Search workspace</string>

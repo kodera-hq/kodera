@@ -2359,9 +2359,15 @@ class SessionController internal constructor(
         val nextWorkspace = (workspace as? WorkspaceViewState.Loaded)?.snapshot
         val nextKey = nextWorkspace?.let { "${it.organisationId}:${it.id}" }
         if (nextKey != null && nextKey != loadedWorkspaceKey) {
+            val switchedWorkspace = loadedWorkspaceKey != null
             leaveProximitySession()
             voluntaryProximityController?.updateStatusNote("")
             loadedWorkspaceKey = nextKey
+            if (switchedWorkspace) {
+                productionInviteController?.close()
+                productionInviteController = null
+                ensureProductionInviteController()
+            }
         }
         if (nextWorkspace != null && nextWorkspace.state == WorkspaceState.INITIALISED &&
             nextWorkspace.setup.state == WorkspaceSetupState.READY) {
@@ -2652,6 +2658,7 @@ class SessionController internal constructor(
                     val sawEncryption = roomId in batch.encryptedRooms || observedAlg != null
                     if (sawEncryption) {
                         cachedTimelineMessages.remove(scope.key)
+                        directMessagesController?.markRoomProtected(roomId)
                         if (observedAlg != null) {
                             observedChannelAlgorithms[scope.key] = observedAlg
                         }
@@ -2688,7 +2695,11 @@ class SessionController internal constructor(
     }
 
     private fun ensureProductionInviteController() {
-        if (productionInviteController != null || closed) return
+        if (closed) return
+        val existing = productionInviteController
+        if (existing != null && existing.isActive) return
+        existing?.close()
+        productionInviteController = null
         val inviteFence = SessionFence()
         activeSessionFence.registerCancellation { inviteFence.invalidate() }
         productionInviteController = ProductionInviteController(
@@ -2743,6 +2754,7 @@ class SessionController internal constructor(
                     for (roomId in encryptedRooms) {
                         val scopeKey = "$organisationId:dm:$roomId"
                         cachedTimelineMessages.remove(scopeKey)
+                        directMessagesController?.markRoomProtected(roomId)
                         confidentialBoundaryTracker.observeRoomState(
                             scopeKey,
                             ConfidentialChannelObservation(

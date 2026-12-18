@@ -108,18 +108,22 @@ class MobileParityClientTests {
     // ── B5: Attachment download, cancel & DM roomId upload ────────────────
 
     @Test
-    fun attachmentDownloadValidatesHttpsRejectsRedirectsAndEnforcesByteCap() {
+    fun attachmentDownloadValidatesHttpsMandatorySha256RejectsRedirectsAndEnforcesByteCap() {
         val sampleBytes = "PNG_SAMPLE_CONTENT".toByteArray(Charsets.UTF_8)
+        val sampleSha = MatrixRoomClient.sha256LowercaseHex(sampleBytes)
         var capturedAuthHeader: String? = "initial"
+        var omitShaInResolve = false
         WireFixture { req ->
             val path = req.target.substringBefore('?')
             when {
-                req.method == "GET" && path == "/api/v1/organisations/$orgId/workspace/attachments/$attachmentId" ->
+                req.method == "GET" && path == "/api/v1/organisations/$orgId/workspace/attachments/$attachmentId" -> {
+                    val shaField = if (omitShaInResolve) "" else ""","sha256":"$sampleSha""""
                     WireReply(
                         200,
-                        """{"id":"$attachmentId","filename":"photo.png","contentType":"image/png","sizeBytes":${sampleBytes.size},"sha256":"${"a".repeat(64)}","downloadUrl":"https://storage.kodera.test/file/1","expiresAt":"2026-12-31T00:00:00Z","disposition":"inline"}""".toByteArray(),
+                        """{"id":"$attachmentId","filename":"photo.png","contentType":"image/png","sizeBytes":${sampleBytes.size}$shaField,"downloadUrl":"https://storage.kodera.test/file/1","expiresAt":"2026-12-31T00:00:00Z","disposition":"inline"}""".toByteArray(),
                         jsonHeaders,
                     )
+                }
                 req.method == "DELETE" && path == "/api/v1/organisations/$orgId/workspace/attachments/$attachmentId" ->
                     WireReply(204, ByteArray(0))
                 else -> WireReply(404, ByteArray(0))
@@ -139,19 +143,33 @@ class MobileParityClientTests {
                     val meta = client.resolveAttachmentDownload(orgId, attachmentId)
                     assertEquals("photo.png", meta.filename)
                     assertEquals(AttachmentMimeType.PNG, meta.contentType)
+                    assertEquals(sampleSha, meta.sha256)
                     assertEquals("https://storage.kodera.test/file/1", meta.downloadUrl)
 
-                    val bytes = client.downloadAttachmentBytes(meta.downloadUrl, maxBytes = 1024)
+                    val bytes = client.downloadAttachmentBytes(meta.downloadUrl, expectedSha256 = meta.sha256, maxBytes = 1024)
                     assertArrayEquals(sampleBytes, bytes)
                     assertNull(capturedAuthHeader)
 
+                    // Missing sha256 from Core resolve MUST fail closed as PROTOCOL_VIOLATION.
+                    omitShaInResolve = true
+                    val missingShaErr = assertThrows(MatrixClientException::class.java) {
+                        client.resolveAttachmentDownload(orgId, attachmentId)
+                    }
+                    assertEquals(MatrixClientError.PROTOCOL_VIOLATION, missingShaErr.reason)
+
+                    // Blank or malformed expectedSha256 on download MUST fail closed.
+                    val blankShaErr = assertThrows(MatrixClientException::class.java) {
+                        client.downloadAttachmentBytes(meta.downloadUrl, expectedSha256 = "", maxBytes = 1024)
+                    }
+                    assertEquals(MatrixClientError.PROTOCOL_VIOLATION, blankShaErr.reason)
+
                     val redirectErr = assertThrows(MatrixClientException::class.java) {
-                        client.downloadAttachmentBytes("https://storage.kodera.test/redirect", maxBytes = 1024)
+                        client.downloadAttachmentBytes("https://storage.kodera.test/redirect", expectedSha256 = sampleSha, maxBytes = 1024)
                     }
                     assertEquals(MatrixClientError.PROTOCOL_VIOLATION, redirectErr.reason)
 
                     val capErr = assertThrows(MatrixClientException::class.java) {
-                        client.downloadAttachmentBytes("https://storage.kodera.test/huge", maxBytes = 64)
+                        client.downloadAttachmentBytes("https://storage.kodera.test/huge", expectedSha256 = sampleSha, maxBytes = 64)
                     }
                     assertEquals(MatrixClientError.PAYLOAD_TOO_LARGE, capErr.reason)
 
@@ -467,6 +485,103 @@ class MobileParityClientTests {
                         }
                     }
                     assertEquals(1, putCalls)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun syncDirectOverviewBatchesAllRoomsInChunksOfFiftyWithoutTruncation() {
+        val totalRooms = 65
+        val directMapJson = (1..totalRooms).joinToString(",") { i ->
+            """"@user$i:acme.kodera.test":["!dm_$i:acme.kodera.test"]"""
+        }
+        var roomBatchCalls = 0
+        WireFixture { WireReply(200, "{}".toByteArray(), jsonHeaders) }.use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val stub = MatrixHttpStub { req ->
+                    val decoded = java.net.URLDecoder.decode(req.url, "UTF-8")
+                    if (!decoded.contains("\"rooms\":[")) {
+                        MatrixHttpReply(
+                            200,
+                            """{"next_batch":"s_batch","account_data":{"events":[{"type":"m.direct","content":{$directMapJson}}]}}""".toByteArray(),
+                        )
+                    } else {
+                        roomBatchCalls++
+                        val filterJson = decoded.substringAfter("filter=").substringBefore("&")
+                        val roomsArray = JsonParser.parseString(filterJson).asJsonObject
+                            .getAsJsonObject("room").getAsJsonArray("rooms")
+                        assertTrue("Each batch must stay <= 50 rooms", roomsArray.size() <= 50)
+                        val joinedJson = roomsArray.joinToString(",") { el ->
+                            val rId = el.asString
+                            """"$rId":{"state":{"events":[]},"timeline":{"events":[]},"unread_notifications":{"notification_count":0}}"""
+                        }
+                        MatrixHttpReply(200, """{"next_batch":"s_r_$roomBatchCalls","rooms":{"join":{$joinedJson}}}""".toByteArray())
+                    }
+                }
+                MatrixRoomClient(requester, LoopbackPolicy.REFUSE, httpStub = stub).use { client ->
+                    val overview = client.syncDirectOverview(hsOrigin, matrixToken, "@me:acme.kodera.test")
+                    assertEquals(2, roomBatchCalls)
+                    assertEquals(totalRooms, overview.joinedDirects.size)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun createDirectRoomDecouplesHistoryVisibilityRetryFromRoomCreation() {
+        var createRoomCalls = 0
+        var historyPutCalls = 0
+        var refreshCalls = 0
+        val vaultBytes = PersistedMatrixSession(
+            homeserverOrigin = hsOrigin,
+            serverName = "acme.kodera.test",
+            userId = "@me:acme.kodera.test",
+            deviceId = "DEV1",
+            accessToken = "old_access_tok",
+            refreshToken = "old_refresh_tok",
+        ).encodeVaultBytes()
+        WireFixture { WireReply(200, "{}".toByteArray(), jsonHeaders) }.use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val stub = MatrixHttpStub { req ->
+                    when {
+                        req.method == "POST" && req.url.endsWith("/_matrix/client/v3/createRoom") -> {
+                            createRoomCalls++
+                            MatrixHttpReply(200, """{"room_id":"!dm_once:acme.kodera.test"}""".toByteArray())
+                        }
+                        req.method == "PUT" && req.url.endsWith("/state/m.room.history_visibility/") -> {
+                            historyPutCalls++
+                            if (historyPutCalls == 1) MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
+                            else MatrixHttpReply(200, """{"event_id":"${'$'}hv_ok"}""".toByteArray())
+                        }
+                        req.method == "POST" && req.url.endsWith("/_matrix/client/v3/refresh") -> {
+                            refreshCalls++
+                            MatrixHttpReply(200, """{"access_token":"new_access_tok","refresh_token":"new_refresh_tok"}""".toByteArray())
+                        }
+                        else -> MatrixHttpReply(404)
+                    }
+                }
+                var stored = vaultBytes
+                MatrixRoomClient(requester, LoopbackPolicy.REFUSE, httpStub = stub).use { client ->
+                    val transport = MatrixChannelConversationTransport(
+                        roomClient = client,
+                        organisationId = orgId,
+                        organisationSlug = "acme",
+                        matrixDomain = "kodera.test",
+                        vaultDeviceId = "DEV1",
+                        initialExpectedSubject = "me",
+                        expectedSubjectProvider = { "me" },
+                        ssoAuthorizer = object : MatrixSsoAuthorizer {
+                            override fun authorize(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant = error("unused")
+                        },
+                        loadVault = { _, _ -> stored },
+                        saveVault = { _, _, bytes -> stored = bytes; true },
+                    )
+                    val roomId = transport.createDirectRoom(listOf("@bob:acme.kodera.test"))
+                    assertEquals("!dm_once:acme.kodera.test", roomId)
+                    assertEquals("createRoom must run exactly once even when history_visibility PUT hits 401", 1, createRoomCalls)
+                    assertEquals(2, historyPutCalls)
+                    assertEquals(1, refreshCalls)
                 }
             }
         }

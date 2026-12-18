@@ -1529,6 +1529,15 @@ class Wave5ParitySessionTests {
             drainUntil("workspace refreshed while DM open") { controller.workspace is WorkspaceViewState.Loaded }
             assertEquals(dmRoomId, controller.activeConversation?.scope?.directRoomId)
 
+            // Fix 2: Switching organisation recreates a fresh, active productionInviteController.
+            val inviteBeforeSwitch = checkNotNull(controller.productionInviteController)
+            assertTrue(inviteBeforeSwitch.isActive)
+            controller.selectOrganisation(organisationId = orgA)
+            drainUntil("workspace reloaded after selectOrganisation") { controller.workspace is WorkspaceViewState.Loaded }
+            val inviteAfterSwitch = checkNotNull(controller.productionInviteController)
+            assertFalse(inviteBeforeSwitch.isActive)
+            assertTrue(inviteAfterSwitch.isActive)
+
             // P0: Explicit sign-out MUST wipe ALL parity controllers, cached messages, and pending invite secrets.
             controller.signOut()
             drainUntil("signed out after Account A") { controller.phase == SessionPhase.SignedOut }

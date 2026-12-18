@@ -85,7 +85,7 @@ class DevelopmentBuildReleaseTests {
         assertFalse(matchesCallback(url("https", "app.kodera.io") + "/espace/callback?state=web&loginToken=web-grant"))
 
         val mainLinks = byActivity.getValue(".MainActivity")
-        assertEquals(2, mainLinks.size)
+        assertEquals(5, mainLinks.size)
         assertEquals(setOf("app.kodera.io"), mainLinks.map { it.getAttributeNS(android, "host") }.toSet())
         val patterns = mainLinks.map {
             Triple(
@@ -97,12 +97,18 @@ class DevelopmentBuildReleaseTests {
         assertEquals(
             setOf(
                 Triple("", "", "/.*/workspace/.*"),
+                Triple("/join", "", ""),
                 Triple("", "/join/", ""),
+                Triple("", "/invite/", ""),
+                Triple("", "/invitations/accept/", ""),
             ),
             patterns,
         )
         for (callbackPath in listOf("/espace/callback", "/espace/callback/android")) {
+            assertFalse(callbackPath == "/join")
             assertFalse(callbackPath.startsWith("/join/"))
+            assertFalse(callbackPath.startsWith("/invite/"))
+            assertFalse(callbackPath.startsWith("/invitations/accept/"))
             assertFalse(Regex("/.*/workspace/.*").matches(callbackPath))
         }
     }

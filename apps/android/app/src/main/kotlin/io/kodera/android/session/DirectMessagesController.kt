@@ -71,6 +71,17 @@ class DirectMessagesController internal constructor(
 
     val isActive: Boolean get() = !closed && !fence.isInvalidated
 
+    /** Immediately scrubs cached plaintext preview and flags [roomId] as encrypted/protected. */
+    fun markRoomProtected(roomId: String) {
+        if (!isActive) return
+        synchronized(lock) {
+            encryptedRoomIds = encryptedRoomIds + roomId
+        }
+        directs = directs.map { dm ->
+            if (dm.roomId == roomId) dm.copy(lastPreview = null) else dm
+        }
+    }
+
     fun refresh() {
         if (!isActive || isLoading) return
         val transport = transportProvider() ?: run {

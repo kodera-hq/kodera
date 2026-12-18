@@ -74,6 +74,11 @@ class MobileParityAppTests : DebugComposeTest() {
         var storedDirectMap: DirectMap = emptyMap()
         var directoryResults: List<MatrixDirectoryUser> = emptyList()
         var lastDownloadFence: SessionFence? = null
+        var holdDownloadStarted: java.util.concurrent.CountDownLatch? = null
+        var holdDownloadRelease: java.util.concurrent.CountDownLatch? = null
+        var lastUploadFence: SessionFence? = null
+        var holdUploadStarted: java.util.concurrent.CountDownLatch? = null
+        var holdUploadRelease: java.util.concurrent.CountDownLatch? = null
         var failDownload = false
         var failSendMessage = false
         var failDirectRead = false
@@ -132,18 +137,39 @@ class MobileParityAppTests : DebugComposeTest() {
             organisationId: String,
             channelId: String,
             payload: AttachmentUploadPayload,
-        ): AttachmentMetadataRef = AttachmentMetadataRef.create(
-            id = "01943f15-9999-7222-8333-123456789abc",
-            filename = payload.filename,
-            contentType = payload.contentType,
-            sizeBytes = payload.sizeBytes,
-        )
+        ): AttachmentMetadataRef = uploadAttachment(organisationId, channelId, payload, null)
+
+        override fun uploadAttachment(
+            organisationId: String,
+            channelId: String,
+            payload: AttachmentUploadPayload,
+            uploadFence: SessionFence?,
+        ): AttachmentMetadataRef {
+            lastUploadFence = uploadFence
+            holdUploadStarted?.countDown()
+            holdUploadRelease?.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            uploadFence?.checkActive()
+            return AttachmentMetadataRef.create(
+                id = "01943f15-9999-7222-8333-123456789abc",
+                filename = payload.filename,
+                contentType = payload.contentType,
+                sizeBytes = payload.sizeBytes,
+            )
+        }
 
         override fun uploadRoomAttachment(
             organisationId: String,
             roomId: String,
             payload: AttachmentUploadPayload,
+        ): AttachmentMetadataRef = uploadRoomAttachment(organisationId, roomId, payload, null)
+
+        override fun uploadRoomAttachment(
+            organisationId: String,
+            roomId: String,
+            payload: AttachmentUploadPayload,
+            uploadFence: SessionFence?,
         ): AttachmentMetadataRef {
+            lastUploadFence = uploadFence
             uploadedRoomIds += roomId
             return AttachmentMetadataRef.create(
                 id = "01943f15-8888-7222-8333-123456789abc",
@@ -160,7 +186,7 @@ class MobileParityAppTests : DebugComposeTest() {
                 filename = "brief.txt",
                 contentType = AttachmentMimeType.PLAIN_TEXT,
                 sizeBytes = 11,
-                sha256 = "a".repeat(64),
+                sha256 = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
                 downloadUrl = "https:" + "//storage.kodera.test/brief.txt",
                 expiresAt = "2026-12-31T00:00:00Z",
             )
@@ -168,12 +194,15 @@ class MobileParityAppTests : DebugComposeTest() {
 
         override fun downloadAttachmentBytes(
             downloadUrl: String,
+            expectedSha256: String,
             maxBytes: Int,
             expectedSizeBytes: Int?,
-            expectedSha256: String?,
             downloadFence: SessionFence?,
         ): ByteArray {
             lastDownloadFence = downloadFence
+            holdDownloadStarted?.countDown()
+            holdDownloadRelease?.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            downloadFence?.checkActive()
             if (failDownload) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
             return "hello world".toByteArray(Charsets.UTF_8)
         }
@@ -238,12 +267,32 @@ class MobileParityAppTests : DebugComposeTest() {
         controller.retryAttachmentPreview()
         val ready = controller.attachmentPreviewState as AttachmentPreviewState.Ready
         assertArrayEquals("hello world".toByteArray(Charsets.UTF_8), ready.bytes)
-        val downloadFence = transport.lastDownloadFence
-        assertNotNull(downloadFence)
-        assertFalse(downloadFence!!.isInvalidated)
         controller.dismissAttachmentPreview()
         assertNull(controller.attachmentPreviewState)
-        assertTrue("Dismissing preview must invalidate active download fence", downloadFence.isInvalidated)
+
+        // Dismissing while a download is in flight must immediately invalidate the preview download fence.
+        val dlStarted = java.util.concurrent.CountDownLatch(1)
+        val dlRelease = java.util.concurrent.CountDownLatch(1)
+        val dlWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val asyncTransport = ParityFakeTransport().apply {
+            holdDownloadStarted = dlStarted
+            holdDownloadRelease = dlRelease
+        }
+        val asyncController = ChannelConversationController(scope, asyncTransport, workerExecutor = dlWorker)
+        try {
+            asyncController.openAttachmentPreview(ref)
+            assertTrue(dlStarted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            val inFlightFence = asyncTransport.lastDownloadFence
+            assertNotNull(inFlightFence)
+            assertFalse(inFlightFence!!.isInvalidated)
+            asyncController.dismissAttachmentPreview()
+            assertTrue("Dismissing preview must invalidate active download fence", inFlightFence.isInvalidated)
+            assertNull(asyncController.attachmentPreviewState)
+        } finally {
+            dlRelease.countDown()
+            asyncController.clear()
+            dlWorker.shutdownNow()
+        }
 
         assertEquals("512 B", formatAttachmentSize(512, Locale.ENGLISH))
         assertEquals("512 o", formatAttachmentSize(512, Locale.FRENCH))
@@ -499,6 +548,93 @@ class MobileParityAppTests : DebugComposeTest() {
         }
         compose.onNodeWithText(label(R.string.prod_invite_incoming_title)).assertIsDisplayed()
         inviteController.close()
+    }
+
+    @Test
+    fun inFlightAttachmentUploadCanBeCancelledViaPerSendFenceAndRemovedFromTimeline() {
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val mainQueue = java.util.concurrent.LinkedBlockingQueue<Runnable>()
+        val transport = ParityFakeTransport().apply {
+            holdUploadStarted = started
+            holdUploadRelease = release
+        }
+        val scope = ChannelConversationScope(
+            organisationId = orgId,
+            channelId = channelId,
+            channelName = "General",
+            channelTopic = "",
+            kind = ChannelKind.TEXT,
+            roomState = ChannelRoomState.READY,
+            isConfidential = false,
+        )
+        val controller = ChannelConversationController(
+            scope = scope,
+            transport = transport,
+            mainExecutor = java.util.concurrent.Executor { mainQueue.add(it) },
+            workerExecutor = worker,
+        )
+        try {
+            controller.bootstrap()
+            val bootDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
+            while (!controller.isBootstrapped && System.nanoTime() < bootDeadline) {
+                mainQueue.poll(10, java.util.concurrent.TimeUnit.MILLISECONDS)?.run()
+            }
+            assertTrue(controller.isBootstrapped)
+
+            controller.stageAttachment(AttachmentUploadPayload("big.pdf", AttachmentMimeType.PDF, "pdf-bytes".toByteArray()))
+            controller.sendComposerMessage()
+            assertTrue(started.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+            val sendingTxnId = controller.messages.first().transactionId!!
+            val activeUploadFence = transport.lastUploadFence
+            assertNotNull(activeUploadFence)
+            assertFalse(activeUploadFence!!.isInvalidated)
+
+            assertTrue(controller.cancelInFlightUpload(sendingTxnId))
+            assertTrue("Cancelling upload must invalidate its per-send fence", activeUploadFence.isInvalidated)
+            assertTrue("Cancelled upload row must be removed immediately", controller.messages.isEmpty())
+
+            release.countDown()
+            Thread.sleep(50)
+            while (true) (mainQueue.poll() ?: break).run()
+            assertTrue("Cancelled upload must never reappear as failed", controller.messages.isEmpty())
+        } finally {
+            release.countDown()
+            controller.clear()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun markRoomProtectedImmediatelyScrubsDmLastPreviewAndWorkspaceSearchHidesProtectedPreview() {
+        val dmController = DirectMessagesController(orgId, { ParityFakeTransport() })
+        val dm = DirectSummary(dmRoomId, listOf("@alice:acme.kodera.test"), "Alice", lastPreview = "TopSecretPhrase")
+        dmController.seedForTest(listOf(dm))
+        assertEquals("TopSecretPhrase", dmController.directs.first().lastPreview)
+
+        dmController.markRoomProtected(dmRoomId)
+        assertNull(dmController.directs.first().lastPreview)
+
+        // Even if a stale DirectSummary still carried lastPreview, WorkspaceSearchSheet suppresses it when protected.
+        compose.setContent {
+            KoderaTheme {
+                io.kodera.android.ui.screens.WorkspaceSearchSheet(
+                    channels = emptyList(),
+                    directs = listOf(dm),
+                    cachedMessagesByScope = emptyMap(),
+                    organisationId = orgId,
+                    isScopePlaintextAllowed = { scopeKey, _ -> scopeKey != "$orgId:dm:$dmRoomId" },
+                    onSelectChannel = {},
+                    onSelectDirect = {},
+                    onSelectMessageHit = {},
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.onNodeWithText("TopSecretPhrase").assertDoesNotExist()
+        dmController.close()
     }
 
     @Test
