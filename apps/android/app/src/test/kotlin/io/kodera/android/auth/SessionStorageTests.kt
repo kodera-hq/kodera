@@ -57,6 +57,9 @@ class SessionStorageTests {
         assertEquals(checkNotNull(file.parentFile).canonicalFile, sessionDir.canonicalFile)
         assertEquals(sessionDir.canonicalFile, checkNotNull(SessionStorage.vaultDeviceIdFile(sessionDir).parentFile).canonicalFile)
         assertEquals(sessionDir.canonicalFile, checkNotNull(SessionStorage.pushDeviceIdFile(sessionDir).parentFile).canonicalFile)
+        assertEquals(sessionDir.canonicalFile, checkNotNull(SessionStorage.pushStateFile(filesDir).parentFile).canonicalFile)
+        assertEquals(sessionDir.canonicalFile, checkNotNull(SessionStorage.pushPromptFile(filesDir).parentFile).canonicalFile)
+        assertEquals(sessionDir.canonicalFile, checkNotNull(SessionStorage.pushCleanupDirectory(filesDir).parentFile).canonicalFile)
         assertEquals(sessionDir.canonicalFile, checkNotNull(SessionStorage.unwipedMarkerFile(sessionDir).parentFile).canonicalFile)
     }
 
@@ -100,6 +103,9 @@ class SessionStorageTests {
             SessionStorage.vaultV2Directory(filesDir),
             SessionStorage.vaultDeviceIdFile(SessionStorage.sessionDirectory(filesDir)),
             SessionStorage.pushDeviceIdFile(SessionStorage.sessionDirectory(filesDir)),
+            SessionStorage.pushStateFile(filesDir),
+            SessionStorage.pushPromptFile(filesDir),
+            SessionStorage.pushCleanupDirectory(filesDir),
             SessionStorage.unwipedMarkerFile(SessionStorage.sessionDirectory(filesDir)),
         ).map { it.relativeTo(filesDir).invariantSeparatorsPath }
         assertEquals((listOf(SessionStorage.SESSION_DIRECTORY) + stores).sorted(), SessionStorage.BACKUP_EXCLUDED_STORES.sorted())
@@ -132,8 +138,15 @@ class SessionStorageTests {
         assertTrue(oidcKey.alias.startsWith("io.kodera.app.oidc_issuer."))
         val knownSpacesKey = SessionStorage.knownSpacesKeys() as KeystoreSessionKeys
         assertEquals("io.kodera.app.known_spaces", knownSpacesKey.alias)
+        val pushStateKey = SessionStorage.pushStateKeys() as KeystoreSessionKeys
+        assertEquals("io.kodera.app.push_state", pushStateKey.alias)
+        val pushCleanupKey = SessionStorage.pushCleanupKeys() as KeystoreSessionKeys
+        assertEquals("io.kodera.app.push_cleanup", pushCleanupKey.alias)
         assertEquals("oidc-issuers", SessionStorage.oidcIssuersDirectory(filesDir).name)
         assertEquals("known-spaces.bin", SessionStorage.knownSpacesFile(filesDir).name)
+        assertEquals("push-state.bin", SessionStorage.pushStateFile(filesDir).name)
+        assertEquals("push-prompt.txt", SessionStorage.pushPromptFile(filesDir).name)
+        assertEquals("push-cleanup", SessionStorage.pushCleanupDirectory(filesDir).name)
     }
     @Test fun unknownAdmissionsShareTheEncryptedDirectoryExcludedFromEveryBackupAndTransfer() {
         val directory = SessionStorage.signOutDirectory(filesDir)

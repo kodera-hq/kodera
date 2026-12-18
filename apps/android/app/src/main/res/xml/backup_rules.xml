@@ -14,5 +14,8 @@
     <exclude domain="file" path="session/vault-v2" />
     <exclude domain="file" path="session/vault-device-id.txt" />
     <exclude domain="file" path="session/push-device-id.txt" />
+    <exclude domain="file" path="session/push-state.bin" />
+    <exclude domain="file" path="session/push-prompt.txt" />
+    <exclude domain="file" path="session/push-cleanup" />
     <exclude domain="file" path="session/vault-unwiped.flag" />
 </full-backup-content>

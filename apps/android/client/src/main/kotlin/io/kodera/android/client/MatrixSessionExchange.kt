@@ -1,6 +1,7 @@
 package io.kodera.android.client
 
 import com.google.gson.JsonObject
+import io.kodera.android.domain.TrustPolicy
 import okhttp3.Authenticator
 import okhttp3.CookieJar
 import okhttp3.Interceptor
@@ -830,6 +831,52 @@ class MatrixSessionExchangeClient internal constructor(
         } catch (_: IOException) { throw MatrixClientException(MatrixClientError.NETWORK) }
     }
 
+    /**
+     * Unregisters an HTTP pusher via `POST /_matrix/client/v3/pushers/set` with `kind: null`.
+     * Returns `true` when the homeserver accepted removal (HTTP 200) or confirmed the token is
+     * already revoked (`401 M_UNKNOWN_TOKEN` without `soft_logout`). Returns `false` on transient errors.
+     */
+    fun deletePusher(
+        session: PersistedMatrixSession,
+        pushkey: String,
+        appId: String = NativePushValidation.DEFAULT_APP_ID,
+        fence: SessionFence = SessionFence(),
+    ): Boolean = deletePusher(session.homeserverOrigin, session.accessToken, pushkey, appId, fence)
+
+    fun deletePusher(
+        homeserverOrigin: String,
+        accessToken: String,
+        pushkey: String,
+        appId: String = NativePushValidation.DEFAULT_APP_ID,
+        fence: SessionFence = SessionFence(),
+    ): Boolean {
+        if (!validToken(accessToken) ||
+            NativePushValidation.validateMatrixAppId(appId) == null ||
+            NativePushValidation.validateMatrixPushkey(pushkey) == null
+        ) {
+            return false
+        }
+        val body = MatrixPusherRegistration.deleteJson(pushkey = pushkey, appId = appId)
+        val request = Request.Builder().url("$homeserverOrigin/_matrix/client/v3/pushers/set")
+            .header("Authorization", "Bearer $accessToken").header("Cache-Control", "no-store")
+            .post(oneShotBody(body)).build()
+        return try {
+            fencedRequest(request, fence) { response ->
+                when (response.code) {
+                    200, 403, 404, 410 -> true
+                    401 -> {
+                        val root = readBounded(response)?.let { runCatching { StrictJson.parse(it).objectValue() }.getOrNull() }
+                        root?.get("errcode") == JsonValue.StringValue("M_UNKNOWN_TOKEN") &&
+                            (root["soft_logout"] == null || root["soft_logout"] == JsonValue.BooleanValue(false))
+                    }
+                    else -> false
+                }
+            }
+        } catch (_: IOException) {
+            false
+        }
+    }
+
     private fun issued(body: ByteArray?, endpoint: MatrixSessionExchangeEndpoint, serverName: String,
         expectedUserId: String, fence: SessionFence, discard: (String, String) -> Unit): MatrixExchangeOutcome {
         val root = body?.let { runCatching { StrictJson.parse(it, BODY_LIMIT).objectValue() }.getOrNull() }
@@ -1021,16 +1068,112 @@ class MatrixSessionExchangeClient internal constructor(
 }
 
 /** Provider registration supplied by the app's push owner; absent until a provider is provisioned. */
-class MatrixPusherRegistration(private val pushkey: String, private val appId: String, private val gatewayUrl: String) {
+class MatrixPusherRegistration(
+    val pushkey: String,
+    val appId: String,
+    val gatewayUrl: String,
+    val organisationId: String? = null,
+    val deviceDisplayName: String = "Android",
+    val lang: String = "en",
+    val profileTag: String? = null,
+    val append: Boolean = false,
+) {
     init {
-        require(pushkey.isNotBlank() && appId.isNotBlank())
-        require(gatewayUrl.startsWith("https://"))
+        require(NativePushValidation.validateMatrixPushkey(pushkey) != null) { "invalid pushkey" }
+        require(NativePushValidation.validateMatrixAppId(appId) != null) { "invalid appId" }
+        require(gatewayUrl.startsWith("https://") && TrustPolicy.isVisibleASCII(gatewayUrl) && gatewayUrl.length <= 2048) {
+            "invalid gatewayUrl"
+        }
+        require(organisationId == null || TrustPolicy.canonicalNonNilUUID(organisationId)) { "invalid organisationId" }
+        require(deviceDisplayName.isNotBlank() && deviceDisplayName.length <= 128 &&
+            deviceDisplayName.none { it.code < 0x20 || it.code == 0x7F }) { "invalid deviceDisplayName" }
+        require(lang.isNotBlank() && lang.length <= 32 && lang.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }) {
+            "invalid lang"
+        }
+        require(profileTag == null || (profileTag.length in 1..32 && profileTag.all {
+            it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-'
+        })) { "invalid profileTag" }
     }
+
+    fun withOrganisationId(nextOrganisationId: String?): MatrixPusherRegistration = MatrixPusherRegistration(
+        pushkey = pushkey,
+        appId = appId,
+        gatewayUrl = gatewayUrl,
+        organisationId = nextOrganisationId,
+        deviceDisplayName = deviceDisplayName,
+        lang = lang,
+        profileTag = profileTag,
+        append = append,
+    )
+
     internal fun json(): ByteArray = JsonObject().apply {
-        addProperty("pushkey", pushkey); addProperty("app_id", appId); addProperty("kind", "http")
-        addProperty("app_display_name", "Kodera"); addProperty("device_display_name", "Android")
-        addProperty("lang", "en"); addProperty("append", false)
-        add("data", JsonObject().apply { addProperty("url", gatewayUrl); addProperty("format", "event_id_only") })
-    }.toString().toByteArray()
+        addProperty("pushkey", pushkey)
+        addProperty("app_id", appId)
+        addProperty("kind", "http")
+        addProperty("app_display_name", "Kodera")
+        addProperty("device_display_name", deviceDisplayName)
+        addProperty("lang", lang)
+        addProperty("append", append)
+        if (profileTag != null) addProperty("profile_tag", profileTag)
+        add("data", JsonObject().apply {
+            addProperty("url", gatewayUrl)
+            addProperty("format", "event_id_only")
+            if (organisationId != null) addProperty("organisation_id", organisationId)
+        })
+    }.toString().toByteArray(Charsets.UTF_8)
+
+    internal fun deleteJson(): ByteArray = deleteJson(pushkey = pushkey, appId = appId)
+
+    override fun equals(other: Any?): Boolean =
+        other is MatrixPusherRegistration &&
+            pushkey == other.pushkey &&
+            appId == other.appId &&
+            gatewayUrl == other.gatewayUrl &&
+            organisationId == other.organisationId &&
+            deviceDisplayName == other.deviceDisplayName &&
+            lang == other.lang &&
+            profileTag == other.profileTag &&
+            append == other.append
+
+    override fun hashCode(): Int {
+        var result = pushkey.hashCode()
+        result = 31 * result + appId.hashCode()
+        result = 31 * result + gatewayUrl.hashCode()
+        result = 31 * result + (organisationId?.hashCode() ?: 0)
+        return result
+    }
+
     override fun toString() = "MatrixPusherRegistration(<redacted>)"
+
+    companion object {
+        const val GATEWAY_PATH: String = "/_matrix/push/v1/notify"
+
+        /** Builds a pusher registration targeting Core's Matrix Push Gateway (`<coreOrigin>/_matrix/push/v1/notify`). */
+        fun forCoreGateway(
+            coreOrigin: String,
+            pushkey: String,
+            appId: String = NativePushValidation.DEFAULT_APP_ID,
+            organisationId: String? = null,
+            deviceDisplayName: String = "Android",
+            lang: String = "en",
+            profileTag: String? = null,
+        ): MatrixPusherRegistration {
+            val normalizedOrigin = coreOrigin.trimEnd('/')
+            return MatrixPusherRegistration(
+                pushkey = pushkey,
+                appId = appId,
+                gatewayUrl = "$normalizedOrigin$GATEWAY_PATH",
+                organisationId = organisationId,
+                deviceDisplayName = deviceDisplayName,
+                lang = lang,
+                profileTag = profileTag,
+            )
+        }
+
+        internal fun deleteJson(pushkey: String, appId: String): ByteArray = JsonObject().apply {
+            addProperty("pushkey", pushkey)
+            addProperty("app_id", appId)
+            add("kind", com.google.gson.JsonNull.INSTANCE)
+        }.toString().toByteArray(Charsets.UTF_8)
+    }
 }

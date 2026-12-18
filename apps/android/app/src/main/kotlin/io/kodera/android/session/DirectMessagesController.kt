@@ -56,6 +56,10 @@ class DirectMessagesController internal constructor(
     var isLoading by mutableStateOf(false)
         private set
 
+    /** True once at least one DM sync attempt has completed (distinguishes uninitialized vs loaded-empty). */
+    var hasLoadedOnce by mutableStateOf(false)
+        private set
+
     var isLoadingDirectory by mutableStateOf(false)
         private set
 
@@ -85,6 +89,7 @@ class DirectMessagesController internal constructor(
     fun refresh() {
         if (!isActive || isLoading) return
         val transport = transportProvider() ?: run {
+            hasLoadedOnce = true
             errorRes = R.string.direct_messages_load_error
             return
         }
@@ -119,6 +124,7 @@ class DirectMessagesController internal constructor(
             mainExecutor.execute {
                 if (!isActive) return@execute
                 isLoading = false
+                hasLoadedOnce = true
                 result.onSuccess { snapshot ->
                     val mergedDirects = synchronized(lock) {
                         sinceToken = snapshot.nextBatch
@@ -392,6 +398,7 @@ class DirectMessagesController internal constructor(
         pendingInvites = invites
         directoryMembers = members
         directoryUsers = users
+        hasLoadedOnce = true
     }
 
     fun close() {
@@ -408,6 +415,7 @@ class DirectMessagesController internal constructor(
         directoryMembers = emptyList()
         directoryUsers = emptyList()
         isLoading = false
+        hasLoadedOnce = false
         isLoadingDirectory = false
         isSearchingDirectory = false
         isMutating = false

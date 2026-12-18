@@ -735,4 +735,8 @@
     <string name="space_reauth_body">Sign in again to open this workspace. Your other workspaces stay signed in.</string>
     <string name="split_view_empty_title">Select a conversation</string>
     <string name="split_view_empty_body">Choose a channel or direct message from the list to start reading.</string>
+    <string name="push_new_message">New message</string>
+    <string name="push_new_confidential_message">New confidential message</string>
+    <string name="push_channel_messages_name">Messages</string>
+    <string name="push_channel_messages_description">Alerts for new messages</string>
 </resources>
