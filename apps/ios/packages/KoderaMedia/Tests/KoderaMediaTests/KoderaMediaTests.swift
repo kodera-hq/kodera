@@ -850,6 +850,25 @@ final class KoderaMediaTests: XCTestCase {
         XCTAssertFalse(trackB.isCapturerStopped, "Stale handle A disable must NEVER stop handle B's active camera")
         XCTAssertEqual(trackB.stopCaptureCallCount, 0)
     }
+
+    @MainActor
+    func testDisconnectVerifiedReturnsFalseWhenAudioEngineAvailabilityThrows() async {
+        // Codex P1-04: Production LiveKitMediaEngine.disconnectVerified(handle:) must surface audio
+        // availability errors rather than silently swallowing them with `try?` and returning `true`!
+        struct AudioError: Error {}
+        final class FailBox { var shouldFail = true }
+        let box = FailBox()
+        let engine = LiveKitMediaEngine(applyAudioEngineAvailability: { _ in
+            if box.shouldFail { throw AudioError() }
+        })
+
+        let failedResult = await engine.disconnectVerified(handle: nil)
+        XCTAssertFalse(failedResult, "disconnectVerified must fail closed when audio engine availability throws")
+
+        box.shouldFail = false
+        let cleanResult = await engine.disconnectVerified(handle: nil)
+        XCTAssertTrue(cleanResult, "disconnectVerified must return true once audio teardown verifies cleanly")
+    }
 }
 
 // MARK: - Deterministic Camera Driver Fakes

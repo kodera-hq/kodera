@@ -547,6 +547,111 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         }
     }
 
+    /// Codex P1-04: Real verified teardown for `LeaveCallGuard` and account boundaries.
+    /// Awaits LiveKit room disconnect, local microphone shutdown, audio engine availability
+    /// reconciliation, and camera cleanup, returning `false` if any component fails or throws.
+    public func disconnectVerified(handle: UUID?) async -> Bool {
+        if let handle, activeHandle != handle {
+            let stopped = await cameraCoordinator.stopForTeardown(handle: handle, explicitRoom: nil)
+            if !stopped {
+                onEvent?(.cameraShutdownFailed(handle: handle))
+            }
+            return stopped
+        }
+
+        var verified = true
+        let currentRoom = room
+        let currentDriver = roomDriver
+        let currentProxy = delegateProxy
+        let clearingHandle = activeHandle
+
+        let stopCameraTask: Task<Bool, Never>? = clearingHandle.map { handle in
+            cameraCoordinator.beginRetiringStop(handle: handle, explicitRoom: currentDriver)
+        }
+
+        let audioToken: UUID?
+        let micStopTask: Task<Bool, Never>?
+        if let currentRoom {
+            let token = UUID()
+            retiringAudioSuppressionTokens.insert(token)
+            audioToken = token
+            do {
+                try reconcileAudioEngineAvailability(throwing: true)
+            } catch {
+                verified = false
+            }
+            micStopTask = Task<Bool, Never> { @MainActor in
+                do {
+                    _ = try await currentRoom.localParticipant.setMicrophone(enabled: false)
+                    return !currentRoom.localParticipant.isMicrophoneEnabled()
+                } catch {
+                    return !currentRoom.localParticipant.isMicrophoneEnabled()
+                }
+            }
+        } else {
+            audioToken = nil
+            micStopTask = nil
+        }
+
+        resetCallStateForTermination(clearingHandle: clearingHandle)
+        do {
+            try reconcileAudioEngineAvailability(throwing: true)
+        } catch {
+            verified = false
+        }
+        _ = cameraCoordinator.detachActiveConnection(expectedHandle: clearingHandle)
+
+        if let currentRoom {
+            if let currentProxy {
+                currentRoom.remove(delegate: currentProxy)
+            }
+            let cleanupProxy: RoomDelegateProxy? = if let clearingHandle, let currentDriver {
+                installCleanupDelegate(on: currentRoom, handle: clearingHandle, driver: currentDriver)
+            } else {
+                nil
+            }
+
+            await currentRoom.disconnect()
+            if currentRoom.connectionState != .disconnected {
+                verified = false
+            }
+            if let micStopTask {
+                let micStopped = await micStopTask.value
+                if !micStopped || currentRoom.localParticipant.isMicrophoneEnabled() {
+                    verified = false
+                }
+            }
+            if let audioToken {
+                retiringAudioSuppressionTokens.remove(audioToken)
+                do {
+                    try reconcileAudioEngineAvailability(throwing: true)
+                } catch {
+                    verified = false
+                }
+            }
+            if let stopCameraTask {
+                let stopped = await stopCameraTask.value
+                if let cleanupProxy {
+                    currentRoom.remove(delegate: cleanupProxy)
+                }
+                if !stopped {
+                    onEvent?(.cameraShutdownFailed(handle: clearingHandle))
+                    verified = false
+                }
+            } else if let cleanupProxy {
+                currentRoom.remove(delegate: cleanupProxy)
+            }
+        } else if let stopCameraTask {
+            let stopped = await stopCameraTask.value
+            if !stopped {
+                onEvent?(.cameraShutdownFailed(handle: clearingHandle))
+                verified = false
+            }
+        }
+
+        return verified
+    }
+
     /// Single centralized source of truth for process-wide audio engine availability:
     /// enables `.default` ONLY when ALL retiring transport disconnects have completed AND the call is not held.
     private func reconcileAudioEngineAvailability(throwing: Bool) throws {

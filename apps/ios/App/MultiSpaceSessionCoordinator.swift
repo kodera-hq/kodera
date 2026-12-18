@@ -229,7 +229,35 @@ extension AppSessionModel {
         queue.enqueue(snapshot, expectedBarrier: barrier)
     }
 
+    // MARK: - Shared Retirement-Aware Restoration Prerequisite (Codex P1-02)
+
+    /// Shared prerequisite invoked by BOTH foreground `start()` and background `refreshStoredWorkspaces()`
+    /// before any `service.restore()` / `service.resume()`. Refuses restoration whenever a global
+    /// retirement marker is pending and seeds durably persisted per-issuer pending-retire fences.
+    func prepareForRestoration(service: any SignInService) async -> Bool {
+        loadPendingFailedIssuerCleanups()
+        guard loadGlobalRetirementMarker() == nil,
+              !signingOut,
+              !requestingAccountDeletion,
+              !switchCommitGate.isGlobalRetirementActive else {
+            return false
+        }
+        if !pendingFailedIssuerOidcCleanups.isEmpty {
+            await service.seedPendingRetireIssuers(pendingFailedIssuerOidcCleanups)
+        }
+        return true
+    }
+
     // MARK: - Voice Call Teardown Barrier & LeaveCallGuard
+
+    /// True whenever an active call, an in-flight teardown, or an unresolved teardown failure must
+    /// gate any space switch, add-space flow, or invite-driven workspace switch (Codex P1-05).
+    var requiresLeaveCallGuard: Bool {
+        voiceCallSession.isActive
+            || isVoiceTeardownInFlight
+            || voiceCallTeardownUnresolved
+            || voiceCallSession.hasUnresolvedTeardownFailure
+    }
 
     func registerVoiceTeardownBarrier(_ verifiedTask: Task<Bool, Never>) {
         let previous = pendingVoiceTeardownTask
@@ -285,28 +313,59 @@ extension AppSessionModel {
 
     // MARK: - Space Switching & LeaveCallGuard Entry Points
 
-    /// Switches to `space`. Intercepted by `LeaveCallGuard` if a voice/video call is active.
+    /// Switches to `space`. Intercepted by `LeaveCallGuard` if a voice/video call is active,
+    /// tearing down, or has an unresolved teardown failure.
     func switchToSpace(_ space: KnownSpace) {
         guard !signingOut, !requestingAccountDeletion, !switchCommitGate.isGlobalRetirementActive else { return }
         let targetKey = space.spaceKey(loopback: AppConfiguration.loopback)
-        if targetKey != nil, targetKey == activeSpaceKey, !space.needsReauth {
+        if targetKey != nil, targetKey == activeSpaceKey, !space.needsReauth, activeSpaceSwitchTask == nil {
             return
         }
-        if voiceCallSession.isActive {
+        if requiresLeaveCallGuard {
             pendingLeaveCallSwitch = .switchSpace(space)
             return
         }
-        activeSpaceSwitchTask?.cancel()
+        // Codex P1-03 + Opus P2 #1: Serialize space transitions latest-wins. If a switch is in flight,
+        // veto any pre-commit switch via `invalidateTransitions()` and queue `space` to run cleanly
+        // after any already-committed service transition reconciles on MainActor (preventing split-brain!).
+        if activeSpaceSwitchTask != nil {
+            queuedSpaceSwitch = space
+            switchCommitGate.invalidateTransitions()
+            return
+        }
+        startSerializedSpaceSwitch(space)
+    }
+
+    private func startSerializedSpaceSwitch(_ initial: KnownSpace) {
         activeSpaceSwitchTask = Task { @MainActor [weak self] in
-            await self?.performSpaceSwitch(space)
+            guard let self else { return }
+            var next: KnownSpace? = initial
+            while let target = next {
+                next = nil
+                guard !self.signingOut, !self.requestingAccountDeletion, !self.switchCommitGate.isGlobalRetirementActive else {
+                    self.queuedSpaceSwitch = nil
+                    break
+                }
+                if self.requiresLeaveCallGuard {
+                    self.queuedSpaceSwitch = nil
+                    self.pendingLeaveCallSwitch = .switchSpace(target)
+                    break
+                }
+                await self.performSpaceSwitch(target)
+                if let queued = self.queuedSpaceSwitch {
+                    self.queuedSpaceSwitch = nil
+                    next = queued
+                }
+            }
+            self.activeSpaceSwitchTask = nil
         }
     }
 
     /// Opens the "Join / Add workspace" sheet while preserving the active workspace.
-    /// Intercepted by `LeaveCallGuard` if a voice/video call is active.
+    /// Intercepted by `LeaveCallGuard` if a voice/video call is active, tearing down, or unresolved.
     func requestAddSpace() {
         guard case .signedIn = phase, !signingOut, !requestingAccountDeletion, !switchCommitGate.isGlobalRetirementActive else { return }
-        if voiceCallSession.isActive {
+        if requiresLeaveCallGuard {
             pendingLeaveCallSwitch = .addSpace
             return
         }
@@ -319,9 +378,11 @@ extension AppSessionModel {
     func confirmLeaveCallAndContinue() {
         guard let pending = pendingLeaveCallSwitch else { return }
         pendingLeaveCallSwitch = nil
+        queuedSpaceSwitch = nil
         activeSpaceSwitchTask?.cancel()
         activeSpaceSwitchTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.activeSpaceSwitchTask = nil }
             self.pendingSpaceTransitions += 1
             defer { self.pendingSpaceTransitions -= 1 }
             let verified = await self.awaitVerifiedVoiceCallTeardown()
@@ -430,15 +491,15 @@ extension AppSessionModel {
         let outcome = await service.switchIssuer(to: targetCanonical) {
             commitGate.shouldCommit(transitionId: transitionId)
         }
-        guard canCommitSpaceTransition(
-            initiatingSession: initiatingSession,
-            initiatingFence: initiatingFence,
-            transitionId: transitionId,
-            expectedGlobalGen: expectedGlobalGen
-        ) else { return }
 
         switch outcome {
         case let .switched(newSession, resolvedSubject):
+            // Codex P1-03 + Opus P2 #1: The service has ALREADY committed `newSession`. As long as
+            // global retirement / sign-out / account deletion did NOT race, ALWAYS reconcile MainActor
+            // ownership to `newSession` (even if a newer rail tap arrived right after commit) so UI,
+            // CoreRequester, and KoderaSignInService can NEVER become split-brained!
+            guard !signingOut, !requestingAccountDeletion, !switchCommitGate.isGlobalRetirementActive,
+                  service.currentGlobalRetirementGeneration() == expectedGlobalGen else { return }
             // Synchronously invalidate all child fences & clear ALL issuer-bound in-memory state
             // BEFORE publishing the replacement owner!
             clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
@@ -458,6 +519,12 @@ extension AppSessionModel {
             setPendingOrganisationSelection(id: space.organisationId, slug: space.slug)
             enterSession(newSession, subject: resolvedSubject)
         case .reauthRequired:
+            guard canCommitSpaceTransition(
+                initiatingSession: initiatingSession,
+                initiatingFence: initiatingFence,
+                transitionId: transitionId,
+                expectedGlobalGen: expectedGlobalGen
+            ) else { return }
             let updatedSpaces = knownSpaces.map { item -> KnownSpace in
                 guard item.canonicalIssuer(loopback: AppConfiguration.loopback) == targetCanonical else { return item }
                 return item.with(needsReauth: true)
@@ -466,6 +533,12 @@ extension AppSessionModel {
             persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier)
             pendingReauthSpace = space.with(needsReauth: true)
         case .transientStorageFailure:
+            guard canCommitSpaceTransition(
+                initiatingSession: initiatingSession,
+                initiatingFence: initiatingFence,
+                transitionId: transitionId,
+                expectedGlobalGen: expectedGlobalGen
+            ) else { return }
             workspaceSignOutNotice = "signin.storage"
         case .superseded:
             // Race-superseded switch: do NOT mark valid spaces `needsReauth` or show re-auth sheet.

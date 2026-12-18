@@ -20,7 +20,7 @@ struct KoderaApp: App {
             let run = MatrixBackgroundRefresh(task: task)
             task.expirationHandler = { run.expire() }
             Task { @MainActor in
-                guard let session else { run.complete(false); return }
+                guard let session, session.canRunBackgroundRefresh else { run.complete(false); return }
                 MatrixBackgroundRefresh.schedule(for: session)
                 let worker = Task { await session.refreshStoredWorkspaces(fence: run.fence) }
                 let cancellation = run.fence.registerCancellation { worker.cancel() }

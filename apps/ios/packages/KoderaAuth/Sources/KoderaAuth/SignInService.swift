@@ -136,6 +136,7 @@ public protocol SignInService: AccessTokenProvider {
     func currentOwnerGenerationSnapshot() -> UInt64?
     func accessToken(forceRefresh: Bool, owner: UInt64) async throws(AccessTokenFailure) -> AccessToken
     func seedPendingRetireIssuers(_ issuers: Set<String>) async
+    func pendingRetireIssuersSnapshot() async -> Set<String>
     func hasStoredGrant(issuer: String) async -> Bool
     func storedIssuers() async -> Set<String>
     func storedSubject(forIssuer issuer: String) async -> String?
@@ -146,10 +147,12 @@ public protocol SignInService: AccessTokenProvider {
 public struct OwnerBoundAccessTokenProvider: AccessTokenProvider, Sendable {
     private let service: any SignInService
     public let owner: UInt64
+    public let issuer: String?
 
-    public init(service: any SignInService, owner: UInt64) {
+    public init(service: any SignInService, owner: UInt64, issuer: String? = nil) {
         self.service = service
         self.owner = owner
+        self.issuer = issuer
     }
 
     public func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken {
@@ -157,6 +160,12 @@ public struct OwnerBoundAccessTokenProvider: AccessTokenProvider, Sendable {
     }
 
     public func signOut() async throws(SessionNotWiped) {
+        // Opus P2 #5: In multi-issuer mode, NEVER trigger global wipe-all via an owner-scoped token provider.
+        if service.supportsMultiIssuer {
+            guard let issuer else { throw SessionNotWiped() }
+            guard await service.signOutIssuer(issuer) else { throw SessionNotWiped() }
+            return
+        }
         try await service.signOut()
     }
 
@@ -264,6 +273,8 @@ extension SignInService {
     }
 
     public func seedPendingRetireIssuers(_ issuers: Set<String>) async {}
+
+    public func pendingRetireIssuersSnapshot() async -> Set<String> { [] }
 
     public func hasStoredGrant(issuer: String) async -> Bool { false }
 

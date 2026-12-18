@@ -195,7 +195,12 @@ public actor KoderaSignInService: SignInService {
         }
     }
 
-    public func pendingRetireIssuersSnapshot() -> Set<String> { pendingRetireIssuers }
+    public func pendingRetireIssuersSnapshot() async -> Set<String> {
+        if let multi = issuerStore {
+            hydratePendingRetireIssuers(from: multi)
+        }
+        return pendingRetireIssuers
+    }
 
     /// `listener` is told once for each session this service ends, with the session's identity
     /// (`SessionEnded.session`, the `session` its access tokens carried) and the cause:
@@ -468,11 +473,9 @@ public actor KoderaSignInService: SignInService {
     }
 
     private func hydratePendingRetireIssuers(from multi: any MultiIssuerTokenStore) {
-        if case let .loaded(dir) = multi.loadKnownSpacesChecked() {
-            let liveCanonical = (grant != nil) ? canonicalIssuerOrNull(admitted?.issuer) : nil
-            for pending in dir.pendingRetireIssuers where pending != liveCanonical {
-                pendingRetireIssuers.insert(pending)
-            }
+        let liveCanonical = (grant != nil) ? canonicalIssuerOrNull(admitted?.issuer) : nil
+        for pending in multi.loadPendingRetireIssuers() where pending != liveCanonical {
+            pendingRetireIssuers.insert(pending)
         }
     }
 

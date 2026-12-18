@@ -378,6 +378,10 @@ public protocol MultiIssuerTokenStore: Sendable {
     /// Durably records the set of canonical issuers whose local wipe failed so relaunches keep them fenced.
     func setPendingRetireIssuers(_ issuers: Set<String>) throws(MultiIssuerStoreFailure)
 
+    /// Loads durable pending-retire issuers from BOTH the independent pending-retire slot and the
+    /// space directory so a failing directory write can never drop a retirement fence across relaunches.
+    func loadPendingRetireIssuers() -> Set<String>
+
     /// Returns the set of canonical issuers currently known to have stored grants.
     func storedIssuers() -> Set<String>
 }
@@ -597,6 +601,7 @@ private extension NSLock {
 public final class KeychainMultiIssuerTokenStore: MultiIssuerTokenStore, @unchecked Sendable {
     public static let service = "io.kodera.app.session.issuers"
     public static let directoryAccount = "known-spaces"
+    public static let pendingRetireAccount = "pending-retire-issuers"
     static let issuerAccountPrefix = "issuer-"
 
     private let item: @Sendable (String) -> any TokenStore
@@ -842,6 +847,10 @@ public final class KeychainMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
                     }
                 }
                 if !rollbackConfirmed {
+                    // Durably fence `canonical` into the independent pending-retire slot BEFORE
+                    // throwing so even a broken directory item + immediate crash cannot resurrect it.
+                    let existingPending = loadPendingRetireIssuersLocked()
+                    saveIndependentPendingRetireBestEffortLocked(existingPending.union([canonical]))
                     throw .rollbackUnconfirmed(rollbackStatus)
                 }
                 throw error
@@ -1020,16 +1029,35 @@ public final class KeychainMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
 
     public func setPendingRetireIssuers(_ issuers: Set<String>) throws(MultiIssuerStoreFailure) {
         try lock.withTypedLock { () throws(MultiIssuerStoreFailure) in
-            let currentDir = try loadDirectoryOrEmptyPropagatingTransientLocked()
             var canonicalSet = Set<String>()
             for raw in issuers {
                 if let canonical = try? OidcIssuerKey.canonicalize(raw, loopback: loopback) {
                     canonicalSet.insert(canonical)
                 }
             }
-            guard currentDir.pendingRetireIssuers != canonicalSet else { return }
-            try saveDirectoryLocked(currentDir.updating(pendingRetireIssuers: canonicalSet))
+            var firstFailure: MultiIssuerStoreFailure?
+            // 1. Write the independent pending-retire slot FIRST so a broken `known-spaces`
+            //    directory item can NEVER silently drop a retirement fence across relaunches.
+            do throws(MultiIssuerStoreFailure) {
+                try saveIndependentPendingRetireLocked(canonicalSet)
+            } catch {
+                firstFailure = error
+            }
+            // 2. Mirror into the directory item when healthy.
+            do throws(MultiIssuerStoreFailure) {
+                let currentDir = try loadDirectoryOrEmptyPropagatingTransientLocked()
+                if currentDir.pendingRetireIssuers != canonicalSet {
+                    try saveDirectoryLocked(currentDir.updating(pendingRetireIssuers: canonicalSet))
+                }
+            } catch {
+                if firstFailure == nil { firstFailure = error }
+            }
+            if let firstFailure { throw firstFailure }
         }
+    }
+
+    public func loadPendingRetireIssuers() -> Set<String> {
+        lock.withLock { loadPendingRetireIssuersLocked() }
     }
 
     public func storedIssuers() -> Set<String> {
@@ -1106,6 +1134,45 @@ public final class KeychainMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
         } catch {
             throw MultiIssuerStoreFailure.fromKeychain(error)
         }
+    }
+
+    private func loadPendingRetireIssuersLocked() -> Set<String> {
+        var combined = Set<String>()
+        if let raw = try? item(Self.pendingRetireAccount).load(),
+           let list = try? JSONDecoder().decode([String].self, from: raw) {
+            for entry in list {
+                if let canonical = try? OidcIssuerKey.canonicalize(entry, loopback: loopback) {
+                    combined.insert(canonical)
+                }
+            }
+        }
+        if case let .loaded(dir) = loadKnownSpacesCheckedLocked() {
+            combined.formUnion(dir.pendingRetireIssuers)
+        }
+        return combined
+    }
+
+    private func saveIndependentPendingRetireLocked(_ issuers: Set<String>) throws(MultiIssuerStoreFailure) {
+        let slot = item(Self.pendingRetireAccount)
+        if issuers.isEmpty {
+            do throws(TokenStoreFailure) {
+                try slot.wipe()
+            } catch {
+                throw MultiIssuerStoreFailure.fromKeychain(error)
+            }
+            return
+        }
+        let sorted = Array(issuers.sorted().prefix(KnownSpaceDirectory.maxKnownIssuers))
+        guard let encoded = try? JSONEncoder().encode(sorted) else { throw .invalidEnvelope }
+        do throws(TokenStoreFailure) {
+            try slot.save(encoded)
+        } catch {
+            throw MultiIssuerStoreFailure.fromKeychain(error)
+        }
+    }
+
+    private func saveIndependentPendingRetireBestEffortLocked(_ issuers: Set<String>) {
+        try? saveIndependentPendingRetireLocked(issuers)
     }
 }
 
@@ -1351,6 +1418,10 @@ public final class InMemoryMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
             }
             self.directory = self.directory.updating(pendingRetireIssuers: canonicalSet)
         }
+    }
+
+    public func loadPendingRetireIssuers() -> Set<String> {
+        lock.withLock { directory.pendingRetireIssuers }
     }
 
     public func storedIssuers() -> Set<String> {

@@ -600,4 +600,54 @@ final class MultiIssuerTokenStoreTests: XCTestCase {
         )
         XCTAssertEqual(store.activeIssuer(), Self.acmeIssuer)
     }
+
+    func testRollbackUnconfirmedWithBrokenDirectoryStillPersistsIndependentRetirementFenceAcrossRelaunch() async throws {
+        // Codex P1-01: When `saveAndActivate` fails directory write AND rollback fails (`.rollbackUnconfirmed`),
+        // the independent `pendingRetireAccount` Keychain slot MUST durably fence the orphaned issuer across
+        // relaunches even while the directory item remains broken/unwritable!
+        let harness = ScriptedKeychainHarness()
+        let multi = harness.makeMultiStore()
+        let backend = MultiIssuerFakeBackend()
+        let service1 = KoderaSignInService(configuration: try configuration(), issuerStore: multi, backend: backend)
+
+        _ = try await service1.signIn(issuer: Self.communityIssuer)
+
+        let acmeAccount = KeychainMultiIssuerTokenStore.issuerAccountPrefix + (try OidcIssuerKey.accountName(Self.acmeIssuer))
+        harness.store(for: KeychainMultiIssuerTokenStore.directoryAccount).failSave = errSecIO
+        harness.store(for: acmeAccount).failWipe = errSecIO
+
+        do throws(SignInFailure) {
+            _ = try await service1.signIn(issuer: Self.acmeIssuer)
+            XCTFail("Expected .storage on unconfirmed rollback")
+        } catch {
+            XCTAssertEqual(error, .storage)
+        }
+        // Directory still knows nothing about acme, yet independent pending-retire slot durably fences acme!
+        XCTAssertTrue(multi.loadPendingRetireIssuers().contains(Self.acmeIssuer))
+        XCTAssertTrue(multi.hasStoredGrant(issuer: Self.acmeIssuer))
+
+        // Simulate cold relaunch with a brand-new KoderaSignInService while directory is still unwritable
+        let service2 = KoderaSignInService(configuration: try configuration(), issuerStore: multi, backend: backend)
+        let stored = await service2.storedIssuers()
+        XCTAssertFalse(stored.contains(Self.acmeIssuer), "Orphaned issuer must remain excluded across relaunch")
+        let hasAcme = await service2.hasStoredGrant(issuer: Self.acmeIssuer)
+        XCTAssertFalse(hasAcme)
+
+        // Recover wipe & directory -> retryPendingRetireIssuer cleanly destroys the orphaned grant!
+        harness.store(for: KeychainMultiIssuerTokenStore.directoryAccount).failSave = nil
+        harness.store(for: acmeAccount).failWipe = nil
+        let cleaned = await service2.retryPendingRetireIssuer(Self.acmeIssuer)
+        XCTAssertTrue(cleaned)
+        XCTAssertFalse(multi.hasStoredGrant(issuer: Self.acmeIssuer))
+        XCTAssertFalse(multi.loadPendingRetireIssuers().contains(Self.acmeIssuer))
+        XCTAssertTrue(multi.hasStoredGrant(issuer: Self.communityIssuer))
+
+        // Opus P2 #5: OwnerBoundAccessTokenProvider.signOut() in multi-issuer mode only retires its own issuer!
+        _ = try await service2.signIn(issuer: Self.acmeIssuer)
+        let acmeOwner = try XCTUnwrap(service2.currentOwnerGenerationSnapshot())
+        let boundAcme = OwnerBoundAccessTokenProvider(service: service2, owner: acmeOwner, issuer: Self.acmeIssuer)
+        try await boundAcme.signOut()
+        XCTAssertFalse(multi.hasStoredGrant(issuer: Self.acmeIssuer))
+        XCTAssertTrue(multi.hasStoredGrant(issuer: Self.communityIssuer), "Scoped signOut must never wipe sibling issuer")
+    }
 }

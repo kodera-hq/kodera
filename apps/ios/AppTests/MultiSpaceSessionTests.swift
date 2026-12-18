@@ -671,6 +671,7 @@ final class MultiSpaceSessionTests: XCTestCase {
             var currentRoute: VoiceAudioRoute = .speaker
             var availableRoutes: [VoiceAudioRoute] = [.speaker, .earpiece]
             var failEndTransaction = false
+            var endTransactionCalls = 0
             func startOutgoingCall(callUUID: UUID, channelId: String, channelName: String) async throws {}
             func reportConnecting(callUUID: UUID) {}
             func reportConnected(callUUID: UUID) {}
@@ -678,7 +679,8 @@ final class MultiSpaceSessionTests: XCTestCase {
             func reportHeld(callUUID: UUID, held: Bool) {}
             func reportEnded(callUUID: UUID, reason: VoiceSystemEndReason) {}
             func reportEndedVerified(callUUID: UUID, reason: VoiceSystemEndReason) async -> Bool {
-                !failEndTransaction
+                endTransactionCalls += 1
+                return !failEndTransaction
             }
             func applyPreferredRoute(_ route: VoiceAudioRoute) {}
             func applyDefaultVoiceRoute() {}
@@ -786,16 +788,25 @@ final class MultiSpaceSessionTests: XCTestCase {
         try await waitUntil { model.voiceCallTeardownUnresolved }
 
         XCTAssertTrue(model.voiceCallTeardownUnresolved)
+        XCTAssertEqual(bridge.endTransactionCalls, 1)
         if case let .signedIn(session) = model.phase {
             XCTAssertEqual(session.issuer, Self.communityIssuer)
         } else {
             XCTFail("Must not switch issuer when CallKit end transaction failed")
         }
 
-        // Recover CallKit bridge and run verified stop -> latch clears cleanly!
+        // Codex P1-05: A subsequent space switch tap while `voiceCallTeardownUnresolved == true` MUST
+        // STILL be intercepted by LeaveCallGuard (never silently bypassing the unresolved latch!).
+        model.switchToSpace(acmeSpace)
+        XCTAssertEqual(model.pendingLeaveCallSwitch, .switchSpace(acmeSpace))
+        model.cancelLeaveCallSwitch()
+
+        // Recover CallKit bridge and run verified stop -> bridge MUST genuinely be called a 2nd time
+        // with the retained `unresolvedCallKitUUID`, and ONLY then does the latch clear!
         bridge.failEndTransaction = false
         let recovered = await model.awaitVerifiedVoiceCallTeardown()
         XCTAssertTrue(recovered)
+        XCTAssertEqual(bridge.endTransactionCalls, 2, "Retry must re-invoke reportEndedVerified with retained CallKit UUID")
         XCTAssertFalse(model.voiceCallTeardownUnresolved)
 
         await model.stopForTeardown()
@@ -844,6 +855,216 @@ final class MultiSpaceSessionTests: XCTestCase {
         XCTAssertFalse(model.signOutFinishing, "Codex P1-07: recoverGlobalRetirement must clear in-memory vaultUnwiped")
         XCTAssertFalse(defaults.bool(forKey: AppSessionModel.vaultUnwipedDefaultsKey))
         XCTAssertFalse(store.hasAnyStoredGrant())
+
+        await model.stopForTeardown()
+    }
+
+    func testColdResumeWipeFailureInMultiIssuerDoesNotSetFirstLaunchRequireWipe() async throws {
+        // Codex P0-01: When cold `resume()` refresh is refused on one issuer and its local wipe fails
+        // (`SessionNotWiped`), multi-issuer mode MUST NOT call `FirstLaunch.requireWipe` (which would
+        // wipe unrelated sibling issuers on next launch!).
+        final class FailingWipeStore: TokenStore, @unchecked Sendable {
+            private let lock = NSLock()
+            private var bytes: Data?
+            var failWipe = false
+            func load() throws(TokenStoreFailure) -> Data? { lock.withLock { bytes } }
+            func save(_ data: Data) throws(TokenStoreFailure) { lock.withLock { bytes = data } }
+            func wipe() throws(TokenStoreFailure) {
+                lock.lock()
+                defer { lock.unlock() }
+                if failWipe { throw .keychain(errSecIO) }
+                bytes = nil
+            }
+        }
+        final class StoreMap: @unchecked Sendable {
+            private let lock = NSLock()
+            private var map: [String: FailingWipeStore] = [:]
+            func store(for account: String) -> FailingWipeStore {
+                lock.withLock {
+                    if let existing = map[account] { return existing }
+                    let created = FailingWipeStore()
+                    map[account] = created
+                    return created
+                }
+            }
+            func allAccounts() -> [String] { lock.withLock { Array(map.keys) } }
+            func wipeAll() throws(TokenStoreFailure) {
+                let all = lock.withLock { Array(map.values) }
+                for item in all { try item.wipe() }
+            }
+        }
+
+        let storeMap = StoreMap()
+        let multi = KeychainMultiIssuerTokenStore(
+            item: { storeMap.store(for: $0) },
+            listAccounts: { () throws(TokenStoreFailure) -> [String] in storeMap.allAccounts() },
+            wipeAllItems: { () throws(TokenStoreFailure) -> Void in try storeMap.wipeAll() },
+            legacyStore: nil,
+            loopback: .refuse
+        )
+        let suiteName = "ColdResumeP0-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+
+        let signInConfig = try SignInConfiguration(
+            clientID: "kodera-ios",
+            admittedIssuerOrigins: ["https://auth.kodera.test"],
+            loopback: .refuse
+        )
+        actor RefusingRefreshBackend: AuthorizationBackend {
+            var refuseRefresh = false
+            func setRefuse(_ value: Bool) { refuseRefresh = value }
+            func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure) -> StoredGrant {
+                StoredGrant(issuer: issuer.issuer, archive: Data("tok-\(issuer.realm)".utf8), subject: "sub-\(issuer.realm)")
+            }
+            func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
+                if refuseRefresh { throw .refused }
+                return FreshToken(accessToken: "tok", grant: grant, idToken: "id")
+            }
+            func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {}
+        }
+        let backend = RefusingRefreshBackend()
+        let seedService = KoderaSignInService(configuration: signInConfig, issuerStore: multi, backend: backend)
+        _ = try await seedService.signIn(issuer: Self.acmeIssuer)
+        _ = try await seedService.signIn(issuer: Self.communityIssuer)
+
+        // Simulate cold relaunch where community refresh is refused AND community's Keychain wipe fails
+        await backend.setRefuse(true)
+        let communityAccount = KeychainMultiIssuerTokenStore.issuerAccountPrefix + (try OidcIssuerKey.accountName(Self.communityIssuer))
+        storeMap.store(for: communityAccount).failWipe = true
+
+        let coldService = KoderaSignInService(configuration: signInConfig, issuerStore: multi, backend: backend)
+        let model = AppSessionModel(
+            configuration: AppConfiguration(
+                discoveryConfiguration: nil,
+                signIn: signInConfig,
+                coreApiOrigin: "https://core.kodera.test",
+                developmentIssuer: nil,
+                consoleOrigin: nil
+            ),
+            service: coldService,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokens in
+                try CoreRequester(coreApiOrigin: origin, loopback: policy, tokens: tokens)
+            },
+            issuerStore: multi
+        )
+
+        await model.start()
+        XCTAssertEqual(model.phase, .signedOut)
+        XCTAssertEqual(model.noticeKey, "session.not_wiped")
+        XCTAssertTrue(
+            defaults.bool(forKey: FirstLaunch.markerKey),
+            "Codex P0-01 violation: cold resume wipe failure cleared FirstLaunch.markerKey in multi-issuer mode!"
+        )
+        XCTAssertTrue(model.pendingFailedIssuerOidcCleanups.contains(Self.communityIssuer))
+        XCTAssertTrue(multi.hasStoredGrant(issuer: Self.acmeIssuer), "Unrelated acme issuer grant must stay intact")
+
+        await model.stopForTeardown()
+    }
+
+    func testBackgroundRefreshRefusesToRestoreWhileGlobalRetirementPending() async throws {
+        // Codex P1-02: Background refresh shares the exact same retirement-aware prerequisite as
+        // foreground startup — refuses to restore/run whenever GlobalRetirementMarker is persisted.
+        let suiteName = "BgRefreshP102-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+        let marker = GlobalRetirementMarker(issuers: [Self.communityIssuer], orgIssuers: [:])
+        defaults.set(try JSONEncoder().encode(marker), forKey: AppSessionModel.globalRetirementMarkerKey)
+
+        let signInConfig = try SignInConfiguration(
+            clientID: "kodera-ios",
+            admittedIssuerOrigins: ["https://auth.kodera.test"],
+            loopback: .refuse
+        )
+        let store = InMemoryMultiIssuerTokenStore()
+        let service = KoderaSignInService(configuration: signInConfig, issuerStore: store, backend: ScriptedAuthBackend())
+        _ = try await service.signIn(issuer: Self.communityIssuer)
+
+        let model = AppSessionModel(
+            configuration: AppConfiguration(
+                discoveryConfiguration: nil,
+                signIn: signInConfig,
+                coreApiOrigin: "https://core.kodera.test",
+                developmentIssuer: nil,
+                consoleOrigin: nil
+            ),
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokens in
+                try CoreRequester(coreApiOrigin: origin, loopback: policy, tokens: tokens)
+            },
+            matrixSessionExchange: MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: false),
+            issuerStore: store
+        )
+
+        XCTAssertFalse(model.canRunBackgroundRefresh)
+        let prepared = await model.prepareForRestoration(service: service)
+        XCTAssertFalse(prepared)
+
+        // Removing marker allows prerequisite to pass and seed pendingFailedIssuerOidcCleanups into service
+        defaults.removeObject(forKey: AppSessionModel.globalRetirementMarkerKey)
+        defaults.set([Self.acmeIssuer], forKey: AppSessionModel.failedIssuerOidcCleanupsKey)
+        XCTAssertTrue(model.canRunBackgroundRefresh)
+        let preparedAfter = await model.prepareForRestoration(service: service)
+        XCTAssertTrue(preparedAfter)
+        let seeded = await service.pendingRetireIssuersSnapshot()
+        XCTAssertTrue(seeded.contains(Self.acmeIssuer))
+
+        await model.stopForTeardown()
+    }
+
+    func testSerializedSpaceSwitchReconcilesAndDrainsQueuedTapWithoutSplitBrain() async throws {
+        // Codex P1-03: Rapid back-to-back rail taps serialize and reconcile committed service switches
+        // cleanly so AppSessionModel.phase and KoderaSignInService active issuer stay in lockstep.
+        let (model, service, issuerStore, _, cleanup) = try makeHarness()
+        defer { cleanup() }
+
+        _ = try await service.signIn(issuer: Self.acmeIssuer)
+        _ = try await service.signIn(issuer: Self.communityIssuer)
+        model.setForeground(true)
+        await model.start()
+        try await waitUntil { model.presentationWorkspace != nil }
+
+        let acmeSpace = KnownSpace(
+            organisationId: Self.acmeOrgId,
+            slug: "acme-sa",
+            name: "Acme SA",
+            issuer: Self.acmeIssuer,
+            realm: "acme-sa"
+        )
+        let communitySpace = KnownSpace(
+            organisationId: Self.communityOrgId,
+            slug: "community",
+            name: "Community",
+            issuer: Self.communityIssuer,
+            realm: "community",
+            isDefaultCommunity: true
+        )
+
+        // Fire rapid back-to-back switch taps: acme -> community -> acme
+        model.switchToSpace(acmeSpace)
+        model.switchToSpace(communitySpace)
+        model.switchToSpace(acmeSpace)
+
+        try await waitUntil {
+            if case let .signedIn(session) = model.phase {
+                return session.issuer == Self.acmeIssuer && model.activeSpaceSwitchTask == nil
+            }
+            return false
+        }
+        XCTAssertEqual(issuerStore.activeIssuer(), Self.acmeIssuer)
+        if case let .signedIn(session) = model.phase {
+            XCTAssertEqual(session.issuer, Self.acmeIssuer)
+        } else {
+            XCTFail("Expected signedIn on Acme with zero split-brain")
+        }
 
         await model.stopForTeardown()
     }

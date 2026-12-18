@@ -62,7 +62,11 @@ final class AppSessionModel: ObservableObject {
     var additionalSignInCancelTask: Task<Void, Never>?
     let switchCommitGate = SwitchCommitGate()
     var activeSpaceSwitchTask: Task<Void, Never>?
+    var queuedSpaceSwitch: KnownSpace?
     var currentSignInFence: SessionFence { signInFence }
+    var canRunBackgroundRefresh: Bool {
+        loadGlobalRetirementMarker() == nil && !signingOut && !requestingAccountDeletion && !switchCommitGate.isGlobalRetirementActive
+    }
     var knownSpaceDirectoryCache = KnownSpaceDirectory()
     var signedOutSpaceKeys: Set<String> = []
     var pendingSpaceTransitions: Int = 0
@@ -623,6 +627,7 @@ final class AppSessionModel: ObservableObject {
     /// Cancels and drains all session, workspace, channel and foreground maintenance tasks for test teardown.
     func stopForTeardown() async {
         let resolutionTasks = Array(reportSenderResolution.tasks.values)
+        queuedSpaceSwitch = nil
         activeSpaceSwitchTask?.cancel()
         activeSpaceSwitchTask = nil
         additionalSignInTask?.cancel()
@@ -743,8 +748,20 @@ final class AppSessionModel: ObservableObject {
             } catch {
                 vaultUnwiped = true
                 defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
-                FirstLaunch.requireWipe(defaults: defaults)
-                channels.completeAuthentication(context, failed: true, notWiped: true) {}
+                if service.supportsMultiIssuer {
+                    if let failed = canonicalIssuerKey(defaults.string(forKey: Self.wipeIssuerKey) ?? vaultIssuer ?? issuerStore?.activeIssuer()) {
+                        pendingFailedIssuerVaultCleanups.insert(failed)
+                        savePendingFailedIssuerCleanups()
+                    }
+                    channels.completeAuthentication(context, failed: true) {
+                        phase = .signedOut
+                        noticeKey = "session.not_wiped"
+                    }
+                    updateSignOutFinishing()
+                } else {
+                    FirstLaunch.requireWipe(defaults: defaults)
+                    channels.completeAuthentication(context, failed: true, notWiped: true) {}
+                }
                 return
             }
         } else if defaults.bool(forKey: Self.trustStoreUnwipedDefaultsKey) {
@@ -780,9 +797,14 @@ final class AppSessionModel: ObservableObject {
                 return
             }
         }
-        if !pendingFailedIssuerOidcCleanups.isEmpty {
-            await service.seedPendingRetireIssuers(pendingFailedIssuerOidcCleanups)
+        guard await prepareForRestoration(service: service) else {
+            channels.completeAuthentication(context, failed: true) {
+                phase = .signedOut
+                noticeKey = "session.not_wiped"
+            }
+            return
         }
+        let resumeCandidateIssuer = canonicalIssuerKey(issuerStore?.activeIssuer() ?? issuerStore?.storedIssuers().sorted().first)
         let result: Result<Session?, SessionNotWiped>
         do throws(SessionNotWiped) { result = .success(try await service.resume()) }
         catch { result = .failure(error) }
@@ -791,6 +813,23 @@ final class AppSessionModel: ObservableObject {
         if case .success(.some) = result { subject = await service.authenticatedSubject() } else { subject = nil }
         let failed: Bool
         if case .failure = result { failed = true } else { failed = false }
+        if failed, service.supportsMultiIssuer {
+            // Codex P0-01: Never escalate a single issuer's cold-resume wipe failure into `FirstLaunch.requireWipe`
+            // (which wipes all unrelated issuers on next launch). Scope cleanup strictly to the failed issuer(s).
+            let servicePending = await service.pendingRetireIssuersSnapshot()
+            if !servicePending.isEmpty {
+                pendingFailedIssuerOidcCleanups.formUnion(servicePending)
+            } else if let resumeCandidateIssuer {
+                pendingFailedIssuerOidcCleanups.insert(resumeCandidateIssuer)
+            }
+            savePendingFailedIssuerCleanups()
+            channels.completeAuthentication(context, failed: true) {
+                phase = .signedOut
+                noticeKey = "session.not_wiped"
+            }
+            updateSignOutFinishing()
+            return
+        }
         channels.completeAuthentication(context, failed: failed, notWiped: failed) {
             switch result {
             case let .success(.some(session)):
@@ -856,7 +895,7 @@ final class AppSessionModel: ObservableObject {
                     return
                 }
             }
-            if hasTerminalNotWiped {
+            if hasTerminalNotWiped, !service.supportsMultiIssuer {
                 do {
                     try store.wipe()
                     defaults.set(true, forKey: FirstLaunch.markerKey)
@@ -1017,19 +1056,20 @@ final class AppSessionModel: ObservableObject {
     }
 
     /// The session ended but its Keychain copy is still there: say so, and make the next launch wipe it
-    /// before anything is restored. In multi-issuer mode, scope vault-wipe failures to the failed issuer
-    /// instead of calling `FirstLaunch.requireWipe` (which would wipe unrelated sibling issuers).
+    /// before anything is restored. In multi-issuer mode, NEVER call `FirstLaunch.requireWipe` for a
+    /// non-global failure (which would wipe every unrelated sibling issuer on next launch); record the
+    /// failed issuer in `pendingFailedIssuerVaultCleanups` instead.
     private func sessionNotWiped(scopedToIssuer: String? = nil) {
-        if service?.supportsMultiIssuer == true {
-            let scoped = scopedToIssuer.flatMap { canonicalIssuerKey($0) }
-                ?? ((!switchCommitGate.isGlobalRetirementActive && issuerStore?.hasAnyStoredGrant() == true)
-                    ? canonicalIssuerKey(vaultIssuer) : nil)
-            if let scoped {
+        if service?.supportsMultiIssuer == true, !switchCommitGate.isGlobalRetirementActive {
+            if let scoped = canonicalIssuerKey(
+                scopedToIssuer ?? defaults.string(forKey: Self.wipeIssuerKey) ?? vaultIssuer ?? issuerStore?.activeIssuer()
+            ) {
                 pendingFailedIssuerVaultCleanups.insert(scoped)
                 savePendingFailedIssuerCleanups()
-                noticeKey = "session.not_wiped"
-                return
             }
+            noticeKey = "session.not_wiped"
+            updateSignOutFinishing()
+            return
         }
         FirstLaunch.requireWipe(defaults: defaults)
         noticeKey = "session.not_wiped"
@@ -1143,11 +1183,15 @@ final class AppSessionModel: ObservableObject {
             subject = vaultSubject
             temporary = false
         } else {
-            // A background-only launch may restore a grant without entering an unopened workspace.
-            guard includeSelected, phase == .restoring, defaults.bool(forKey: AppSessionModel.vaultInstalledDefaultsKey),
+            // A background-only launch may restore a grant without entering an unopened workspace,
+            // sharing the exact same retirement-aware prerequisite as foreground `start()` (Codex P1-02).
+            guard includeSelected, phase == .restoring, canRunBackgroundRefresh,
+                  defaults.bool(forKey: AppSessionModel.vaultInstalledDefaultsKey),
                   defaults.bool(forKey: FirstLaunch.markerKey), !vaultUnwiped,
                   defaults.string(forKey: AppSessionModel.explicitRetirementKey) == nil,
-                  let service, let held = await service.restore(), let sub = await service.authenticatedSubject(),
+                  let service else { return !fence.isInvalidated }
+            guard await prepareForRestoration(service: service) else { return false }
+            guard let held = await service.restore(), let sub = await service.authenticatedSubject(),
                   !fence.isInvalidated, let clients = coreClients(for: held) else { return !fence.isInvalidated }
             source = clients
             subject = sub
@@ -1503,6 +1547,7 @@ final class AppSessionModel: ObservableObject {
               case .signedIn = phase, let _ = service, let core else { return .failure(.unavailable) }
         requestingAccountDeletion = true
         switchCommitGate.beginGlobalRetirement()
+        queuedSpaceSwitch = nil
         activeSpaceSwitchTask?.cancel()
         activeSpaceSwitchTask = nil
         defer {
@@ -1956,6 +2001,7 @@ final class AppSessionModel: ObservableObject {
         isAddingSpace = false
         additionalSignInTask?.cancel()
         additionalSignInTask = nil
+        queuedSpaceSwitch = nil
         activeSpaceSwitchTask?.cancel()
         activeSpaceSwitchTask = nil
 
@@ -1984,7 +2030,7 @@ final class AppSessionModel: ObservableObject {
             try? requesterFactory($0, AppConfiguration.loopback, service)
         }
         if let retiringOwner, let requester {
-            requester.bindTokens(OwnerBoundAccessTokenProvider(service: service, owner: retiringOwner))
+            requester.bindTokens(OwnerBoundAccessTokenProvider(service: service, owner: retiringOwner, issuer: retiringIssuer))
         }
 
         // Wipe ALL issuers' vault slots + confidential trust store.
@@ -2204,7 +2250,12 @@ final class AppSessionModel: ObservableObject {
         if others.isEmpty {
             // In multi-issuer mode, ALWAYS execute issuer-scoped retirement (`signOutIssuer`) even when
             // `siblingCandidates` is empty so unrelated issuers' Keychain grants & vaults are NEVER wiped!
-            if let service, service.supportsMultiIssuer, let canonical = canonicalIssuerKey(issuer) {
+            if let service, service.supportsMultiIssuer {
+                guard let canonical = canonicalIssuerKey(issuer) else {
+                    // Opus P2 #6: Never fall back to global `signOut()` if issuer canonicalization fails.
+                    workspaceSignOutNotice = "session.workspace_sign_out_retry"
+                    return
+                }
                 let siblingCandidates = knownSpaces.filter { candidate in
                     guard let candidateIssuer = candidate.canonicalIssuer(loopback: AppConfiguration.loopback) else { return false }
                     return candidateIssuer != canonical
@@ -2312,6 +2363,7 @@ final class AppSessionModel: ObservableObject {
         signingOut = true
         workspaceSignOutNotice = nil
         pendingLeaveCallSwitch = nil
+        queuedSpaceSwitch = nil
         activeSpaceSwitchTask?.cancel()
         activeSpaceSwitchTask = nil
         let transitionId = switchCommitGate.beginTransition()
@@ -3126,7 +3178,7 @@ final class AppSessionModel: ObservableObject {
     func confirmIncomingInvite() async {
         await invitationsController.confirmIncomingInvite(client: makeInvitationsClient()) { [weak self] organisationId in
             guard let self else { return }
-            if self.voiceCallSession.isActive,
+            if self.requiresLeaveCallGuard,
                self.channels.loadedOrganisation?.id != organisationId {
                 let label = self.knownSpaces.first(where: { $0.organisationId == organisationId })?.name
                     ?? NSLocalizedString("workspace.title", comment: "")
@@ -4513,7 +4565,7 @@ final class AppSessionModel: ObservableObject {
         guard let service, let origin = configuration.coreApiOrigin,
               let requester = try? requesterFactory(origin, AppConfiguration.loopback, service) else { return nil }
         if let owner = service.currentOwnerGenerationSnapshot() {
-            requester.bindTokens(OwnerBoundAccessTokenProvider(service: service, owner: owner))
+            requester.bindTokens(OwnerBoundAccessTokenProvider(service: service, owner: owner, issuer: session.issuer))
         }
         return CoreClients(session: session, requester: requester, me: CoreMeClient(requester: requester),
                            workspace: CoreWorkspaceClient(requester: requester),

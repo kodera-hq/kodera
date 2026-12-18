@@ -652,9 +652,12 @@ public final class VoiceCallSession: VoiceCallObservable {
     /// Set when media disconnect, audio/mic stop, or CallKit end-transaction failed verification;
     /// cleared only by a subsequent verified clean teardown.
     private var hasUnresolvedNonCameraTeardownFailure = false
+    /// Retained whenever `reportEndedVerified(callUUID:reason:)` returns `false` so a subsequent
+    /// retry genuinely re-invokes CallKit end-transaction instead of vacuously succeeding with `nil`.
+    private var unresolvedCallKitUUID: UUID?
     /// True when any prior camera, audio/mic, media disconnect, or CallKit teardown failed verification.
     public var hasUnresolvedTeardownFailure: Bool {
-        hasUnresolvedCameraShutdown || hasUnresolvedNonCameraTeardownFailure
+        hasUnresolvedCameraShutdown || hasUnresolvedNonCameraTeardownFailure || unresolvedCallKitUUID != nil
     }
     /// Called synchronously when any call teardown begins (explicit leave, CallKit end, account
     /// boundary, or confidential cut-off), handing the caller a task that resolves to `true` only
@@ -1931,7 +1934,7 @@ public final class VoiceCallSession: VoiceCallObservable {
         isFlippingCamera = false
         let previousFacing = cameraFacing
 
-        let callUUID = activeCallUUID
+        let callUUID = activeCallUUID ?? unresolvedCallKitUUID
         activeCallUUID = nil
         let handleToDisconnect = activeEngineHandle
         activeEngineHandle = nil
@@ -1978,7 +1981,9 @@ public final class VoiceCallSession: VoiceCallObservable {
         let callKitEndVerified: Bool
         if let callUUID {
             systemBridge.setVoiceRoomVideoActive(callId: callUUID, active: false, cameraActive: false)
-            callKitEndVerified = await systemBridge.reportEndedVerified(callUUID: callUUID, reason: endReason)
+            let endedOk = await systemBridge.reportEndedVerified(callUUID: callUUID, reason: endReason)
+            callKitEndVerified = endedOk
+            unresolvedCallKitUUID = endedOk ? nil : callUUID
         } else {
             callKitEndVerified = true
         }
