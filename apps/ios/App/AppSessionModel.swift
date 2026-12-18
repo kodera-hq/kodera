@@ -5,6 +5,7 @@ import KoderaAuth
 import KoderaClient
 import KoderaDomain
 import KoderaMedia
+import KoderaNotificationSession
 import CryptoKit
 import os
 
@@ -161,7 +162,10 @@ final class AppSessionModel: ObservableObject {
     var currentWorkspaceOperationFence: SessionFence { workspaceOperationFence }
     private var workspaceOperationFence = SessionFence()
     private var workspaceOperationParentRegistration: (fence: SessionFence, token: UUID?)?
-    private let coreChannelRoomRegistry = CoreChannelRoomRegistry()
+    let coreChannelRoomRegistry = CoreChannelRoomRegistry()
+    var observedChannelRoomIds: [String: (channelId: String, isConfidential: Bool)] = [:]
+    var pendingPushTap: PushTapTarget?
+    let pushCoordinator: AppPushCoordinator
     private var lastConfirmedAuthorityLostState = false
     let directMessagesController = DirectMessagesController()
     let invitationsController = InvitationsController()
@@ -223,11 +227,11 @@ final class AppSessionModel: ObservableObject {
     private static let wipeIssuerKey = "io.kodera.app.session.vault_wipe_issuer"
     var vaultIssuer: String?
     private var vaultSubject: String?
-    private var activeVaultOrganisationId: String?
+    var activeVaultOrganisationId: String?
     private var registeredPushDeviceId: String?
     private(set) var nativeCalls: NativeVoIPRuntime?
     private var activeMatrixTransport: MatrixChannelConversationTransport?
-    private var activeMatrixSession: PersistedMatrixSession?
+    var activeMatrixSession: PersistedMatrixSession?
     /// With the exchange on: the active workspace's start, which resolves its tenant, exchanges and runs the
     /// first sync before any channel opens (SRV-ADR-0027 "At app start"). Its value is the tenant slug, `nil`
     /// when Core could not say. Nothing of it exists while the exchange is switched off.
@@ -300,7 +304,13 @@ final class AppSessionModel: ObservableObject {
         }, sessionVault: KeychainSessionVault(),
                   matrixSsoAuthorizerFactory: { fence in ssoBackend.makeAuthorizer(fence: fence) },
                   matrixAccessEndedStore: Self.productionMatrixAccessEndedStore(),
-                  issuerStore: issuerStore)
+                  issuerStore: issuerStore,
+                  notificationSessionStore: SharedNotificationKeychainStore(loopback: AppConfiguration.loopback),
+                  pushCleanupStore: PushCleanupStore(
+                      storage: KeychainPushCleanupStorage(),
+                      loopback: AppConfiguration.loopback
+                  ),
+                  pushBridge: SystemPushNotificationCenterBridge())
     }
 
     /// The file under Application Support (where that directory cannot be had, a record that fails every read
@@ -337,7 +347,26 @@ final class AppSessionModel: ObservableObject {
          voiceGrantProvider: VoiceCallSession.GrantProvider? = nil,
          voiceCameraPermissionProvider: (@MainActor () async -> Bool)? = nil,
          confidentialTrustStoreWipe: ConfidentialTrustStoreWipe? = nil,
-         issuerStore: (any MultiIssuerTokenStore)? = nil) {
+         issuerStore: (any MultiIssuerTokenStore)? = nil,
+         notificationSessionStore: (any NotificationSessionStore)? = nil,
+         pushCleanupStore: PushCleanupStore? = nil,
+         pushBridge: (any PushNotificationCenterBridge)? = nil,
+         apnsEnvironment: ApnsEnvironment = AppPushCoordinator.compiledApnsEnvironment,
+         pushClock: @escaping @Sendable () -> Date = { Date() }) {
+        self.pushCoordinator = AppPushCoordinator(
+            defaults: defaults,
+            deviceIdDefaultsKey: Self.pushDeviceIdDefaultsKey,
+            notificationSessionStore: notificationSessionStore ?? InMemoryNotificationSessionStore(loopback: AppConfiguration.loopback),
+            cleanupStore: pushCleanupStore ?? PushCleanupStore(
+                storage: InMemoryPushCleanupStorage(),
+                loopback: AppConfiguration.loopback
+            ),
+            bridge: pushBridge ?? NoOpPushNotificationCenterBridge(),
+            apnsEnvironment: apnsEnvironment,
+            loopback: AppConfiguration.loopback,
+            matrixProtocolClass: matrixProtocolClass,
+            clock: pushClock
+        )
         self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
             gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
         )
@@ -536,6 +565,7 @@ final class AppSessionModel: ObservableObject {
             if let self {
                 if case let .loaded(snapshot) = state.workspace {
                     let nextKey = "\(snapshot.organisationId):\(snapshot.id ?? "")"
+                    let workspaceChanged = self.loadedWorkspaceKey != nextKey
                     if let previous = self.loadedWorkspaceKey, previous != nextKey {
                         self.proximityRadioSession.statusNote = ""
                     }
@@ -547,6 +577,11 @@ final class AppSessionModel: ObservableObject {
                             profile: profile,
                             activeOrganisation: self.channels.loadedOrganisation
                         )
+                        self.pushCoordinator.syncNotificationSession(owner: self.currentPushOwnerContext())
+                        if workspaceChanged {
+                            self.pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
+                        }
+                        self.consumePendingPushTap()
                     }
                 }
                 if let scope = self.proximityScope {
@@ -730,6 +765,9 @@ final class AppSessionModel: ObservableObject {
             defaults.set(true, forKey: Self.reinstallVaultWipePendingKey)
         }
         do throws(TokenStoreFailure) {
+            if isNewInstall {
+                pushCoordinator.wipeAllForNewInstall()
+            }
             try FirstLaunch.wipeIfNewInstall(store: store, issuerStore: issuerStore, defaults: defaults)
         } catch {
             channels.completeAuthentication(context, failed: true) {
@@ -779,6 +817,7 @@ final class AppSessionModel: ObservableObject {
             // for the OIDC copy (an install whose vault was already wiped or written) never reaches here.
             defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
             defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
+            pushCoordinator.wipeAllForNewInstall()
             do {
                 try sessionVault.wipe()
                 try confidentialTrustStoreWipe()
@@ -910,6 +949,7 @@ final class AppSessionModel: ObservableObject {
             // and mark the vault installed.
             defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
             defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
+            pushCoordinator.wipeAllForNewInstall()
             if !defaults.bool(forKey: FirstLaunch.markerKey) {
                 // The launch's OIDC wipe failed too: the old installation's grant goes before its vault does.
                 do throws(TokenStoreFailure) {
@@ -1152,6 +1192,7 @@ final class AppSessionModel: ObservableObject {
         if returning {
             if signOutFinishing { retrySignOut() }
             startForegroundMaintenance()
+            pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
         }
     }
 
@@ -1851,6 +1892,8 @@ final class AppSessionModel: ObservableObject {
         }
         signingOut = true
         workspaceSignOutNotice = nil
+        pendingPushTap = nil
+        pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
         resetProximity()
         disconnectVoiceCallForAccountBoundary()
         let departure = proximityDepartureTask
@@ -1890,6 +1933,11 @@ final class AppSessionModel: ObservableObject {
                 let retiredRequester = makeRetirementRequester(detachedGrant, basedOn: retirementRequesterBasis)
                 await replayRetirement(issuer: session.issuer, requester: retiredRequester, fence: fence,
                                        detached: detachedGrant, liveService: nil, allowUnwiped: true)
+                await pushCoordinator.retirePushForBoundary(
+                    issuer: canonicalIssuerKey(session.issuer),
+                    requester: retiredRequester,
+                    isGlobalBoundary: true
+                )
                 await revokePushWakeup(pushDeviceId, requester: retiredRequester)
                 retiredRequester?.invalidate()
                 if vaultWiped && grantWiped { await finishDetachedGrant() }
@@ -1908,6 +1956,11 @@ final class AppSessionModel: ObservableObject {
                 await departure?.value
                 await replayRetirement(issuer: session.issuer, requester: requester, fence: fence, detached: nil,
                                        liveService: service)
+                await pushCoordinator.retirePushForBoundary(
+                    issuer: canonicalIssuerKey(session.issuer),
+                    requester: requester,
+                    isGlobalBoundary: true
+                )
                 await revokePushWakeup(pushDeviceId, requester: requester)
                 requester?.invalidate()
                 signingOut = false
@@ -2008,7 +2061,10 @@ final class AppSessionModel: ObservableObject {
         // Capture explicit retiring issuer & owner generation BEFORE `channels.beginSignOut()` clears `core`,
         // then raise the lock-free global retirement barrier + directory deletion barrier synchronously.
         let retiringIssuer = session.issuer
+        let retiringCanonical = canonicalIssuerKey(retiringIssuer)
         let retiringOwner = service.currentOwnerGenerationSnapshot()
+        pendingPushTap = nil
+        pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
         switchCommitGate.beginGlobalRetirement()
         service.beginGlobalSignOut(retiringOwner: retiringOwner)
         knownSpaceDirectoryQueue?.raiseSignOutDeletionBarrier()
@@ -2081,6 +2137,11 @@ final class AppSessionModel: ObservableObject {
                 liveService: service,
                 allowUnwiped: true
             )
+            await pushCoordinator.retirePushForBoundary(
+                issuer: retiringCanonical,
+                requester: requester,
+                isGlobalBoundary: true
+            )
             await revokePushWakeup(pushDeviceId, requester: requester)
             requester?.invalidate()
             let oidcWiped = await service.signOutAllStrict()
@@ -2126,6 +2187,7 @@ final class AppSessionModel: ObservableObject {
             || hasPendingSignOutReplay
             || !pendingFailedIssuerOidcCleanups.isEmpty
             || !pendingFailedIssuerVaultCleanups.isEmpty
+            || pushCoordinator.hasPendingCleanups()
     }
 
     private func replayRetirement(issuer: String?, requester: CoreRequester?, fence: SessionFence,
@@ -2213,6 +2275,10 @@ final class AppSessionModel: ObservableObject {
             }
             await replayRetirement(issuer: nil, requester: core?.requester, fence: fence, detached: nil,
                                    liveService: service, excludingIssuer: detachedIssuer)
+            _ = await pushCoordinator.replayPendingCleanupsNow(
+                requester: core?.requester,
+                activeIssuer: canonicalIssuerKey(core?.session.issuer)
+            )
             if let start = workspaceMatrixStart { _ = await start.task.value }
             if !fence.isInvalidated, let organisationId = channels.loadedOrganisation?.id {
                 startWorkspaceMessages(organisationId: organisationId)
@@ -2373,6 +2439,15 @@ final class AppSessionModel: ObservableObject {
 
         // Synchronously invalidate all fences, clear issuer-bound state, clear owner (`core`,
         // `vaultIssuer`, `vaultSubject`), and retire `channels` via `beginSignOut()` BEFORE any await!
+        let retiringOwner = service.currentOwnerGenerationSnapshot()
+        let retiringRequester = configuration.coreApiOrigin.flatMap {
+            try? requesterFactory($0, AppConfiguration.loopback, service)
+        }
+        if let retiringOwner, let retiringRequester {
+            retiringRequester.bindTokens(OwnerBoundAccessTokenProvider(service: service, owner: retiringOwner, issuer: canonicalIssuer))
+        }
+        pendingPushTap = nil
+        pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: canonicalIssuer)
         clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
         disconnectVoiceCallForAccountBoundary()
         let retiringFence = activeSessionFence
@@ -2413,6 +2488,12 @@ final class AppSessionModel: ObservableObject {
                 self.updateSignOutFinishing()
             }
 
+            await pushCoordinator.retirePushForBoundary(
+                issuer: canonicalIssuer,
+                requester: retiringRequester,
+                isGlobalBoundary: false
+            )
+            retiringRequester?.invalidate()
             let oidcOk = await service.signOutIssuer(canonicalIssuer)
             if oidcOk {
                 self.pendingFailedIssuerOidcCleanups.remove(canonicalIssuer)
@@ -2857,6 +2938,16 @@ final class AppSessionModel: ObservableObject {
         guard observedEncrypted else { return }
 
         let boundaryKey = scope.directRoomId ?? scope.channelId
+        if !scope.isDirectMessage {
+            recordObservedChannelRoom(
+                roomId: roomId,
+                channelId: scope.channelId,
+                organisationId: scope.organisationId,
+                isConfidential: true
+            )
+        } else {
+            pushCoordinator.syncNotificationSession(owner: currentPushOwnerContext())
+        }
         let boundary = confidentialBoundaryTracker.observeChannel(
             organisationId: scope.organisationId,
             channelId: boundaryKey,
@@ -2906,6 +2997,9 @@ final class AppSessionModel: ObservableObject {
         activeConfidentialConversation?.wipeAndClose()
         activeConfidentialConversation = nil
         activeConversationHighlightEventId = highlightEventId
+        pushCoordinator.requestAuthorizationAfterFirstChannelIfNeeded { [weak self] in
+            self?.currentPushOwnerContext()
+        }
 
         if !boundary.permitsPlaintext || stickyUnsupported != nil {
             workspaceSearchCache.evictRoom(organisationId: organisationId, roomKey: currentChannel.id)
@@ -2942,6 +3036,12 @@ final class AppSessionModel: ObservableObject {
             failedSends: failedSends,
             onAuthenticatedSync: { [weak self] roomId, batch in
                 guard !conversationFence.isInvalidated else { return }
+                self?.recordObservedChannelRoom(
+                    roomId: roomId,
+                    channelId: scope.channelId,
+                    organisationId: scope.organisationId,
+                    isConfidential: scope.isConfidential == true
+                )
                 self?.nativeCalls?.coordinator.consumeAuthenticatedSync(batch, roomId: roomId)
                 self?.consumeMatrixEncryptionEvidence(scope: scope, roomId: roomId, batch: batch)
             },
@@ -3464,6 +3564,9 @@ final class AppSessionModel: ObservableObject {
         activeConfidentialConversation?.wipeAndClose()
         activeConfidentialConversation = nil
         activeConversationHighlightEventId = highlightEventId
+        pushCoordinator.requestAuthorizationAfterFirstChannelIfNeeded { [weak self] in
+            self?.currentPushOwnerContext()
+        }
 
         if !boundary.permitsPlaintext || stickyUnsupported != nil {
             workspaceSearchCache.evictRoom(organisationId: organisationId, roomKey: roomId)
@@ -4347,6 +4450,9 @@ final class AppSessionModel: ObservableObject {
                     guard let self, maintenanceBinding == nil, !fence.isInvalidated else { return }
                     self.activeMatrixSession = established
                     self.resolveActiveConversationReportSenders()
+                    self.pushCoordinator.onActiveMatrixSessionEstablished { [weak self] in
+                        self?.currentPushOwnerContext()
+                    }
                 }
             },
             fetchWorkspace: fetchWorkspace ?? { await clients.workspace.fetch(organisationId: $0) },
@@ -4499,6 +4605,7 @@ final class AppSessionModel: ObservableObject {
         registeredPushDeviceId = nil
         loadedWorkspaceKey = nil
         coreChannelRoomRegistry.clear()
+        observedChannelRoomIds.removeAll()
         reportMembershipId = nil
         resetReportSenderResolution()
         closeChannel()
@@ -4556,6 +4663,8 @@ final class AppSessionModel: ObservableObject {
         noticeKey = nil
         updateSignOutFinishing()
         if signOutFinishing { retrySignOut() }
+        pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
+        consumePendingPushTap()
     }
 
     /// One requester per accepted session, reused by both readers. No latest-only MemberLoader filter upstream.

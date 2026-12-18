@@ -76,7 +76,7 @@ public struct VaultAccount: Hashable, Sendable {
 }
 
 public struct MatrixSessionRecord: Codable, Sendable {
-    public enum Role: String, Codable, Sendable { case app, notifications }
+    public typealias Role = MatrixSessionRole
     public let role: Role
     public let homeserverOrigin, deviceId, accessToken: String
     public let refreshToken: String?

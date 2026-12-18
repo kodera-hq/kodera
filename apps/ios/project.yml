@@ -6,6 +6,8 @@ options:
 packages:
   KoderaDomain:
     path: packages/KoderaDomain
+  KoderaNotificationSession:
+    path: packages/KoderaNotificationSession
   KoderaClient:
     path: packages/KoderaClient
   KoderaAuth:
@@ -28,6 +30,7 @@ settings:
       SWIFT_OPTIMIZATION_LEVEL: -Osize
       GCC_OPTIMIZATION_LEVEL: z
       DEAD_CODE_STRIPPING: "YES"
+      SWIFT_REFLECTION_METADATA_LEVEL: without-names
 targets:
   Kodera:
     type: application
@@ -78,9 +81,40 @@ targets:
           OTHER_LDFLAGS: "$(inherited) -Wl,-dead_strip_dylibs"
     dependencies:
       - package: KoderaDomain
+      - package: KoderaNotificationSession
       - package: KoderaClient
       - package: KoderaMedia
       - package: KoderaAuth
+      - target: KoderaNotificationService
+        embed: true
+        codeSign: true
+  KoderaNotificationService:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: NotificationService
+        excludes:
+          - Info.plist
+          - KoderaNotificationService.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.kodera.app.notification-service
+        INFOPLIST_FILE: NotificationService/Info.plist
+        CODE_SIGN_ENTITLEMENTS: NotificationService/KoderaNotificationService.entitlements
+        DEVELOPMENT_TEAM: UF5852SF57
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: "NO"
+      configs:
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: -Osize
+          SWIFT_REFLECTION_METADATA_LEVEL: none
+          LD_EXPORT_SYMBOLS: "NO"
+          OTHER_LDFLAGS: "$(inherited) -Wl,-dead_strip_dylibs"
+    dependencies:
+      - package: KoderaDomain
+        product: KoderaDomainCore
+      - package: KoderaNotificationSession
   KoderaAppTests:
     type: bundle.unit-test
     platform: iOS
@@ -100,6 +134,7 @@ targets:
     dependencies:
       - target: Kodera
       - package: KoderaDomain
+      - package: KoderaNotificationSession
       - package: KoderaClient
       - package: KoderaAuth
       - package: KoderaMedia

@@ -2178,7 +2178,95 @@ public actor MatrixRoomClient {
             throw .invalidInput
         }
         _ = try await matrixJSONRequest(url: url, method: "POST", matrixAccessToken: session.accessToken,
-                                       jsonBody: registration.requestBody())
+                                       jsonBody: registration.requestBody(loopback: loopback))
+    }
+
+    public func deletePusher(pushKey: String, appId: String, session: PersistedMatrixSession)
+        async throws(MatrixClientFailure) {
+        try validateHomeserverOriginAndToken(homeserverOrigin: session.homeserverOrigin, matrixAccessToken: session.accessToken)
+        guard let url = URL(string: "\(session.homeserverOrigin)/_matrix/client/v3/pushers/set") else {
+            throw .invalidInput
+        }
+        _ = try await matrixJSONRequest(
+            url: url,
+            method: "POST",
+            matrixAccessToken: session.accessToken,
+            jsonBody: try MatrixPusherRegistration.deleteBody(pushKey: pushKey, appId: appId)
+        )
+    }
+
+    public static func setPusherStandalone(
+        _ registration: MatrixPusherRegistration,
+        homeserverOrigin: String,
+        matrixAccessToken: String,
+        loopback: LoopbackPolicy = .refuse,
+        protocolClass: URLProtocol.Type? = nil,
+        timeout: TimeInterval = 8.0,
+        fence: SessionFence? = nil
+    ) async -> Bool {
+        guard (try? IssuerAdmission.validateOrigin(homeserverOrigin, loopback: loopback)) != nil,
+              MatrixSessionExchangeEndpoint.validToken(matrixAccessToken),
+              let body = try? registration.requestBody(loopback: loopback),
+              let url = URL(string: "\(homeserverOrigin)/_matrix/client/v3/pushers/set") else { return false }
+        let reply = await MatrixHTTPTransport(
+            protocolClass: protocolClass,
+            timeout: timeout,
+            maxResponseBytes: StrictJSON.byteLimit,
+            fence: fence
+        ).perform(
+            url: url,
+            method: "POST",
+            bearerToken: matrixAccessToken,
+            headers: ["Accept": "application/json", "Content-Type": "application/json", "Cache-Control": "no-store"],
+            body: body
+        )
+        if case let .response(status, _) = reply, (200...299).contains(status) {
+            return true
+        }
+        return false
+    }
+
+    /// Standalone Matrix pusher deletion (`kind: null`) usable during sign-out or deferred cleanup replay.
+    /// Returns `true` when deleted or definitively terminal (`200`/`204`/`403`/`404`/`410`, or `401 M_UNKNOWN_TOKEN`).
+    public static func deletePusherStandalone(
+        homeserverOrigin: String,
+        matrixAccessToken: String,
+        pushKey: String,
+        appId: String,
+        loopback: LoopbackPolicy = .refuse,
+        protocolClass: URLProtocol.Type? = nil,
+        timeout: TimeInterval = 5.0,
+        fence: SessionFence? = nil
+    ) async -> Bool {
+        guard (try? IssuerAdmission.validateOrigin(homeserverOrigin, loopback: loopback)) != nil,
+              MatrixSessionExchangeEndpoint.validToken(matrixAccessToken),
+              let body = try? MatrixPusherRegistration.deleteBody(pushKey: pushKey, appId: appId),
+              let url = URL(string: "\(homeserverOrigin)/_matrix/client/v3/pushers/set") else { return true }
+        let reply = await MatrixHTTPTransport(
+            protocolClass: protocolClass,
+            timeout: timeout,
+            maxResponseBytes: StrictJSON.byteLimit,
+            fence: fence
+        ).perform(
+            url: url,
+            method: "POST",
+            bearerToken: matrixAccessToken,
+            headers: ["Accept": "application/json", "Content-Type": "application/json", "Cache-Control": "no-store"],
+            body: body
+        )
+        switch reply {
+        case .response(200, _), .response(204, _), .response(403, _), .response(404, _), .response(410, _):
+            return true
+        case let .response(401, responseBody):
+            if let root = (try? StrictJSON.parse(responseBody, byteLimit: StrictJSON.byteLimit))?.object,
+               let errcode = root["errcode"]?.string,
+               errcode == "M_UNKNOWN_TOKEN" || errcode == "M_MISSING_TOKEN" {
+                return true
+            }
+            return false
+        default:
+            return false
+        }
     }
 
     /// The workspace's first `/sync`, before any room opens (SRV-ADR-0027 "At app start"). Bounded like a room

@@ -510,6 +510,7 @@ gate = checks["association_findings"]
 link_gate = checks["universal_link_host_findings"]
 project = (root / "project.yml").read_text()
 entitlements = plistlib.loads((root / "App/Kodera.entitlements").read_bytes())
+nse_entitlements = plistlib.loads((root / "NotificationService/KoderaNotificationService.entitlements").read_bytes())
 domains = "com.apple.developer.associated-domains"
 info = plistlib.loads((root / "App/Info.plist").read_bytes())
 assert link_gate(info, entitlements) == [], "the current Universal Link hosts were refused"
@@ -518,33 +519,42 @@ mode_domains = {**entitlements, domains: [domain + "?mode=developer" if domain.s
                                         for domain in entitlements[domains]]}
 assert link_gate(normalized, mode_domains) == [], "case and mode normalization were refused"
 cases = [
-    ("missing entitlement file", "missing", None, "regular, nonsymlink", 1),
-    ("malformed entitlement plist", "malformed", None, "valid associated-domains plist", 1),
-    ("truncated XML entitlement plist", "truncated", None, "valid associated-domains plist", 1),
-    ("missing associated domains", {}, None, "declare only associated domains", 1),
-    ("unqualified push entitlement", {**entitlements, "aps-environment": "production"}, None, "aps environment must follow", 1),
-    ("unqualified background entitlement", {**entitlements, "UIBackgroundModes": ["voip"]}, None, "declare only associated domains", 1),
-    ("missing approved domain", {**entitlements, domains: entitlements[domains][:-1]}, None, "exactly the three", 1),
-    ("extra domain", {**entitlements, domains: entitlements[domains] + ["applinks:extra.kodera.io"]}, None, "exactly the three", 1),
-    ("wildcard domain", {**entitlements, domains: ["webcredentials:*.kodera.io", *entitlements[domains][1:]]}, None, "exactly the three", 1),
-    ("foreign domain", {**entitlements, domains: ["webcredentials:auth.example.org", *entitlements[domains][1:]]}, None, "exactly the three", 1),
-    ("duplicate domain", {**entitlements, domains: entitlements[domains] + [entitlements[domains][0]]}, None, "exactly the three", 1),
-    ("non-array domains", {**entitlements, domains: entitlements[domains][0]}, None, "exactly the three", 1),
-    ("wrong association service", {**entitlements, domains: ["applinks:auth.kodera.io", *entitlements[domains][1:]]}, None, "exactly the three", 1),
-    ("missing entitlement binding", entitlements, project.replace("        CODE_SIGN_ENTITLEMENTS: App/Kodera.entitlements\n", ""), "CODE_SIGN_ENTITLEMENTS exactly", 1),
-    ("wrong entitlement binding", entitlements, project.replace("CODE_SIGN_ENTITLEMENTS: App/Kodera.entitlements", "CODE_SIGN_ENTITLEMENTS: App/Other.entitlements"), "CODE_SIGN_ENTITLEMENTS exactly", 1),
-    ("missing team binding", entitlements, project.replace("        DEVELOPMENT_TEAM: UF5852SF57\n", ""), "DEVELOPMENT_TEAM exactly", 1),
-    ("foreign team binding", entitlements, project.replace("DEVELOPMENT_TEAM: UF5852SF57", "DEVELOPMENT_TEAM: ABCDE12345"), "DEVELOPMENT_TEAM exactly", 1),
-    ("team behind configuration override", entitlements, project + "\n# Configuration override\nDEVELOPMENT_TEAM: ABCDE12345\n", "DEVELOPMENT_TEAM exactly", 1),
-    ("entitlement behind configuration override", entitlements, project + "\nCODE_SIGN_ENTITLEMENTS: App/Other.entitlements\n", "CODE_SIGN_ENTITLEMENTS exactly", 1),
-    ("team binding is only a comment", entitlements, project.replace("        DEVELOPMENT_TEAM:", "        # DEVELOPMENT_TEAM:"), "DEVELOPMENT_TEAM exactly", 1),
-    ("missing source exclusion", entitlements, project.replace("          - Kodera.entitlements\n", ""), "exclude Kodera.entitlements", 1),
-    ("source exclusion in wrong block", entitlements, project.replace("          - Kodera.entitlements\n", "") + "\n          - Kodera.entitlements\n", "exclude Kodera.entitlements", 1),
+    ("missing entitlement file", "missing", nse_entitlements, None, "regular, nonsymlink", 1),
+    ("malformed entitlement plist", "malformed", nse_entitlements, None, "valid associated-domains plist", 1),
+    ("truncated XML entitlement plist", "truncated", nse_entitlements, None, "valid associated-domains plist", 1),
+    ("missing associated domains", {}, nse_entitlements, None, "declare only associated domains", 1),
+    ("app application-groups forbidden", {**entitlements, "com.apple.security.application-groups": ["group.io.kodera.app"]}, nse_entitlements, None, "must not declare com.apple.security.application-groups", 1),
+    ("nse application-groups forbidden", entitlements, {**nse_entitlements, "com.apple.security.application-groups": ["group.io.kodera.app"]}, None, "KoderaNotificationService.entitlements must not declare com.apple.security.application-groups", 1),
+    ("missing nse entitlement file", entitlements, "missing", None, "KoderaNotificationService.entitlements must be a regular", 1),
+    ("wrong nse keychain access group", entitlements, {"keychain-access-groups": ["$(AppIdentifierPrefix)io.kodera.other"]}, None, "KoderaNotificationService.entitlements keychain-access-groups", 1),
+    ("unqualified push entitlement", {**entitlements, "aps-environment": "production"}, nse_entitlements, None, "aps environment must follow", 1),
+    ("unqualified background entitlement", {**entitlements, "UIBackgroundModes": ["voip"]}, nse_entitlements, None, "declare only associated domains", 1),
+    ("missing approved domain", {**entitlements, domains: entitlements[domains][:-1]}, nse_entitlements, None, "exactly the three", 1),
+    ("extra domain", {**entitlements, domains: entitlements[domains] + ["applinks:extra.kodera.io"]}, nse_entitlements, None, "exactly the three", 1),
+    ("wildcard domain", {**entitlements, domains: ["webcredentials:*.kodera.io", *entitlements[domains][1:]]}, nse_entitlements, None, "exactly the three", 1),
+    ("foreign domain", {**entitlements, domains: ["webcredentials:auth.example.org", *entitlements[domains][1:]]}, nse_entitlements, None, "exactly the three", 1),
+    ("duplicate domain", {**entitlements, domains: entitlements[domains] + [entitlements[domains][0]]}, nse_entitlements, None, "exactly the three", 1),
+    ("non-array domains", {**entitlements, domains: entitlements[domains][0]}, nse_entitlements, None, "exactly the three", 1),
+    ("wrong association service", {**entitlements, domains: ["applinks:auth.kodera.io", *entitlements[domains][1:]]}, nse_entitlements, None, "exactly the three", 1),
+    ("missing entitlement binding", entitlements, nse_entitlements, project.replace("        CODE_SIGN_ENTITLEMENTS: App/Kodera.entitlements\n", ""), "CODE_SIGN_ENTITLEMENTS", 1),
+    ("wrong entitlement binding", entitlements, nse_entitlements, project.replace("CODE_SIGN_ENTITLEMENTS: App/Kodera.entitlements", "CODE_SIGN_ENTITLEMENTS: App/Other.entitlements"), "CODE_SIGN_ENTITLEMENTS", 1),
+    ("missing team binding", entitlements, nse_entitlements, project.replace("        DEVELOPMENT_TEAM: UF5852SF57\n", "", 1), "DEVELOPMENT_TEAM", 1),
+    ("foreign team binding", entitlements, nse_entitlements, project.replace("DEVELOPMENT_TEAM: UF5852SF57", "DEVELOPMENT_TEAM: ABCDE12345", 1), "DEVELOPMENT_TEAM", 1),
+    ("team behind configuration override", entitlements, nse_entitlements, project + "\n# Configuration override\nDEVELOPMENT_TEAM: ABCDE12345\n", "DEVELOPMENT_TEAM", 1),
+    ("entitlement behind configuration override", entitlements, nse_entitlements, project + "\nCODE_SIGN_ENTITLEMENTS: App/Other.entitlements\n", "CODE_SIGN_ENTITLEMENTS", 1),
+    ("team binding is only a comment", entitlements, nse_entitlements, project.replace("        DEVELOPMENT_TEAM:", "        # DEVELOPMENT_TEAM:", 1), "DEVELOPMENT_TEAM", 1),
+    ("missing source exclusion", entitlements, nse_entitlements, project.replace("          - Kodera.entitlements\n", ""), "exclude Kodera.entitlements", 1),
+    ("source exclusion in wrong block", entitlements, nse_entitlements, project.replace("          - Kodera.entitlements\n", "") + "\n          - Kodera.entitlements\n", "exclude Kodera.entitlements", 1),
+    ("nse links KoderaAuth", entitlements, nse_entitlements, project.replace("      - package: KoderaNotificationSession\n  KoderaAppTests:", "      - package: KoderaNotificationSession\n      - package: KoderaAuth\n  KoderaAppTests:"), "must not link forbidden dependency KoderaAuth", 1),
+    ("nse links KoderaClient", entitlements, nse_entitlements, project.replace("      - package: KoderaNotificationSession\n  KoderaAppTests:", "      - package: KoderaNotificationSession\n      - package: KoderaClient\n  KoderaAppTests:"), "must not link forbidden dependency KoderaClient", 1),
+    ("nse links KoderaMedia", entitlements, nse_entitlements, project.replace("      - package: KoderaNotificationSession\n  KoderaAppTests:", "      - package: KoderaNotificationSession\n      - package: KoderaMedia\n  KoderaAppTests:"), "must not link forbidden dependency KoderaMedia", 1),
+    ("nse missing extension api only", entitlements, nse_entitlements, project.replace('        APPLICATION_EXTENSION_API_ONLY: "YES"\n', ""), "APPLICATION_EXTENSION_API_ONLY", 1),
 ]
 with tempfile.TemporaryDirectory(prefix="ios-association-selftest-") as scratch:
     test_root = pathlib.Path(scratch)
     (test_root / "App").mkdir()
-    def write(plist, yaml):
+    (test_root / "NotificationService").mkdir()
+    def write(plist, nse_plist, yaml):
         (test_root / "project.yml").write_text(yaml or project)
         p = test_root / "App/Kodera.entitlements"
         if plist == "missing":
@@ -555,16 +565,21 @@ with tempfile.TemporaryDirectory(prefix="ios-association-selftest-") as scratch:
             p.write_bytes(b'<?xml version="1.0"?><plist version="1.0"><dict>')
         else:
             p.write_bytes(plistlib.dumps(plist))
-    write(entitlements, project)
+        np = test_root / "NotificationService/KoderaNotificationService.entitlements"
+        if nse_plist == "missing":
+            np.unlink(missing_ok=True)
+        else:
+            np.write_bytes(plistlib.dumps(nse_plist))
+    write(entitlements, nse_entitlements, project)
     assert gate(test_root) == [], "the current association source was refused"
-    for label, plist, yaml, message, count in cases:
-        write(plist, yaml)
+    for label, plist, nse_plist, yaml, message, count in cases:
+        write(plist, nse_plist, yaml)
         errors = gate(test_root)
         assert len(errors) == count and any(message in error for error in errors), (label, errors)
-    write(entitlements, project)
+    write(entitlements, nse_entitlements, project)
     assert gate(test_root) == [], "restored association source was refused"
-assert len(cases) == 22, "association refusal coverage changed"
-print("association self-test passed: 22 refusals and 4 positive cases")
+assert len(cases) == 30, "association refusal coverage changed"
+print("association self-test passed: 30 refusals and 4 positive cases")
 PY
 }
 
@@ -609,9 +624,11 @@ fi
 fresh() {
   cp "$here/jargon-allowlist.json" "$work/scripts/ci/jargon-allowlist.json"
   if [ -d "$work/App" ]; then rm -r -- "$work/App"; fi
+  if [ -d "$work/NotificationService" ]; then rm -r -- "$work/NotificationService"; fi
   if [ -d "$work/Config" ]; then rm -r -- "$work/Config"; fi
   if [ -d "$work/AppTests" ]; then rm -r -- "$work/AppTests"; fi
   cp_tree "$root/App" "$work/App"
+  cp_tree "$root/NotificationService" "$work/NotificationService"
   cp_tree "$root/AppTests" "$work/AppTests"
   mkdir "$work/Config"
   # Tracked files only: a developer's untracked Local.xcconfig is not under test.
@@ -888,7 +905,7 @@ expect_refusal "relaxed transport security" 1 \
 
 fresh; edit_plist Info.plist 'd["UIBackgroundModes"] = ["audio", "fetch", "processing", "voip"]'
 expect_refusal "declared background modes" 1 \
-  "Info.plist must declare exactly audio, fetch and voip background modes"
+  "Info.plist must declare exactly audio, fetch, remote-notification and voip background modes"
 
 fresh; edit_plist Info.plist 'd["BGTaskSchedulerPermittedIdentifiers"] = ["io.kodera.app.other"]'
 expect_refusal "wrong background task identifier" 1 \
@@ -1394,7 +1411,7 @@ open(path, "w", encoding="utf-8").write(text.replace(old, new))
 PY
 }
 
-fresh; edit_project $'      - package: KoderaAuth\n  KoderaAppTests:' $'      - package: KoderaAuth\n      - package: SnapshotTesting\n  KoderaAppTests:'
+fresh; edit_project $'      - package: KoderaAuth\n      - target: KoderaNotificationService' $'      - package: KoderaAuth\n      - package: SnapshotTesting\n      - target: KoderaNotificationService'
 expect_refusal "the snapshot library linked into the app target" 1 \
   "project.yml links SnapshotTesting into the Kodera app target; it is a KoderaAppTests-only dependency"
 
@@ -1499,14 +1516,14 @@ expect_unreadable "a missing Config/ExportOptions.plist"
 rel10_start=$cases
 for bridge_name in KoderaCrypto KoderaCryptoFFI KoderaCryptoSpike KoderaCryptoSpikeFFI libkodera_rs_ffi; do
   fresh
-  edit_project $'      - package: KoderaAuth\n  KoderaAppTests:' \
-    $'      - package: KoderaAuth\n      - package: '"$bridge_name"$'\n  KoderaAppTests:'
+  edit_project $'      - package: KoderaAuth\n      - target: KoderaNotificationService' \
+    $'      - package: KoderaAuth\n      - package: '"$bridge_name"$'\n      - target: KoderaNotificationService'
   expect_refusal "REL-10 project dependency $bridge_name" 1 "REL-10 project.yml references"
 done
 
 fresh
-edit_project $'      - package: KoderaAuth\n  KoderaAppTests:' \
-  $'      - package: KoderaAuth\n      - framework: libkodera_rs_ffi.a\n  KoderaAppTests:'
+edit_project $'      - package: KoderaAuth\n      - target: KoderaNotificationService' \
+  $'      - package: KoderaAuth\n      - framework: libkodera_rs_ffi.a\n      - target: KoderaNotificationService'
 expect_refusal "REL-10 project static archive link input" 1 "REL-10 project.yml references"
 
 for value in '-lkodera_rs_ffi' '-l kodera_rs_ffi' 'kodera_rs_ffi.framework' \
@@ -1990,7 +2007,22 @@ fresh
 printf '\377' >> "$work/packages/KoderaDomain/Package.swift"
 expect_unreadable "REL-10 invalid UTF-8 link input"
 
-[ "$((cases - rel10_start))" -eq 123 ] || fail "REL-10 case coverage changed: ran $((cases - rel10_start)), expected 123"
+fresh
+fresh_release
+mkdir -p "$release_app/PlugIns/KoderaNotificationService.appex"
+python3 - "$release_app" <<'PY'
+import pathlib, plistlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+ext = app / "PlugIns/KoderaNotificationService.appex"
+(ext / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "KoderaNotificationService"}))
+arm64_hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C)
+(ext / "KoderaNotificationService").write_bytes(arm64_hdr + b"\0" * 64 + b"KoderaCryptoFFI" + b"\0" * 64)
+PY
+expect_refusal "REL-10 crypto symbol inside PlugIns/KoderaNotificationService.appex binary" 1 \
+  "REL-10 release PlugIns/KoderaNotificationService.appex/KoderaNotificationService contains linked crypto symbol KoderaCryptoFFI" \
+  --release-app "$release_app"
+
+[ "$((cases - rel10_start))" -eq 124 ] || fail "REL-10 case coverage changed: ran $((cases - rel10_start)), expected 124"
 
 fresh
 expect_clean "the copy passes again once restored"
@@ -2093,7 +2125,36 @@ mkdir -p "$release_app/Frameworks"
 ln -s "$work/nonexistent-target.framework" "$release_app/Frameworks/Dangling.framework"
 expect_unreadable "D-G3 dangling symlink under Frameworks" --release-app "$release_app"
 
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework" "$release_app/PlugIns/KoderaNotificationService.appex"
+python3 - "$release_app" <<'PY'
+import pathlib, plistlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+arm64_hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C)
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(arm64_hdr + b"\0" * 16_000_000)
+ext = app / "PlugIns/KoderaNotificationService.appex"
+(ext / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "KoderaNotificationService"}))
+(ext / "KoderaNotificationService").write_bytes(arm64_hdr + b"\0" * 200_000)
+PY
+expect_clean "D-G3 release bundle with PlugIns/KoderaNotificationService.appex under budget" --release-app "$release_app"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework" "$release_app/PlugIns/KoderaNotificationService.appex"
+python3 - "$release_app" <<'PY'
+import pathlib, plistlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+arm64_hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C)
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(arm64_hdr + b"\0" * 18_000_000)
+ext = app / "PlugIns/KoderaNotificationService.appex"
+(ext / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "KoderaNotificationService"}))
+(ext / "KoderaNotificationService").write_bytes(arm64_hdr + b"\0" * 1_000_000)
+PY
+expect_refusal "D-G3 PlugIns/KoderaNotificationService.appex pushes combined size over 20,000,000 B" 1 \
+  "D-G3 combined release binary size" --release-app "$release_app"
+
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=306
+expected_cases=309
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

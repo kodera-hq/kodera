@@ -105,6 +105,10 @@ ASSOCIATED_DOMAINS = (
     "applinks:app.kodera.io",
 )
 APP_ENTITLEMENTS = "App/Kodera.entitlements"
+NSE_ENTITLEMENTS = "NotificationService/KoderaNotificationService.entitlements"
+KEYCHAIN_ACCESS_GROUPS = ("$(AppIdentifierPrefix)io.kodera.app.notifications",)
+NSE_ALLOWED_DEPENDENCIES = frozenset({"KoderaDomain", "KoderaNotificationSession"})
+NSE_FORBIDDEN_DEPENDENCIES = ("KoderaAuth", "KoderaClient", "KoderaMedia", "KoderaCryptoFFI", "SnapshotTesting")
 APP_TEAM_ID = "UF5852SF57"
 # Each deployment key is present ONLY as the reference to its build setting.
 DEPLOYMENT_PLIST_KEYS = {
@@ -353,7 +357,7 @@ def stray_setting_findings(root):
 
 
 def association_findings(root):
-    """Check the exact public capability and its canonical application-target binding."""
+    """Check the exact public capabilities and canonical target bindings for Kodera and KoderaNotificationService."""
     errors = []
     path = root / APP_ENTITLEMENTS
     if not path.is_file() or path.is_symlink():
@@ -362,20 +366,54 @@ def association_findings(root):
         entitlements = plistlib.loads(read_bytes(path))
     except (plistlib.InvalidFileException, ValueError, ExpatError):
         return ["App/Kodera.entitlements must be a valid associated-domains plist"]
-    if not isinstance(entitlements, dict) or set(entitlements) != {
-        "com.apple.developer.associated-domains", "aps-environment"
+    if isinstance(entitlements, dict) and "com.apple.security.application-groups" in entitlements:
+        errors.append("App/Kodera.entitlements must not declare com.apple.security.application-groups")
+    elif not isinstance(entitlements, dict) or set(entitlements) != {
+        "com.apple.developer.associated-domains", "aps-environment", "keychain-access-groups"
     }:
-        errors.append("App/Kodera.entitlements must declare only associated domains and the reviewed push entitlement")
-    elif entitlements["com.apple.developer.associated-domains"] != list(ASSOCIATED_DOMAINS):
-        errors.append("App/Kodera.entitlements must declare exactly the three approved associated domains")
+        errors.append(
+            "App/Kodera.entitlements must declare only associated domains, the reviewed push entitlement, "
+            "and keychain-access-groups"
+        )
+    else:
+        if entitlements["com.apple.developer.associated-domains"] != list(ASSOCIATED_DOMAINS):
+            errors.append("App/Kodera.entitlements must declare exactly the three approved associated domains")
+        if entitlements.get("aps-environment") != "$(APS_ENVIRONMENT)":
+            errors.append("aps environment must follow the reviewed build setting")
+        if entitlements.get("keychain-access-groups") != list(KEYCHAIN_ACCESS_GROUPS):
+            errors.append(
+                "App/Kodera.entitlements keychain-access-groups must be exactly "
+                '["$(AppIdentifierPrefix)io.kodera.app.notifications"]'
+            )
 
-    if (isinstance(entitlements, dict) and "aps-environment" in entitlements
-            and entitlements.get("aps-environment") != "$(APS_ENVIRONMENT)"):
-        errors.append("aps environment must follow the reviewed build setting")
+    nse_path = root / NSE_ENTITLEMENTS
+    if not nse_path.is_file() or nse_path.is_symlink():
+        errors.append("NotificationService/KoderaNotificationService.entitlements must be a regular, nonsymlink plist")
+    else:
+        try:
+            nse_entitlements = plistlib.loads(read_bytes(nse_path))
+        except (plistlib.InvalidFileException, ValueError, ExpatError):
+            errors.append("NotificationService/KoderaNotificationService.entitlements must be a valid plist")
+        else:
+            if isinstance(nse_entitlements, dict) and "com.apple.security.application-groups" in nse_entitlements:
+                errors.append(
+                    "NotificationService/KoderaNotificationService.entitlements must not declare "
+                    "com.apple.security.application-groups"
+                )
+            elif not isinstance(nse_entitlements, dict) or set(nse_entitlements) != {"keychain-access-groups"}:
+                errors.append(
+                    "NotificationService/KoderaNotificationService.entitlements must declare only "
+                    "keychain-access-groups"
+                )
+            elif nse_entitlements.get("keychain-access-groups") != list(KEYCHAIN_ACCESS_GROUPS):
+                errors.append(
+                    "NotificationService/KoderaNotificationService.entitlements keychain-access-groups must be "
+                    'exactly ["$(AppIdentifierPrefix)io.kodera.app.notifications"]'
+                )
 
     project = read_bytes(root / "project.yml").decode("utf-8", "replace")
     # This gate intentionally admits the checked-in XcodeGen block form, not YAML
-    # aliases or configuration overrides that could silently change the signed target.
+    # aliases or configuration overrides that could silently change the signed targets.
     active = "\n".join(line.split("#", 1)[0] for line in project.splitlines())
     target = re.search(r"^  Kodera:\n(.*?)(?=^  \S|\Z)", active, re.MULTILINE | re.DOTALL)
     settings = re.search(
@@ -384,12 +422,57 @@ def association_findings(root):
         re.MULTILINE | re.DOTALL,
     )
     base = settings.group(1) if settings else ""
-    for key, value in (("CODE_SIGN_ENTITLEMENTS", APP_ENTITLEMENTS), ("DEVELOPMENT_TEAM", APP_TEAM_ID)):
-        occurrences = re.findall(r"\b" + key + r"\b", active)
-        if len(occurrences) != 1 or not re.search(
-            r"^        " + key + ": " + re.escape(value) + r"[ \t]*$", base, re.MULTILINE
-        ):
-            errors.append(f"project.yml must bind Kodera settings.base {key} exactly to {value}, without overrides")
+    nse_target = re.search(r"^  KoderaNotificationService:\n(.*?)(?=^  \S|\Z)", active, re.MULTILINE | re.DOTALL)
+    nse_settings = re.search(
+        r"^    settings:\n      base:\n(.*?)(?=^ {0,6}\S|\Z)",
+        nse_target.group(1) if nse_target else "",
+        re.MULTILINE | re.DOTALL,
+    )
+    nse_base = nse_settings.group(1) if nse_settings else ""
+
+    ent_occurrences = re.findall(r"\bCODE_SIGN_ENTITLEMENTS\b", active)
+    if (
+        len(ent_occurrences) != 2
+        or not re.search(r"^        CODE_SIGN_ENTITLEMENTS: " + re.escape(APP_ENTITLEMENTS) + r"[ \t]*$", base, re.MULTILINE)
+        or not re.search(r"^        CODE_SIGN_ENTITLEMENTS: " + re.escape(NSE_ENTITLEMENTS) + r"[ \t]*$", nse_base, re.MULTILINE)
+    ):
+        errors.append(
+            f"project.yml must bind Kodera and KoderaNotificationService settings.base CODE_SIGN_ENTITLEMENTS "
+            f"exactly to {APP_ENTITLEMENTS} and {NSE_ENTITLEMENTS}, without overrides"
+        )
+
+    team_occurrences = re.findall(r"\bDEVELOPMENT_TEAM\b", active)
+    if (
+        len(team_occurrences) != 2
+        or not re.search(r"^        DEVELOPMENT_TEAM: " + re.escape(APP_TEAM_ID) + r"[ \t]*$", base, re.MULTILINE)
+        or not re.search(r"^        DEVELOPMENT_TEAM: " + re.escape(APP_TEAM_ID) + r"[ \t]*$", nse_base, re.MULTILINE)
+    ):
+        errors.append(
+            f"project.yml must bind Kodera and KoderaNotificationService settings.base DEVELOPMENT_TEAM "
+            f"exactly to {APP_TEAM_ID}, without overrides"
+        )
+
+    if not re.search(r'^        APPLICATION_EXTENSION_API_ONLY: "YES"[ \t]*$', nse_base, re.MULTILINE):
+        errors.append('project.yml must set KoderaNotificationService APPLICATION_EXTENSION_API_ONLY: "YES"')
+
+    nse_deps_match = re.search(
+        r"^    dependencies:\n((?:      - [^\n]+\n(?:        [^\n]+\n)*)+)",
+        nse_target.group(1) if nse_target else "",
+        re.MULTILINE,
+    )
+    nse_deps_block = nse_deps_match.group(1) if nse_deps_match else ""
+    nse_deps = re.findall(r"^      - (?:package|target|framework|sdk):[ \t]*([^\s#]+)", nse_deps_block, re.MULTILINE)
+    forbidden_nse_deps = [dep for dep in nse_deps if dep in NSE_FORBIDDEN_DEPENDENCIES]
+    if forbidden_nse_deps:
+        errors.append(
+            "project.yml KoderaNotificationService must not link forbidden dependency "
+            + ", ".join(sorted(set(forbidden_nse_deps)))
+        )
+    elif set(nse_deps) != NSE_ALLOWED_DEPENDENCIES or len(nse_deps) != len(NSE_ALLOWED_DEPENDENCIES):
+        errors.append(
+            "project.yml KoderaNotificationService must depend only on KoderaDomain and KoderaNotificationSession"
+        )
+
     exclusions = re.search(
         r"^    sources:\n      - path: App\n        excludes:\n((?:          - [^\n]+\n)+)",
         target.group(1) if target else "",
@@ -397,6 +480,17 @@ def association_findings(root):
     )
     if not exclusions or not re.search(r"^          - Kodera\.entitlements[ \t]*$", exclusions.group(1), re.MULTILINE):
         errors.append("project.yml must exclude Kodera.entitlements from the App source copy")
+    nse_exclusions = re.search(
+        r"^    sources:\n      - path: NotificationService\n        excludes:\n((?:          - [^\n]+\n)+)",
+        nse_target.group(1) if nse_target else "",
+        re.MULTILINE,
+    )
+    if not nse_exclusions or not re.search(
+        r"^          - KoderaNotificationService\.entitlements[ \t]*$", nse_exclusions.group(1), re.MULTILINE
+    ):
+        errors.append(
+            "project.yml must exclude KoderaNotificationService.entitlements from the NotificationService source copy"
+        )
     return errors
 
 
@@ -928,6 +1022,7 @@ def dg3_size_budget_findings(path):
     livekit_webrtc_bytes = 0
     rust_livekit_ffi_bytes = 0
     other_frameworks_bytes = 0
+    appex_bytes = 0
 
     frameworks_dir = app_path / "Frameworks"
     if frameworks_dir.is_symlink():
@@ -961,10 +1056,36 @@ def dg3_size_budget_findings(path):
             elif entry.is_file() and entry.suffix == ".dylib":
                 other_frameworks_bytes += _stripped_arm64_binary_bytes(entry)
 
+    plugins_dir = app_path / "PlugIns"
+    if plugins_dir.is_symlink():
+        raise Unreadable(f"D-G3 {plugins_dir} must not be a symlink")
+    if plugins_dir.is_dir():
+        for entry in sorted(plugins_dir.iterdir()):
+            if entry.is_symlink():
+                raise Unreadable(f"D-G3 {entry} must not be a symlink")
+            if entry.name.endswith(".dSYM"):
+                continue
+            if entry.is_dir() and entry.suffix == ".appex":
+                ext_plist = entry / "Info.plist"
+                if ext_plist.is_symlink() or not ext_plist.is_file():
+                    raise Unreadable(f"D-G3 {ext_plist} must be a regular, nonsymlink file")
+                try:
+                    ext_info = plistlib.loads(read_bytes(ext_plist))
+                except (Unreadable, plistlib.InvalidFileException, ValueError, ExpatError) as exc:
+                    raise Unreadable(f"D-G3 {ext_plist} is unreadable: {exc}") from exc
+                ext_exec_name = ext_info.get("CFBundleExecutable") if isinstance(ext_info, dict) else None
+                if not isinstance(ext_exec_name, str) or not ext_exec_name or "/" in ext_exec_name or "\\" in ext_exec_name:
+                    raise Unreadable(f"D-G3 {ext_plist} must name a valid bundle-local CFBundleExecutable")
+                ext_executable = entry / ext_exec_name
+                if ext_executable.is_symlink() or not ext_executable.is_file():
+                    raise Unreadable(f"D-G3 extension executable {ext_executable} must exist as a regular, nonsymlink file")
+                appex_bytes += _stripped_arm64_binary_bytes(ext_executable)
+
     combined_bytes = (
         livekit_webrtc_bytes
         + rust_livekit_ffi_bytes
         + other_frameworks_bytes
+        + appex_bytes
         + app_binary_delta
         + DG3_RUST_FFI_BASELINE_BYTES
     )
@@ -972,6 +1093,7 @@ def dg3_size_budget_findings(path):
         f"LiveKitWebRTC={livekit_webrtc_bytes:,} B, "
         f"RustLiveKitFFI={rust_livekit_ffi_bytes:,} B, "
         f"other_frameworks={other_frameworks_bytes:,} B, "
+        f"appex_binaries={appex_bytes:,} B, "
         f"app_binary_delta={app_binary_delta:,} B (stripped_arm64={stripped_app_bytes:,} B), "
         f"kodera_rs_ffi_baseline={DG3_RUST_FFI_BASELINE_BYTES:,} B"
     )
@@ -1262,8 +1384,8 @@ def findings(root):
     for key in FORBIDDEN_PLIST_KEYS:
         if key in info:
             errors.append(f"Info.plist declares {key}, a capability this app has not qualified")
-    if info.get("UIBackgroundModes") != ["audio", "fetch", "voip"]:
-        errors.append("Info.plist must declare exactly audio, fetch and voip background modes")
+    if info.get("UIBackgroundModes") != ["audio", "fetch", "remote-notification", "voip"]:
+        errors.append("Info.plist must declare exactly audio, fetch, remote-notification and voip background modes")
     if info.get("BGTaskSchedulerPermittedIdentifiers") != ["io.kodera.app.matrix-reexchange"]:
         errors.append("Info.plist must declare exactly the session renewal background identifier")
     if info.get("NSBonjourServices") != ["_kodera-prox._udp"]:

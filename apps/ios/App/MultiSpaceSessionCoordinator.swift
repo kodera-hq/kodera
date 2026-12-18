@@ -486,6 +486,24 @@ extension AppSessionModel {
             return
         }
 
+        // Pre-retirement Core DELETE + Matrix `kind: null` + IC-10 claim for outgoing issuer
+        // BEFORE switching OIDC owner; rollback reconciles & supersedes if the switch does not commit!
+        await pushCoordinator.retirePushForBoundary(
+            issuer: currentCanonical,
+            requester: core?.requester,
+            isGlobalBoundary: false
+        )
+
+        guard canCommitSpaceTransition(
+            initiatingSession: initiatingSession,
+            initiatingFence: initiatingFence,
+            transitionId: transitionId,
+            expectedGlobalGen: expectedGlobalGen
+        ) else {
+            pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
+            return
+        }
+
         let targetSpaceKey = KnownSpace.makeSpaceKey(canonicalIssuer: targetCanonical, organisationId: space.organisationId)
         let commitGate = switchCommitGate
         let outcome = await service.switchIssuer(to: targetCanonical) {
@@ -532,6 +550,7 @@ extension AppSessionModel {
             knownSpaces = orderKnownSpaces(updatedSpaces, loopback: AppConfiguration.loopback)
             persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier)
             pendingReauthSpace = space.with(needsReauth: true)
+            pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
         case .transientStorageFailure:
             guard canCommitSpaceTransition(
                 initiatingSession: initiatingSession,
@@ -540,6 +559,7 @@ extension AppSessionModel {
                 expectedGlobalGen: expectedGlobalGen
             ) else { return }
             workspaceSignOutNotice = "signin.storage"
+            pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
         case .superseded:
             // Race-superseded switch: do NOT mark valid spaces `needsReauth` or show re-auth sheet.
             break
@@ -600,6 +620,18 @@ extension AppSessionModel {
                     self.additionalSignInAttempt = nil
                 }
                 return
+            }
+
+            // Pre-retirement push teardown if switching to a different issuer; restored on cancel/failure!
+            let previousCanonical = self.canonicalIssuerKey(self.core?.session.issuer)
+            let targetCanonical = self.canonicalIssuerKey(issuer)
+            let didRetireOutgoingPush = (previousCanonical != nil && previousCanonical != targetCanonical)
+            if didRetireOutgoingPush {
+                await self.pushCoordinator.retirePushForBoundary(
+                    issuer: previousCanonical,
+                    requester: self.core?.requester,
+                    isGlobalBoundary: false
+                )
             }
 
             let result: Result<Session, SignInFailure>
@@ -674,7 +706,11 @@ extension AppSessionModel {
                 self.setPendingOrganisationSelection(id: organisationId, slug: organisationSlug)
                 self.enterSession(newSession, subject: subject)
             case let .failure(failure):
-                // Preserve active signed-in owner/workspace completely untouched on cancel or failure!
+                // Preserve active signed-in owner/workspace completely untouched on cancel or failure
+                // and restore push registration if pre-retired before the sign-in sheet!
+                if didRetireOutgoingPush {
+                    self.pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
+                }
                 switch failure {
                 case .cancelled:
                     self.addSpaceNoticeKey = "signin.cancelled"
@@ -763,6 +799,8 @@ extension AppSessionModel {
     /// confidential trust store are confirmed wiped.
     func recoverGlobalRetirement(marker: GlobalRetirementMarker, service: any SignInService) async -> Bool {
         switchCommitGate.beginGlobalRetirement()
+        pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
+        await pushCoordinator.retirePushForBoundary(issuer: nil, requester: nil, isGlobalBoundary: true)
         service.beginGlobalSignOut(retiringOwner: nil)
         knownSpaceDirectoryQueue?.raiseSignOutDeletionBarrier()
         await knownSpaceDirectoryQueue?.drainBarrier()
