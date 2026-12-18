@@ -40,30 +40,36 @@ class OidcSessionStoreTests {
             OidcIssuerKey.canonicalize("  HTTPS://ID.KODERA.TEST:443/realms/community/  "),
         )
         assertEquals(
-            "https://id.kodera.test:8443/realms/beta",
-            OidcIssuerKey.canonicalize("https://id.kodera.test:8443/realms/beta/"),
+            "https://id.kodera.test:8443/realms/beta-sa",
+            OidcIssuerKey.canonicalize("https://id.kodera.test:8443/realms/beta-sa/"),
         )
         assertEquals(
-            "http://localhost:8080/realms/dev",
-            OidcIssuerKey.canonicalize("http://LOCALHOST:8080/realms/dev/", LoopbackPolicy.ADMIT_FOR_DEVELOPMENT),
+            "http://localhost:8080/realms/dev-org",
+            OidcIssuerKey.canonicalize("http://LOCALHOST:8080/realms/dev-org/", LoopbackPolicy.ADMIT_FOR_DEVELOPMENT),
         )
         assertEquals(
-            "http://localhost/realms/dev",
-            OidcIssuerKey.canonicalize("http://localhost:80/realms/dev", LoopbackPolicy.ADMIT_FOR_DEVELOPMENT),
+            "http://localhost/realms/dev-org",
+            OidcIssuerKey.canonicalize("http://localhost:80/realms/dev-org", LoopbackPolicy.ADMIT_FOR_DEVELOPMENT),
         )
         for (bad in listOf(
             "",
             "   ",
-            "http://localhost:8080/realms/dev", // refused under default LoopbackPolicy.REFUSE
+            "http://localhost:8080/realms/dev-org", // refused under default LoopbackPolicy.REFUSE
             "http://id.kodera.test/realms/community", // non-loopback http always refused
-            "ftp://id.kodera.test/realms/a",
-            "https://user@id.kodera.test/realms/a",
-            "https://id.kodera.test/realms/a?foo=1",
-            "https://id.kodera.test/realms/a#frag",
+            "ftp://id.kodera.test/realms/community",
+            "https://user@id.kodera.test/realms/community",
+            "https://id.kodera.test/realms/community?foo=1",
+            "https://id.kodera.test/realms/community#frag",
             "https://id.kodera.test/realms/../other",
-            "https://id.kodera.test/realms//a",
+            "https://id.kodera.test/realms//community",
             "https://id.kodera.test/realms/%2e%2e",
-            "https://id.kodera.test\\realms/a",
+            "https://id.kodera.test\\realms/community",
+            "https://id.kodera.test:/realms/community", // empty port rejected
+            "https://id.kodera.test:0443/realms/community", // leading-zero port rejected
+            "https://id.kodera.test/realms/", // trailing empty realm rejected
+            "https://id.kodera.test/realms/community/extra/segment", // extra path segment rejected
+            "https://id.kodera.test/other/community", // non-/realms/ path rejected
+            "https://id.kodera.test/realms/bad", // non-canonical slug (< 5 chars) rejected
         )) {
             try {
                 OidcIssuerKey.canonicalize(bad)
@@ -202,12 +208,19 @@ class OidcSessionStoreTests {
         tRefresh.start()
         assertTrue("Refresh reached backend", refreshEntered.await(5, TimeUnit.SECONDS))
 
-        // Start switching to beta while community's refresh is in flight.
+        // Start switching to beta while community's refresh is in flight (deterministic lock wait, zero sleep).
+        val switchStarted = CountDownLatch(1)
         val tSwitch = Thread {
+            switchStarted.countDown()
             switchResult.set(service.switchIssuerAccepted(issuerBeta))
         }
         tSwitch.start()
-        Thread.sleep(50)
+        assertTrue("Switch thread launched", switchStarted.await(5, TimeUnit.SECONDS))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (tSwitch.state != Thread.State.WAITING && tSwitch.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertTrue("Switch thread parked on refresh lock", tSwitch.state == Thread.State.WAITING || tSwitch.state == Thread.State.BLOCKED)
         // Release refresh so it rotates and persists to community's slot before switch completes.
         releaseRefresh.countDown()
         tRefresh.join(5_000)
@@ -241,5 +254,94 @@ class OidcSessionStoreTests {
         assertNotNull("Valid sibling must be restored despite corrupt legacy file", restored)
         assertEquals(issuerBeta, restored!!.session.issuer)
         assertEquals(1, corruptLegacy.wiped)
+    }
+
+    @Test fun leftoverWipeFailureRetriesTargetedIssuerOnNextRestore() {
+        val delegate = InMemoryOidcSessionStore()
+        var failNextWipe = true
+        val wipedIssuers = mutableListOf<String>()
+        val flakyStore = object : OidcSessionStore by delegate {
+            override fun wipe(issuer: String) {
+                wipedIssuers += issuer
+                if (failNextWipe) {
+                    failNextWipe = false
+                    throw TokenStoreException("transient unlink error", isTransient = true)
+                }
+                delegate.wipe(issuer)
+            }
+        }
+        val backend = object : AuthorizationBackend {
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                StoredGrant(issuer.issuer, "grant-${issuer.realm}")
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken {
+                throw BackendException(BackendFailure.REFUSED)
+            }
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+        }
+        val service = KoderaSignInService(config, flakyStore, backend)
+        service.signInAccepted(issuerCommunity)
+        val ownerBeta = service.signInAccepted(issuerBeta)
+
+        // Refresh refusal triggers wipeLocal -> wipe(issuerBeta) fails once -> sets leftover + leftoverIssuer.
+        try {
+            ownerBeta.refresh()
+            fail("Expected refused refresh")
+        } catch (_: AccessTokenException) { }
+        assertTrue("Beta grant still present after failed wipe", delegate.hasStoredGrant(issuerBeta))
+
+        // Next restore retries wiping ONLY leftoverIssuer (beta), without wiping sibling community!
+        assertNull("Restore clears leftover and returns null on retry pass", service.restoreAccepted())
+        assertEquals(listOf(issuerBeta, issuerBeta), wipedIssuers)
+        assertFalse("Beta leftover wiped on retry", delegate.hasStoredGrant(issuerBeta))
+        assertTrue("Sibling community grant preserved", delegate.hasStoredGrant(issuerCommunity))
+    }
+
+    @Test fun lateAdditionalSignInAuthorizationAfterGlobalSignOutFailsClosedWithoutResurrection() {
+        val store = InMemoryOidcSessionStore()
+        val authEntered = CountDownLatch(1)
+        val releaseAuth = CountDownLatch(1)
+        val backend = object : AuthorizationBackend {
+            val revoked = mutableListOf<String>()
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant {
+                if (issuer.issuer == issuerBeta) {
+                    authEntered.countDown()
+                    assertTrue(releaseAuth.await(5, TimeUnit.SECONDS))
+                }
+                return StoredGrant(issuer.issuer, "grant-${issuer.realm}")
+            }
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) = FreshToken("tok", grant)
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) {
+                revoked += grant.issuer
+            }
+        }
+        val service = KoderaSignInService(config, store, backend)
+        service.signInAccepted(issuerCommunity)
+
+        val authFailure = AtomicReference<SignInFailure?>(null)
+        val authResult = AtomicReference<AcceptedOwner?>(null)
+        val tAuth = Thread {
+            try {
+                authResult.set(service.signInAccepted(issuerBeta))
+            } catch (error: SignInException) {
+                authFailure.set(error.failure)
+            }
+        }
+        tAuth.start()
+        assertTrue("Additional sign-in reached backend", authEntered.await(5, TimeUnit.SECONDS))
+
+        // Global sign-out runs while additional sign-in is blocked in browser/backend.
+        assertTrue(service.signOutAllStrict())
+        assertFalse(service.isSignedIn)
+        assertTrue(service.storedIssuers().isEmpty())
+
+        // Now let the late authorization return a valid grant -> MUST be rejected without persisting!
+        releaseAuth.countDown()
+        tAuth.join(5_000)
+
+        assertNull("Late authorization must not return an accepted owner", authResult.get())
+        assertEquals(SignInFailure.CANCELLED, authFailure.get())
+        assertFalse("Session must not resurrect", service.isSignedIn)
+        assertFalse("Late grant must not be persisted", store.hasStoredGrant(issuerBeta))
+        assertTrue(service.storedIssuers().isEmpty())
     }
 }

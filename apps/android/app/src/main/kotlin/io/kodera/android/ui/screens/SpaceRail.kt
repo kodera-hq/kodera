@@ -85,6 +85,8 @@ internal object AdaptiveLayoutMetrics {
     val ExpandedRailWidth: Dp = KoderaTokens.Space.s12 + KoderaTokens.Space.s6
     val MediumListWidth: Dp = KoderaTokens.Space.shellSidebarWidth + KoderaTokens.Space.s4
     val ExpandedListWidth: Dp = KoderaTokens.Space.shellDockWidth - KoderaTokens.Space.s10
+    val ActiveIndicatorWidth: Dp = KoderaTokens.Space.s1 - KoderaTokens.Mobile.Border.hairline
+    val InactiveIndicatorHeight: Dp = 0.dp
 }
 
 internal fun resolveAdaptiveLayoutMode(maxWidth: Dp): AdaptiveLayoutMode = when {
@@ -193,8 +195,6 @@ private fun SpaceRailTile(
     }.joinToString(", ")
 
     val tileShape = RoundedCornerShape(KoderaTokens.Radius.md)
-    val indicatorWidth = KoderaTokens.Space.s1 - KoderaTokens.Mobile.Border.hairline
-    val zeroHeight = KoderaTokens.Space.s1 - KoderaTokens.Space.s1
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -212,9 +212,9 @@ private fun SpaceRailTile(
         // Left active indicator pill
         Box(
             modifier = Modifier
-                .width(indicatorWidth)
-                .height(if (isActive) KoderaTokens.Mobile.Icon.xl else zeroHeight)
-                .clip(RoundedCornerShape(topEnd = indicatorWidth, bottomEnd = indicatorWidth))
+                .width(AdaptiveLayoutMetrics.ActiveIndicatorWidth)
+                .height(if (isActive) KoderaTokens.Mobile.Icon.xl else AdaptiveLayoutMetrics.InactiveIndicatorHeight)
+                .clip(RoundedCornerShape(topEnd = AdaptiveLayoutMetrics.ActiveIndicatorWidth, bottomEnd = AdaptiveLayoutMetrics.ActiveIndicatorWidth))
                 .background(if (isActive) palette.accentInk else palette.sunken),
         )
         Spacer(Modifier.weight(1f))

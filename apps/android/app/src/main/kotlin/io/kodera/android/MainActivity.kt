@@ -320,7 +320,9 @@ class MainActivity : ComponentActivity() {
             KoderaTheme(themeOverride = activeTheme) {
                 CompositionLocalProvider(LocalUiPreferences provides uiPreferences) {
                     val router = rememberAppRouter()
-                    val authenticatedStateHolder = rememberSaveableStateHolder()
+                    val authenticatedStateHolder = key(session.authenticatedSessionEpoch) {
+                        rememberSaveableStateHolder()
+                    }
                     var joinPrefillCount by rememberSaveable { mutableIntStateOf(0) }
                     var joinSpaceOpen by rememberSaveable { mutableStateOf(false) }
                     val loaded = session.workspace as? WorkspaceViewState.Loaded
@@ -533,6 +535,8 @@ class MainActivity : ComponentActivity() {
                                     onDismissSpaceReauth = session::dismissSpaceReauth,
                                     saveableStateHolder = authenticatedStateHolder,
                                     retiredSpaceSaveKeys = session.retiredSpaceSaveKeys,
+                                    directoryPersistenceError = session.directoryPersistenceError,
+                                    onDismissDirectoryPersistenceError = session::dismissDirectoryPersistenceError,
                                 )
                             }
                             }

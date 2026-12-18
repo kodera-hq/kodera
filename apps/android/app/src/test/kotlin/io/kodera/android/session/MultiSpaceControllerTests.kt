@@ -27,16 +27,21 @@ import io.kodera.android.client.RustSessionVault
 import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.client.SessionKeys
 import io.kodera.android.client.SessionVaultBinding
+import io.kodera.android.client.SignOutIntent
+import io.kodera.android.client.SignOutIntentStore
 import io.kodera.android.client.SignInAttempt
 import io.kodera.android.client.SignInConfiguration
 import io.kodera.android.client.StoredGrant
 import io.kodera.android.client.TenantResolution
 import io.kodera.android.client.VoiceCallGrantProvider
+import io.kodera.android.client.VoiceCallSession
+import io.kodera.android.client.VoiceCallTarget
 import io.kodera.android.client.VoiceCameraFacing
 import io.kodera.android.client.VoiceMediaCallbacks
 import io.kodera.android.client.VoiceMediaConnectResult
 import io.kodera.android.client.VoiceMediaEngine
 import io.kodera.android.client.VoiceSessionPhase
+import io.kodera.android.client.VoiceSystemCallBridge
 import io.kodera.android.client.WorkspaceChannel
 import io.kodera.android.client.WorkspaceChannelLifecycle
 import io.kodera.android.client.WorkspaceOutcome
@@ -1009,6 +1014,494 @@ class MultiSpaceControllerTests {
         } finally {
             controller.close()
             workers.shutdownNow()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun crossIssuerFollowedBySameIssuerOverlapKeepsServiceAndControllerSynchronized() {
+        val root = Files.createTempDirectory("kodera-ab-a2-overlap").toFile()
+        val store = InMemoryOidcSessionStore()
+        val backend = TestBackend()
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, backend)
+        val workerQueue = ManualExecutor()
+        val mainQueue = ManualExecutor()
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = mainQueue,
+            onMainThread = { true },
+            workers = workerQueue,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity, orgSharedAcme)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "member@kodera.test", "Member", orgs))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            sessionStateDir = SessionStorage.sessionDirectory(root),
+        )
+        fun drainAll() {
+            var guard = 0
+            while ((workerQueue.pendingCount() > 0 || mainQueue.pendingCount() > 0) && guard++ < 50) {
+                workerQueue.drainAll()
+                mainQueue.drainAll()
+            }
+        }
+        try {
+            controller.onForeground()
+            controller.start()
+            drainAll()
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            drainAll()
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+            drainAll()
+            val communitySpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+            val acmeSpace = controller.knownSpaces.first { it.organisationId == orgSharedAcme.id }
+            val betaSpace = controller.knownSpaces.first { it.organisationId == orgBeta.id }
+            controller.requestSwitchSpace(communitySpace)
+            drainAll()
+            assertEquals(issuerCommunity, service.captureAcceptedOwner()?.session?.issuer)
+            assertEquals(orgCommunity.id, (controller.workspace as WorkspaceViewState.Loaded).snapshot.organisationId)
+
+            // Timing 1: Tap B (queued on workerQueue), then tap A2 BEFORE B's worker executes -> B never mutates service!
+            controller.requestSwitchSpace(betaSpace)
+            controller.requestSwitchSpace(acmeSpace)
+            drainAll()
+            assertEquals(issuerCommunity, service.captureAcceptedOwner()?.session?.issuer)
+            assertEquals(issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
+            assertEquals(orgSharedAcme.id, (controller.workspace as WorkspaceViewState.Loaded).snapshot.organisationId)
+
+            // Reset to Community.
+            controller.requestSwitchSpace(communitySpace)
+            drainAll()
+
+            // Timing 2: Tap B, let B's worker execute & commit ownerB in service while holding mainQueue,
+            // THEN tap A2 -> A2 reconciles service back to Community and adopts fresh owner!
+            controller.requestSwitchSpace(betaSpace)
+            workerQueue.runNext() // B commits ownerB inside service and posts stale callback to mainQueue
+            assertEquals(issuerBeta, service.captureAcceptedOwner()?.session?.issuer)
+            controller.requestSwitchSpace(acmeSpace)
+            drainAll()
+            val finalOwner = checkNotNull(service.captureAcceptedOwner())
+            assertFalse("Final service owner must be live (not retired)", finalOwner.isRetired)
+            assertEquals("Service synchronized back to Community issuer", issuerCommunity, finalOwner.session.issuer)
+            assertEquals("Controller synchronized to Community issuer", issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
+            assertEquals("Controller loaded A2 workspace", orgSharedAcme.id, (controller.workspace as WorkspaceViewState.Loaded).snapshot.organisationId)
+        } finally {
+            controller.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun globalSignOutSealsAllPopulatedKdv2IssuersIntoSignOutIntentStoreBeforeWipe() {
+        val root = Files.createTempDirectory("kodera-global-seal-intents").toFile()
+        val sessionDir = SessionStorage.sessionDirectory(root)
+        val oidcKeys = HashMap<String, SoftwareKeys>()
+        val vaultKeys = HashMap<String, SoftwareKeys>()
+        val store = EncryptedMultiIssuerOidcStore(
+            oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+            issuerKeys = { h -> oidcKeys.getOrPut(h) { SoftwareKeys() } },
+            knownSpacesFile = SessionStorage.knownSpacesFile(root),
+            knownSpacesKeys = SoftwareKeys(),
+        )
+        // Stub fails logout HTTP calls so all sealed SignOutIntents stay durably recorded for verification.
+        val offlineClient = MatrixSessionExchangeClient(
+            httpStub = MatrixHttpStub { _ -> throw java.io.IOException("offline") },
+            clockMillis = { 0L },
+            sleep = { _, _ -> },
+            jitter = { 0.0 },
+        )
+        val intents = SignOutIntentStore(
+            directory = SessionStorage.signOutDirectory(root),
+            keys = SoftwareKeys(),
+            client = offlineClient,
+        )
+        val vault = RustSessionVault(
+            directory = SessionStorage.vaultV2Directory(root),
+            issuerKeys = { n -> vaultKeys.getOrPut(n) { SoftwareKeys() } },
+            legacyFile = SessionStorage.rustVaultFile(root),
+            legacyKeys = SoftwareKeys(),
+        )
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, TestBackend())
+        val immediate = Executor { it.run() }
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediate,
+            onMainThread = { true },
+            workers = immediate,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                MeOutcome.Member(
+                    MemberProfile(
+                        "66666666-6666-4666-8666-666666666666",
+                        "member@kodera.test",
+                        "Member",
+                        if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity),
+                    )
+                )
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            rustSessionVault = vault,
+            sessionStateDir = sessionDir,
+            signOutIntents = intents,
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+
+            val bA = SessionVaultBinding(issuerCommunity, VaultAccount("community.kodera.test", "@sub-comm:community.kodera.test"), orgCommunity.id, "dev-1")
+            val bB = SessionVaultBinding(issuerBeta, VaultAccount("beta-corp.kodera.test", "@sub-beta:beta-corp.kodera.test"), orgBeta.id, "dev-1")
+            val sA = PersistedMatrixSession(url(ConnectionPolicy.HTTPS, "community.kodera.test"), "community.kodera.test", "@sub-comm:community.kodera.test", "KDR1", "tok-comm", null)
+            val sB = PersistedMatrixSession(url(ConnectionPolicy.HTTPS, "beta-corp.kodera.test"), "beta-corp.kodera.test", "@sub-beta:beta-corp.kodera.test", "KDR2", "tok-beta", null)
+            assertTrue(vault.sealIfActive(sA.encodeVaultBytes(), bA) { true })
+            assertTrue(vault.sealIfActive(sB.encodeVaultBytes(), bB) { true })
+            // Also seed an outstanding admission on issuerCommunity.
+            intents.admit(
+                SignOutIntent(
+                    issuer = issuerCommunity,
+                    subject = "sub-admitted",
+                    homeserverOrigin = url(ConnectionPolicy.HTTPS, "admitted.kodera.test"),
+                    serverName = "admitted.kodera.test",
+                    accessToken = "tok-admitted",
+                    matrixLogout = true,
+                )
+            )
+
+            controller.signOut()
+            assertEquals(SessionPhase.SignedOut, controller.phase)
+            val pending = intents.pending(null)
+            val sealedTokens = pending.mapNotNull { it.accessToken }.toSet()
+            assertTrue("Community KDV2 session sealed before wipe", "tok-comm" in sealedTokens)
+            assertTrue("Beta KDV2 session sealed before wipe", "tok-beta" in sealedTokens)
+            assertTrue("Outstanding admission sealed before wipe", "tok-admitted" in sealedTokens)
+            assertTrue("All admissions moved to sealed intents", intents.admissions(null).isEmpty())
+            assertFalse("All OIDC grants wiped", store.hasAnyStoredGrantFile())
+            assertNull("Community KDV2 wiped", vault.open(bA)?.session)
+            assertNull("Beta KDV2 wiped", vault.open(bB)?.session)
+        } finally {
+            controller.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun globalSignOutEscalatesOverScopedMarkerAndRecoversKeylessBinWithoutLockout() {
+        val root = Files.createTempDirectory("kodera-global-marker-keyless").toFile()
+        val sessionDir = SessionStorage.sessionDirectory(root)
+        val oidcKeys = HashMap<String, SoftwareKeys>()
+        val knownKeys = SoftwareKeys()
+        val vaultKeys = HashMap<String, SoftwareKeys>()
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val immediate = Executor { it.run() }
+
+        fun makeStore() = EncryptedMultiIssuerOidcStore(
+            oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+            issuerKeys = { h -> oidcKeys.getOrPut(h) { SoftwareKeys() } },
+            knownSpacesFile = SessionStorage.knownSpacesFile(root),
+            knownSpacesKeys = knownKeys,
+        )
+        fun makeVault() = RustSessionVault(
+            directory = SessionStorage.vaultV2Directory(root),
+            issuerKeys = { n -> vaultKeys.getOrPut(n) { SoftwareKeys() } },
+            legacyFile = SessionStorage.rustVaultFile(root),
+            legacyKeys = SoftwareKeys(),
+        )
+        try {
+            // Part A: Pre-existing scoped v2 marker MUST escalate to global ("1") when global signOut() starts.
+            val markerFile = SessionStorage.unwipedMarkerFile(sessionDir)
+            markerFile.parentFile?.mkdirs()
+            markerFile.writeText("v2\n$issuerCommunity\n${orgCommunity.id}\n")
+
+            val storeA = makeStore()
+            var failFirstWipe = true
+            val failingVault = RustSessionVault(
+                directory = SessionStorage.vaultV2Directory(root),
+                issuerKeys = { n ->
+                    val backing = vaultKeys.getOrPut(n) { SoftwareKeys() }
+                    object : SessionKeys {
+                        override fun existing() = backing.existing()
+                        override fun getOrCreate() = backing.getOrCreate()
+                        override fun destroy() {
+                            if (failFirstWipe) throw java.security.GeneralSecurityException("transient key destroy fail")
+                            backing.destroy()
+                        }
+                    }
+                },
+                legacyFile = SessionStorage.rustVaultFile(root),
+                legacyKeys = SoftwareKeys(),
+            )
+            val serviceA = KoderaSignInService(config, storeA, TestBackend())
+            val controllerA = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = serviceA,
+                main = immediate,
+                onMainThread = { true },
+                workers = immediate,
+                fetchMember = {
+                    MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", listOf(orgBeta)))
+                },
+                fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                rustSessionVault = failingVault,
+                sessionStateDir = sessionDir,
+            )
+            controllerA.onForeground()
+            // Enter directly so pre-seeded scoped marker stays on disk before global signOut().
+            val ownerBeta = serviceA.signInAccepted(issuerBeta)
+            controllerA.enter(ownerBeta, refreshFirst = false)
+            val bBeta = SessionVaultBinding(issuerBeta, VaultAccount("beta-corp.kodera.test", "@a:beta-corp.kodera.test"), orgBeta.id, "dev-1")
+            val sBeta = PersistedMatrixSession(url(ConnectionPolicy.HTTPS, "beta-corp.kodera.test"), "beta-corp.kodera.test", "@a:beta-corp.kodera.test", "KDR2", "tok-b", null)
+            assertTrue(failingVault.sealIfActive(sBeta.encodeVaultBytes(), bBeta) { true })
+
+            controllerA.signOut()
+            assertTrue("Global marker persists when wipe fails", markerFile.isFile)
+            val markerLines = markerFile.readLines()
+            assertEquals("Scoped v2 marker MUST escalate to global '1'", "1", markerLines.first())
+            assertTrue("Existing legacy org ID preserved during escalation", orgCommunity.id in markerLines)
+            controllerA.close()
+
+            // Part B: Simulate crash mid-global-sign-out where Community's key was destroyed leaving a keyless .bin,
+            // while Beta still has a valid grant + KDV2 entry. Recovery MUST complete cleanly without permanent lockout!
+            failFirstWipe = false
+            val storeSeed = makeStore()
+            val seedService = KoderaSignInService(config, storeSeed, TestBackend())
+            seedService.signInAccepted(issuerBeta)
+            seedService.signInAccepted(issuerCommunity)
+            // Destroy Community's key while leaving its .bin file on disk (active_issuer points to Community!).
+            val commHash = io.kodera.android.client.OidcIssuerKey.sha256Hex(issuerCommunity)
+            oidcKeys.getValue(commHash).destroy()
+            markerFile.writeText("1\n")
+
+            val storeRecover = makeStore()
+            val vaultRecover = makeVault()
+            val serviceRecover = KoderaSignInService(config, storeRecover, TestBackend())
+            val controllerRecover = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = serviceRecover,
+                main = immediate,
+                onMainThread = { true },
+                workers = immediate,
+                rustSessionVault = vaultRecover,
+                sessionStateDir = sessionDir,
+            )
+            controllerRecover.start()
+            assertEquals(SessionPhase.SignedOut, controllerRecover.phase)
+            assertNull("No permanent lockout notice after keyless .bin recovery", controllerRecover.notice)
+            assertFalse("Keyless .bin AND sibling .bin wiped", storeRecover.hasAnyStoredGrantFile())
+            assertFalse("Global marker cleared", markerFile.exists())
+            assertNull("Beta KDV2 wiped", vaultRecover.open(bBeta)?.session)
+            controllerRecover.close()
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun leaveCallGuardSecondSwitchAwaitsInFlightTeardownAndRejectedExecutorFailsClosed() {
+        val disconnectEntered = CountDownLatch(1)
+        val releaseDisconnect = CountDownLatch(1)
+        val blockingVoiceMedia = object : VoiceMediaEngine {
+            val disconnectCount = AtomicInteger(0)
+            override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult =
+                VoiceMediaConnectResult(handle = Any(), microphonePublished = publishMicrophone)
+            override fun setMicrophoneEnabled(handle: Any, enabled: Boolean) = true
+            override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+            override fun setCameraEnabled(handle: Any, enabled: Boolean, facing: VoiceCameraFacing) = true
+            override fun disconnect(handle: Any) {
+                disconnectEntered.countDown()
+                releaseDisconnect.await(5, TimeUnit.SECONDS)
+                disconnectCount.incrementAndGet()
+            }
+        }
+        val grantProvider = VoiceCallGrantProvider { target ->
+            RoomAccessOutcome.Granted(RoomGrant("wss://livekit.kodera.test", "lk-${target.channelId}", listenOnly = false))
+        }
+        newFixture(voiceMedia = blockingVoiceMedia, voiceGrantProvider = grantProvider).use { f ->
+            f.controller.start()
+            f.controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            f.controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+            val commSpace = f.controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+            val acmeSpace = f.controller.knownSpaces.first { it.organisationId == orgSharedAcme.id }
+            val betaSpace = f.controller.knownSpaces.first { it.organisationId == orgBeta.id }
+            f.controller.requestSwitchSpace(commSpace)
+            assertEquals(orgCommunity.id, (f.controller.workspace as WorkspaceViewState.Loaded).snapshot.organisationId)
+
+            f.controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+            waitUntil { f.controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED }
+
+            // 1. Request switch to Acme -> confirm -> voiceCallSnapshot clears to IDLE while media teardown is STILL running!
+            f.controller.requestSwitchSpace(acmeSpace)
+            f.controller.confirmLeaveCallAndSwitchSpace()
+            assertTrue("Media disconnect started", disconnectEntered.await(5, TimeUnit.SECONDS))
+            assertFalse("Snapshot already IDLE while media teardown is still blocked", f.controller.voiceCallSnapshot.isActive)
+
+            // 2. Second switch to Beta while teardown is in flight MUST NOT bypass the barrier!
+            f.controller.requestSwitchSpace(betaSpace)
+            assertEquals(
+                "Second switch must wait for in-flight media teardown before activating Beta",
+                orgCommunity.id,
+                (f.controller.workspace as WorkspaceViewState.Loaded).snapshot.organisationId,
+            )
+
+            // 3. Release media teardown -> ONLY latest target (Beta) activates AFTER disconnect finishes!
+            releaseDisconnect.countDown()
+            waitUntil { (f.controller.workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId == orgBeta.id }
+            assertEquals(1, blockingVoiceMedia.disconnectCount.get())
+        }
+
+        // 4. Direct fail-closed proof: VoiceCallSession with rejecting mediaExecutor reports false on disconnectForSessionEndAsync!
+        var acceptMedia = true
+        val flakyMediaExecutor = Executor { task ->
+            if (!acceptMedia) throw java.util.concurrent.RejectedExecutionException("media executor saturated")
+            task.run()
+        }
+        val session = VoiceCallSession(
+            grantProvider = grantProvider,
+            mediaEngine = RecordingVoiceMedia(),
+            systemBridge = VoiceSystemCallBridge.NoOp,
+            workerExecutor = Executor { it.run() },
+            mediaExecutor = flakyMediaExecutor,
+        )
+        session.join(VoiceCallTarget(orgCommunity.id, voiceChan.id, voiceChan.name, "!r:kodera.test"))
+        assertEquals(VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+        acceptMedia = false
+        var teardownOk: Boolean? = null
+        session.disconnectForSessionEndAsync { teardownOk = it }
+        assertEquals("Rejected media teardown with live handle MUST fail closed (false)", false, teardownOk)
+        session.close()
+    }
+
+    @Test fun scopedCompositeKeyIsolationInactiveSubjectBindingTombstoneSelectionAndRefusedRefreshSiblingSwitch() {
+        val root = Files.createTempDirectory("kodera-scoped-isolation-r3").toFile()
+        val sessionDir = SessionStorage.sessionDirectory(root)
+        val store = InMemoryOidcSessionStore()
+        val vaultKeys = HashMap<String, SoftwareKeys>()
+        val vault = RustSessionVault(
+            directory = SessionStorage.vaultV2Directory(root),
+            issuerKeys = { n -> vaultKeys.getOrPut(n) { SoftwareKeys() } },
+            legacyFile = SessionStorage.rustVaultFile(root),
+            legacyKeys = SoftwareKeys(),
+        )
+        val deviceFile = SessionStorage.vaultDeviceIdFile(sessionDir).apply { parentFile?.mkdirs(); writeText("01935800-0000-7000-8000-0000000000aa") }
+        val pushFile = SessionStorage.pushDeviceIdFile(sessionDir).apply { writeText("push-dev-shared-1") }
+        val sharedOrgId = "99999999-9999-4999-8999-999999999999"
+        val orgBetaSameId = MemberOrganisation(sharedOrgId, "beta-corp", "Beta SameId", "beta-sa", "member", "active")
+        val orgCommSameId = MemberOrganisation(sharedOrgId, "comm-same", "Comm SameId", "community", "member", "active")
+
+        var refuseBetaRefresh = false
+        val backend = object : AuthorizationBackend {
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                StoredGrant(issuer.issuer, "grant-${issuer.realm}", subject = "sub-${issuer.realm}")
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken {
+                if (refuseBetaRefresh && grant.issuer == issuerBeta) {
+                    throw io.kodera.android.client.BackendException(io.kodera.android.client.BackendFailure.REFUSED)
+                }
+                return FreshToken("tok-${grant.state}", grant)
+            }
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+            override fun authenticatedSubject(grant: StoredGrant): String = "sub-${grant.state}"
+        }
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, backend)
+        val immediate = Executor { it.run() }
+
+        fun makeController(svc: KoderaSignInService) = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = svc,
+            main = immediate,
+            onMainThread = { true },
+            workers = immediate,
+            fetchMember = {
+                val activeIssuer = svc.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBetaSameId)
+                else listOf(orgCommunity, orgSharedAcme, orgCommSameId)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            rustSessionVault = vault,
+            sessionStateDir = sessionDir,
+        )
+        try {
+            val c1 = makeController(service)
+            c1.onForeground()
+            c1.start()
+            c1.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            val commSubject = checkNotNull(service.storedSubjectForIssuer(issuerCommunity))
+            // Seed Matrix KDV2 slots for Community's two shared-realm orgs under Community's subject.
+            val bComm = SessionVaultBinding(issuerCommunity, VaultAccount("community.kodera.test", "@$commSubject:community.kodera.test"), orgCommunity.id, deviceFile.readText())
+            val bAcme = SessionVaultBinding(issuerCommunity, VaultAccount("acme-shared.kodera.test", "@$commSubject:acme-shared.kodera.test"), orgSharedAcme.id, deviceFile.readText())
+            assertTrue(vault.sealIfActive(PersistedMatrixSession(url(ConnectionPolicy.HTTPS, "community.kodera.test"), "community.kodera.test", "@$commSubject:community.kodera.test", "KDR1", "tok-comm", null).encodeVaultBytes(), bComm) { true })
+            assertTrue(vault.sealIfActive(PersistedMatrixSession(url(ConnectionPolicy.HTTPS, "acme-shared.kodera.test"), "acme-shared.kodera.test", "@$commSubject:acme-shared.kodera.test", "KDR2", "tok-acme", null).encodeVaultBytes(), bAcme) { true })
+
+            // Switch to Beta (different issuer with SAME orgId = sharedOrgId AND different subject!).
+            c1.signInAdditionalSpace(issuerBeta, orgBetaSameId.id, orgBetaSameId.slug)
+            assertEquals(issuerBeta, (c1.phase as SessionPhase.SignedIn).session.issuer)
+
+            // Part B: While Beta is active (subject = sub-grant-beta-sa), sign out inactive shared-realm orgSharedAcme
+            // on issuerCommunity -> MUST wipe orgSharedAcme's KDV2 slot using issuerCommunity's own subject!
+            c1.signOutWorkspace(orgSharedAcme.id, issuerCommunity)
+            assertNull("Inactive shared-realm Matrix slot retired using target issuer subject", vault.open(bAcme)?.session)
+            assertEquals("Sibling Community slot preserved", "tok-comm", vault.open(bComm)?.session?.accessToken)
+            assertTrue("Community OIDC grant preserved", store.hasStoredGrant(issuerCommunity))
+
+            // Part A: Retiring dedicated Beta (sharedOrgId on issuerBeta) MUST NOT remove orgCommSameId (sharedOrgId on issuerCommunity)!
+            c1.signOutWorkspace(orgBetaSameId.id, issuerBeta)
+            assertFalse("Beta OIDC grant retired", store.hasStoredGrant(issuerBeta))
+            assertTrue(
+                "Composite-key isolation: orgCommSameId on issuerCommunity survives Beta retirement with same orgId",
+                c1.knownSpaces.any { it.organisationId == sharedOrgId && it.issuer == issuerCommunity },
+            )
+            assertEquals("Switched cleanly to remaining Community issuer", issuerCommunity, (c1.phase as SessionPhase.SignedIn).session.issuer)
+
+            // Part C: Tombstone orgCommunity (which is FIRST in /me), then restart with preferredOrganisationId == null ->
+            // /me MUST exclude tombstoned orgCommunity BEFORE automatic selection and pick orgCommSameId instead!
+            c1.signOutWorkspace(orgCommunity.id, issuerCommunity)
+            assertFalse(c1.knownSpaces.any { it.organisationId == orgCommunity.id })
+            c1.close()
+
+            // Clear activeOrganisationId in store so cold start exercises automatic /me org selection!
+            store.saveKnownSpaces(store.loadKnownSpaces().copy(activeOrganisationId = null))
+            val service2 = KoderaSignInService(config, store, backend)
+            val c2 = makeController(service2)
+            c2.onForeground()
+            c2.start()
+            assertEquals(
+                "Tombstoned default orgCommunity must NOT be auto-selected on /me",
+                sharedOrgId,
+                (c2.workspace as WorkspaceViewState.Loaded).snapshot.organisationId,
+            )
+            assertFalse("Tombstoned orgCommunity must not reappear in knownSpaces", c2.knownSpaces.any { it.organisationId == orgCommunity.id })
+
+            // Part D: Refused refresh on active Beta while valid Community sibling exists -> marks Beta needsReauth,
+            // preserves push-device-id.txt, and switches cleanly to Community instead of stranding user in SignedOut!
+            c2.signInAdditionalSpace(issuerBeta, orgBetaSameId.id, orgBetaSameId.slug)
+            assertEquals(issuerBeta, (c2.phase as SessionPhase.SignedIn).session.issuer)
+            refuseBetaRefresh = true
+            try {
+                checkNotNull(service2.captureAcceptedOwner()).refresh()
+            } catch (_: io.kodera.android.client.AccessTokenException) { }
+            assertEquals(
+                "Refused refresh on Beta with healthy Community sibling switches to Community",
+                issuerCommunity,
+                (c2.phase as SessionPhase.SignedIn).session.issuer,
+            )
+            assertTrue("Shared push device ID preserved when valid sibling remains", pushFile.isFile)
+            assertTrue(
+                "Refused Beta space marked needsReauth",
+                c2.knownSpaces.first { it.issuer == issuerBeta }.needsReauth,
+            )
+            c2.close()
+        } finally {
             root.deleteRecursively()
         }
     }

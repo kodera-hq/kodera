@@ -126,7 +126,7 @@ class SessionStorageTests {
         assertFalse(issuer.alias == legacy.alias)
         assertEquals("AndroidKeyStore", KeystoreSessionKeys.PROVIDER)
         assertEquals("vault-v2", SessionStorage.vaultV2Directory(filesDir).name)
-        val issuerHash = OidcIssuerKey.sha256Hex(url("https", "id.kodera.test/realms/acme"))
+        val issuerHash = OidcIssuerKey.sha256Hex(url("https", "id.kodera.test/realms/acme-sa"))
         val oidcKey = SessionStorage.oidcIssuerKeys(issuerHash) as KeystoreSessionKeys
         assertEquals(SessionStorage.OIDC_ISSUER_KEY_ALIAS_PREFIX + issuerHash, oidcKey.alias)
         assertTrue(oidcKey.alias.startsWith("io.kodera.app.oidc_issuer."))
@@ -172,7 +172,7 @@ class SessionStorageTests {
         val root = Files.createTempDirectory("kodera-oidc-store").toFile()
         try {
             val issuerA = url("https", "id.kodera.test/realms/community")
-            val issuerB = url("https", "id.kodera.test/realms/acme")
+            val issuerB = url("https", "id.kodera.test/realms/acme-sa")
             val keysByHash = HashMap<String, SoftwareKeyRing>()
             val knownSpacesKeys = SoftwareKeyRing()
             val store = EncryptedMultiIssuerOidcStore(
@@ -226,7 +226,7 @@ class SessionStorageTests {
         val root = Files.createTempDirectory("kodera-oidc-aad").toFile()
         try {
             val issuerA = url("https", "id.kodera.test/realms/alpha")
-            val issuerB = url("https", "id.kodera.test/realms/beta")
+            val issuerB = url("https", "id.kodera.test/realms/beta-sa")
             // Deliberately share the EXACT SAME AES key across both issuers to prove AEAD AAD
             // alone rejects cross-issuer file swap / replay fail-closed!
             val sharedKey = SoftwareKeyRing()
@@ -443,6 +443,168 @@ class SessionStorageTests {
             assertEquals(listOf("community", "beta-org"), loaded.spaces.map { it.slug })
             assertEquals(emojiOrgName, loaded.spaces.first().name)
             assertEquals("Beta Healthy", loaded.spaces.last().name)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun transientLegacyAndReplacementKeystoreErrorsPreserveBothCopiesWithoutDestruction() {
+        val root = Files.createTempDirectory("kodera-oidc-transient-migrate").toFile()
+        try {
+            val issuer = url("https", "id.kodera.test/realms/community")
+            val hash = OidcIssuerKey.sha256Hex(issuer)
+            val legacyBytes = """{"version":1,"issuer":"$issuer","state":"legacy-grant"}""".toByteArray()
+            val replacementBytes = """{"version":1,"issuer":"$issuer","state":"newer-grant"}""".toByteArray()
+            val legacyFile = SessionStorage.sessionFile(root)
+            val legacyBacking = SoftwareKeyRing()
+            val targetBacking = SoftwareKeyRing()
+            var failLegacyKeystore = true
+            var failTargetKeystore = false
+            val flakyLegacyKeys = object : SessionKeys {
+                override fun existing() = if (failLegacyKeystore) throw java.security.GeneralSecurityException("keystore locked") else legacyBacking.existing()
+                override fun getOrCreate() = legacyBacking.getOrCreate()
+                override fun destroy() = legacyBacking.destroy()
+            }
+            val flakyTargetKeys = object : SessionKeys {
+                override fun existing() = if (failTargetKeystore) throw java.security.GeneralSecurityException("keystore locked") else targetBacking.existing()
+                override fun getOrCreate() = targetBacking.getOrCreate()
+                override fun destroy() = targetBacking.destroy()
+            }
+            EncryptedFileTokenStore(legacyFile, legacyBacking).save(legacyBytes)
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { h -> if (h == hash) flakyTargetKeys else SoftwareKeyRing() },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = SoftwareKeyRing(),
+                legacyFile = legacyFile,
+                legacyKeys = flakyLegacyKeys,
+            )
+            // Seed a healthy newer replacement grant under the per-issuer target slot too.
+            store.save(issuer, replacementBytes)
+
+            // 1. Transient Keystore outage on legacy read MUST propagate as isTransient=true and preserve legacy + replacement!
+            try {
+                store.migrateLegacyIfNeeded()
+                fail("Expected transient TokenStoreException on legacy Keystore outage")
+            } catch (error: TokenStoreException) {
+                assertTrue("Legacy Keystore outage must be transient", error.isTransient)
+            }
+            assertTrue("Legacy file preserved", legacyFile.isFile)
+            assertEquals(0, legacyBacking.destroyed)
+            assertArrayEquals(replacementBytes, store.load(issuer))
+
+            // 2. Legacy readable, but transient Keystore outage on existing replacement read MUST propagate
+            //    as isTransient=true and NEVER overwrite the healthy replacement or wipe legacy!
+            failLegacyKeystore = false
+            failTargetKeystore = true
+            try {
+                store.migrateLegacyIfNeeded()
+                fail("Expected transient TokenStoreException on replacement Keystore outage")
+            } catch (error: TokenStoreException) {
+                assertTrue("Replacement Keystore outage must be transient", error.isTransient)
+            }
+            assertTrue("Legacy file preserved while replacement unreadable", legacyFile.isFile)
+            assertEquals(0, legacyBacking.destroyed)
+
+            // 3. Once Keystore recovers, migration verifies healthy replacement and retires legacy cleanly WITHOUT overwriting replacement!
+            failTargetKeystore = false
+            store.migrateLegacyIfNeeded()
+            assertFalse("Legacy retired once replacement authenticated", legacyFile.exists())
+            assertArrayEquals("Healthy newer replacement preserved", replacementBytes, store.load(issuer))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun strictWipeAllAggregatesKeyDestroyAndSyncFailuresAndRetriesCleanly() {
+        val root = Files.createTempDirectory("kodera-oidc-strict-wipeall").toFile()
+        try {
+            val issuerA = url("https", "id.kodera.test/realms/community")
+            val hashA = OidcIssuerKey.sha256Hex(issuerA)
+            val backingA = SoftwareKeyRing()
+            val knownBacking = SoftwareKeyRing()
+            var failKeyDestroy = true
+            var failDirSync = false
+            val flakyKeyA = object : SessionKeys {
+                override fun existing() = backingA.existing()
+                override fun getOrCreate() = backingA.getOrCreate()
+                override fun destroy() {
+                    if (failKeyDestroy) throw java.security.GeneralSecurityException("keystore destroy refused")
+                    backingA.destroy()
+                }
+            }
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { h -> if (h == hashA) flakyKeyA else SoftwareKeyRing() },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = knownBacking,
+                syncDir = { if (failDirSync) throw java.io.IOException("injected fsync failure") },
+            )
+            store.save(issuerA, """{"version":1,"issuer":"$issuerA","state":"secret"}""".toByteArray())
+
+            // 1. Keystore alias destruction failure MUST fail wipeAll() and leave durable .key-retire retry marker.
+            try {
+                store.wipeAll()
+                fail("wipeAll must fail when Keystore alias destruction fails")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+            }
+            assertTrue(
+                "Durable key-retire retry record preserved",
+                File(SessionStorage.oidcIssuersDirectory(root), "$hashA.key-retire").isFile,
+            )
+
+            // 2. Keystore recovers, but directory fsync fails -> wipeAll MUST still report failure!
+            failKeyDestroy = false
+            failDirSync = true
+            try {
+                store.wipeAll()
+                fail("wipeAll must fail when directory fsync fails")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+            }
+            assertEquals("Surviving alias destroyed on retry via .key-retire", 1, backingA.destroyed)
+
+            // 3. Once sync recovers, wipeAll completes cleanly with zero leftover files.
+            failDirSync = false
+            store.wipeAll()
+            assertFalse(store.hasAnyStoredGrantFile())
+            assertTrue(SessionStorage.oidcIssuersDirectory(root).listFiles().orEmpty().isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun saveKnownSpacesTransactionallyPreservesStoredKnownIssuersInventory() {
+        val root = Files.createTempDirectory("kodera-oidc-inventory-merge").toFile()
+        try {
+            val issuerA = url("https", "id.kodera.test/realms/community")
+            val issuerB = url("https", "id.kodera.test/realms/beta-sa")
+            val keysByHash = HashMap<String, SoftwareKeyRing>()
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { h -> keysByHash.getOrPut(h) { SoftwareKeyRing() } },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = SoftwareKeyRing(),
+            )
+            store.save(issuerA, """{"version":1,"issuer":"$issuerA","state":"a"}""".toByteArray())
+            store.save(issuerB, """{"version":1,"issuer":"$issuerB","state":"b"}""".toByteArray())
+            assertEquals(setOf(issuerA, issuerB), store.storedIssuers())
+
+            // Save a directory snapshot mentioning ONLY issuerA (e.g., before issuerB's space was merged).
+            store.saveKnownSpaces(
+                KnownSpaceDirectory(
+                    activeIssuer = issuerA,
+                    activeOrganisationId = "01935800-0000-7000-8000-000000000001",
+                    spaces = listOf(
+                        KnownSpace("01935800-0000-7000-8000-000000000001", "community", "Community", issuerA, "community", true)
+                    ),
+                    knownIssuers = setOf(issuerA),
+                )
+            )
+            // On-disk issuerB still has a .bin grant file -> transactional merge MUST preserve it in knownIssuers!
+            assertEquals(setOf(issuerA, issuerB), store.storedIssuers())
+            assertTrue(issuerB in store.loadKnownSpaces().knownIssuers)
         } finally {
             root.deleteRecursively()
         }

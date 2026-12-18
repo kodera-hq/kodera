@@ -3,6 +3,7 @@ package io.kodera.android.client
 import java.io.File
 import java.io.IOException
 import java.security.GeneralSecurityException
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -53,18 +54,34 @@ class EncryptedFileTokenStore(private val file: File, private val keys: SessionK
 
     override fun load(): ByteArray? = synchronized(lock) {
         if (!file.exists()) return null
-        val sealed = try { file.readBytes() } catch (_: IOException) { throw TokenStoreException("unreadable") }
+        val sealed = try {
+            file.readBytes()
+        } catch (_: IOException) {
+            throw TokenStoreException("unreadable", isTransient = true)
+        } catch (_: SecurityException) {
+            throw TokenStoreException("unreadable", isTransient = true)
+        }
         if (sealed.size < 2 + IV_BYTES + TAG_BYTES || sealed.size > MAX_BYTES || sealed[0] != VERSION ||
-            sealed[1].toInt() != IV_BYTES) throw TokenStoreException("unrecognised")
-        val key = try { keys.existing() } catch (_: GeneralSecurityException) { null } catch (_: RuntimeException) { null }
-            ?: throw TokenStoreException("no key")
+            sealed[1].toInt() != IV_BYTES) throw TokenStoreException("unrecognised", isTransient = false)
+        val key = try {
+            keys.existing()
+        } catch (_: GeneralSecurityException) {
+            throw TokenStoreException("keystore unavailable", isTransient = true)
+        } catch (_: RuntimeException) {
+            throw TokenStoreException("keystore unavailable", isTransient = true)
+        } ?: throw TokenStoreException("no key", isTransient = false)
         try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, sealed, 2, IV_BYTES))
             cipher.updateAAD(AAD)
             cipher.doFinal(sealed, 2 + IV_BYTES, sealed.size - 2 - IV_BYTES)
-        } catch (_: GeneralSecurityException) { throw TokenStoreException("unsealable") }
-        catch (_: RuntimeException) { throw TokenStoreException("unsealable") }
+        } catch (_: AEADBadTagException) {
+            throw TokenStoreException("unsealable", isTransient = false)
+        } catch (_: GeneralSecurityException) {
+            throw TokenStoreException("keystore unavailable", isTransient = true)
+        } catch (_: RuntimeException) {
+            throw TokenStoreException("keystore unavailable", isTransient = true)
+        }
     }
 
     override fun save(data: ByteArray): Unit = synchronized(lock) {
@@ -72,19 +89,27 @@ class EncryptedFileTokenStore(private val file: File, private val keys: SessionK
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, keys.getOrCreate())
             val iv = cipher.iv
-            if (iv == null || iv.size != IV_BYTES) throw TokenStoreException("unexpected iv")
+            if (iv == null || iv.size != IV_BYTES) throw TokenStoreException("unexpected iv", isTransient = true)
             cipher.updateAAD(AAD)
             byteArrayOf(VERSION, IV_BYTES.toByte()) + iv + cipher.doFinal(data)
-        } catch (_: GeneralSecurityException) { throw TokenStoreException("unsealable") }
-        catch (_: RuntimeException) { throw TokenStoreException("unsealable") }
-        if (sealed.size > MAX_BYTES) throw TokenStoreException("too large")
+        } catch (error: TokenStoreException) {
+            throw error
+        } catch (_: GeneralSecurityException) {
+            throw TokenStoreException("unsealable", isTransient = true)
+        } catch (_: RuntimeException) {
+            throw TokenStoreException("unsealable", isTransient = true)
+        }
+        if (sealed.size > MAX_BYTES) throw TokenStoreException("too large", isTransient = false)
         try {
             file.parentFile?.mkdirs()
             pending.writeBytes(sealed)
             if (!pending.renameTo(file)) throw IOException("rename")
         } catch (_: IOException) {
             pending.delete()
-            throw TokenStoreException("unwritable")
+            throw TokenStoreException("unwritable", isTransient = true)
+        } catch (_: SecurityException) {
+            pending.delete()
+            throw TokenStoreException("unwritable", isTransient = true)
         }
     }
 
@@ -93,7 +118,7 @@ class EncryptedFileTokenStore(private val file: File, private val keys: SessionK
         try { keys.destroy() } catch (_: GeneralSecurityException) { } catch (_: RuntimeException) { }
         pending.delete()
         val removed = !file.exists() || file.delete()
-        if (!removed) throw TokenStoreException("not removed")
+        if (!removed) throw TokenStoreException("not removed", isTransient = true)
     }
 
     private companion object {

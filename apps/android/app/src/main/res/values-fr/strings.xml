@@ -725,6 +725,7 @@
     <string name="space_needs_reauth_status">Connexion requise</string>
     <plurals name="space_unread_count">
         <item quantity="one">%1$d non lu</item>
+        <item quantity="many">%1$d non lus</item>
         <item quantity="other">%1$d non lus</item>
     </plurals>
     <string name="space_leave_call_title">Quitter l’appel ?</string>

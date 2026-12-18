@@ -973,8 +973,10 @@ class VoiceCallSession private constructor(
     /**
      * Tears down the active voice/video session and invokes [onComplete] ONLY AFTER Telecom/FGS
      * end AND serial [mediaExecutor] camera shutdown + room disconnect have completed.
+     * Passes `true` when media teardown completed cleanly, or `false` (fail closed) if scheduling
+     * media teardown was rejected while a live handle existed.
      */
-    fun disconnectForSessionEndAsync(onComplete: (() -> Unit)?) {
+    fun disconnectForSessionEndAsync(onComplete: ((Boolean) -> Unit)?) {
         val prevCallId: String?
         val prevHandle: Any?
         synchronized(lock) {
@@ -1832,7 +1834,7 @@ class VoiceCallSession private constructor(
         }
     }
 
-    private fun teardownHandleAsync(callId: String?, handle: Any?, onComplete: (() -> Unit)? = null) {
+    private fun teardownHandleAsync(callId: String?, handle: Any?, onComplete: ((Boolean) -> Unit)? = null) {
         if (callId != null) {
             runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
             runCatching { systemBridge.endVoiceRoomCall(callId) }
@@ -1846,13 +1848,14 @@ class VoiceCallSession private constructor(
                             runCatching { mediaEngine.disconnect(handle) }
                         }
                     } finally {
-                        onComplete?.let { cb -> runCatching { cb() } }
+                        onComplete?.let { cb -> runCatching { cb(true) } }
                     }
                 }
                 true
             }.getOrDefault(false)
             if (!submitted) {
-                onComplete?.let { cb -> runCatching { cb() } }
+                // Fail closed when a live handle exists and media teardown could not be scheduled.
+                onComplete?.let { cb -> runCatching { cb(handle == null) } }
             }
         }
     }

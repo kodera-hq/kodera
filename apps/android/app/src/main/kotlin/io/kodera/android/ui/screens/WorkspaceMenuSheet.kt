@@ -78,7 +78,7 @@ internal fun WorkspaceMenuSheet(
             KListGroup(header = stringResource(R.string.space_switcher_heading)) {
                 orderedSpaces.forEachIndexed { index, space ->
                     if (index > 0) KListDivider()
-                    val isActive = space.spaceKey == activeSpaceKey
+                    val isActive = runCatching { space.spaceKey }.getOrNull() == activeSpaceKey
                     val value = when {
                         isActive -> stringResource(R.string.space_active_status)
                         space.needsReauth -> stringResource(R.string.space_needs_reauth_status)

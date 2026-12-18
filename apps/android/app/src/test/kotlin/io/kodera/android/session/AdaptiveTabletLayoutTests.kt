@@ -47,15 +47,15 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AdaptiveTabletLayoutTests : DebugComposeTest() {
     private val issuerA = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/community")
-    private val issuerB = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/beta")
+    private val issuerB = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/beta-sa")
 
     private val sampleSpaces = listOf(
         KnownSpace(
             organisationId = "01935800-0000-7000-8000-000000000002",
-            slug = "beta",
+            slug = "beta-sa",
             name = "Beta Corp",
             issuer = issuerB,
-            realm = "beta",
+            realm = "beta-sa",
             isDefaultCommunity = false,
             lastKnownUnreadCount = 4,
             needsReauth = true,
@@ -117,8 +117,8 @@ class AdaptiveTabletLayoutTests : DebugComposeTest() {
         compose.onNodeWithTag("conversation_detail_pane").assertIsDisplayed()
         compose.onNodeWithTag("split_view_empty_pane").assertIsDisplayed()
         // Inactive space shows unread badge and re-auth indicator on the rail.
-        compose.onNodeWithTag("space_rail_unread_beta", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithTag("space_rail_reauth_beta", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("space_rail_unread_beta-sa", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("space_rail_reauth_beta-sa", useUnmergedTree = true).assertIsDisplayed()
 
         // Selecting a channel renders conversation in the 3rd pane while keeping all 3 panes visible.
         compose.onNodeWithText("General").performClick()
@@ -128,8 +128,8 @@ class AdaptiveTabletLayoutTests : DebugComposeTest() {
         compose.onNodeWithTag("split_view_empty_pane").assertDoesNotExist()
 
         // Clicking a space tile and + Join invokes callbacks cleanly.
-        compose.onNodeWithTag("space_rail_item_beta").performClick()
-        assertEquals("beta", selectedSpace?.slug)
+        compose.onNodeWithTag("space_rail_item_beta-sa").performClick()
+        assertEquals("beta-sa", selectedSpace?.slug)
         compose.onNodeWithTag("space_rail_join").performClick()
         assertEquals(1, joinClicks)
     }
@@ -399,5 +399,90 @@ class AdaptiveTabletLayoutTests : DebugComposeTest() {
         val frRes = baseContext.createConfigurationContext(frConfig).resources
         assertEquals("1 non lu", frRes.getQuantityString(R.plurals.space_unread_count, 1, 1))
         assertEquals("2 non lus", frRes.getQuantityString(R.plurals.space_unread_count, 2, 2))
+    }
+
+    @Test fun blockingStateRecoverySwitcherAppearsWithSingleHealthySiblingWhenSecondIssuerFailsMe() {
+        var selectedSpace by mutableStateOf<KnownSpace?>(null)
+        // Directory contains ONLY the 1 healthy Community sibling because newly added issuerB failed /me before insertion!
+        val singleHealthySibling = listOf(sampleSpaces.last())
+        compose.setContent {
+            KoderaTheme {
+                Box(Modifier.width(900.dp).fillMaxHeight()) {
+                    SignedInScreen(
+                        member = MemberState.CoreUnavailable,
+                        workspace = WorkspaceViewState.Hidden,
+                        onRetry = {},
+                        onCheckAgain = {},
+                        onWorkspaceRetry = {},
+                        onSignOut = {},
+                        spaces = singleHealthySibling,
+                        activeSpaceKey = null,
+                        activeSpaceIssuer = issuerB,
+                        onSelectSpace = { selectedSpace = it },
+                        directoryPersistenceError = true,
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("directory_persistence_error_banner").assertIsDisplayed()
+        compose.onNodeWithTag("space_rail").assertIsDisplayed()
+        compose.onNodeWithTag("space_rail_item_community").performClick()
+        assertEquals("community", selectedSpace?.slug)
+    }
+
+    @Test fun retiringWorkspaceEvictsBothTabAndConversationSavedStateKeys() {
+        val removedKeys = mutableListOf<Any>()
+        val recordingHolder = object : androidx.compose.runtime.saveable.SaveableStateHolder {
+            @androidx.compose.runtime.Composable
+            override fun SaveableStateProvider(key: Any, content: @androidx.compose.runtime.Composable () -> Unit) {
+                content()
+            }
+            override fun removeState(key: Any) {
+                removedKeys += key
+            }
+        }
+        val orgId = blockingWorkspace().snapshot.organisationId
+        val spacePrefix = "$issuerA|$orgId"
+        val dmScope = requireNotNull(
+            ChannelConversationScope.fromDirect(
+                organisationId = orgId,
+                summary = DirectSummary("!dm-evict:kodera.test", listOf("@bob:kodera.test"), "Bob", 0),
+            )
+        )
+        val conversation = ChannelConversationController(dmScope)
+        var retiredKeys by mutableStateOf<List<String>>(emptyList())
+        compose.setContent {
+            KoderaTheme {
+                Box(Modifier.width(900.dp).fillMaxHeight()) {
+                    SignedInScreen(
+                        member = blockingMember,
+                        workspace = blockingWorkspace(),
+                        onRetry = {},
+                        onCheckAgain = {},
+                        onWorkspaceRetry = {},
+                        onSignOut = {},
+                        activeConversation = conversation,
+                        onCloseChannel = {},
+                        spaces = sampleSpaces,
+                        activeSpaceKey = spacePrefix,
+                        activeSpaceIssuer = issuerA,
+                        saveableStateHolder = recordingHolder,
+                        retiredSpaceSaveKeys = retiredKeys,
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("Bob").assertIsDisplayed()
+        // Retire the space -> BOTH tab keys AND the opened `:conv:` key MUST be evicted!
+        compose.runOnIdle { retiredKeys = listOf(spacePrefix) }
+        compose.waitForIdle()
+        assertEquals(
+            true,
+            removedKeys.contains("$spacePrefix:${WorkspaceTab.CHANNELS.name}"),
+        )
+        assertEquals(
+            true,
+            removedKeys.contains("$spacePrefix:conv:${dmScope.key}"),
+        )
     }
 }

@@ -180,6 +180,19 @@ interface SignInService : AccessTokenProvider {
      * other stored issuer. Returns null if no usable grant exists for [issuer] (re-auth needed).
      */
     fun switchIssuerAccepted(issuer: String): AcceptedOwner? = null
+    /**
+     * Hot-switches only if [shouldCommit] still holds under the service lock immediately BEFORE
+     * mutating the active issuer pointer or retiring the outgoing owner.
+     */
+    fun switchIssuerAccepted(issuer: String, shouldCommit: () -> Boolean): AcceptedOwner? =
+        if (shouldCommit()) switchIssuerAccepted(issuer) else null
+    /**
+     * Advances the global sign-out fence so any in-flight authorization cannot persist or install
+     * a session after global sign-out / account deletion has started.
+     */
+    fun beginGlobalSignOut() {}
+    /** Resolves the authenticated OIDC `sub` bound to [issuer]'s stored grant, or null if absent. */
+    fun storedSubjectForIssuer(issuer: String): String? = null
     /** True if a stored grant currently exists for [issuer]. */
     fun hasStoredGrant(issuer: String): Boolean = false
     /** Retires and wipes only [issuer]'s OIDC grant without touching sibling stored issuers. */

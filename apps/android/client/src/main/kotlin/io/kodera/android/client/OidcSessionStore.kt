@@ -19,6 +19,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.util.Locale
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 
@@ -125,14 +126,31 @@ object OidcIssuerKey {
         }
         val scheme = uri.scheme?.lowercase(Locale.ROOT)
             ?: throw TokenStoreException("invalid issuer")
+        val rawAuthority = uri.rawAuthority
+            ?: throw TokenStoreException("invalid issuer")
         val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
             ?: throw TokenStoreException("invalid issuer")
+        val colonIndex = rawAuthority.indexOf(':')
+        if (colonIndex >= 0) {
+            // Reject empty port (`https://host:/...`), multiple colons, or non-canonical port digits.
+            val rawPort = rawAuthority.substring(colonIndex + 1)
+            if (rawPort.length !in 1..5 || rawPort.first() == '0' || rawPort.any { it !in '0'..'9' }) {
+                throw TokenStoreException("invalid issuer")
+            }
+        }
         val port = uri.port
         if (port < -1 || port == 0 || port > 65535) {
             throw TokenStoreException("invalid issuer")
         }
         val portSegment = when (scheme) {
-            "https" -> if (port == -1 || port == 443) "" else ":$port"
+            "https" -> {
+                try {
+                    IssuerAdmission.validateOrigin("https://$host", loopback)
+                } catch (_: Exception) {
+                    throw TokenStoreException("invalid issuer")
+                }
+                if (port == -1 || port == 443) "" else ":$port"
+            }
             "http" -> {
                 if (!loopback.admitsLoopback) throw TokenStoreException("invalid issuer")
                 val effectivePort = if (port == -1) 80 else port
@@ -145,16 +163,21 @@ object OidcIssuerKey {
             else -> throw TokenStoreException("invalid issuer")
         }
         val rawPath = uri.rawPath.orEmpty()
-        if (rawPath.isNotEmpty()) {
-            if (!rawPath.startsWith("/") || "//" in rawPath || '%' in rawPath) {
-                throw TokenStoreException("invalid issuer")
-            }
-            val segments = rawPath.split('/')
-            if (segments.any { it == "." || it == ".." }) {
-                throw TokenStoreException("invalid issuer")
-            }
+        if (!rawPath.startsWith("/") || "//" in rawPath || '%' in rawPath) {
+            throw TokenStoreException("invalid issuer")
+        }
+        val segments = rawPath.split('/')
+        if (segments.any { it == "." || it == ".." }) {
+            throw TokenStoreException("invalid issuer")
         }
         val normalizedPath = rawPath.trimEnd('/')
+        if (!normalizedPath.startsWith("/realms/")) {
+            throw TokenStoreException("invalid issuer")
+        }
+        val realm = normalizedPath.removePrefix("/realms/")
+        if ('/' in realm || !TrustPolicy.canonicalSlug(realm)) {
+            throw TokenStoreException("invalid issuer")
+        }
         return "$scheme://$host$portSegment$normalizedPath"
     }
 
@@ -234,7 +257,8 @@ class InMemoryOidcSessionStore(
             val bytes = try {
                 legacy.load()
             } catch (error: TokenStoreException) {
-                if (grants.isNotEmpty() && !error.isTransient) {
+                if (error.isTransient) throw error
+                if (grants.isNotEmpty()) {
                     runCatching { legacy.wipe() }
                     return
                 }
@@ -317,6 +341,8 @@ class InMemoryOidcSessionStore(
             val active = directory.activeIssuer?.let { OidcIssuerKey.canonicalize(it, loopback) }
             val ordered = orderKnownSpaces(directory.spaces)
             val issuers = LinkedHashSet<String>()
+            // Transactionally preserve existing knownIssuers that still have stored grants.
+            this.directory.knownIssuers.filterTo(issuers) { grants.containsKey(it) }
             active?.let { issuers += it }
             directory.knownIssuers.mapNotNullTo(issuers) { runCatching { OidcIssuerKey.canonicalize(it, loopback) }.getOrNull() }
             ordered.mapNotNullTo(issuers) { it.canonicalIssuerOrNull(loopback) }
@@ -368,12 +394,14 @@ class EncryptedMultiIssuerOidcStore(
             val legacyBytes = try {
                 store.load()
             } catch (error: TokenStoreException) {
+                // Propagate transient I/O or Keystore availability errors unchanged — never wipe
+                // the recoverable legacy grant or any sibling grants on a transient failure.
+                if (error.isTransient) throw error
                 // Crash-window / orphan recovery: if per-issuer entries already exist on disk and
                 // the legacy file is permanently unreadable (e.g., key destroyed before unlink on
                 // an earlier migration), dispose of ONLY the orphaned legacy file, never siblings.
                 val hasMigratedEntries = listIssuerBinFilesLocked().isNotEmpty()
-                val legacyKeyGone = try { legacyKeys?.existing() == null } catch (_: Exception) { false }
-                if (hasMigratedEntries && (legacyKeyGone || !error.isTransient)) {
+                if (hasMigratedEntries) {
                     runCatching { store.wipe() }
                     runCatching { file.delete() }
                     runCatching { File(file.parentFile, file.name + ".pending").delete() }
@@ -384,16 +412,24 @@ class EncryptedMultiIssuerOidcStore(
             } ?: return
 
             val rawIssuer = extractEnvelopeIssuer(legacyBytes)
-                ?: throw TokenStoreException("unrecognised legacy envelope")
+                ?: throw TokenStoreException("unrecognised legacy envelope", isTransient = false)
             val canonical = OidcIssuerKey.canonicalize(rawIssuer, loopback)
             val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
             val target = File(oidcIssuersDirectory, "$hash.bin")
-            val targetAlreadyValid = target.isFile && try {
-                val existingBytes = unsealFileLocked(target, issuerKeys(hash), issuerAad(canonical))
-                val existingIssuer = extractEnvelopeIssuer(existingBytes)
-                existingIssuer != null &&
-                    runCatching { OidcIssuerKey.canonicalize(existingIssuer, loopback) }.getOrNull() == canonical
-            } catch (_: Exception) {
+            val targetAlreadyValid = if (target.isFile) {
+                try {
+                    val existingBytes = unsealFileLocked(target, issuerKeys(hash), issuerAad(canonical))
+                    val existingIssuer = extractEnvelopeIssuer(existingBytes)
+                    existingIssuer != null &&
+                        runCatching { OidcIssuerKey.canonicalize(existingIssuer, loopback) }.getOrNull() == canonical
+                } catch (error: TokenStoreException) {
+                    // Propagate transient target-read/Keystore errors unchanged — never overwrite an
+                    // existing unreadable replacement or destroy legacy unless authenticated corruption
+                    // is confirmed!
+                    if (error.isTransient) throw error
+                    false
+                }
+            } else {
                 false
             }
             if (!targetAlreadyValid) {
@@ -404,7 +440,7 @@ class EncryptedMultiIssuerOidcStore(
                     throw TokenStoreException("migration verification failed", isTransient = true)
                 }
             }
-            val currentDir = loadKnownSpacesLocked(allowCorruptFallback = true)
+            val currentDir = loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
             val nextDir = currentDir.copy(
                 activeIssuer = currentDir.activeIssuer ?: canonical,
                 knownIssuers = currentDir.knownIssuers + canonical,
@@ -431,7 +467,12 @@ class EncryptedMultiIssuerOidcStore(
         synchronized(lock) {
             val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
             saveCanonicalLocked(canonical, data)
-            val current = loadKnownSpacesLocked(allowCorruptFallback = true)
+            val current = try {
+                loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
+            } catch (_: TokenStoreException) {
+                // Do not overwrite a transiently unreadable directory with an empty snapshot.
+                return
+            }
             if (canonical !in current.knownIssuers) {
                 runCatching { saveKnownSpacesLocked(current.copy(knownIssuers = current.knownIssuers + canonical)) }
             }
@@ -444,60 +485,158 @@ class EncryptedMultiIssuerOidcStore(
             val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
             val file = File(oidcIssuersDirectory, "$hash.bin")
             val pending = File(oidcIssuersDirectory, "$hash.bin.pending")
+            val keyRetire = File(oidcIssuersDirectory, "$hash.key-retire")
+            var ok = true
             // Attempt key destruction first so retained ciphertext is unreadable even if unlink fails.
-            runCatching { issuerKeys(hash).destroy() }
-            runCatching { pending.delete() }
-            val removed = !file.exists() || file.delete()
-            if (oidcIssuersDirectory.exists()) runCatching { syncDir(oidcIssuersDirectory) }
-            val currentDir = loadKnownSpacesLocked(allowCorruptFallback = true)
-            val nextDir = currentDir.copy(
-                activeIssuer = currentDir.activeIssuer?.takeUnless { it == canonical },
-                knownIssuers = currentDir.knownIssuers - canonical,
-            )
-            if (nextDir != currentDir) {
-                runCatching { saveKnownSpacesLocked(nextDir) }
+            val keyDestroyed = try {
+                issuerKeys(hash).destroy()
+                true
+            } catch (_: Exception) {
+                false
             }
-            if (!removed) throw TokenStoreException("not removed", isTransient = true)
+            if (!keyDestroyed) {
+                ok = false
+                recordKeyRetireMarkerLocked(keyRetire)
+            }
+            if (!runCatching { !pending.exists() || pending.delete() }.getOrDefault(false)) ok = false
+            // If key destruction failed and no durable retry marker exists, keep the .bin so retry discovers the alias.
+            if (keyDestroyed || keyRetire.isFile) {
+                if (!runCatching { !file.exists() || file.delete() }.getOrDefault(false)) ok = false
+            }
+            if (keyDestroyed) {
+                if (!runCatching { !keyRetire.exists() || keyRetire.delete() }.getOrDefault(false)) ok = false
+            }
+            if (oidcIssuersDirectory.exists()) {
+                try { syncDir(oidcIssuersDirectory) } catch (_: Exception) { ok = false }
+            }
+            val currentDir = try {
+                loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
+            } catch (_: TokenStoreException) {
+                null
+            }
+            if (currentDir != null) {
+                val nextDir = currentDir.copy(
+                    activeIssuer = currentDir.activeIssuer?.takeUnless { it == canonical },
+                    knownIssuers = currentDir.knownIssuers - canonical,
+                )
+                if (nextDir != currentDir) {
+                    runCatching { saveKnownSpacesLocked(nextDir) }
+                }
+            }
+            if (!ok) throw TokenStoreException("not removed", isTransient = true)
         }
     }
 
     override fun wipeAll() {
         synchronized(lock) {
             var allRemoved = true
-            val knownDirectory = loadKnownSpacesLocked(allowCorruptFallback = true)
+            val knownDirectory = try {
+                loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = false)
+            } catch (_: Exception) {
+                allRemoved = false
+                KnownSpaceDirectory()
+            }
             val keyHashes = LinkedHashSet<String>()
             knownDirectory.activeIssuer?.let { runCatching { keyHashes += OidcIssuerKey.sha256Hex(it, loopback) } }
             knownDirectory.knownIssuers.forEach { runCatching { keyHashes += OidcIssuerKey.sha256Hex(it, loopback) } }
             knownDirectory.spaces.forEach { space ->
                 runCatching { keyHashes += OidcIssuerKey.sha256Hex(space.issuer, loopback) }
             }
-            val existingFiles = try {
-                oidcIssuersDirectory.listFiles().orEmpty()
-            } catch (_: Exception) {
-                allRemoved = false
+            // Distinguish a missing directory from a failed directory enumeration (`listFiles() == null`).
+            val existingFiles: Array<File> = if (!oidcIssuersDirectory.exists()) {
                 emptyArray()
+            } else {
+                val listed = try { oidcIssuersDirectory.listFiles() } catch (_: Exception) { null }
+                if (listed == null) {
+                    allRemoved = false
+                    emptyArray()
+                } else {
+                    listed
+                }
             }
             for (entry in existingFiles) {
-                val stem = entry.name.removeSuffix(".pending").removeSuffix(".bin")
+                val stem = entry.name
+                    .removeSuffix(".pending")
+                    .removeSuffix(".key-retire")
+                    .removeSuffix(".bin")
                 if (OidcIssuerKey.isValidHashHex(stem)) keyHashes += stem
             }
+            val failedKeyHashes = HashSet<String>()
             for (hash in keyHashes) {
-                runCatching { issuerKeys(hash).destroy() }
+                val destroyed = try {
+                    issuerKeys(hash).destroy()
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+                if (!destroyed) {
+                    allRemoved = false
+                    failedKeyHashes += hash
+                    recordKeyRetireMarkerLocked(File(oidcIssuersDirectory, "$hash.key-retire"))
+                }
             }
             for (entry in existingFiles) {
+                val stem = entry.name
+                    .removeSuffix(".pending")
+                    .removeSuffix(".key-retire")
+                    .removeSuffix(".bin")
+                if (stem in failedKeyHashes) {
+                    // Retain the .key-retire marker (or the .bin if marker creation failed) so the
+                    // next wipeAll() retry still discovers and destroys the surviving alias.
+                    if (entry.name == "$stem.key-retire") continue
+                    if (!File(oidcIssuersDirectory, "$stem.key-retire").isFile) continue
+                }
                 val deleted = runCatching { !entry.exists() || entry.deleteRecursively() }.getOrDefault(false)
                 if (!deleted) allRemoved = false
             }
-            if (oidcIssuersDirectory.exists()) runCatching { syncDir(oidcIssuersDirectory) }
+            if (oidcIssuersDirectory.exists()) {
+                try { syncDir(oidcIssuersDirectory) } catch (_: Exception) { allRemoved = false }
+            }
 
-            runCatching { knownSpacesKeys.destroy() }
-            runCatching { File(knownSpacesFile.parentFile, knownSpacesFile.name + ".pending").delete() }
+            val knownKeyDestroyed = try {
+                knownSpacesKeys.destroy()
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (!knownKeyDestroyed) allRemoved = false
+            val knownPending = File(knownSpacesFile.parentFile, knownSpacesFile.name + ".pending")
+            if (!runCatching { !knownPending.exists() || knownPending.delete() }.getOrDefault(false)) {
+                allRemoved = false
+            }
             val knownRemoved = runCatching { !knownSpacesFile.exists() || knownSpacesFile.delete() }.getOrDefault(false)
             if (!knownRemoved) allRemoved = false
-            knownSpacesFile.parentFile?.let { if (it.exists()) runCatching { syncDir(it) } }
+            knownSpacesFile.parentFile?.let { parent ->
+                if (parent.exists()) {
+                    try { syncDir(parent) } catch (_: Exception) { allRemoved = false }
+                }
+            }
 
+            if (legacyKeys != null) {
+                val legacyKeyDestroyed = try {
+                    legacyKeys.destroy()
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+                if (!legacyKeyDestroyed) allRemoved = false
+            }
             try { legacyStore?.wipe() } catch (_: Exception) { allRemoved = false }
             if (!allRemoved) throw TokenStoreException("not removed", isTransient = true)
+        }
+    }
+
+    private fun recordKeyRetireMarkerLocked(marker: File) {
+        runCatching {
+            val parent = marker.parentFile ?: return
+            if (!parent.exists()) parent.mkdirs()
+            FileOutputStream(marker).use { out ->
+                out.write(byteArrayOf(0x31))
+                out.flush()
+                out.fd.sync()
+            }
+            restrictFileOwnerOnly(marker)
+            syncDir(parent)
         }
     }
 
@@ -517,7 +656,7 @@ class EncryptedMultiIssuerOidcStore(
     override fun setActiveIssuer(issuer: String?) {
         synchronized(lock) {
             val canonical = issuer?.let { OidcIssuerKey.canonicalize(it, loopback) }
-            val current = loadKnownSpacesLocked(allowCorruptFallback = true)
+            val current = loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
             val nextIssuers = if (canonical != null) current.knownIssuers + canonical else current.knownIssuers
             if (current.activeIssuer == canonical && current.knownIssuers == nextIssuers) return
             saveKnownSpacesLocked(current.copy(activeIssuer = canonical, knownIssuers = nextIssuers))
@@ -525,7 +664,7 @@ class EncryptedMultiIssuerOidcStore(
     }
 
     override fun loadKnownSpaces(): KnownSpaceDirectory = synchronized(lock) {
-        loadKnownSpacesLocked(allowCorruptFallback = true)
+        loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = false)
     }
 
     override fun saveKnownSpaces(directory: KnownSpaceDirectory) {
@@ -536,7 +675,7 @@ class EncryptedMultiIssuerOidcStore(
 
     override fun storedIssuers(): Set<String> = synchronized(lock) {
         val result = LinkedHashSet<String>()
-        val directory = loadKnownSpacesLocked(allowCorruptFallback = true)
+        val directory = loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = false)
         val candidates = LinkedHashSet<String>()
         directory.activeIssuer?.let { candidates += it }
         candidates += directory.knownIssuers
@@ -565,19 +704,24 @@ class EncryptedMultiIssuerOidcStore(
         sealFileAtomicLocked(target, issuerKeys(hash), issuerAad(canonical), data)
     }
 
-    private fun loadKnownSpacesLocked(allowCorruptFallback: Boolean): KnownSpaceDirectory {
+    private fun loadKnownSpacesLocked(
+        allowCorruptFallback: Boolean,
+        propagateTransient: Boolean = false,
+    ): KnownSpaceDirectory {
         if (!knownSpacesFile.exists()) return KnownSpaceDirectory()
         val plaintext = try {
             unsealFileLocked(knownSpacesFile, knownSpacesKeys, KNOWN_SPACES_AAD)
         } catch (error: TokenStoreException) {
+            if (propagateTransient && error.isTransient) throw error
             if (allowCorruptFallback) return KnownSpaceDirectory()
             throw error
-        } catch (error: Exception) {
+        } catch (_: Exception) {
+            if (propagateTransient) throw TokenStoreException("unreadable", isTransient = true)
             if (allowCorruptFallback) return KnownSpaceDirectory()
             throw TokenStoreException("unreadable", isTransient = true)
         }
         return decodeKnownSpaces(plaintext, loopback) ?: if (allowCorruptFallback) KnownSpaceDirectory()
-        else throw TokenStoreException("unrecognised known-spaces")
+        else throw TokenStoreException("unrecognised known-spaces", isTransient = false)
     }
 
     private fun saveKnownSpacesLocked(directory: KnownSpaceDirectory) {
@@ -587,7 +731,14 @@ class EncryptedMultiIssuerOidcStore(
             val safeName = sanitizeSpaceName(space.name, space.slug)
             space.copy(issuer = canon, name = safeName, lastKnownUnreadCount = space.lastKnownUnreadCount.coerceAtLeast(0))
         }
+        // Transactionally merge on-disk knownIssuers whose .bin files still exist so rebuilding
+        // the directory from visible spaces never drops another stored issuer's inventory record.
+        val existingOnDisk = loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
         val issuers = LinkedHashSet<String>()
+        for (existingIssuer in existingOnDisk.knownIssuers) {
+            val canon = runCatching { OidcIssuerKey.canonicalize(existingIssuer, loopback) }.getOrNull() ?: continue
+            if (issuerFileForCanonical(canon).isFile) issuers += canon
+        }
         active?.let { issuers += it }
         directory.knownIssuers.mapNotNullTo(issuers) { runCatching { OidcIssuerKey.canonicalize(it, loopback) }.getOrNull() }
         ordered.mapTo(issuers) { it.issuer }
@@ -611,6 +762,8 @@ class EncryptedMultiIssuerOidcStore(
             file.readBytes()
         } catch (_: IOException) {
             throw TokenStoreException("unreadable", isTransient = true)
+        } catch (_: SecurityException) {
+            throw TokenStoreException("unreadable", isTransient = true)
         }
         if (sealed.size < 2 + IV_BYTES + TAG_BYTES || sealed.size > MAX_BYTES ||
             sealed[0] != VERSION || sealed[1].toInt() != IV_BYTES
@@ -620,19 +773,21 @@ class EncryptedMultiIssuerOidcStore(
         val key = try {
             keys.existing()
         } catch (_: GeneralSecurityException) {
-            null
+            throw TokenStoreException("keystore unavailable", isTransient = true)
         } catch (_: RuntimeException) {
-            null
+            throw TokenStoreException("keystore unavailable", isTransient = true)
         } ?: throw TokenStoreException("no key", isTransient = false)
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, sealed, 2, IV_BYTES))
             cipher.updateAAD(aad)
             cipher.doFinal(sealed, 2 + IV_BYTES, sealed.size - 2 - IV_BYTES)
+        } catch (_: AEADBadTagException) {
+            throw TokenStoreException("unsealable", isTransient = false)
         } catch (_: GeneralSecurityException) {
-            throw TokenStoreException("unsealable", isTransient = false)
+            throw TokenStoreException("keystore unavailable", isTransient = true)
         } catch (_: RuntimeException) {
-            throw TokenStoreException("unsealable", isTransient = false)
+            throw TokenStoreException("keystore unavailable", isTransient = true)
         }
     }
 

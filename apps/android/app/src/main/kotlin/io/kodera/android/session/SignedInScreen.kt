@@ -234,6 +234,8 @@ fun SignedInScreen(
     onDismissSpaceReauth: () -> Unit = {},
     saveableStateHolder: SaveableStateHolder? = null,
     retiredSpaceSaveKeys: List<String> = emptyList(),
+    directoryPersistenceError: Boolean = false,
+    onDismissDirectoryPersistenceError: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val safetyController = SessionController.safetyController(member, workspace)
@@ -330,12 +332,22 @@ fun SignedInScreen(
     }
     Column(Modifier.fillMaxSize()) {
         if (signOutFinishing) SignOutFinishingBanner(onSignOutRetry)
+        if (directoryPersistenceError) KBanner(
+            message = stringResource(R.string.signin_storage),
+            tone = KBannerTone.Warn,
+            actionLabel = stringResource(R.string.kit_toast_dismiss),
+            onAction = onDismissDirectoryPersistenceError,
+            modifier = Modifier.fillMaxWidth()
+                .testTag("directory_persistence_error_banner")
+                .then(if (!signOutFinishing) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+        )
         if (router.otherWorkspaceNotice || router.unsupportedNotice) KBanner(
             message = stringResource(if (router.otherWorkspaceNotice) R.string.deeplink_other_workspace else R.string.deeplink_unsupported),
             tone = KBannerTone.Info,
             actionLabel = stringResource(R.string.kit_toast_dismiss), onAction = router::dismissDeepLinkNotice,
             modifier = Modifier.fillMaxWidth()
-                .then(if (!signOutFinishing) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
+                .then(if (!signOutFinishing && !directoryPersistenceError) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
                 .semantics { liveRegion = LiveRegionMode.Polite },
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -353,10 +365,14 @@ fun SignedInScreen(
                 )
             }
             val tabState = saveableStateHolder ?: rememberSaveableStateHolder()
-            LaunchedEffect(retiredSpaceSaveKeys) {
+            val openedConversationSaveKeys = remember(tabState) { LinkedHashMap<String, MutableSet<String>>() }
+            LaunchedEffect(retiredSpaceSaveKeys, tabState) {
                 for (retired in retiredSpaceSaveKeys) {
                     for (tab in WorkspaceTab.entries) {
                         tabState.removeState("$retired:${tab.name}")
+                    }
+                    openedConversationSaveKeys.remove(retired)?.forEach { convKey ->
+                        tabState.removeState(convKey)
                     }
                 }
             }
@@ -372,7 +388,16 @@ fun SignedInScreen(
                         onDismiss = { recoverySwitcherOpen = false },
                     )
                 }
-                if (spaces.size > 1 && onSelectSpace != null) {
+                val hasAlternativeSpace = spaces.any { candidate ->
+                    val candidateKey = runCatching { candidate.spaceKey }.getOrNull()
+                    val candidateIssuer = runCatching { candidate.canonicalIssuer }.getOrNull()
+                    if (activeSpaceKey != null) {
+                        candidateKey != null && candidateKey != activeSpaceKey
+                    } else {
+                        spaces.size > 1 || (candidateIssuer != null && activeSpaceIssuer != null && candidateIssuer != activeSpaceIssuer)
+                    }
+                }
+                if (hasAlternativeSpace && onSelectSpace != null) {
                     val blockingPalette = LocalKoderaPalette.current
                     BoxWithConstraints(Modifier.fillMaxSize()) {
                         val mode = resolveAdaptiveLayoutMode(maxWidth)
@@ -476,7 +501,9 @@ fun SignedInScreen(
             } else {
                 @Composable
                 fun ConversationPane(targetConversation: ChannelConversationController) {
-                    tabState.SaveableStateProvider("$spaceStatePrefix:conv:${targetConversation.scope.key}") {
+                    val conversationSaveKey = "$spaceStatePrefix:conv:${targetConversation.scope.key}"
+                    openedConversationSaveKeys.getOrPut(spaceStatePrefix) { LinkedHashSet() }.add(conversationSaveKey)
+                    tabState.SaveableStateProvider(conversationSaveKey) {
                         CompositionLocalProvider(
                             LocalSafetyReportActions provides reportActions,
                             LocalAbuseReportAttempts provides safetyController?.let { it::abuseReportAttempt },
