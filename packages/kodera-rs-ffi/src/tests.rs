@@ -2683,3 +2683,53 @@ fn sign_revoke_device_and_retire_room_device_fail_closed_on_bad_inputs_and_handl
         Err(ConfidentialFfiError::Closed)
     );
 }
+
+#[test]
+fn sign_publish_key_backup_validates_capsule_and_signs_request() {
+    let id = identity(6);
+    let device = &id.created.device;
+    let capsule = device
+        .seal_mobile_backup(
+            id.snapshot.device_checkpoint.clone(),
+            1,
+            FfiBackupKdfKind::RecoveryKey,
+            0,
+            None,
+            backup(42),
+        )
+        .unwrap();
+    let signed = device.sign_publish_key_backup(1, capsule.clone()).unwrap();
+    let body_text = std::str::from_utf8(&signed).unwrap();
+    assert!(body_text.contains("\"backupEpoch\":1"));
+    assert!(body_text.contains("\"capsule\":\""));
+    assert!(body_text.contains("\"signature\":\""));
+    assert!(body_text.contains(&format!("\"deviceId\":\"{}\"", id.target.device_id)));
+    assert_eq!(
+        device.sign_publish_key_backup(0, capsule.clone()),
+        Err(ConfidentialFfiError::InvalidEpoch)
+    );
+    assert_eq!(
+        device.sign_publish_key_backup(2, capsule.clone()),
+        Err(ConfidentialFfiError::BackupEpochMismatch)
+    );
+    assert_eq!(
+        device.sign_publish_key_backup(1, vec![0; 10]),
+        Err(ConfidentialFfiError::CapsuleBounds)
+    );
+    let unadmitted = make(10);
+    let unadm_capsule = unadmitted
+        .device
+        .seal_mobile_backup(
+            unadmitted.device_checkpoint.clone(),
+            1,
+            FfiBackupKdfKind::RecoveryKey,
+            0,
+            None,
+            backup(42),
+        )
+        .unwrap();
+    assert_eq!(
+        unadmitted.device.sign_publish_key_backup(1, unadm_capsule),
+        Err(ConfidentialFfiError::UnauthorisedDevice)
+    );
+}
