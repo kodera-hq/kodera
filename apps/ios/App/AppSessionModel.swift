@@ -2700,15 +2700,15 @@ final class AppSessionModel: ObservableObject {
         let fence = workspaceOperationFence
         var awaitedStartIds: Set<UUID> = []
         while !Task.isCancelled, !fence.isInvalidated {
-            if let existing = workspaceMatrixTransport,
-               channels.loadedOrganisation?.id == organisationId {
-                return existing
-            }
             if let start = workspaceMatrixStart,
                start.organisationId == organisationId,
                awaitedStartIds.insert(start.id).inserted {
                 _ = await Self.firstValue(of: start.task, fence: fence)
                 continue
+            }
+            if let existing = workspaceMatrixTransport,
+               channels.loadedOrganisation?.id == organisationId {
+                return existing
             }
             break
         }
@@ -3311,6 +3311,11 @@ final class AppSessionModel: ObservableObject {
         let task = Task { @MainActor [weak self] () -> String? in
             let resolution = await CoreTenantClient(requester: requester).resolveTenant(organisationId: organisationId)
             guard let self, !fence.isInvalidated else { return nil }
+            guard self.workspaceMatrixStart?.id == id else {
+                fence.invalidate()
+                release()
+                return nil
+            }
             guard case let .tenant(tenant) = resolution else {
                 // Core could not say which homeserver: nothing is exchanged, nothing opens by itself.
                 self.workspaceStartFailed(id: id, .serviceUnavailable, fence: fence, release: release)
@@ -3333,11 +3338,11 @@ final class AppSessionModel: ObservableObject {
             do throws(MatrixClientFailure) {
                 let renew = self.renewalCheck(organisationId: organisationId, tenant: tenant)
                 _ = try await transport.syncWorkspace(renew: renew)
-                if !fence.isInvalidated { self.workspaceMessages = .synced }
+                if !fence.isInvalidated, self.workspaceMatrixStart?.id == id { self.workspaceMessages = .synced }
             } catch {
                 if !fence.isInvalidated { self.workspaceStartFailed(id: id, error, fence: fence, release: release) }
             }
-            if self.isSceneVisible && !fence.isInvalidated { self.startForegroundMaintenance() }
+            if self.isSceneVisible && !fence.isInvalidated && self.workspaceMatrixStart?.id == id { self.startForegroundMaintenance() }
             return tenant.slug
         }
         workspaceMatrixStart = (organisationId, id, task)
@@ -3365,8 +3370,8 @@ final class AppSessionModel: ObservableObject {
     private func workspaceStartFailed(id: UUID, _ failure: MatrixClientFailure, fence: SessionFence, release: () -> Void) {
         fence.invalidate()
         release()
-        workspaceMessages = .failed(failure)
         if workspaceMatrixStart?.id == id {
+            workspaceMessages = .failed(failure)
             workspaceMatrixStart = nil
             workspaceMatrixTransport = nil
         }
