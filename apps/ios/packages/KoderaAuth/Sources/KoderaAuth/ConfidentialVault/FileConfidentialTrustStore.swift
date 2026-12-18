@@ -7,13 +7,17 @@ import KoderaDomain
 /// `(deviceId -> masterKeyBase64)` entries scoped strictly to `(organisationId, membershipId, ownDeviceId)`.
 ///
 /// Security invariants:
-/// - Exclusive advisory `flock` lock, `O_NOFOLLOW | O_CLOEXEC` symlink refusal on every path.
-/// - `0700` directory / `0600` file POSIX permissions, strict `isExcludedFromBackup = true`.
-/// - `FileProtectionType.completeUntilFirstUserAuthentication` on iOS.
-/// - Atomic temp-file write + `F_FULLFSYNC`/`fsync` + `rename` + directory sync.
+/// - Lazy initialization option (`init(lazyDirectory:)` / `init(lazyVaultStore:)`) so broken trust
+///   storage never blocks coordinator construction or chat `sync()`, while trust/device actions fail loudly with `.storage`.
+/// - Descriptor-anchored operations (`open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`,
+///   `fchmod`, `openat`, `renameat`, `unlinkat`, `fdopendir`) eliminating `lstat -> path` TOCTOU races.
+/// - Exclusive advisory `flock` lock, `0700` dir / `0600` file POSIX permissions, strict `isExcludedFromBackup = true`,
+///   and `FileProtectionType.completeUntilFirstUserAuthentication` on iOS.
+/// - Atomic temp-file write + `F_FULLFSYNC`/`fsync` + `renameat` + directory `F_FULLFSYNC`.
 /// - Never silently swallows read/corruption errors — throws `ConfidentialTrustStoreError.storage`
 ///   so `.keyChanged` is NEVER downgraded to `.unverifiedSigned`.
-/// - Complete wipe via `wipeScope(_:)` and `wipeAll()` / `wipeAllSync()`.
+/// - Aligned production wipe (`wipeAllVaultTrustStoresSync`) covering `kodera-e2ee-vault/*/trust-pins`
+///   as well as standalone `kodera-e2ee-trust`.
 public actor FileConfidentialTrustStore: ConfidentialTrustStore {
     public static let directoryName = "kodera-e2ee-trust"
     public static let vaultSubdirectoryName = "trust-pins"
@@ -21,17 +25,18 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
     public static let maxPinsPerScope = 512
     public static let maxFileBytes = 2 * 1024 * 1024
 
+    private static let pinsFilename = "pins.json"
+    private static let lockFilename = ".pins.lock"
+
     private struct Manifest: Codable, Equatable {
         let version: Int
         var scopes: [String: [String: String]]
     }
 
     public let directory: URL
-    private let fileURL: URL
-    private let lockURL: URL
     private let authority: ConfidentialAuthorityToken?
 
-    /// Opens or creates a trust store inside `directory` (refusing symlinks and enforcing `0700` permissions).
+    /// Eagerly validates and prepares `directory` (refusing symlinks and enforcing `0700` permissions).
     public init(
         directory: URL,
         authority: ConfidentialAuthorityToken? = nil
@@ -42,13 +47,21 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         }
         self.authority = authority
         self.directory = directory
-        self.fileURL = directory.appendingPathComponent("pins.json")
-        self.lockURL = directory.appendingPathComponent(".pins.lock")
-        try Self.ensureDirectory(directory)
+        let dirFD = try Self.openOrCreateDirectoryFD(directory)
+        _ = close(dirFD)
     }
 
-    /// Opens or creates a trust store scoped under an `AtomicConfidentialVaultStore` directory
-    /// so `teardownAndWipe` removes it atomically alongside the vault.
+    /// Lazily binds `directory` without touching the filesystem during construction so unreadable
+    /// trust storage never blocks coordinator startup or chat `sync()`.
+    public init(
+        lazyDirectory directory: URL,
+        authority: ConfidentialAuthorityToken? = nil
+    ) {
+        self.authority = authority
+        self.directory = directory
+    }
+
+    /// Eagerly opens or creates a trust store scoped under an `AtomicConfidentialVaultStore` directory.
     public init(
         vaultStore: AtomicConfidentialVaultStore,
         authority: ConfidentialAuthorityToken
@@ -59,84 +72,118 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         )
     }
 
-    /// Resolves the default Application Support trust store directory for app-level sign-out / erasure wipe.
+    /// Lazily binds a trust store scoped under an `AtomicConfidentialVaultStore` directory
+    /// without failing coordinator creation if the trust directory is temporarily broken.
+    public init(
+        lazyVaultStore vaultStore: AtomicConfidentialVaultStore,
+        authority: ConfidentialAuthorityToken
+    ) {
+        self.init(
+            lazyDirectory: vaultStore.directory.appendingPathComponent(Self.vaultSubdirectoryName, isDirectory: true),
+            authority: authority
+        )
+    }
+
+    /// Resolves the default Application Support standalone trust directory.
     public static func defaultApplicationSupportDirectory() throws -> URL {
-        let appSupport: URL
-        do {
-            appSupport = try FileManager.default.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: false
-            )
-        } catch {
-            throw ConfidentialTrustStoreError.storage
-        }
-        return appSupport.appendingPathComponent(directoryName, isDirectory: true)
+        try defaultApplicationSupportBase().appendingPathComponent(directoryName, isDirectory: true)
     }
 
-    /// Opens the default Application Support trust store.
+    /// Opens the default Application Support standalone trust store.
     public static func applicationSupport(authority: ConfidentialAuthorityToken? = nil) throws -> FileConfidentialTrustStore {
-        let dir = try defaultApplicationSupportDirectory()
-        return try FileConfidentialTrustStore(directory: dir, authority: authority)
+        try FileConfidentialTrustStore(directory: try defaultApplicationSupportDirectory(), authority: authority)
     }
 
-    /// Synchronously wipes all persisted trust pins inside `directory` (safe for sign-out / erasure paths).
-    /// Returns without creating the directory if it does not exist.
-    public static func wipeDirectorySync(_ directory: URL) throws {
-        guard directory.isFileURL else { throw ConfidentialTrustStoreError.invalidInput }
-        var info = stat()
-        if lstat(directory.path, &info) != 0 {
-            if errno == ENOENT { return }
-            throw ConfidentialTrustStoreError.storage
-        }
-        guard (info.st_mode & S_IFMT) == S_IFDIR else {
-            throw ConfidentialTrustStoreError.storage
+    /// Synchronously wipes ALL production confidential trust stores under `baseDirectory`
+    /// (defaults to Application Support):
+    /// 1. Every vault-scoped `<base>/kodera-e2ee-vault/<vaultId>/trust-pins/` directory.
+    /// 2. Any standalone `<base>/kodera-e2ee-trust/` directory.
+    /// Uses `O_NOFOLLOW | O_DIRECTORY` descriptor-anchored enumeration and deletion.
+    public static func wipeAllVaultTrustStoresSync(baseDirectory: URL? = nil) throws {
+        let base: URL
+        if let baseDirectory {
+            guard baseDirectory.isFileURL else { throw ConfidentialTrustStoreError.invalidInput }
+            base = baseDirectory
+        } else {
+            base = try defaultApplicationSupportBase()
         }
 
-        let lockURL = directory.appendingPathComponent(".pins.lock")
-        let fd = open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw ConfidentialTrustStoreError.storage }
-        defer { _ = close(fd) }
-        while flock(fd, LOCK_EX) != 0 {
-            guard errno == EINTR else { throw ConfidentialTrustStoreError.storage }
-        }
-        defer { _ = flock(fd, LOCK_UN) }
-
-        let entries: [String]
-        do {
-            entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        } catch {
-            throw ConfidentialTrustStoreError.storage
-        }
         var failed = false
-        for name in entries where name != ".pins.lock" {
-            let itemPath = directory.appendingPathComponent(name).path
-            if unlink(itemPath) != 0 && errno != ENOENT {
-                do {
-                    try FileManager.default.removeItem(atPath: itemPath)
-                } catch {
-                    failed = true
+
+        // 1. Wipe every vault-scoped `<base>/kodera-e2ee-vault/<vaultId>/trust-pins/`.
+        let vaultRoot = base.appendingPathComponent(ConfidentialVaultNamespace.directoryName, isDirectory: true)
+        let rootFD = open(vaultRoot.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if rootFD >= 0 {
+            defer { _ = close(rootFD) }
+            do {
+                let entries = try listDirectoryEntriesFD(rootFD)
+                for name in entries where !name.hasPrefix(".") {
+                    let vaultFD = openat(rootFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    if vaultFD < 0 {
+                        let err = errno
+                        // Ignore regular files (e.g. tombstones) or vanished entries; refuse symlinks/permission errors.
+                        if err == ENOTDIR || err == ENOENT { continue }
+                        failed = true
+                        continue
+                    }
+                    defer { _ = close(vaultFD) }
+                    let trustFD = openat(vaultFD, Self.vaultSubdirectoryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    if trustFD < 0 {
+                        let err = errno
+                        if err == ENOENT { continue }
+                        failed = true
+                        continue
+                    }
+                    defer { _ = close(trustFD) }
+                    do {
+                        try wipeOpenDirectoryFD(trustFD)
+                    } catch {
+                        failed = true
+                    }
                 }
+            } catch {
+                failed = true
             }
+        } else if errno != ENOENT {
+            failed = true
         }
-        try syncDirectoryFD(directory)
+
+        // 2. Also wipe any standalone `<base>/kodera-e2ee-trust/` directory if present.
+        let standaloneDir = base.appendingPathComponent(directoryName, isDirectory: true)
+        do {
+            try wipeDirectorySync(standaloneDir)
+        } catch {
+            failed = true
+        }
+
         if failed {
             throw ConfidentialTrustStoreError.storage
         }
     }
 
-    /// Synchronously wipes the default Application Support trust store if present.
+    /// Synchronously wipes all persisted trust pins inside `directory` using fd-anchored `O_NOFOLLOW | O_DIRECTORY` ops.
+    /// Returns without creating `directory` if it does not exist.
+    public static func wipeDirectorySync(_ directory: URL) throws {
+        guard directory.isFileURL else { throw ConfidentialTrustStoreError.invalidInput }
+        let dirFD = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dirFD < 0 {
+            if errno == ENOENT { return }
+            throw ConfidentialTrustStoreError.storage
+        }
+        defer { _ = close(dirFD) }
+        try wipeOpenDirectoryFD(dirFD)
+    }
+
+    /// Synchronously wipes all production trust stores (vault-scoped + standalone) under Application Support.
     public static func wipeDefaultApplicationSupportSync() throws {
-        let dir = try defaultApplicationSupportDirectory()
-        try wipeDirectorySync(dir)
+        try wipeAllVaultTrustStoresSync(baseDirectory: nil)
     }
 
     // MARK: - ConfidentialTrustStore
 
     public func pinnedMasterKeys(for scope: ConfidentialTrustScope) async throws -> [String: String] {
         try checkAuthority()
-        return try withLockedManifest(allowAfterInvalidation: false) { manifest in
+        return try withLockedManifest(allowAfterInvalidation: false) { _, manifest in
             manifest.scopes[scope.storageKey] ?? [:]
         }
     }
@@ -148,7 +195,7 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
               ConfidentialDiscoveryVerifier.decodeCanonicalBase64(masterKeyBase64, exactBytes: 32) != nil else {
             throw ConfidentialTrustStoreError.invalidInput
         }
-        try withLockedManifest(allowAfterInvalidation: false) { manifest in
+        try withLockedManifest(allowAfterInvalidation: false) { dirFD, manifest in
             let scopeKey = scope.storageKey
             var entries = manifest.scopes[scopeKey] ?? [:]
             if manifest.scopes[scopeKey] == nil && manifest.scopes.count >= Self.maxScopes {
@@ -159,7 +206,7 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
             }
             entries[deviceId] = masterKeyBase64
             manifest.scopes[scopeKey] = entries
-            try persistManifest(manifest, allowAfterInvalidation: false)
+            try persistManifest(manifest, dirFD: dirFD, allowAfterInvalidation: false)
         }
     }
 
@@ -168,7 +215,7 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         guard TrustPolicy.canonicalNonNilUUID(deviceId) else {
             throw ConfidentialTrustStoreError.invalidInput
         }
-        try withLockedManifest(allowAfterInvalidation: false) { manifest in
+        try withLockedManifest(allowAfterInvalidation: false) { dirFD, manifest in
             let scopeKey = scope.storageKey
             guard var entries = manifest.scopes[scopeKey] else { return }
             entries.removeValue(forKey: deviceId)
@@ -177,15 +224,22 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
             } else {
                 manifest.scopes[scopeKey] = entries
             }
-            try persistManifest(manifest, allowAfterInvalidation: false)
+            try persistManifest(manifest, dirFD: dirFD, allowAfterInvalidation: false)
         }
     }
 
     public func wipeScope(_ scope: ConfidentialTrustScope) async throws {
         // Wiping is explicitly permitted during teardown / revocation even after authority invalidation.
-        try withLockedManifest(allowAfterInvalidation: true, allowCorruptReset: false) { manifest in
+        // If directory doesn't exist yet (lazy init with no pins ever written), succeed cleanly.
+        let probeFD = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if probeFD < 0 {
+            if errno == ENOENT { return }
+            throw ConfidentialTrustStoreError.storage
+        }
+        _ = close(probeFD)
+        try withLockedManifest(allowAfterInvalidation: true) { dirFD, manifest in
             if manifest.scopes.removeValue(forKey: scope.storageKey) != nil {
-                try persistManifest(manifest, allowAfterInvalidation: true)
+                try persistManifest(manifest, dirFD: dirFD, allowAfterInvalidation: true)
             }
         }
     }
@@ -194,7 +248,7 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         try Self.wipeDirectorySync(directory)
     }
 
-    // MARK: - Private Crash-Safe File Operations
+    // MARK: - Private Descriptor-Anchored Crash-Safe File Operations
 
     private func checkAuthority() throws {
         guard let authority else { return }
@@ -205,7 +259,23 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         }
     }
 
-    private static func ensureDirectory(_ url: URL) throws {
+    private static func defaultApplicationSupportBase() throws -> URL {
+        do {
+            return try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: false
+            )
+        } catch {
+            throw ConfidentialTrustStoreError.storage
+        }
+    }
+
+    /// Opens `url` as an `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` descriptor,
+    /// creating it if missing, and applies `fchmod(0o700)` + backup exclusion + iOS file protection on the open descriptor.
+    private static func openOrCreateDirectoryFD(_ url: URL) throws -> Int32 {
+        guard url.isFileURL else { throw ConfidentialTrustStoreError.invalidInput }
         let parent = url.deletingLastPathComponent()
         var parentInfo = stat()
         if lstat(parent.path, &parentInfo) == 0 {
@@ -226,26 +296,79 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
             throw ConfidentialTrustStoreError.storage
         }
 
-        var info = stat()
-        if lstat(url.path, &info) == 0 {
-            guard (info.st_mode & S_IFMT) == S_IFDIR else {
-                throw ConfidentialTrustStoreError.storage
+        // Create target directory atomically if absent (EEXIST is fine).
+        if mkdir(url.path, 0o700) != 0 && errno != EEXIST {
+            throw ConfidentialTrustStoreError.storage
+        }
+        let dirFD = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw ConfidentialTrustStoreError.storage
+        }
+        guard fchmod(dirFD, 0o700) == 0 else {
+            _ = close(dirFD)
+            throw ConfidentialTrustStoreError.storage
+        }
+        do {
+            try applyFileProtection(url)
+            try excludeFromBackup(url)
+        } catch {
+            _ = close(dirFD)
+            throw error
+        }
+        return dirFD
+    }
+
+    private static func listDirectoryEntriesFD(_ dirFD: Int32) throws -> [String] {
+        let dupFD = dup(dirFD)
+        guard dupFD >= 0 else { throw ConfidentialTrustStoreError.storage }
+        guard let dirPtr = fdopendir(dupFD) else {
+            _ = close(dupFD)
+            throw ConfidentialTrustStoreError.storage
+        }
+        defer { _ = closedir(dirPtr) }
+        rewinddir(dirPtr)
+        var names: [String] = []
+        while let entry = readdir(dirPtr) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cStr in
+                    String(cString: cStr)
+                }
             }
-        } else {
-            guard errno == ENOENT else { throw ConfidentialTrustStoreError.storage }
-            do {
-                try FileManager.default.createDirectory(
-                    at: url,
-                    withIntermediateDirectories: false,
-                    attributes: [.posixPermissions: 0o700]
-                )
-            } catch {
-                throw ConfidentialTrustStoreError.storage
+            if name == "." || name == ".." { continue }
+            names.append(name)
+        }
+        return names
+    }
+
+    private static func wipeOpenDirectoryFD(_ dirFD: Int32) throws {
+        let lockFD = openat(dirFD, lockFilename, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else { throw ConfidentialTrustStoreError.storage }
+        defer { _ = close(lockFD) }
+        _ = fchmod(lockFD, 0o600)
+        while flock(lockFD, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw ConfidentialTrustStoreError.storage }
+        }
+        defer { _ = flock(lockFD, LOCK_UN) }
+
+        let entries = try listDirectoryEntriesFD(dirFD)
+        var failed = false
+        for name in entries where name != lockFilename {
+            if unlinkat(dirFD, name, 0) != 0 {
+                let err = errno
+                if err == ENOENT { continue }
+                if err == EISDIR || err == EPERM {
+                    if unlinkat(dirFD, name, AT_REMOVEDIR) != 0 && errno != ENOENT {
+                        failed = true
+                    }
+                } else {
+                    failed = true
+                }
             }
         }
-        guard chmod(url.path, 0o700) == 0 else { throw ConfidentialTrustStoreError.storage }
-        try applyFileProtection(url)
-        try excludeFromBackup(url)
+        try syncFD(dirFD)
+        if failed {
+            throw ConfidentialTrustStoreError.storage
+        }
     }
 
     private static func applyFileProtection(_ url: URL) throws {
@@ -280,54 +403,41 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         }
     }
 
-    private static func syncDirectoryFD(_ directory: URL) throws {
-        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw ConfidentialTrustStoreError.storage }
-        defer { _ = close(fd) }
-        try syncFD(fd)
-    }
-
     private func withLockedManifest<T>(
         allowAfterInvalidation: Bool,
-        allowCorruptReset: Bool = false,
-        _ body: (inout Manifest) throws -> T
+        _ body: (_ dirFD: Int32, _ manifest: inout Manifest) throws -> T
     ) throws -> T {
         if !allowAfterInvalidation { try checkAuthority() }
-        let fd = open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw ConfidentialTrustStoreError.storage }
-        defer { _ = close(fd) }
-        while flock(fd, LOCK_EX) != 0 {
+        let dirFD = try Self.openOrCreateDirectoryFD(directory)
+        defer { _ = close(dirFD) }
+
+        let lockFD = openat(dirFD, Self.lockFilename, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else { throw ConfidentialTrustStoreError.storage }
+        defer { _ = close(lockFD) }
+        guard fchmod(lockFD, 0o600) == 0 else { throw ConfidentialTrustStoreError.storage }
+        while flock(lockFD, LOCK_EX) != 0 {
             guard errno == EINTR else { throw ConfidentialTrustStoreError.storage }
         }
-        defer { _ = flock(fd, LOCK_UN) }
+        defer { _ = flock(lockFD, LOCK_UN) }
+
+        let lockURL = directory.appendingPathComponent(Self.lockFilename)
         try Self.excludeFromBackup(lockURL)
         try Self.applyFileProtection(lockURL)
+
         if !allowAfterInvalidation { try checkAuthority() }
-        var manifest: Manifest
-        do {
-            manifest = try readManifest()
-        } catch {
-            if allowCorruptReset {
-                manifest = Manifest(version: 1, scopes: [:])
-            } else {
-                throw error
-            }
-        }
-        return try body(&manifest)
+        var manifest = try readManifest(dirFD: dirFD)
+        return try body(dirFD, &manifest)
     }
 
-    private func readManifest() throws -> Manifest {
-        var info = stat()
-        if lstat(fileURL.path, &info) != 0 {
-            guard errno == ENOENT else { throw ConfidentialTrustStoreError.storage }
-            return Manifest(version: 1, scopes: [:])
-        }
-        // Refuse symlinks and non-regular files explicitly.
-        guard (info.st_mode & S_IFMT) == S_IFREG else {
+    private func readManifest(dirFD: Int32) throws -> Manifest {
+        let fd = openat(dirFD, Self.pinsFilename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT {
+                return Manifest(version: 1, scopes: [:])
+            }
+            // Refuses symlinks (ELOOP), directories, permission errors, etc.
             throw ConfidentialTrustStoreError.storage
         }
-        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw ConfidentialTrustStoreError.storage }
         defer { _ = close(fd) }
         var st = stat()
         guard fstat(fd, &st) == 0,
@@ -351,7 +461,6 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
               manifest.scopes.count <= Self.maxScopes else {
             throw ConfidentialTrustStoreError.storage
         }
-        // Validate every stored scope and pin so tampered/corrupted records fail closed with `.storage`.
         for (scopeKey, pins) in manifest.scopes {
             let parts = scopeKey.split(separator: ":", omittingEmptySubsequences: false)
             guard parts.count == 3,
@@ -373,7 +482,7 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         return manifest
     }
 
-    private func persistManifest(_ manifest: Manifest, allowAfterInvalidation: Bool) throws {
+    private func persistManifest(_ manifest: Manifest, dirFD: Int32, allowAfterInvalidation: Bool) throws {
         if !allowAfterInvalidation { try checkAuthority() }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -387,14 +496,15 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
             throw ConfidentialTrustStoreError.storage
         }
 
-        let tempURL = directory.appendingPathComponent("pins.json.tmp.\(UUID().uuidString)")
-        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let tempName = "pins.json.tmp.\(UUID().uuidString)"
+        let fd = openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw ConfidentialTrustStoreError.storage }
         var renamed = false
         defer {
             _ = close(fd)
-            if !renamed { _ = unlink(tempURL.path) }
+            if !renamed { _ = unlinkat(dirFD, tempName, 0) }
         }
+        guard fchmod(fd, 0o600) == 0 else { throw ConfidentialTrustStoreError.storage }
         try bytes.withUnsafeBytes { raw in
             var offset = 0
             while offset < raw.count {
@@ -404,15 +514,16 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
                 offset += n
             }
         }
+        let tempURL = directory.appendingPathComponent(tempName)
         try Self.applyFileProtection(tempURL)
         try Self.excludeFromBackup(tempURL)
         try Self.syncFD(fd)
         if !allowAfterInvalidation { try checkAuthority() }
-        guard rename(tempURL.path, fileURL.path) == 0 else {
+        guard renameat(dirFD, tempName, dirFD, Self.pinsFilename) == 0 else {
             throw ConfidentialTrustStoreError.storage
         }
         renamed = true
-        try Self.syncDirectoryFD(directory)
+        try Self.syncFD(dirFD)
         if !allowAfterInvalidation { try checkAuthority() }
     }
 }

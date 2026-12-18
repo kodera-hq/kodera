@@ -1846,6 +1846,26 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             XCTAssertEqual(error, .protocolViolation)
         }
 
+        // 1b. Server returns mismatched epoch / deviceId / roomId -> fail-closed protocolViolation.
+        await relay.setRetireHandler { _, _ in
+            ConfidentialRetiredDevice(epoch: 99, rekeyRequired: true)
+        }
+        do {
+            _ = try await coordinator.retireParticipant(targetDeviceId: targetID)
+            XCTFail("retireParticipant must reject mismatched epoch")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .protocolViolation)
+        }
+        await relay.setRetireHandler { [deviceID] _, _ in
+            ConfidentialRetiredDevice(epoch: 2, rekeyRequired: true, deviceId: deviceID)
+        }
+        do {
+            _ = try await coordinator.retireParticipant(targetDeviceId: targetID)
+            XCTFail("retireParticipant must reject mismatched deviceId")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .protocolViolation)
+        }
+
         // 2. Server returns rekeyRequired == true -> latches rekeyPinnedAtEpoch = 2.
         await relay.setRetireHandler { _, _ in
             ConfidentialRetiredDevice(epoch: 2, rekeyRequired: true)
@@ -1892,7 +1912,8 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
     }
 
     func testRekeyRoomFailsClosedWithoutMembershipEvidenceRemovesStaleAndRotatesOnlyWhenClean() async throws {
-        // 1. currentGroupDeviceIds == nil AND explicitRemoveDeviceIds empty -> FAIL CLOSED (no silent rotate!).
+        // 1. currentGroupDeviceIds == nil -> FAIL CLOSED even when explicitRemoveDeviceIds is non-empty!
+        //    Also missing self in currentGroupDeviceIds fails closed, and self in explicitRemoveDeviceIds throws .invalidInput.
         do {
             let (coordinator, relay, engine, _, signer) = makeFixture()
             let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
@@ -1907,8 +1928,29 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             } catch let error as ConfidentialCoordinatorError {
                 XCTAssertEqual(error, .notReady)
             }
+            do {
+                try await coordinator.rekeyRoom(explicitRemoveDeviceIds: [targetID])
+                XCTFail("rekeyRoom must fail closed unconditionally when currentGroupDeviceIds is nil")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .notReady)
+            }
+            await engine.setGroupDeviceIds([targetID]) // excludes own deviceId
+            do {
+                try await coordinator.rekeyRoom(explicitRemoveDeviceIds: [targetID])
+                XCTFail("rekeyRoom must fail closed when currentGroupDeviceIds omits own device")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .notReady)
+            }
+            do {
+                try await coordinator.rekeyRoom(explicitRemoveDeviceIds: [deviceID])
+                XCTFail("rekeyRoom must reject own deviceId in explicitRemoveDeviceIds with .invalidInput")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .invalidInput)
+            }
             let rotates = await engine.rotateCount
-            XCTAssertEqual(rotates, 0, "Must NEVER silently rotate when currentGroupDeviceIds is nil")
+            let removes = await engine.removeTargets
+            XCTAssertEqual(rotates, 0, "Must NEVER silently rotate when currentGroupDeviceIds is nil or omits self")
+            XCTAssertTrue(removes.isEmpty)
         }
 
         // 2. Stale MLS member (targetID in local group, absent from fresh discovery) -> calls stageRemove (NOT stageRotate).
@@ -1996,11 +2038,18 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
     }
 
     func testSelfRevokeLocksCoordinatorWipesTrustStoreAndPropagatesTeardownFailure() async throws {
-        // 1. Clean self-revoke wipes trust store, invokes callback, and locks coordinator.
+        // 1. Clean self-revoke wipes ONLY the revoked scope, invokes callback, and locks coordinator.
         do {
             let trustStore = InMemoryConfidentialTrustStore()
             let scope = try ConfidentialTrustScope(organisationId: orgID, membershipId: memberID, ownDeviceId: deviceID)
-            try await trustStore.pin(deviceId: targetID, masterKeyBase64: Data(repeating: 0x42, count: 32).base64EncodedString(), scope: scope)
+            let otherScope = try ConfidentialTrustScope(
+                organisationId: "01950000-0000-7000-8000-0000000000ff",
+                membershipId: memberID,
+                ownDeviceId: deviceID
+            )
+            let keyB64 = Data(repeating: 0x42, count: 32).base64EncodedString()
+            try await trustStore.pin(deviceId: targetID, masterKeyBase64: keyB64, scope: scope)
+            try await trustStore.pin(deviceId: targetID, masterKeyBase64: keyB64, scope: otherScope)
 
             let callbackFlag = CountingSignal()
             let (coordinator, relay, _, _, _) = makeFixture(
@@ -2015,7 +2064,9 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             XCTAssertEqual(revoked.deviceId, deviceID)
             await callbackFlag.wait(for: 1)
             let remainingPins = try await trustStore.pinnedMasterKeys(for: scope)
+            let otherPins = try await trustStore.pinnedMasterKeys(for: otherScope)
             XCTAssertTrue(remainingPins.isEmpty)
+            XCTAssertEqual(otherPins, [targetID: keyB64], "Self-revoke must wipe only the revoked scope on a shared trust store")
 
             // Subsequent operations MUST be fenced with .authorityInvalidated.
             do {
@@ -2026,7 +2077,27 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             }
         }
 
-        // 2. Teardown callback throws -> NEVER report success; keep coordinator locked and throw .storage!
+        // 2. Missing teardown callback (onSelfDeviceRevoked == nil) MUST fail loudly with .storage AND stay locked!
+        do {
+            let (coordinator, relay, _, _, _) = makeFixture(onSelfDeviceRevoked: nil)
+            await relay.setRevokeHandler { [deviceID] _, _ in
+                ConfidentialRevokedDevice(deviceId: deviceID, revoked: true)
+            }
+            do {
+                _ = try await coordinator.revokeDevice(targetDeviceId: deviceID)
+                XCTFail("Self-revoke without teardown capability must fail loudly with .storage")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .storage)
+            }
+            do {
+                _ = try await coordinator.sync()
+                XCTFail("Coordinator must stay locked when teardown capability was absent")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .authorityInvalidated)
+            }
+        }
+
+        // 3. Teardown callback throws -> NEVER report success; keep coordinator locked and throw .storage!
         do {
             let trustStore = InMemoryConfidentialTrustStore()
             let (coordinator, relay, _, _, _) = makeFixture(
@@ -2224,6 +2295,28 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
         )
         XCTAssertEqual(pinnedTrust.verificationLevel, .verified)
         XCTAssertEqual(pinnedTrust.devices.first(where: { $0.deviceId == targetID })?.status, .verified)
+
+        // Discovery epoch mismatch (server ahead of local MLS epoch 1 -> epoch 2) MUST fail closed:
+        // refreshDeviceTrust MUST NOT return .verified and pinDevice MUST refuse with .conflict!
+        await relay.setDiscoverHandler { [roomID, channelID, deviceID, targetID] in
+            ConfidentialRoomDiscovery(
+                roomId: roomID, channelId: channelID, epoch: 2, algorithm: .openMLS,
+                rekeyRequired: false, deviceIds: [deviceID, targetID], commitSequence: 2,
+                commitDigest: String(repeating: "b", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                verificationBundles: [ownBundle, peerBundleB]
+            )
+        }
+        let mismatchedEpochTrust = try await coordinator.refreshDeviceTrust()
+        XCTAssertEqual(mismatchedEpochTrust.verificationLevel, .unverified, "Epoch-mismatched discovery must never classify .verified")
+        do {
+            _ = try await coordinator.pinDevice(
+                targetDeviceId: targetID,
+                expectedMasterKeyBase64: peerMasterB.publicKey.base64EncodedString()
+            )
+            XCTFail("pinDevice must fail closed with .conflict when discovery epoch differs from local epoch")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .conflict)
+        }
 
         // Trust store read failure MUST propagate .storage (NEVER silently downgrade .keyChanged).
         await trustStore.setFailureInjection(read: true)

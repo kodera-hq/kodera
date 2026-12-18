@@ -327,8 +327,11 @@ struct ConfidentialDevicesSheet: View {
                 _ = await model.retireParticipant(targetDeviceId: deviceId)
             case let .revokeSelf(deviceId):
                 let result = await model.revokeDevice(targetDeviceId: deviceId)
-                if case .selfRevoked = result {
+                switch result {
+                case .selfRevoked, .selfRevokedWithWipeFailure:
                     dismiss()
+                default:
+                    break
                 }
             }
         }

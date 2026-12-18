@@ -983,5 +983,74 @@ final class ConfidentialRelayVaultBridgeTests: XCTestCase {
             XCTAssertEqual(error, .authorityInvalidated)
         }
     }
+
+    func testMakeCoordinatorWithoutCustodyFailsSelfRevokeLoudlyAndBrokenTrustStoreDoesNotBlockSync() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kodera-bridge-lazy-trust-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let authority = ConfidentialAuthorityToken()
+        let store = try await AtomicConfidentialVaultStore.openAsync(
+            vaultId: "vault-lazy-trust",
+            baseDirectory: base,
+            authority: authority
+        )
+        // Corrupt the trust-pins path by placing a regular file where trust-pins directory belongs.
+        let badTrustPath = store.directory.appendingPathComponent(FileConfidentialTrustStore.vaultSubdirectoryName)
+        try Data("not-a-dir".utf8).write(to: badTrustPath)
+
+        let signer = CryptoKitEd25519RelaySigner()
+        let scope = ConfidentialRoomScope(
+            ownerID: ownerID, orgID: orgID, membershipID: memberID,
+            devicePublicKey: signer.publicKey.map { String(format: "%02x", $0) }.joined(),
+            deviceID: deviceID, roomID: roomID
+        )
+        let bridge = ConfidentialVaultRelayBridge(store: store, authority: authority, scope: scope, featureGate: enabledGate)
+        let ownEntry = ConfidentialRosterEntry(deviceId: deviceID, publicKey: signer.publicKey, signingKeyBase64: signer.publicKey.base64EncodedString())
+        let relay = BridgeStubRelay(
+            discovery: ConfidentialRoomDiscovery(
+                roomId: roomID, channelId: channelID, epoch: 1, algorithm: .openMLS,
+                rekeyRequired: false, deviceIds: [deviceID], commitSequence: 1,
+                commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                verificationBundles: []
+            ),
+            page: ConfidentialEnvelopePage(roomId: roomID, epoch: 1, rekeyRequired: false, hasMore: false, nextAfter: 1, devices: [ownEntry], envelopes: [])
+        )
+        await relay.setRevokeHandler { [deviceID] _, _ in
+            ConfidentialRevokedDevice(deviceId: deviceID, revoked: true)
+        }
+        let engine = BridgeStubEngine()
+
+        // 1. makeCoordinator MUST succeed (lazy trust store) and sync() MUST NOT be blocked by broken trust storage!
+        let coordinator = try await bridge.makeCoordinator(
+            channelId: channelID,
+            signingKeyBase64: signer.publicKey.base64EncodedString(),
+            relay: relay,
+            engine: engine
+        )
+        let synced = try await coordinator.sync()
+        XCTAssertTrue(synced)
+
+        // 2. Trust refresh fails loudly with .storage on broken trust-pins path.
+        do {
+            _ = try await coordinator.refreshDeviceTrust()
+            XCTFail("Broken trust-pins path must fail refreshDeviceTrust with .storage")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .storage)
+        }
+
+        // 3. Self-revoke without custody/onSelfDeviceRevoked MUST fail loudly with .storage and lock coordinator!
+        do {
+            _ = try await coordinator.revokeDevice(targetDeviceId: deviceID)
+            XCTFail("Self-revoke without custody must fail loudly with .storage")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .storage)
+        }
+        do {
+            _ = try await coordinator.sync()
+            XCTFail("Coordinator must remain locked after self-revoke without custody")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .authorityInvalidated)
+        }
+    }
     #endif
 }

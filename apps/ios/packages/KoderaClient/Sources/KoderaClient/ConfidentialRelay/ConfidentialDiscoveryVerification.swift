@@ -203,7 +203,9 @@ public enum ConfidentialDiscoveryVerifier {
         ownDeviceId: String,
         localMasterKeyBase64: String?
     ) -> [String]? {
-        guard let localMasterKeyBase64,
+        guard TrustPolicy.canonicalNonNilUUID(organisationId),
+              TrustPolicy.canonicalNonNilUUID(ownDeviceId),
+              let localMasterKeyBase64,
               let rawMasterKey = decodeCanonicalBase64(localMasterKeyBase64, exactBytes: 32) else {
             return nil
         }
@@ -232,10 +234,13 @@ public enum ConfidentialDiscoveryVerifier {
         let allowedDeviceIds = Set(discovery.deviceIds)
 
         // Detect duplicate or foreign bundles defensively even when constructed in memory.
+        // Any foreign bundle (deviceId not in discovery.deviceIds) fails closed across the entire discovery.
         var bundlesByDeviceId: [String: ConfidentialDiscoveredVerificationBundle] = [:]
         var duplicateBundleDeviceIds = Set<String>()
+        var hasForeignBundle = false
         for bundle in discovery.verificationBundles {
             guard allowedDeviceIds.contains(bundle.deviceId) else {
+                hasForeignBundle = true
                 continue
             }
             if bundlesByDeviceId.updateValue(bundle, forKey: bundle.deviceId) != nil {
@@ -258,6 +263,17 @@ public enum ConfidentialDiscoveryVerifier {
 
         for deviceId in discovery.deviceIds {
             guard seenOutputDeviceIds.insert(deviceId).inserted else {
+                continue
+            }
+
+            if hasForeignBundle {
+                results.append(ConfidentialVerifiedDiscoveredDevice(
+                    deviceId: deviceId,
+                    status: .invalid,
+                    revision: bundlesByDeviceId[deviceId]?.revision,
+                    masterKeyBase64: nil,
+                    signingKeyBase64: nil
+                ))
                 continue
             }
 

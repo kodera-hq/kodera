@@ -1523,6 +1523,269 @@ final class ConfidentialConversationAppTests: XCTestCase {
         await session.stopForTeardown()
     }
 
+    func testRefreshDevicesNeverPromotesUnverifiedToVerifiedOrClearsRekeyRequired() async throws {
+        let ownCode = ["0123", "4567", "8901", "2345", "6789", "0123", "4567", "8901"]
+        let controller = DeviceActionsMockConfidentialController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .unverified, rekeyRequired: true),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                canManageDevices: true
+            ),
+            refreshResult: .success(ConfidentialRoomTrustSnapshot(
+                epoch: 2,
+                rekeyRequired: false,
+                ownDeviceId: ownDeviceId,
+                ownSecurityCode: ownCode,
+                devices: [
+                    ConfidentialRoomDeviceTrust(
+                        deviceId: ownDeviceId, isOwnDevice: true, status: .verified,
+                        securityCode: ownCode, masterKeyBase64: nil, revision: 1
+                    ),
+                ],
+                verificationLevel: .verified,
+                hasTrustWarning: false
+            ))
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+        XCTAssertEqual(model.surfaceState, .ready(verification: .unverified, rekeyRequired: true))
+
+        _ = await model.refreshDevices()
+        XCTAssertEqual(
+            model.surfaceState,
+            .ready(verification: .unverified, rekeyRequired: true),
+            "Device refresh MUST NEVER promote .unverified -> .verified or clear rekeyRequired"
+        )
+        XCTAssertFalse(model.surfaceState.isComposerEnabled)
+    }
+
+    func testSelfRevokedWithWipeFailureWipesPlaintextAndPreservesFailureBanner() async throws {
+        let controller = DeviceActionsMockConfidentialController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .verified, rekeyRequired: false),
+                epoch: 2,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                items: [
+                    ConfidentialTimelineItem(
+                        id: "secret-2", sequence: 1, senderDeviceId: peerDeviceId,
+                        isOwn: false, state: .delivered, text: "Must wipe on partial self-revoke"
+                    ),
+                ]
+            ),
+            refreshResult: .failure(.notReady)
+        )
+        await controller.setNextActionResult(.selfRevokedWithWipeFailure(.storage))
+
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+        XCTAssertEqual(model.items.count, 1)
+
+        let outcome = await model.revokeDevice(targetDeviceId: ownDeviceId)
+        XCTAssertEqual(outcome, .selfRevokedWithWipeFailure(.storage))
+        XCTAssertEqual(model.surfaceState, .deviceSetupRequired)
+        XCTAssertTrue(model.items.isEmpty, "Plaintext MUST still be wiped when local wipe fails")
+        XCTAssertTrue(model.fence.isInvalidated)
+        XCTAssertEqual(model.deviceActionFailure, .storage, "Storage failure MUST remain visible on main view")
+    }
+
+    func testQueuedDeviceMutationAbortsAfterGateWhenWipedWhileWaiting() async throws {
+        let controller = SerializedDeviceActionController(
+            initial: ConfidentialConversationSnapshot(
+                surfaceState: .ready(verification: .unverified, rekeyRequired: false),
+                epoch: 1,
+                roomId: roomId,
+                ownDeviceId: ownDeviceId,
+                canManageDevices: true
+            )
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+
+        let firstAction = Task { @MainActor in
+            await model.addDevice(targetDeviceId: peerDeviceId)
+        }
+        await controller.waitForAddEntry()
+
+        // Queue a second mutation while the first holds the FIFO gate.
+        let queuedAction = Task { @MainActor in
+            await model.rekeyRoom()
+        }
+        await Task.yield()
+
+        // Wipe/close the conversation while the second action is queued on the gate.
+        model.wipeAndClose()
+        await controller.releaseAdd()
+
+        let firstOutcome = await firstAction.value
+        let queuedOutcome = await queuedAction.value
+        XCTAssertEqual(firstOutcome, .failed(.notReady, snapshot: nil))
+        XCTAssertEqual(queuedOutcome, .failed(.notReady, snapshot: nil))
+        let log = await controller.eventLog
+        XCTAssertEqual(log, ["add:start", "add:end"], "Queued mutation must NEVER dispatch after wipe/fence invalidation")
+    }
+
+    func testSignOutWipesDefaultProductionVaultScopedTrustPinsDirectory() async throws {
+        let testVaultId = "test-prod-signout-\(UUID().uuidString.lowercased())"
+        let authority = ConfidentialAuthorityToken()
+        let vaultStore = try await AtomicConfidentialVaultStore.openAsync(
+            vaultId: testVaultId,
+            baseDirectory: nil,
+            authority: authority
+        )
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: vaultStore.directory)
+        }
+        let trustStore = FileConfidentialTrustStore(lazyVaultStore: vaultStore, authority: authority)
+        let trustScope = try ConfidentialTrustScope(
+            organisationId: orgId,
+            membershipId: "11111111-2222-4333-8444-555555555555",
+            ownDeviceId: ownDeviceId
+        )
+        try await trustStore.pin(
+            deviceId: peerDeviceId,
+            masterKeyBase64: Data(repeating: 0x88, count: 32).base64EncodedString(),
+            scope: trustScope
+        )
+        let seeded = try await trustStore.pinnedMasterKeys(for: trustScope)
+        XCTAssertEqual(seeded.count, 1)
+
+        let channel = WorkspaceChannel(
+            id: channelId, kind: .text, name: "secret-ops", templateKey: nil,
+            topic: "", lifecycle: .active, roomState: .ready, isConfidential: true
+        )
+        let workspaceBox = ConfidentialWorkspaceBox(snapshot: WorkspaceSnapshot(
+            organisationId: orgId, state: .initialised,
+            setup: WorkspaceSetup(state: .ready, reason: nil),
+            canInitialise: false, id: "ws-1", categories: [], uncategorisedChannels: [channel]
+        ))
+
+        // Explicitly pass `confidentialTrustStoreWipe: nil` to exercise the REAL default production wipe!
+        let (session, cleanup) = try await makeLoadedSession(
+            workspaceBox: workspaceBox,
+            confidentialTrustStoreWipe: nil
+        )
+        defer { cleanup() }
+
+        session.signOut()
+        try await waitUntil {
+            if case .signedOut = session.phase { return true }
+            return false
+        }
+
+        let remaining = try await trustStore.pinnedMasterKeys(for: trustScope)
+        XCTAssertTrue(remaining.isEmpty, "Default production sign-out wipe MUST clear kodera-e2ee-vault/<vaultId>/trust-pins")
+        await session.stopForTeardown()
+    }
+
+    func testIssuerlessTrustWipeFailureRecoversCleanlyOnRetrySignOut() async throws {
+        struct TransientTrustWipeError: Error {}
+        final class ToggleableWipe: @unchecked Sendable {
+            let lock = NSLock()
+            var shouldFail = true
+            var calls = 0
+        }
+        let state = ToggleableWipe()
+
+        let defaultsSuite = "io.kodera.tests.confidential.issuerless.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+        defaults.set(true, forKey: "io.kodera.app.session.vault_installed")
+        defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+
+        let config = AppConfiguration.read(
+            { key in
+                switch key {
+                case "KoderaCoreOrigin": "https://core.kodera.test"
+                case "KoderaIssuerOrigins": "https://auth.kodera.io"
+                case "KoderaClientID": "kodera-ios"
+                default: ""
+                }
+            },
+            loopback: .refuse,
+            admitsDevelopmentIssuer: false
+        )
+        let service = ConfidentialStubSignInService(session: nil)
+        let session = AppSessionModel(
+            configuration: config,
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokenService in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: tokenService,
+                    protocolClass: ConfidentialMeURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            confidentialFeatureGate: enabledDebugGate,
+            confidentialTrustStoreWipe: {
+                let fail = state.lock.withLock {
+                    state.calls += 1
+                    return state.shouldFail
+                }
+                if fail { throw TransientTrustWipeError() }
+            }
+        )
+
+        // Start signed out (no issuer), simulate failed trust wipe marking pending recovery, then recover via retrySignOut().
+        await session.start()
+        defaults.set(true, forKey: "io.kodera.app.session.vault_unwiped")
+        defaults.set(true, forKey: "io.kodera.app.session.confidential_trust_unwiped")
+
+        // Relaunch with failing wipe stays unwiped, then succeeds cleanly once storage recovers (never stranded in SessionNotWiped!).
+        let recoveredSession = AppSessionModel(
+            configuration: config,
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokenService in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: tokenService,
+                    protocolClass: ConfidentialMeURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            confidentialFeatureGate: enabledDebugGate,
+            confidentialTrustStoreWipe: {
+                let fail = state.lock.withLock {
+                    state.calls += 1
+                    return state.shouldFail
+                }
+                if fail { throw TransientTrustWipeError() }
+            }
+        )
+        state.lock.withLock { state.shouldFail = false }
+        await recoveredSession.start()
+
+        XCTAssertEqual(recoveredSession.phase, .signedOut)
+        XCTAssertFalse(defaults.bool(forKey: "io.kodera.app.session.vault_unwiped"))
+        XCTAssertFalse(defaults.bool(forKey: "io.kodera.app.session.confidential_trust_unwiped"))
+        XCTAssertGreaterThanOrEqual(state.lock.withLock { state.calls }, 1)
+        await session.stopForTeardown()
+        await recoveredSession.stopForTeardown()
+    }
+
     private func makeLoadedSession(
         workspaceBox: ConfidentialWorkspaceBox,
         controller: (any ConfidentialConversationController)? = nil,

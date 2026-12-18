@@ -208,18 +208,17 @@ final class ConfidentialDiscoveryVerificationTests: XCTestCase {
         XCTAssertEqual(v2[0].status, .invalid)
     }
 
-    func testRejectsDuplicateAndForeignBundlesAndClassifiesMissing() throws {
+    func testRejectsDuplicateBundlesAndClassifiesMissing() throws {
         let own = try makeBundle(deviceId: ownDeviceId, membershipId: ownMemberId)
-        let foreign = try makeBundle(deviceId: foreignDeviceId, membershipId: peerMemberId)
         let discovery = makeDiscovery(
             deviceIds: [ownDeviceId, peerDeviceId],
-            bundles: [own.bundle, own.bundle, foreign.bundle]
+            bundles: [own.bundle, own.bundle]
         )
 
         let verified = ConfidentialDiscoveryVerifier.verifyDiscoveredDevices(
             organisationId: orgId,
             discovery: discovery,
-            roster: [own.rosterEntry, foreign.rosterEntry]
+            roster: [own.rosterEntry]
         )
 
         XCTAssertEqual(verified.count, 2)
@@ -227,6 +226,41 @@ final class ConfidentialDiscoveryVerificationTests: XCTestCase {
         XCTAssertEqual(verified[0].status, .invalid, "Duplicate deviceId bundles must fail closed to .invalid")
         XCTAssertEqual(verified[1].deviceId, peerDeviceId)
         XCTAssertEqual(verified[1].status, .missing)
+    }
+
+    func testForeignBundleFailsClosedAcrossEntireDiscoveryAndInvalidOrgRejectsOwnCode() throws {
+        let own = try makeBundle(deviceId: ownDeviceId, membershipId: ownMemberId)
+        let peer = try makeBundle(deviceId: peerDeviceId, membershipId: peerMemberId)
+        let foreign = try makeBundle(deviceId: foreignDeviceId, membershipId: peerMemberId)
+        let discovery = makeDiscovery(
+            deviceIds: [ownDeviceId, peerDeviceId],
+            bundles: [own.bundle, peer.bundle, foreign.bundle]
+        )
+
+        let verified = ConfidentialDiscoveryVerifier.verifyDiscoveredDevices(
+            organisationId: orgId,
+            discovery: discovery,
+            roster: [own.rosterEntry, peer.rosterEntry, foreign.rosterEntry]
+        )
+
+        XCTAssertEqual(verified.count, 2)
+        XCTAssertEqual(verified[0].status, .invalid, "Foreign bundle in discovery must fail closed for all devices")
+        XCTAssertEqual(verified[1].status, .invalid, "Foreign bundle in discovery must fail closed for all devices")
+
+        XCTAssertNil(
+            ConfidentialDiscoveryVerifier.ownSecurityCode(
+                organisationId: "not-a-uuid",
+                ownDeviceId: ownDeviceId,
+                localMasterKeyBase64: own.masterKeyBase64
+            )
+        )
+        XCTAssertNil(
+            ConfidentialDiscoveryVerifier.ownSecurityCode(
+                organisationId: orgId,
+                ownDeviceId: "00000000-0000-0000-0000-000000000000",
+                localMasterKeyBase64: own.masterKeyBase64
+            )
+        )
     }
 
     func testParseRoomDiscoveryRejectsDuplicateAndForeignBundles() throws {

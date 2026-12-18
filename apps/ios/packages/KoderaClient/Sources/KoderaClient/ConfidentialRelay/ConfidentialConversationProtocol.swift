@@ -531,8 +531,11 @@ public enum ConfidentialSurfaceState: Equatable, Sendable {
 /// without stale error bleed across actions.
 public enum ConfidentialDeviceActionResult: Equatable, Sendable {
     case succeeded(snapshot: ConfidentialConversationSnapshot, trustSnapshot: ConfidentialRoomTrustSnapshot?)
-    /// Own device was revoked and local vault/trust state was torn down.
+    /// Own device was revoked and local vault/trust state was torn down cleanly.
     case selfRevoked
+    /// Own device was revoked on the server, coordinator is permanently locked, and local wipe failed.
+    /// UI MUST still wipe in-memory decrypted messages, close the screen, and display the preserved failure.
+    case selfRevokedWithWipeFailure(ConfidentialRoomFailure)
     case failed(ConfidentialRoomFailure, snapshot: ConfidentialConversationSnapshot?)
 }
 

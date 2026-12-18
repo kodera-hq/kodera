@@ -152,6 +152,7 @@ struct SecurityCodeVerificationSheet: View {
         .padding(KoderaTokens.Space.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md, style: .continuous))
+        .privacySensitive()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: spoken))
     }

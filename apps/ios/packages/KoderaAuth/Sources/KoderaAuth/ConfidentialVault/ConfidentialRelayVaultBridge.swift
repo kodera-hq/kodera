@@ -201,7 +201,8 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
         return Self.parseStopCheckpoint(record.request.checkpoint)
     }
 
-    /// Tears down and wipes the local vault, host secret custody, and trust store on self-device revocation.
+    /// Tears down and wipes the local vault, host secret custody, and the revoked scope's trust pins
+    /// on self-device revocation.
     /// NEVER swallows errors: invalidates authority immediately, attempts both wipes, and throws
     /// `ConfidentialVaultError.teardownIncomplete` if either fails.
     public func teardownAndWipeForSelfRevocation(
@@ -213,7 +214,12 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
         var wipeFailed = false
         if let trustStore {
             do {
-                try await trustStore.wipeAll()
+                let trustScope = try ConfidentialTrustScope(
+                    organisationId: scope.orgID,
+                    membershipId: scope.membershipID,
+                    ownDeviceId: scope.deviceID
+                )
+                try await trustStore.wipeScope(trustScope)
             } catch {
                 wipeFailed = true
             }
@@ -231,9 +237,12 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
     // MARK: - Factory
 
     /// Builds a `ConfidentialRelayCoordinator` wired to this vault bridge, a durable
-    /// `FileConfidentialClaimKeyStore`, and a durable `FileConfidentialTrustStore` scoped under the
-    /// vault directory (unless explicit stores are injected).
-    /// Seeds `initialCursor` from the room's persisted vault cursor unless explicitly overridden.
+    /// `FileConfidentialClaimKeyStore`, and a lazily initialized durable `FileConfidentialTrustStore`
+    /// scoped under the vault directory (unless explicit stores are injected).
+    /// Lazy trust-store init ensures broken trust storage never blocks chat `sync()`, while trust
+    /// actions fail loudly with `.storage`.
+    /// When neither `onSelfDeviceRevoked` nor `custody` is supplied, self-revocation fails closed
+    /// with `ConfidentialVaultError.teardownIncomplete` rather than falsely reporting success.
     public func makeCoordinator(
         channelId: String,
         signingKeyBase64: String,
@@ -257,9 +266,9 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
         if let trustStore {
             resolvedTrustStore = trustStore
         } else {
-            resolvedTrustStore = try FileConfidentialTrustStore(vaultStore: store, authority: authority)
+            resolvedTrustStore = FileConfidentialTrustStore(lazyVaultStore: store, authority: authority)
         }
-        let resolvedSelfRevokedCallback: (@Sendable () async throws -> Void)?
+        let resolvedSelfRevokedCallback: @Sendable () async throws -> Void
         if let onSelfDeviceRevoked {
             resolvedSelfRevokedCallback = onSelfDeviceRevoked
         } else if let custody {
@@ -270,7 +279,10 @@ public actor ConfidentialVaultRelayBridge: ConfidentialCoordinatorPersistenceHoo
                 )
             }
         } else {
-            resolvedSelfRevokedCallback = nil
+            resolvedSelfRevokedCallback = { [self] in
+                self.authority.invalidate(.revocation)
+                throw ConfidentialVaultError.teardownIncomplete
+            }
         }
         let resolvedInitialCursor: UInt64
         if let initialCursor {

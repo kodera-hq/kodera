@@ -161,4 +161,37 @@ final class FileConfidentialTrustStoreTests: XCTestCase {
         let afterWipeAll = try await freshStore.pinnedMasterKeys(for: scopeB)
         XCTAssertTrue(afterWipeAll.isEmpty)
     }
+
+    func testWipeAllVaultTrustStoresSyncWipesProductionVaultScopedTrustPinsAndLazyInitFailsOnReadOnly() async throws {
+        let base = try makeTempDir()
+        let authority = ConfidentialAuthorityToken()
+        let vaultStore = try await AtomicConfidentialVaultStore.openAsync(
+            vaultId: "vault-prod-align",
+            baseDirectory: base,
+            authority: authority
+        )
+        let scope = try ConfidentialTrustScope(organisationId: orgA, membershipId: memberA, ownDeviceId: ownDeviceA)
+        let lazyTrust = FileConfidentialTrustStore(lazyVaultStore: vaultStore, authority: authority)
+        try await lazyTrust.pin(deviceId: peerDevice1, masterKeyBase64: masterKey1, scope: scope)
+        let beforeWipe = try await lazyTrust.pinnedMasterKeys(for: scope)
+        XCTAssertEqual(beforeWipe, [peerDevice1: masterKey1])
+
+        // Production vault-aligned wipe removes `<base>/kodera-e2ee-vault/<vaultId>/trust-pins`.
+        try FileConfidentialTrustStore.wipeAllVaultTrustStoresSync(baseDirectory: base)
+        let afterWipe = try await lazyTrust.pinnedMasterKeys(for: scope)
+        XCTAssertTrue(afterWipe.isEmpty)
+
+        // Lazy init on a symlinked path does NOT throw at construction, but fails loudly on read with .storage.
+        let realTarget = base.appendingPathComponent("real-target", isDirectory: true)
+        try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        let symlinkDir = base.appendingPathComponent("symlink-lazy", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realTarget)
+        let brokenLazy = FileConfidentialTrustStore(lazyDirectory: symlinkDir)
+        do {
+            _ = try await brokenLazy.pinnedMasterKeys(for: scope)
+            XCTFail("Lazy trust store over symlink must fail closed with .storage on read")
+        } catch let error as ConfidentialTrustStoreError {
+            XCTAssertEqual(error, .storage)
+        }
+    }
 }
