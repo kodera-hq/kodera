@@ -1815,7 +1815,9 @@ final class AppSessionModel: ObservableObject {
                 do {
                     try confidentialTrustStoreWipe()
                     defaults.removeObject(forKey: AppSessionModel.trustStoreUnwipedDefaultsKey)
-                } catch { return }
+                } catch {
+                    // Retain the retry marker without blocking independent Matrix retirement replay.
+                }
             }
             do { try sessionVault.finishPendingWorkspaceRetirements() } catch { return }
             let detachedIssuer = detachedGrant?.issuer

@@ -272,27 +272,51 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         }
     }
 
-    /// Opens `url` component-by-component using strictly descriptor-anchored `openat` / `mkdirat` /
-    /// `fstat` / `fchmod` / `fsetxattr` / `F_SETPROTECTIONCLASS` calls (`O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`).
-    /// Eliminates every `lstat -> mkdir -> path` TOCTOU window and refuses symlinks at any level.
+    /// Opens `url` using descriptor-anchored `openat` / `mkdirat` / `fstat` / `fchmod` /
+    /// `fsetxattr` / `F_SETPROTECTIONCLASS` calls (`O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`),
+    /// anchoring traversal inside the deepest existing directory in the app container rather than
+    /// opening `/` (which the iOS runtime sandbox can deny above the container). Refuses symlinks
+    /// on the parent and target directories and every created component.
     private static func openOrCreateDirectoryFD(_ url: URL) throws -> Int32 {
         guard url.isFileURL else { throw ConfidentialTrustStoreError.invalidInput }
-        // Canonicalize only the well-known macOS/Simulator system symlink prefixes (`/var`, `/tmp`)
-        // without resolving arbitrary user-controlled symlinks.
         var path = url.standardizedFileURL.path
         if path == "/var" || path.hasPrefix("/var/") {
             path = "/private" + path
         } else if path == "/tmp" || path.hasPrefix("/tmp/") {
             path = "/private" + path
         }
-        guard path.hasPrefix("/") else { throw ConfidentialTrustStoreError.invalidInput }
+        guard path.hasPrefix("/"), path != "/" else { throw ConfidentialTrustStoreError.invalidInput }
         let components = path.split(separator: "/").map(String.init)
         guard !components.isEmpty else { throw ConfidentialTrustStoreError.invalidInput }
 
-        var curFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        // Anchor at the deepest existing ancestor strictly above the target (so the target itself
+        // is always opened via `openat(parentFD, lastComponent, O_NOFOLLOW | O_DIRECTORY)` and
+        // never opens `/` or ancestors above the app container).
+        var anchorDepth = components.count - 1
+        var curFD: Int32 = -1
+        while anchorDepth >= 1 {
+            let anchorPath = "/" + components[0..<anchorDepth].joined(separator: "/")
+            let fd = open(anchorPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            if fd >= 0 {
+                curFD = fd
+                break
+            }
+            if errno == ENOENT {
+                anchorDepth -= 1
+                continue
+            }
+            throw ConfidentialTrustStoreError.storage
+        }
         guard curFD >= 0 else { throw ConfidentialTrustStoreError.storage }
+        var anchorStat = stat()
+        guard fstat(curFD, &anchorStat) == 0,
+              (anchorStat.st_mode & S_IFMT) == S_IFDIR else {
+            _ = close(curFD)
+            throw ConfidentialTrustStoreError.storage
+        }
 
-        for (index, component) in components.enumerated() {
+        for index in anchorDepth..<components.count {
+            let component = components[index]
             guard !component.isEmpty, component != ".", component != ".." else {
                 _ = close(curFD)
                 throw ConfidentialTrustStoreError.invalidInput
