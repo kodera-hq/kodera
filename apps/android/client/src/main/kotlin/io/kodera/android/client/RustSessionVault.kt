@@ -1,6 +1,7 @@
 package io.kodera.android.client
 
 import io.kodera.android.domain.IssuerVaultEntry
+import io.kodera.android.domain.Kdv1SessionVaultCodec
 import io.kodera.android.domain.Kdv2SessionVaultCodec
 import io.kodera.android.domain.MatrixSessionRecord
 import io.kodera.android.domain.VaultAccount
@@ -288,9 +289,10 @@ class RustSessionVault(
         sealSignOut: ((String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
         sealSignOutForIssuer: ((String, String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
         finalizeSealSignOut: (() -> Unit)? = null,
+        legacyOrganisationIssuers: Map<String, String> = emptyMap(),
         beforeWipe: () -> Unit = {},
     ): VaultRetirement = VaultRetirement(issuer, legacyOrganisationIds.toList(), logoutAccount?.takeIf { issuer != null },
-        beforeWipe, sealSignOut, sealSignOutForIssuer, finalizeSealSignOut).also { retirement ->
+        beforeWipe, sealSignOut, sealSignOutForIssuer, finalizeSealSignOut, legacyOrganisationIssuers).also { retirement ->
             synchronized(pending) { pending += retirement }
         }
 
@@ -391,23 +393,35 @@ class RustSessionVault(
                 }
                 retirement.sealSignOutForIssuer.invoke(entry.issuer, entry.installationId.orEmpty(), records)
             }
-            if (legacyDeviceId != null) {
-                val legacy = read(legacyFile)
-                val key = legacy?.let { keystore { legacyKeys.existing() } }
-                if (legacy != null && key != null) for (org in retirement.legacyOrganisationIds) {
-                    val plaintext = try { Kdv2SessionVaultCodec.openV1Checked(legacy, org, legacyDeviceId, key) }
-                    catch (_: VaultV2Failure) { continue }
-                    catch (_: VaultKeyOperationException) { throw TokenStoreException("sign-out key unavailable") }
-                    try {
-                        val session = PersistedMatrixSession.decodeVaultBytes(plaintext)
-                        val account = VaultAccount(session.serverName, session.userId)
-                        retirement.sealSignOutForIssuer.invoke(
-                            legacyIssuer ?: session.homeserverOrigin,
-                            "",
-                            listOf(account to MatrixSessionRecord.fromKdv1PersistedSessionJson(plaintext, account, now())),
-                        )
-                    } finally { plaintext.fill(0) }
-                    break
+            val legacy = read(legacyFile)
+            val legacyKey = legacy?.let { keystore { legacyKeys.existing() } }
+            if (legacy != null && legacyKey != null) {
+                var matchedLegacy = false
+                if (legacyDeviceId != null) {
+                    for (org in retirement.legacyOrganisationIds) {
+                        val plaintext = try { Kdv2SessionVaultCodec.openV1Checked(legacy, org, legacyDeviceId, legacyKey) }
+                        catch (_: VaultV2Failure) { continue }
+                        catch (_: VaultKeyOperationException) { throw TokenStoreException("sign-out key unavailable") }
+                        try {
+                            val session = PersistedMatrixSession.decodeVaultBytes(plaintext)
+                            val account = VaultAccount(session.serverName, session.userId)
+                            val owningIssuer = retirement.legacyOrganisationIssuers[org]
+                                ?: legacyIssuer
+                                ?: session.homeserverOrigin
+                            retirement.sealSignOutForIssuer.invoke(
+                                owningIssuer,
+                                "",
+                                listOf(account to MatrixSessionRecord.fromKdv1PersistedSessionJson(plaintext, account, now())),
+                            )
+                        } finally { plaintext.fill(0) }
+                        matchedLegacy = true
+                        break
+                    }
+                }
+                // Fail closed if a valid-looking KDV1 legacy item with an active key could not be
+                // matched and sealed before global destruction!
+                if (!matchedLegacy && isLikelyKdv1Frame(legacy)) {
+                    throw TokenStoreException("legacy session vault unsealed", isTransient = true)
                 }
             }
             retirement.finalizeSealSignOut?.invoke()
@@ -844,6 +858,13 @@ class RustSessionVault(
         const val KEY_INIT_SUFFIX = ".key-init"
         private val TOMBSTONE = byteArrayOf(0x31)
 
+        private fun isLikelyKdv1Frame(bytes: ByteArray): Boolean =
+            bytes.size >= Kdv1SessionVaultCodec.MAGIC.size + 12 + 1 + 16 &&
+                bytes[0] == Kdv1SessionVaultCodec.MAGIC[0] &&
+                bytes[1] == Kdv1SessionVaultCodec.MAGIC[1] &&
+                bytes[2] == Kdv1SessionVaultCodec.MAGIC[2] &&
+                bytes[3] == Kdv1SessionVaultCodec.MAGIC[3]
+
         /** The entry's file name (and Keystore alias suffix): unpadded base64url of SHA-256(issuer). */
         fun accountName(issuer: String): String =
             IssuerVaultEntry.base64url(MessageDigest.getInstance("SHA-256").digest(issuer.toByteArray(Charsets.UTF_8)))
@@ -868,6 +889,7 @@ class VaultRetirement internal constructor(
     internal val sealSignOut: ((String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
     internal val sealSignOutForIssuer: ((String, String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
     internal val finalizeSealSignOut: (() -> Unit)? = null,
+    internal val legacyOrganisationIssuers: Map<String, String> = emptyMap(),
 ) {
     @Volatile internal var done: Boolean = false
     internal var signOutSealed = false

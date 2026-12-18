@@ -158,7 +158,9 @@ object OidcIssuerKey {
                 if (!IssuerAdmission.isLoopbackDevelopmentOrigin(origin)) {
                     throw TokenStoreException("invalid issuer")
                 }
-                if (port == -1 || port == 80) "" else ":$port"
+                // Always retain explicit port for development loopback origins so canonicalized
+                // issuers match IssuerAdmission.isLoopbackDevelopmentOrigin (`http://host:PORT`).
+                ":$effectivePort"
             }
             else -> throw TokenStoreException("invalid issuer")
         }
@@ -197,6 +199,13 @@ object OidcIssuerKey {
     internal fun isValidHashHex(stem: String): Boolean = HEX_64.matches(stem)
 }
 
+/** Result of reading the sealed local space directory without silently flattening transient outages. */
+sealed interface KnownSpaceDirectoryLoad {
+    data class Loaded(val directory: KnownSpaceDirectory) : KnownSpaceDirectoryLoad
+    data object Absent : KnownSpaceDirectoryLoad
+    data class TransientFailure(val error: TokenStoreException) : KnownSpaceDirectoryLoad
+}
+
 /**
  * Per-issuer OIDC session store (`F7`). Each issuer's grant is stored independently and bound by
  * AEAD AAD to its canonical issuer; signing into or retiring one issuer never touches sibling issuers.
@@ -231,6 +240,12 @@ interface OidcSessionStore {
 
     /** Loads the non-authoritative local space directory (never throws on absent file). */
     fun loadKnownSpaces(): KnownSpaceDirectory
+
+    /**
+     * Loads the non-authoritative local space directory while distinguishing [KnownSpaceDirectoryLoad.Absent]
+     * from a [KnownSpaceDirectoryLoad.TransientFailure] so callers never flatten tombstones on transient outages.
+     */
+    fun loadKnownSpacesChecked(): KnownSpaceDirectoryLoad = KnownSpaceDirectoryLoad.Loaded(loadKnownSpaces())
 
     /** Atomically persists the non-authoritative local space directory. */
     fun saveKnownSpaces(directory: KnownSpaceDirectory)
@@ -494,13 +509,17 @@ class EncryptedMultiIssuerOidcStore(
             } catch (_: Exception) {
                 false
             }
-            if (!keyDestroyed) {
+            val markerDurable = if (!keyDestroyed) {
                 ok = false
                 recordKeyRetireMarkerLocked(keyRetire)
+            } else {
+                false
             }
             if (!runCatching { !pending.exists() || pending.delete() }.getOrDefault(false)) ok = false
-            // If key destruction failed and no durable retry marker exists, keep the .bin so retry discovers the alias.
-            if (keyDestroyed || keyRetire.isFile) {
+            // If key destruction failed, ONLY delete the .bin when the .key-retire marker was
+            // confirmed durable (written + 0600 + fd.sync + dir fsync); otherwise retain the .bin
+            // so retries still discover and destroy the surviving alias.
+            if (keyDestroyed || markerDurable) {
                 if (!runCatching { !file.exists() || file.delete() }.getOrDefault(false)) ok = false
             }
             if (keyDestroyed) {
@@ -512,6 +531,7 @@ class EncryptedMultiIssuerOidcStore(
             val currentDir = try {
                 loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
             } catch (_: TokenStoreException) {
+                ok = false
                 null
             }
             if (currentDir != null) {
@@ -520,7 +540,7 @@ class EncryptedMultiIssuerOidcStore(
                     knownIssuers = currentDir.knownIssuers - canonical,
                 )
                 if (nextDir != currentDir) {
-                    runCatching { saveKnownSpacesLocked(nextDir) }
+                    try { saveKnownSpacesLocked(nextDir) } catch (_: TokenStoreException) { ok = false }
                 }
             }
             if (!ok) throw TokenStoreException("not removed", isTransient = true)
@@ -562,6 +582,7 @@ class EncryptedMultiIssuerOidcStore(
                 if (OidcIssuerKey.isValidHashHex(stem)) keyHashes += stem
             }
             val failedKeyHashes = HashSet<String>()
+            val durableMarkerHashes = HashSet<String>()
             for (hash in keyHashes) {
                 val destroyed = try {
                     issuerKeys(hash).destroy()
@@ -572,7 +593,9 @@ class EncryptedMultiIssuerOidcStore(
                 if (!destroyed) {
                     allRemoved = false
                     failedKeyHashes += hash
-                    recordKeyRetireMarkerLocked(File(oidcIssuersDirectory, "$hash.key-retire"))
+                    if (recordKeyRetireMarkerLocked(File(oidcIssuersDirectory, "$hash.key-retire"))) {
+                        durableMarkerHashes += hash
+                    }
                 }
             }
             for (entry in existingFiles) {
@@ -581,10 +604,10 @@ class EncryptedMultiIssuerOidcStore(
                     .removeSuffix(".key-retire")
                     .removeSuffix(".bin")
                 if (stem in failedKeyHashes) {
-                    // Retain the .key-retire marker (or the .bin if marker creation failed) so the
-                    // next wipeAll() retry still discovers and destroys the surviving alias.
+                    // Retain the .key-retire marker (or the .bin when durable marker persistence
+                    // did not succeed) so the next wipeAll() retry discovers the surviving alias.
                     if (entry.name == "$stem.key-retire") continue
-                    if (!File(oidcIssuersDirectory, "$stem.key-retire").isFile) continue
+                    if (stem !in durableMarkerHashes) continue
                 }
                 val deleted = runCatching { !entry.exists() || entry.deleteRecursively() }.getOrDefault(false)
                 if (!deleted) allRemoved = false
@@ -626,18 +649,19 @@ class EncryptedMultiIssuerOidcStore(
         }
     }
 
-    private fun recordKeyRetireMarkerLocked(marker: File) {
-        runCatching {
-            val parent = marker.parentFile ?: return
-            if (!parent.exists()) parent.mkdirs()
-            FileOutputStream(marker).use { out ->
-                out.write(byteArrayOf(0x31))
-                out.flush()
-                out.fd.sync()
-            }
-            restrictFileOwnerOnly(marker)
-            syncDir(parent)
+    private fun recordKeyRetireMarkerLocked(marker: File): Boolean = try {
+        val parent = marker.parentFile ?: return false
+        if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory) return false
+        FileOutputStream(marker).use { out ->
+            out.write(byteArrayOf(0x31))
+            out.flush()
+            out.fd.sync()
         }
+        restrictFileOwnerOnly(marker)
+        syncDir(parent)
+        true
+    } catch (_: Exception) {
+        false
     }
 
     override fun hasStoredGrant(issuer: String): Boolean = synchronized(lock) {
@@ -665,6 +689,16 @@ class EncryptedMultiIssuerOidcStore(
 
     override fun loadKnownSpaces(): KnownSpaceDirectory = synchronized(lock) {
         loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = false)
+    }
+
+    override fun loadKnownSpacesChecked(): KnownSpaceDirectoryLoad = synchronized(lock) {
+        if (!knownSpacesFile.exists()) return@synchronized KnownSpaceDirectoryLoad.Absent
+        try {
+            KnownSpaceDirectoryLoad.Loaded(loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true))
+        } catch (error: TokenStoreException) {
+            if (error.isTransient) KnownSpaceDirectoryLoad.TransientFailure(error)
+            else KnownSpaceDirectoryLoad.Loaded(KnownSpaceDirectory())
+        }
     }
 
     override fun saveKnownSpaces(directory: KnownSpaceDirectory) {

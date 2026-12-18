@@ -48,8 +48,26 @@ class OidcSessionStoreTests {
             OidcIssuerKey.canonicalize("http://LOCALHOST:8080/realms/dev-org/", LoopbackPolicy.ADMIT_FOR_DEVELOPMENT),
         )
         assertEquals(
-            "http://localhost/realms/dev-org",
+            "http://localhost:80/realms/dev-org",
             OidcIssuerKey.canonicalize("http://localhost:80/realms/dev-org", LoopbackPolicy.ADMIT_FOR_DEVELOPMENT),
+        )
+        // Canonicalized loopback :80 issuer MUST be admitted by IssuerAdmission cleanly (P2-04).
+        val loopbackConfig = SignInConfiguration(
+            "kodera-android",
+            setOf("http://localhost:80", "http://127.0.0.1:80"),
+            LoopbackPolicy.ADMIT_FOR_DEVELOPMENT,
+        )
+        assertEquals(
+            "dev-org",
+            loopbackConfig.admit(
+                OidcIssuerKey.canonicalize("http://LOCALHOST:80/realms/dev-org/", LoopbackPolicy.ADMIT_FOR_DEVELOPMENT)
+            ).realm,
+        )
+        assertEquals(
+            "dev-org",
+            loopbackConfig.admit(
+                OidcIssuerKey.canonicalize("http://127.0.0.1/realms/dev-org", LoopbackPolicy.ADMIT_FOR_DEVELOPMENT)
+            ).realm,
         )
         for (bad in listOf(
             "",
@@ -343,5 +361,68 @@ class OidcSessionStoreTests {
         assertFalse("Session must not resurrect", service.isSignedIn)
         assertFalse("Late grant must not be persisted", store.hasStoredGrant(issuerBeta))
         assertTrue(service.storedIssuers().isEmpty())
+    }
+
+    @Test fun expectedGlobalRetirementGenerationRejectsSignInBeforeBackendOpens() {
+        val store = InMemoryOidcSessionStore()
+        var authorizeCalls = 0
+        val backend = object : AuthorizationBackend {
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant {
+                authorizeCalls++
+                return StoredGrant(issuer.issuer, "grant-${issuer.realm}")
+            }
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) = FreshToken("tok", grant)
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+        }
+        val service = KoderaSignInService(config, store, backend)
+        service.signInAccepted(issuerCommunity)
+        val capturedBeforeSignOut = service.currentGlobalRetirementGeneration()
+
+        // Lock-free beginGlobalSignOut advances generation before the queued worker enters signInAccepted.
+        service.beginGlobalSignOut()
+        try {
+            service.signInAccepted(issuerBeta, null, SignInAttempt(), capturedBeforeSignOut)
+            fail("Expected CANCELLED when global retirement generation advanced before signInAccepted")
+        } catch (error: SignInException) {
+            assertEquals(SignInFailure.CANCELLED, error.failure)
+        }
+        assertEquals("Backend authorize must never open after global sign-out", 1, authorizeCalls)
+        assertFalse(store.hasStoredGrant(issuerBeta))
+    }
+
+    @Test fun pendingRetireIssuerStaysIneligibleAcrossSiblingActivationUntilWipeSucceeds() {
+        val delegate = InMemoryOidcSessionStore()
+        var failBetaWipe = true
+        val flakyStore = object : OidcSessionStore by delegate {
+            override fun wipe(issuer: String) {
+                if (failBetaWipe && issuer == issuerBeta) {
+                    throw TokenStoreException("transient wipe failure on beta", isTransient = true)
+                }
+                delegate.wipe(issuer)
+            }
+        }
+        val service = KoderaSignInService(config, flakyStore, FakeBackend())
+        service.signInAccepted(issuerCommunity)
+        service.signInAccepted(issuerBeta)
+
+        // Sign out of beta fails wipe -> beta enters pendingRetireIssuers.
+        assertFalse(service.signOutIssuer(issuerBeta))
+        assertFalse("Beta is ineligible in hasStoredGrant while pending retirement", service.hasStoredGrant(issuerBeta))
+        assertFalse("Beta is excluded from storedIssuers while pending retirement", issuerBeta in service.storedIssuers())
+
+        // Activating healthy sibling community MUST NOT clear beta from pendingRetireIssuers!
+        val activeCommunity = service.switchIssuerAccepted(issuerCommunity)
+        assertNotNull(activeCommunity)
+        assertEquals(issuerCommunity, activeCommunity!!.session.issuer)
+
+        // Attempting to switch back to beta while its wipe still fails MUST return null!
+        assertNull("Beta stays strictly ineligible after sibling activation", service.switchIssuerAccepted(issuerBeta))
+        assertEquals(issuerCommunity, service.captureAcceptedOwner()?.session?.issuer)
+
+        // Once wipe recovers, next switch/restore retries and finishes wiping beta cleanly while keeping community!
+        failBetaWipe = false
+        assertNull("Beta is wiped on retry and no longer has a grant", service.switchIssuerAccepted(issuerBeta))
+        assertFalse("Beta grant removed from backing store on retry", delegate.hasStoredGrant(issuerBeta))
+        assertTrue("Sibling community grant remains intact", delegate.hasStoredGrant(issuerCommunity))
     }
 }

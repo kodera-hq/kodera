@@ -234,6 +234,7 @@ fun SignedInScreen(
     onDismissSpaceReauth: () -> Unit = {},
     saveableStateHolder: SaveableStateHolder? = null,
     retiredSpaceSaveKeys: List<String> = emptyList(),
+    openedConversationSaveKeys: MutableList<String>? = null,
     directoryPersistenceError: Boolean = false,
     onDismissDirectoryPersistenceError: () -> Unit = {},
 ) {
@@ -365,14 +366,20 @@ fun SignedInScreen(
                 )
             }
             val tabState = saveableStateHolder ?: rememberSaveableStateHolder()
-            val openedConversationSaveKeys = remember(tabState) { LinkedHashMap<String, MutableSet<String>>() }
+            val trackedConversationSaveKeys = openedConversationSaveKeys ?: rememberSaveable { ArrayList<String>() }
             LaunchedEffect(retiredSpaceSaveKeys, tabState) {
                 for (retired in retiredSpaceSaveKeys) {
                     for (tab in WorkspaceTab.entries) {
                         tabState.removeState("$retired:${tab.name}")
                     }
-                    openedConversationSaveKeys.remove(retired)?.forEach { convKey ->
-                        tabState.removeState(convKey)
+                    val prefix = "$retired:conv:"
+                    val iterator = trackedConversationSaveKeys.iterator()
+                    while (iterator.hasNext()) {
+                        val convKey = iterator.next()
+                        if (convKey.startsWith(prefix)) {
+                            tabState.removeState(convKey)
+                            iterator.remove()
+                        }
                     }
                 }
             }
@@ -502,7 +509,9 @@ fun SignedInScreen(
                 @Composable
                 fun ConversationPane(targetConversation: ChannelConversationController) {
                     val conversationSaveKey = "$spaceStatePrefix:conv:${targetConversation.scope.key}"
-                    openedConversationSaveKeys.getOrPut(spaceStatePrefix) { LinkedHashSet() }.add(conversationSaveKey)
+                    if (conversationSaveKey !in trackedConversationSaveKeys) {
+                        trackedConversationSaveKeys.add(conversationSaveKey)
+                    }
                     tabState.SaveableStateProvider(conversationSaveKey) {
                         CompositionLocalProvider(
                             LocalSafetyReportActions provides reportActions,

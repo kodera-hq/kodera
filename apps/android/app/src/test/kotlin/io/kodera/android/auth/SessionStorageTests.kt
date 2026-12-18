@@ -610,4 +610,81 @@ class SessionStorageTests {
         }
     }
 
+    @Test fun markerSyncFailureRetainsOriginalBinAndScopedAndLegacyWipesAggregateAllErrors() {
+        val root = Files.createTempDirectory("kodera-oidc-strict-r4").toFile()
+        try {
+            val issuerA = url("https", "id.kodera.test/realms/community")
+            val hashA = OidcIssuerKey.sha256Hex(issuerA)
+            val backingA = SoftwareKeyRing()
+            val knownBacking = SoftwareKeyRing()
+            var failKeyDestroy = true
+            var failDirSync = false
+            var failKnownRead = false
+            val flakyKeyA = object : SessionKeys {
+                override fun existing() = backingA.existing()
+                override fun getOrCreate() = backingA.getOrCreate()
+                override fun destroy() {
+                    if (failKeyDestroy) throw java.security.GeneralSecurityException("destroy refused")
+                    backingA.destroy()
+                }
+            }
+            val flakyKnownKeys = object : SessionKeys {
+                override fun existing() = if (failKnownRead) throw java.security.GeneralSecurityException("keystore locked") else knownBacking.existing()
+                override fun getOrCreate() = knownBacking.getOrCreate()
+                override fun destroy() = knownBacking.destroy()
+            }
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { h -> if (h == hashA) flakyKeyA else SoftwareKeyRing() },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = flakyKnownKeys,
+                syncDir = { if (failDirSync) throw java.io.IOException("sync refused") },
+            )
+            store.save(issuerA, """{"version":1,"issuer":"$issuerA","state":"secret"}""".toByteArray())
+            val binA = File(SessionStorage.oidcIssuersDirectory(root), "$hashA.bin")
+            assertTrue(binA.isFile)
+
+            // 1. When key destruction fails AND dir fsync fails while recording .key-retire, the
+            //    marker is NOT durable, so wipeAll() MUST retain the original .bin!
+            failDirSync = true
+            try {
+                store.wipeAll()
+                fail("wipeAll must fail when key destroy and marker sync fail")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+            }
+            assertTrue("Original .bin retained when .key-retire marker was not durably synced", binA.isFile)
+
+            // 2. Scoped wipe() must aggregate directory read failures into TokenStoreException!
+            failKeyDestroy = false
+            failDirSync = false
+            // Re-save grant + known-spaces.bin first so known-spaces.bin exists on disk before injecting read failure.
+            store.save(issuerA, """{"version":1,"issuer":"$issuerA","state":"secret-2"}""".toByteArray())
+            store.setActiveIssuer(issuerA)
+            failKnownRead = true
+            try {
+                store.wipe(issuerA)
+                fail("Scoped wipe must fail when known-spaces directory update cannot read")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+            }
+            failKnownRead = false
+
+            // 3. Legacy EncryptedFileTokenStore.wipe() must aggregate .pending unlink failures!
+            val legacyFile = File(root, "legacy/core-session.bin")
+            val legacyStore = EncryptedFileTokenStore(legacyFile, SoftwareKeyRing())
+            legacyStore.save("""{"version":1,"issuer":"$issuerA","state":"legacy"}""".toByteArray())
+            val stuckPending = File(legacyFile.parentFile, legacyFile.name + ".pending")
+            assertTrue(stuckPending.mkdirs() && File(stuckPending, "pinned").createNewFile())
+            try {
+                legacyStore.wipe()
+                fail("Legacy wipe must fail when .pending file cannot be deleted")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
 }

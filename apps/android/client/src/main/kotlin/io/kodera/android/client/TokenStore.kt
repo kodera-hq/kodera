@@ -116,9 +116,9 @@ class EncryptedFileTokenStore(private val file: File, private val keys: SessionK
     override fun wipe(): Unit = synchronized(lock) {
         // Attempt key destruction first; retained ciphertext is unreadable only if that succeeds.
         try { keys.destroy() } catch (_: GeneralSecurityException) { } catch (_: RuntimeException) { }
-        pending.delete()
+        val pendingRemoved = !pending.exists() || pending.delete()
         val removed = !file.exists() || file.delete()
-        if (!removed) throw TokenStoreException("not removed", isTransient = true)
+        if (!removed || !pendingRemoved) throw TokenStoreException("not removed", isTransient = true)
     }
 
     private companion object {

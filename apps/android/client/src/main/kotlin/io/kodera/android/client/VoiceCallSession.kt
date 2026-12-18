@@ -1842,13 +1842,23 @@ class VoiceCallSession private constructor(
         if (handle != null || onComplete != null) {
             val submitted = runCatching {
                 mediaExecutor.execute {
+                    var teardownSucceeded = true
                     try {
                         if (handle != null) {
-                            runCatching { mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT) }
-                            runCatching { mediaEngine.disconnect(handle) }
+                            val cameraOffOk = try {
+                                mediaEngine.setCameraEnabled(handle, false, VoiceCameraFacing.FRONT)
+                            } catch (_: Throwable) {
+                                false
+                            }
+                            if (!cameraOffOk) teardownSucceeded = false
+                            try {
+                                mediaEngine.disconnect(handle)
+                            } catch (_: Throwable) {
+                                teardownSucceeded = false
+                            }
                         }
                     } finally {
-                        onComplete?.let { cb -> runCatching { cb(true) } }
+                        onComplete?.let { cb -> runCatching { cb(teardownSucceeded) } }
                     }
                 }
                 true

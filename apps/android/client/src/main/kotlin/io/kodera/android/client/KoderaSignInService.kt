@@ -67,10 +67,17 @@ class KoderaSignInService private constructor(
      * reported already, so wiping it again ends nothing new.
      */
     private var leftover = false
-    /** Specific issuer whose wipe failed in multi-issuer mode so retries target it directly. */
-    private var leftoverIssuer: String? = null
-    /** Bumped whenever global sign-out / account deletion begins so late authorizations fail closed. */
-    private var globalRetirementGeneration = 0L
+    /**
+     * Independent set of canonical issuers whose local wipe failed in multi-issuer mode. Each stays
+     * strictly ineligible for restore and switch until its wipe succeeds — never cleared by a
+     * sibling issuer activating. Guarded by [lock].
+     */
+    private val pendingRetireIssuers = LinkedHashSet<String>()
+    /**
+     * Lock-free monotonic generation bumped whenever global sign-out / account deletion starts so
+     * pending authorizations and refreshes fail closed without blocking the main thread on [lock].
+     */
+    private val globalRetirementGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private val ended = CopyOnWriteArrayList<(SessionEnded) -> Unit>()
     // Refreshes run one at a time: Keycloak rotates refresh tokens, so two concurrent refreshes from
     // the same grant would see the second refused and sign the member out.
@@ -151,17 +158,37 @@ class KoderaSignInService private constructor(
         }
     }
 
+    override fun currentGlobalRetirementGeneration(): Long = globalRetirementGeneration.get()
+
     override fun beginGlobalSignOut() {
+        // Strictly lock-free so callers on the main thread never block on storage I/O holding [lock].
+        globalRetirementGeneration.incrementAndGet()
+    }
+
+    override fun cancelRunningAuthorization() {
         val toCancel: SignInAttempt? = synchronized(lock) {
-            globalRetirementGeneration++
             runningAttempt?.takeIf { !attemptStored }?.also { runningCancelled = true }
         }
         toCancel?.let { runCatching { backend.cancelAuthorization(it) } }
     }
 
-    override fun signInAccepted(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt): AcceptedOwner {
-        val startedGlobalRetirement: Long
+    override fun signInAccepted(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt): AcceptedOwner =
+        signInAccepted(issuer, prompt, attempt, expectedGlobalRetirementGeneration = null)
+
+    override fun signInAccepted(
+        issuer: String,
+        prompt: AuthPrompt?,
+        attempt: SignInAttempt,
+        expectedGlobalRetirementGeneration: Long?,
+    ): AcceptedOwner {
+        val startedGlobalRetirement = expectedGlobalRetirementGeneration ?: globalRetirementGeneration.get()
+        if (globalRetirementGeneration.get() != startedGlobalRetirement) {
+            throw SignInException(SignInFailure.CANCELLED)
+        }
         synchronized(lock) {
+            if (globalRetirementGeneration.get() != startedGlobalRetirement) {
+                throw SignInException(SignInFailure.CANCELLED)
+            }
             if (preCancelled === attempt) {
                 preCancelled = null
                 lastAttempt = attempt
@@ -173,10 +200,10 @@ class KoderaSignInService private constructor(
             runningAttempt = attempt
             runningCancelled = false
             attemptStored = false
-            startedGlobalRetirement = globalRetirementGeneration
         }
         return try {
             val admitted = configuration.admit(issuer)
+            val admittedCanonical = canonicalIssuerOrNull(admitted.issuer)
             val multi = multiIssuerStore
             if (multi == null) {
                 wipeHeld()?.send()
@@ -185,11 +212,17 @@ class KoderaSignInService private constructor(
                 // stored issuers' OIDC grants or emit a cross-issuer REPLACED wipe. Only an
                 // overtaken sign-out waiting for a refresh on the same issuer is finished first.
                 overtakeSameIssuerSignOutIfNeeded(admitted.issuer)?.send()
+                synchronized(lock) {
+                    retryPendingRetireIssuersLocked(multi)
+                    if (admittedCanonical != null && admittedCanonical in pendingRetireIssuers) {
+                        throw SignInException(SignInFailure.STORAGE)
+                    }
+                }
             }
             awaitRevocation()
             synchronized(lock) {
                 ensureNotCancelled(attempt)
-                if (globalRetirementGeneration != startedGlobalRetirement) {
+                if (globalRetirementGeneration.get() != startedGlobalRetirement) {
                     throw SignInException(SignInFailure.CANCELLED)
                 }
             }
@@ -209,22 +242,25 @@ class KoderaSignInService private constructor(
                 refreshing.withLock {
                     synchronized(lock) {
                         ensureNotCancelled(attempt)
-                        if (globalRetirementGeneration != startedGlobalRetirement) {
+                        if (globalRetirementGeneration.get() != startedGlobalRetirement) {
                             throw SignInException(SignInFailure.CANCELLED)
+                        }
+                        retryPendingRetireIssuersLocked(multi)
+                        if (admittedCanonical != null && admittedCanonical in pendingRetireIssuers) {
+                            return@synchronized null
                         }
                         try {
                             persist(grant)
                             multi.setActiveIssuer(admitted.issuer)
                             attemptStored = true
-                            // Retire prior in-memory owner without wiping its stored per-issuer grant.
+                            // Retire prior in-memory owner without wiping its stored per-issuer grant
+                            // and WITHOUT clearing unrelated pendingRetireIssuers.
                             acceptedOwner?.retire()
                             signOutDetachedOwner = null
                             recoveryRevokedOwner = null
                             generation++
                             this.grant = grant
                             this.admitted = admitted
-                            leftover = false
-                            leftoverIssuer = null
                             AcceptedOwner(Session(admitted.issuer, admitted.realm), this, generation).also { acceptedOwner = it }
                         } catch (_: TokenStoreException) {
                             // Do not disturb any already-held sibling issuer on storage error.
@@ -235,7 +271,7 @@ class KoderaSignInService private constructor(
             } else {
                 synchronized(lock) {
                     ensureNotCancelled(attempt)
-                    if (globalRetirementGeneration != startedGlobalRetirement) {
+                    if (globalRetirementGeneration.get() != startedGlobalRetirement) {
                         throw SignInException(SignInFailure.CANCELLED)
                     }
                     generation++
@@ -245,7 +281,6 @@ class KoderaSignInService private constructor(
                         this.grant = grant
                         this.admitted = admitted
                         leftover = false // the stored copy is now this session's
-                        leftoverIssuer = null
                         AcceptedOwner(Session(admitted.issuer, admitted.realm), this, generation).also { acceptedOwner = it }
                     } catch (_: TokenStoreException) {
                         // Nothing was held, so no session ends here.
@@ -329,15 +364,34 @@ class KoderaSignInService private constructor(
 
     override fun restoreAcceptedForSignOut(): AcceptedOwner? = synchronized(lock) { restoreLocked(strictRead = true) }
 
+    /** Callers hold [lock]. Retries wiping every issuer whose earlier local wipe failed. */
+    private fun retryPendingRetireIssuersLocked(multi: OidcSessionStore) {
+        if (pendingRetireIssuers.isEmpty()) return
+        for (pendingIssuer in pendingRetireIssuers.toList()) {
+            try {
+                multi.wipe(pendingIssuer)
+                pendingRetireIssuers.remove(pendingIssuer)
+            } catch (_: TokenStoreException) {
+                // Retain in pendingRetireIssuers so it remains ineligible until wipe succeeds.
+            }
+        }
+    }
+
     /** Callers hold [lock]. A plain function: its early returns stay out of the inlined lock and fence. */
     private fun restoreLocked(strictRead: Boolean = false): AcceptedOwner? {
-        if (leftover) {
-            wipeLocal(SessionEndCause.UNUSABLE_STORED_COPY, endingStoredCopy = true)
-            return null
-        }
-        acceptedOwner?.let { return it }
         val multi = multiIssuerStore
         if (multi != null) {
+            if (leftover) {
+                val wipedAll = try { multi.wipeAll(); true } catch (_: TokenStoreException) { false }
+                if (wipedAll) {
+                    leftover = false
+                    pendingRetireIssuers.clear()
+                }
+                return null
+            }
+            val hadPendingBeforeRetry = pendingRetireIssuers.isNotEmpty()
+            retryPendingRetireIssuersLocked(multi)
+            acceptedOwner?.let { return it }
             try {
                 multi.migrateLegacyIfNeeded()
             } catch (error: TokenStoreException) {
@@ -348,8 +402,25 @@ class KoderaSignInService private constructor(
                     return null
                 }
             }
-            val candidateIssuer = multi.activeIssuer()?.takeIf { multi.hasStoredGrant(it) }
-                ?: multi.storedIssuers().firstOrNull()
+            val dirLoad = multi.loadKnownSpacesChecked()
+            if (dirLoad is KnownSpaceDirectoryLoad.TransientFailure && multi.hasAnyStoredGrantFile()) {
+                throw dirLoad.error
+            }
+            val activeCandidate = multi.activeIssuer()?.takeIf {
+                val canon = canonicalIssuerOrNull(it)
+                canon != null && canon !in pendingRetireIssuers && multi.hasStoredGrant(it)
+            }
+            // If a failed wipe just retried cleanly on the previously active issuer and cleared it,
+            // return null on that cleanup pass when no explicit active issuer remains, preserving
+            // leftover-retry semantics while keeping any still-pending issuers strictly ineligible.
+            if (activeCandidate == null && hadPendingBeforeRetry && !strictRead) {
+                return null
+            }
+            val candidateIssuer = activeCandidate
+                ?: multi.storedIssuers().firstOrNull {
+                    val canon = canonicalIssuerOrNull(it)
+                    canon != null && canon !in pendingRetireIssuers
+                }
                 ?: return null
             val data = try {
                 multi.load(candidateIssuer)
@@ -372,6 +443,11 @@ class KoderaSignInService private constructor(
             admitted = restored
             return AcceptedOwner(Session(restored.issuer, restored.realm), this, generation).also { acceptedOwner = it }
         }
+        if (leftover) {
+            wipeLocal(SessionEndCause.UNUSABLE_STORED_COPY, endingStoredCopy = true)
+            return null
+        }
+        acceptedOwner?.let { return it }
         val single = checkNotNull(store)
         val data = try { single.load() } catch (error: TokenStoreException) {
             if (strictRead) throw error
@@ -398,12 +474,16 @@ class KoderaSignInService private constructor(
         val multi = multiIssuerStore ?: return null
         val targetAdmitted = try { configuration.admit(issuer) } catch (_: SignInException) { return null }
         val targetCanonical = canonicalIssuerOrNull(targetAdmitted.issuer) ?: return null
-        val startedGlobalRetirement = synchronized(lock) { globalRetirementGeneration }
+        val startedGlobalRetirement = globalRetirementGeneration.get()
         // Serialize with in-flight refresh (strict lock order: refreshing -> lock) so a rotated
         // Keycloak refresh token for the outgoing issuer is persisted before owner retirement.
         return refreshing.withLock {
             synchronized(lock) {
-                if (signingIn || globalRetirementGeneration != startedGlobalRetirement || !shouldCommit()) {
+                if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
+                    return@synchronized null
+                }
+                retryPendingRetireIssuersLocked(multi)
+                if (targetCanonical in pendingRetireIssuers) {
                     return@synchronized null
                 }
                 val currentOwner = acceptedOwner
@@ -427,7 +507,7 @@ class KoderaSignInService private constructor(
                     runCatching { multi.wipe(targetCanonical) }
                     return@synchronized null
                 }
-                if (globalRetirementGeneration != startedGlobalRetirement || !shouldCommit()) {
+                if (globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                     return@synchronized null
                 }
                 try {
@@ -441,8 +521,7 @@ class KoderaSignInService private constructor(
                 generation++
                 grant = StoredGrant(envelope.first, envelope.second)
                 admitted = restored
-                leftover = false
-                leftoverIssuer = null
+                // Do NOT clear pendingRetireIssuers when activating a sibling issuer!
                 AcceptedOwner(Session(restored.issuer, restored.realm), this, generation).also { acceptedOwner = it }
             }
         }
@@ -466,15 +545,28 @@ class KoderaSignInService private constructor(
 
     override fun hasStoredGrant(issuer: String): Boolean {
         val multi = multiIssuerStore
-        if (multi != null) return multi.hasStoredGrant(issuer)
+        if (multi != null) {
+            val canonical = canonicalIssuerOrNull(issuer) ?: return false
+            synchronized(lock) {
+                if (canonical in pendingRetireIssuers) return false
+            }
+            return multi.hasStoredGrant(canonical)
+        }
         return synchronized(lock) {
             val current = canonicalIssuerOrNull(admitted?.issuer) ?: return@synchronized false
             current == canonicalIssuerOrNull(issuer)
         }
     }
 
-    override fun storedIssuers(): Set<String> = multiIssuerStore?.storedIssuers() ?: synchronized(lock) {
-        admitted?.issuer?.let { setOf(it) }.orEmpty()
+    override fun storedIssuers(): Set<String> {
+        val multi = multiIssuerStore
+        if (multi != null) {
+            val pending = synchronized(lock) { pendingRetireIssuers.toSet() }
+            return multi.storedIssuers().filterNotTo(LinkedHashSet()) { it in pending }
+        }
+        return synchronized(lock) {
+            admitted?.issuer?.let { setOf(it) }.orEmpty()
+        }
     }
 
     override fun signOutIssuer(issuer: String): Boolean {
@@ -500,7 +592,13 @@ class KoderaSignInService private constructor(
                     generation++
                     grant = null
                     admitted = null
-                    try { multi.wipe(targetCanonical) } catch (_: TokenStoreException) { wiped = false }
+                    try {
+                        multi.wipe(targetCanonical)
+                        pendingRetireIssuers.remove(targetCanonical)
+                    } catch (_: TokenStoreException) {
+                        wiped = false
+                        pendingRetireIssuers += targetCanonical
+                    }
                     prev
                 } else {
                     val loaded = try { multi.load(targetCanonical) } catch (_: TokenStoreException) { null }
@@ -509,7 +607,13 @@ class KoderaSignInService private constructor(
                     val prev = if (env != null && envAdmitted != null) {
                         Revoking(StoredGrant(env.first, env.second), envAdmitted)
                     } else null
-                    try { multi.wipe(targetCanonical) } catch (_: TokenStoreException) { wiped = false }
+                    try {
+                        multi.wipe(targetCanonical)
+                        pendingRetireIssuers.remove(targetCanonical)
+                    } catch (_: TokenStoreException) {
+                        wiped = false
+                        pendingRetireIssuers += targetCanonical
+                    }
                     prev
                 }
             }
@@ -528,8 +632,8 @@ class KoderaSignInService private constructor(
             signOut()
             return !synchronized(lock) { leftover }
         }
+        globalRetirementGeneration.incrementAndGet()
         val toCancel: SignInAttempt? = synchronized(lock) {
-            globalRetirementGeneration++
             signOutTarget = generation
             runningAttempt?.takeIf { !attemptStored }?.also { runningCancelled = true }
         }
@@ -553,7 +657,14 @@ class KoderaSignInService private constructor(
                 }
                 wipeAllOk = try { multi.wipeAll(); true } catch (_: TokenStoreException) { false }
                 wipeLocal(SessionEndCause.EXPLICIT_SIGN_OUT, storedCopyWiped = wipeAllOk)
-                if (!wipeAllOk) leftover = true
+                if (wipeAllOk) {
+                    leftover = false
+                    pendingRetireIssuers.clear()
+                } else {
+                    leftover = true
+                    activeCanonical?.let { pendingRetireIssuers += it }
+                    pendingRetireIssuers.addAll(storedIssuers)
+                }
             }
         } finally { if (waited) refreshing.unlock() }
         for (revoking in revokings) revoking.send()
@@ -598,8 +709,11 @@ class KoderaSignInService private constructor(
 
     private fun refreshLocked(owner: AcceptedOwner, forceRefresh: Boolean): OwnerRefresh {
         admissions.before()
+        val startedGlobalRetirement = globalRetirementGeneration.get()
         val (current, started) = synchronized(lock) {
-            if (!owns(owner)) throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
+            if (!owns(owner) || globalRetirementGeneration.get() != startedGlobalRetirement) {
+                throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
+            }
             checkNotNull(grant) to generation
         }
         admissions.after()
@@ -613,7 +727,7 @@ class KoderaSignInService private constructor(
             }
         }
         synchronized(lock) {
-            if (!owns(owner) || generation != started) {
+            if (!owns(owner) || generation != started || globalRetirementGeneration.get() != startedGlobalRetirement) {
                 fresh.takeIdToken()
                 throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
             }
@@ -691,7 +805,7 @@ class KoderaSignInService private constructor(
         val multi = multiIssuerStore
         if (multi != null) multi.wipeAll() else checkNotNull(store).wipe()
         leftover = false
-        leftoverIssuer = null
+        pendingRetireIssuers.clear()
     }
 
     override fun signOut() {
@@ -763,7 +877,8 @@ class KoderaSignInService private constructor(
         val ending = grant != null || (endingStoredCopy && !leftover)
         // The generation the ended session's tokens carry; bumped next, so no later session shares it.
         val owner = acceptedOwner
-        val endingIssuer = admitted?.issuer ?: grant?.issuer ?: leftoverIssuer
+        val endingIssuer = admitted?.issuer ?: grant?.issuer
+        val endingCanonical = canonicalIssuerOrNull(endingIssuer)
         val event = SessionEnded(generation, cause, owner)
         owner?.retire()
         acceptedOwner = null
@@ -772,17 +887,24 @@ class KoderaSignInService private constructor(
         generation++
         grant = null
         admitted = null
-        leftover = !storedCopyWiped && try {
-            val multi = multiIssuerStore
-            if (multi != null) {
-                // Never call wipeAll() silently from wipeLocal; only wipe the specific ending issuer.
-                if (endingIssuer != null) multi.wipe(endingIssuer)
-            } else {
-                checkNotNull(store).wipe()
+        val multi = multiIssuerStore
+        if (multi != null) {
+            if (!storedCopyWiped && endingCanonical != null) {
+                try {
+                    multi.wipe(endingCanonical)
+                    pendingRetireIssuers.remove(endingCanonical)
+                } catch (_: TokenStoreException) {
+                    pendingRetireIssuers += endingCanonical
+                }
+            } else if (storedCopyWiped && endingCanonical != null) {
+                pendingRetireIssuers.remove(endingCanonical)
             }
-            false
-        } catch (_: TokenStoreException) { true }
-        leftoverIssuer = if (leftover && multiIssuerStore != null) endingIssuer else null
+        } else {
+            leftover = !storedCopyWiped && try {
+                checkNotNull(store).wipe()
+                false
+            } catch (_: TokenStoreException) { true }
+        }
         if (ending) for (listener in ended) { try { listener(event) } catch (_: RuntimeException) { } }
     }
 

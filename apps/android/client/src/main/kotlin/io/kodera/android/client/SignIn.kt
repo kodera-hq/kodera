@@ -138,6 +138,17 @@ interface SignInService : AccessTokenProvider {
     fun signInAccepted(issuer: String, prompt: AuthPrompt?): AcceptedOwner = signInAccepted(issuer)
     fun signInAccepted(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt): AcceptedOwner =
         signInAccepted(issuer, prompt)
+    /**
+     * Authorizes [issuer] only while the service's global retirement generation still equals
+     * [expectedGlobalRetirementGeneration] (when non-null), preventing a late additional sign-in
+     * from resurrecting a session across an intervening global sign-out / account deletion.
+     */
+    fun signInAccepted(
+        issuer: String,
+        prompt: AuthPrompt?,
+        attempt: SignInAttempt,
+        expectedGlobalRetirementGeneration: Long?,
+    ): AcceptedOwner = signInAccepted(issuer, prompt, attempt)
     /** True only when this attempt has stored nothing and cannot store anything later. */
     fun cancelSignIn(attempt: SignInAttempt): Boolean = false
     /** No network. A repeated restore of the same held grant returns the same receipt. */
@@ -187,10 +198,17 @@ interface SignInService : AccessTokenProvider {
     fun switchIssuerAccepted(issuer: String, shouldCommit: () -> Boolean): AcceptedOwner? =
         if (shouldCommit()) switchIssuerAccepted(issuer) else null
     /**
-     * Advances the global sign-out fence so any in-flight authorization cannot persist or install
-     * a session after global sign-out / account deletion has started.
+     * Lock-free global sign-out fence counter readable from the main thread before dispatching
+     * additional sign-in onto a worker.
+     */
+    fun currentGlobalRetirementGeneration(): Long = 0L
+    /**
+     * Lock-free bump of the global sign-out fence (safe on the main thread) so any in-flight or
+     * queued authorization cannot persist or install a session after global sign-out starts.
      */
     fun beginGlobalSignOut() {}
+    /** Cancels any unstored in-flight browser authorization attempt. Call off the main thread. */
+    fun cancelRunningAuthorization() {}
     /** Resolves the authenticated OIDC `sub` bound to [issuer]'s stored grant, or null if absent. */
     fun storedSubjectForIssuer(issuer: String): String? = null
     /** True if a stored grant currently exists for [issuer]. */

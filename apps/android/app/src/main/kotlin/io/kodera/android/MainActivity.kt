@@ -323,6 +323,28 @@ class MainActivity : ComponentActivity() {
                     val authenticatedStateHolder = key(session.authenticatedSessionEpoch) {
                         rememberSaveableStateHolder()
                     }
+                    // Hoisted alongside authenticatedStateHolder (outside navigationFenceId disposal)
+                    // and saved across Activity recreation so retiring an inactive workspace always
+                    // evicts every opened `:conv:` saved-state entry.
+                    val hoistedConversationSaveKeys = key(session.authenticatedSessionEpoch) {
+                        rememberSaveable { ArrayList<String>() }
+                    }
+                    LaunchedEffect(session.retiredSpaceSaveKeys, authenticatedStateHolder) {
+                        for (retired in session.retiredSpaceSaveKeys) {
+                            for (tab in io.kodera.android.session.WorkspaceTab.entries) {
+                                authenticatedStateHolder.removeState("$retired:${tab.name}")
+                            }
+                            val prefix = "$retired:conv:"
+                            val iterator = hoistedConversationSaveKeys.iterator()
+                            while (iterator.hasNext()) {
+                                val convKey = iterator.next()
+                                if (convKey.startsWith(prefix)) {
+                                    authenticatedStateHolder.removeState(convKey)
+                                    iterator.remove()
+                                }
+                            }
+                        }
+                    }
                     var joinPrefillCount by rememberSaveable { mutableIntStateOf(0) }
                     var joinSpaceOpen by rememberSaveable { mutableStateOf(false) }
                     val loaded = session.workspace as? WorkspaceViewState.Loaded
@@ -535,6 +557,7 @@ class MainActivity : ComponentActivity() {
                                     onDismissSpaceReauth = session::dismissSpaceReauth,
                                     saveableStateHolder = authenticatedStateHolder,
                                     retiredSpaceSaveKeys = session.retiredSpaceSaveKeys,
+                                    openedConversationSaveKeys = hoistedConversationSaveKeys,
                                     directoryPersistenceError = session.directoryPersistenceError,
                                     onDismissDirectoryPersistenceError = session::dismissDirectoryPersistenceError,
                                 )

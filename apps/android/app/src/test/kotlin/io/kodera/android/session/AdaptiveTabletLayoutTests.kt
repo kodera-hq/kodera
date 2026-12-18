@@ -485,4 +485,78 @@ class AdaptiveTabletLayoutTests : DebugComposeTest() {
             removedKeys.contains("$spacePrefix:conv:${dmScope.key}"),
         )
     }
+
+    @Test fun hoistedConversationSaveKeysEvictInactiveWorkspaceAcrossNavigationFenceChange() {
+        val removedKeys = mutableListOf<Any>()
+        val recordingHolder = object : androidx.compose.runtime.saveable.SaveableStateHolder {
+            @androidx.compose.runtime.Composable
+            override fun SaveableStateProvider(key: Any, content: @androidx.compose.runtime.Composable () -> Unit) {
+                content()
+            }
+            override fun removeState(key: Any) {
+                removedKeys += key
+            }
+        }
+        val orgId = blockingWorkspace().snapshot.organisationId
+        val spacePrefixA = "$issuerA|$orgId"
+        val dmScopeA = requireNotNull(
+            ChannelConversationScope.fromDirect(
+                organisationId = orgId,
+                summary = DirectSummary("!dm-fence:kodera.test", listOf("@bob:kodera.test"), "Bob", 0),
+            )
+        )
+        val conversationA = ChannelConversationController(dmScopeA)
+        val hoistedTrackedKeys = ArrayList<String>()
+        var navFence by mutableStateOf("fence-A")
+        var retiredKeys by mutableStateOf<List<String>>(emptyList())
+        compose.setContent {
+            // Mirrors MainActivity hoisting: state holder + tracked conversation keys live OUTSIDE key(navFence).
+            androidx.compose.runtime.LaunchedEffect(retiredKeys) {
+                for (retired in retiredKeys) {
+                    for (tab in WorkspaceTab.entries) {
+                        recordingHolder.removeState("$retired:${tab.name}")
+                    }
+                    val prefix = "$retired:conv:"
+                    val it = hoistedTrackedKeys.iterator()
+                    while (it.hasNext()) {
+                        val k = it.next()
+                        if (k.startsWith(prefix)) {
+                            recordingHolder.removeState(k)
+                            it.remove()
+                        }
+                    }
+                }
+            }
+            KoderaTheme {
+                androidx.compose.runtime.key(navFence) {
+                    Box(Modifier.width(900.dp).fillMaxHeight()) {
+                        SignedInScreen(
+                            member = blockingMember,
+                            workspace = blockingWorkspace(),
+                            onRetry = {},
+                            onCheckAgain = {},
+                            onWorkspaceRetry = {},
+                            onSignOut = {},
+                            activeConversation = if (navFence == "fence-A") conversationA else null,
+                            onCloseChannel = {},
+                            spaces = sampleSpaces,
+                            activeSpaceKey = if (navFence == "fence-A") spacePrefixA else sampleSpaces.first().spaceKey,
+                            activeSpaceIssuer = if (navFence == "fence-A") issuerA else issuerB,
+                            saveableStateHolder = recordingHolder,
+                            retiredSpaceSaveKeys = retiredKeys,
+                            openedConversationSaveKeys = hoistedTrackedKeys,
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Bob").assertIsDisplayed()
+        // Switch navigationFenceId to B (disposing SignedInScreen for A) THEN retire inactive space A!
+        compose.runOnIdle { navFence = "fence-B" }
+        compose.waitForIdle()
+        compose.runOnIdle { retiredKeys = listOf(spacePrefixA) }
+        compose.waitForIdle()
+        assertEquals(true, removedKeys.contains("$spacePrefixA:${WorkspaceTab.CHANNELS.name}"))
+        assertEquals(true, removedKeys.contains("$spacePrefixA:conv:${dmScopeA.key}"))
+    }
 }
