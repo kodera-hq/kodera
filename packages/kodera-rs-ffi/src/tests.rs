@@ -2724,7 +2724,10 @@ fn sign_publish_key_backup_validates_capsule_and_signs_request() {
     let rest = body_text
         .strip_prefix("{\"backupEpoch\":1,\"capsule\":\"")
         .expect("canonical publish-key-backup prefix");
-    let mid_marker = format!("\",\"deviceId\":\"{}\",\"signature\":\"", id.target.device_id);
+    let mid_marker = format!(
+        "\",\"deviceId\":\"{}\",\"signature\":\"",
+        id.target.device_id
+    );
     let (capsule_b64, sig_and_tail) = rest
         .split_once(&mid_marker)
         .expect("canonical publish-key-backup deviceId and signature fields");
@@ -2734,32 +2737,29 @@ fn sign_publish_key_backup_validates_capsule_and_signs_request() {
     assert!(!capsule_b64.contains('"') && !sig_b64.contains('"'));
 
     // Verify exact base64 encoding of capsule and cryptographic Ed25519 signature over relay transcript.
-    assert_eq!(
-        capsule_b64,
-        {
-            const ALPHABET: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut out = String::with_capacity(4 * capsule.len().div_ceil(3));
-            for c in capsule.chunks(3) {
-                let a = c[0] as usize;
-                let b = c.get(1).copied().unwrap_or(0) as usize;
-                let d = c.get(2).copied().unwrap_or(0) as usize;
-                out.push(ALPHABET[a >> 2] as char);
-                out.push(ALPHABET[((a & 3) << 4) | (b >> 4)] as char);
-                out.push(if c.len() > 1 {
-                    ALPHABET[((b & 15) << 2) | (d >> 6)] as char
-                } else {
-                    '='
-                });
-                out.push(if c.len() > 2 {
-                    ALPHABET[d & 63] as char
-                } else {
-                    '='
-                });
-            }
-            out
+    assert_eq!(capsule_b64, {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(4 * capsule.len().div_ceil(3));
+        for c in capsule.chunks(3) {
+            let a = c[0] as usize;
+            let b = c.get(1).copied().unwrap_or(0) as usize;
+            let d = c.get(2).copied().unwrap_or(0) as usize;
+            out.push(ALPHABET[a >> 2] as char);
+            out.push(ALPHABET[((a & 3) << 4) | (b >> 4)] as char);
+            out.push(if c.len() > 1 {
+                ALPHABET[((b & 15) << 2) | (d >> 6)] as char
+            } else {
+                '='
+            });
+            out.push(if c.len() > 2 {
+                ALPHABET[d & 63] as char
+            } else {
+                '='
+            });
         }
-    );
+        out
+    });
     let sig = ed25519_test_verify::decode_base64_64(sig_b64);
     let transcript = format!(
         "kodera-e2ee-relay-v1\0[\"publish-key-backup\",\"{}\",\"{}\",null,{{\"backupEpoch\":1,\"capsule\":\"{capsule_b64}\",\"deviceId\":\"{}\"}}]",
@@ -2801,7 +2801,10 @@ fn sign_publish_key_backup_validates_capsule_and_signs_request() {
         Err(ConfidentialFfiError::CapsuleBounds)
     );
     assert_eq!(
-        device.sign_publish_key_backup(1, vec![0; kodera_rs::MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES + 1]),
+        device.sign_publish_key_backup(
+            1,
+            vec![0; kodera_rs::MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES + 1]
+        ),
         Err(ConfidentialFfiError::CapsuleBounds)
     );
 
