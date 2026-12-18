@@ -4,6 +4,24 @@ Status: Active
 
 ## Unreleased
 
+- Core API 0.77.0 adds the Sygnal-compatible Matrix Push Gateway (`POST /_matrix/push/v1/notify`,
+  contract operation `receiveMatrixPushNotify`) and sealed native mobile push subscriptions
+  (`apns`, `fcm`, `unifiedpush`) on `PUT /api/v1/push/subscriptions/{device_id}` while keeping
+  100% backward compatibility with existing Web Push (`webpush`) subscriptions. The push gateway
+  fails closed (`503`) when `KODERA_PUSH_GATEWAY_TOKEN` or `KODERA_NOTIFICATION_SEAL_KEY` is
+  unconfigured, verifies the gateway bearer token in constant time (`401` on mismatch), strips
+  every plaintext/sender/room-name field (`DEC-3` zero-plaintext invariant), resolves native
+  subscriptions via keyed HMAC-SHA256 `pushkey_digest` without storing raw push tokens in
+  cleartext, enforces live organisation/membership eligibility and foreground presence suppression,
+  durably revokes permanently rejected tokens (`410`/`Unregistered`/`BadDeviceToken`) using
+  version-guarded updates, and returns exact Sygnal `{"rejected": [...]}` payloads. Native
+  subscriptions seal material under v3 AAD binding `(id, organisation_id, membership_id,
+  device_id, version, platform, transport, app_id)` and include pluggable, SSRF-guarded provider
+  adapters (`Http2ApnsSender`, `HttpFcmSender`, `HttpUnifiedPushSender`). **Upgrade step:** apply
+  notifications migration `0005_native_push_subscriptions` and update `kodera_api` column grants
+  (`transport`, `app_id`, `pushkey_digest` on `notifications_pushsubscription`) before serving
+  this release.
+
 - Core API 0.76.0 adds per-channel `can_invite` on `WorkspaceChannel` and workspace-level caller
   capabilities (`can_invite`, `can_create_channel`, `can_manage_workspace`, omitted while
   `not_initialised`) on `getWorkspace` (`GET /api/v1/organisations/{organisation_id}/workspace`).

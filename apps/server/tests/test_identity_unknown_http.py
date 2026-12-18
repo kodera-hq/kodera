@@ -1026,6 +1026,8 @@ def test_every_customer_operation_that_resolves_a_principal_is_listed():
         # Signed provider webhook: it authenticates the bridge HMAC, not a customer OIDC
         # principal, so it never answers identity-unknown.
         "receiveCoexistenceEvent",
+        # Matrix Push Gateway: authenticates Synapse gateway bearer secret, not a customer OIDC principal.
+        "receiveMatrixPushNotify",
         # Scoped agent principal bearer token (`kda_...`), not a customer OIDC principal.
         "sendAgentPrincipalMessage",
         "getPublicBookingPage",

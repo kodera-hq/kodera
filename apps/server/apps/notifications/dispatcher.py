@@ -12,11 +12,14 @@ from django.utils import timezone
 from apps.media import outbound
 from apps.media.context import RefusalError
 
-from . import push
+from . import providers, push
 from .models import PushOutbox, PushSubscription
 from .services import (
     MOBILE_PUSH_PLATFORMS,
+    NATIVE_PUSH_TRANSPORTS,
     has_active_foreground_presence,
+    is_subscription_eligible,
+    native_subscription_data,
     public_key,
     subscription_data,
 )
@@ -61,32 +64,7 @@ def claim() -> Claim | None:
 
 
 def eligible(subscription: PushSubscription) -> bool:
-    return (
-        PushSubscription.objects.filter(
-            pk=subscription.id,
-            version=subscription.version,
-            revoked_at__isnull=True,
-            membership__organisation_id=subscription.organisation_id,
-            membership__state="active",
-            membership__accepted_at__isnull=False,
-            membership__deleted_at__isnull=True,
-            membership__user__enabled=True,
-            membership__user__deleted_at__isnull=True,
-            membership__user__identity__organisation_id=subscription.organisation_id,
-            membership__user__identity__enabled=True,
-            membership__user__identity__deleted_at__isnull=True,
-            organisation__state="active",
-            organisation__deleted_at__isnull=True,
-            organisation__workspace__id__isnull=False,
-        )
-        .exclude(
-            membership__workspacememberrestriction__banned=True,
-        )
-        .exclude(
-            membership__workspacememberrestriction__kicked=True,
-        )
-        .exists()
-    )
+    return is_subscription_eligible(subscription)
 
 
 @transaction.atomic
@@ -119,7 +97,13 @@ def finish(job: Claim, result: push.Result) -> None:
     row.save(update_fields=["state", "available_at", "lease_id", "lease_expires_at", "updated_at"])
 
 
-def dispatch_claim(job: Claim, private_key: ec.EllipticCurvePrivateKey, subject: str) -> None:
+def dispatch_claim(
+    job: Claim,
+    private_key: ec.EllipticCurvePrivateKey,
+    subject: str,
+    *,
+    registry: providers.PushProviderRegistry | None = None,
+) -> None:
     subscription = PushSubscription.objects.filter(
         pk=job.subscription_id, version=job.version, revoked_at__isnull=True
     ).first()
@@ -131,6 +115,16 @@ def dispatch_claim(job: Claim, private_key: ec.EllipticCurvePrivateKey, subject:
                 membership_id=subscription.membership_id,
             ):
                 result = push.Result("obsolete")
+            elif subscription.transport in NATIVE_PUSH_TRANSPORTS:
+                material = native_subscription_data(subscription)
+                active_registry = registry or providers.default_registry()
+                native_result = active_registry.dispatch(
+                    transport=subscription.transport,
+                    material=material,
+                    app_id=subscription.app_id,
+                    wakeup=providers.PushWakeupMetadata(),
+                )
+                result = push.Result(native_result.outcome, native_result.retry_after)
             else:
                 if push.public_key(private_key) != public_key():
                     raise RefusalError(503, "service-unavailable")
@@ -143,9 +137,14 @@ def dispatch_claim(job: Claim, private_key: ec.EllipticCurvePrivateKey, subject:
     finish(job, result)
 
 
-def dispatch_one(private_key: ec.EllipticCurvePrivateKey, subject: str) -> bool:
+def dispatch_one(
+    private_key: ec.EllipticCurvePrivateKey,
+    subject: str,
+    *,
+    registry: providers.PushProviderRegistry | None = None,
+) -> bool:
     job = claim()
     if job is None:
         return False
-    dispatch_claim(job, private_key, subject)
+    dispatch_claim(job, private_key, subject, registry=registry)
     return True

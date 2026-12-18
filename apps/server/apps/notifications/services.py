@@ -1,6 +1,7 @@
 """Current-principal inbox operations, foreground presence leases and sealed device subscriptions."""
 
 import hashlib
+import hmac
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -29,9 +30,10 @@ from apps.orgs.workspace_members import for_workspace
 from core import sealing
 from services.identity.access_tokens import VerifiedAccessToken
 
-from . import push
+from . import providers, push
 from .models import (
     NOTIFICATION_KINDS,
+    PUSH_TRANSPORTS,
     Notification,
     PersonalReminder,
     PresenceLease,
@@ -40,6 +42,13 @@ from .models import (
 )
 
 PUSH_PLATFORMS: tuple[str, ...] = ("web", "desktop", "ios", "android")
+NATIVE_PUSH_TRANSPORTS: tuple[str, ...] = ("apns", "fcm", "unifiedpush")
+TRANSPORT_ALLOWED_PLATFORMS: dict[str, tuple[str, ...]] = {
+    "webpush": PUSH_PLATFORMS,
+    "apns": ("ios",),
+    "fcm": ("android",),
+    "unifiedpush": ("android", "desktop"),
+}
 FOREGROUND_PRESENCE_PLATFORMS: tuple[str, ...] = ("web", "desktop")
 MOBILE_PUSH_PLATFORMS: tuple[str, ...] = ("ios", "android")
 DEFAULT_PRESENCE_TTL_SECONDS = 60
@@ -53,6 +62,24 @@ def seal_key() -> bytes:
     return value
 
 
+def pushkey_digest(key: bytes, pushkey: str) -> str:
+    """Compute a keyed HMAC-SHA256 blinded lookup digest for a native pushkey."""
+    return hmac.new(
+        key,
+        b"kodera-pushkey-digest:v1:" + pushkey.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def native_endpoint_digest(key: bytes, *, transport: str, app_id: str, pushkey: str) -> str:
+    """Compute a keyed HMAC-SHA256 digest for the per-org endpoint uniqueness constraint."""
+    return hmac.new(
+        key,
+        f"kodera-push-endpoint:v1:{transport}:{app_id}:".encode() + pushkey.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def associated_v1(row: PushSubscription) -> bytes:
     return f"kodera-push:v1:{row.id}:{row.organisation_id}:{row.membership_id}:{row.device_id}:{row.version}".encode()
 
@@ -64,7 +91,16 @@ def associated(row: PushSubscription) -> bytes:
     ).encode()
 
 
+def associated_v3(row: PushSubscription) -> bytes:
+    return (
+        f"kodera-push:v3:{row.id}:{row.organisation_id}:{row.membership_id}:"
+        f"{row.device_id}:{row.version}:{row.platform}:{row.transport}:{row.app_id}"
+    ).encode()
+
+
 def subscription_data(row: PushSubscription) -> dict[str, str]:
+    if row.transport != "webpush" or row.app_id != "":
+        raise RefusalError(503, "service-unavailable")
     key = seal_key()
     ciphertext = bytes(row.sealed_subscription)
     try:
@@ -86,6 +122,69 @@ def subscription_data(row: PushSubscription) -> dict[str, str]:
         raise RefusalError(503, "service-unavailable") from None
 
 
+def native_subscription_data(row: PushSubscription) -> dict[str, str]:
+    """Unseal and validate native push material (apns, fcm, unifiedpush) under v3 AAD binding."""
+    if row.transport not in NATIVE_PUSH_TRANSPORTS or not row.app_id:
+        raise RefusalError(503, "service-unavailable")
+    key = seal_key()
+    ciphertext = bytes(row.sealed_subscription)
+    try:
+        raw = sealing.unseal(key, associated_v3(row), ciphertext)
+        result = json.loads(raw)
+        if not isinstance(result, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in result.items()
+        ):
+            raise ValueError
+        if row.transport == "apns":
+            if set(result) != {"token", "apnsEnvironment"}:
+                raise ValueError
+            providers.validate_apns_token(result["token"])
+            providers.validate_apns_environment(result["apnsEnvironment"])
+        elif row.transport == "fcm":
+            if set(result) != {"token"}:
+                raise ValueError
+            providers.validate_fcm_token(result["token"])
+        elif row.transport == "unifiedpush":
+            if set(result) != {"endpoint"}:
+                raise ValueError
+            providers.validate_unifiedpush_endpoint(result["endpoint"], resolve=False)
+        else:
+            raise ValueError
+        return result
+    except (ValueError, sealing.SealError, outbound.BlockedTargetError):
+        raise RefusalError(503, "service-unavailable") from None
+
+
+def is_subscription_eligible(subscription: PushSubscription) -> bool:
+    """Verify live account, membership, organisation, workspace and restriction eligibility."""
+    return (
+        PushSubscription.objects.filter(
+            pk=subscription.id,
+            version=subscription.version,
+            revoked_at__isnull=True,
+            membership__organisation_id=subscription.organisation_id,
+            membership__state="active",
+            membership__accepted_at__isnull=False,
+            membership__deleted_at__isnull=True,
+            membership__user__enabled=True,
+            membership__user__deleted_at__isnull=True,
+            membership__user__identity__organisation_id=subscription.organisation_id,
+            membership__user__identity__enabled=True,
+            membership__user__identity__deleted_at__isnull=True,
+            organisation__state="active",
+            organisation__deleted_at__isnull=True,
+            organisation__workspace__id__isnull=False,
+        )
+        .exclude(
+            membership__workspacememberrestriction__banned=True,
+        )
+        .exclude(
+            membership__workspacememberrestriction__kicked=True,
+        )
+        .exists()
+    )
+
+
 def public_key() -> str:
     value = getattr(settings, "KODERA_PUSH_VAPID_PUBLIC_KEY", None)
     if not isinstance(value, str):
@@ -97,29 +196,136 @@ def public_key() -> str:
     return value
 
 
+def _parse_subscription_input(
+    body: dict[str, Any], *, key: bytes
+) -> tuple[str, str, str, dict[str, str], str, str]:
+    """Validate subscription payload and return (platform, transport, app_id, material, endpoint_digest, pushkey_digest)."""
+    transport = body.get("transport", "webpush")
+    if not isinstance(transport, str) or transport not in PUSH_TRANSPORTS:
+        raise RefusalError(422)
+
+    default_platform = "web" if transport == "webpush" else None
+    raw_platform = body.get("platform", default_platform)
+    if (
+        not isinstance(raw_platform, str)
+        or raw_platform not in TRANSPORT_ALLOWED_PLATFORMS[transport]
+    ):
+        raise RefusalError(422)
+
+    keys = set(body)
+    if transport == "webpush":
+        if not {"endpoint", "p256dh", "auth"} <= keys or keys - {
+            "endpoint",
+            "p256dh",
+            "auth",
+            "platform",
+            "transport",
+        }:
+            raise RefusalError(422)
+        public_key()
+        try:
+            endpoint = push.subscription(body["endpoint"], body["p256dh"], body["auth"])
+        except outbound.FetchError as failure:
+            raise RefusalError(503, "service-unavailable", failure.reason) from None
+        except ValueError:
+            raise RefusalError(422) from None
+        material = {"endpoint": endpoint, "p256dh": body["p256dh"], "auth": body["auth"]}
+        ep_digest = hashlib.sha256(endpoint.encode()).hexdigest()
+        return raw_platform, transport, "", material, ep_digest, ""
+
+    if transport == "apns":
+        if not {"transport", "platform", "token", "appId"} <= keys or keys - {
+            "transport",
+            "platform",
+            "token",
+            "appId",
+            "apnsEnvironment",
+        }:
+            raise RefusalError(422)
+        try:
+            app_id = providers.validate_app_id(body["appId"])
+            token = providers.validate_apns_token(body["token"])
+            apns_env = providers.validate_apns_environment(body.get("apnsEnvironment"))
+        except providers.NativeSubscriptionError:
+            raise RefusalError(422) from None
+        material = {"token": token, "apnsEnvironment": apns_env}
+        return (
+            raw_platform,
+            transport,
+            app_id,
+            material,
+            native_endpoint_digest(key, transport=transport, app_id=app_id, pushkey=token),
+            pushkey_digest(key, token),
+        )
+
+    if transport == "fcm":
+        if not {"transport", "platform", "token", "appId"} <= keys or keys - {
+            "transport",
+            "platform",
+            "token",
+            "appId",
+        }:
+            raise RefusalError(422)
+        try:
+            app_id = providers.validate_app_id(body["appId"])
+            token = providers.validate_fcm_token(body["token"])
+        except providers.NativeSubscriptionError:
+            raise RefusalError(422) from None
+        material = {"token": token}
+        return (
+            raw_platform,
+            transport,
+            app_id,
+            material,
+            native_endpoint_digest(key, transport=transport, app_id=app_id, pushkey=token),
+            pushkey_digest(key, token),
+        )
+
+    # transport == "unifiedpush"
+    if not {"transport", "platform", "endpoint", "appId"} <= keys or keys - {
+        "transport",
+        "platform",
+        "endpoint",
+        "appId",
+    }:
+        raise RefusalError(422)
+    try:
+        app_id = providers.validate_app_id(body["appId"])
+        endpoint = providers.validate_unifiedpush_endpoint(body["endpoint"])
+    except outbound.FetchError as failure:
+        raise RefusalError(503, "service-unavailable", failure.reason) from None
+    except (providers.NativeSubscriptionError, outbound.BlockedTargetError, ValueError):
+        raise RefusalError(422) from None
+    material = {"endpoint": endpoint}
+    return (
+        raw_platform,
+        transport,
+        app_id,
+        material,
+        native_endpoint_digest(key, transport=transport, app_id=app_id, pushkey=endpoint),
+        pushkey_digest(key, endpoint),
+    )
+
+
 def put_subscription(
     *, verified: VerifiedAccessToken, device_id: UUID, body: dict[str, Any], request_id: str
 ) -> None:
-    raw_platform = body.get("platform", "web")
-    if not isinstance(raw_platform, str) or raw_platform not in PUSH_PLATFORMS:
-        raise RefusalError(422)
     with transaction.atomic():
         initials = sorted(read_all_callers(verified), key=lambda c: str(c.organisation_id))
-    public_key()
     key = seal_key()
-    try:
-        endpoint = push.subscription(body["endpoint"], body["p256dh"], body["auth"])
-    except outbound.FetchError as failure:
-        raise RefusalError(503, "service-unavailable", failure.reason) from None
-    except ValueError:
-        raise RefusalError(422) from None
-    material = {"endpoint": endpoint, "p256dh": body["p256dh"], "auth": body["auth"]}
+    platform, transport, app_id, material, ep_digest, pk_digest = _parse_subscription_input(
+        body, key=key
+    )
     for initial in initials:
         _store_subscription(
             verified=verified,
             device_id=device_id,
-            platform=raw_platform,
+            platform=platform,
+            transport=transport,
+            app_id=app_id,
             material=material,
+            endpoint_digest=ep_digest,
+            pk_digest=pk_digest,
             key=key,
             organisation_id=initial.organisation_id,
             request_id=request_id,
@@ -132,7 +338,11 @@ def _store_subscription(
     verified: VerifiedAccessToken,
     device_id: UUID,
     platform: str,
+    transport: str,
+    app_id: str,
     material: dict[str, str],
+    endpoint_digest: str,
+    pk_digest: str,
     key: bytes,
     organisation_id: UUID,
     request_id: str,
@@ -169,9 +379,18 @@ def _store_subscription(
         )
         .first()
     )
-    if row is not None and row.revoked_at is None and row.platform == platform:
+    if (
+        row is not None
+        and row.revoked_at is None
+        and row.platform == platform
+        and row.transport == transport
+        and row.app_id == app_id
+    ):
         try:
-            if subscription_data(row) == material:
+            existing = (
+                subscription_data(row) if transport == "webpush" else native_subscription_data(row)
+            )
+            if existing == material:
                 return
         except RefusalError:
             pass  # An authenticated replacement may reseal after application-key rotation.
@@ -182,10 +401,14 @@ def _store_subscription(
             device_id=device_id,
         )
     row.platform = platform
+    row.transport = transport
+    row.app_id = app_id
     row.version, row.revoked_at = uuid4(), None
-    row.endpoint_digest = hashlib.sha256(material["endpoint"].encode()).hexdigest()
+    row.endpoint_digest = endpoint_digest
+    row.pushkey_digest = pk_digest
+    aad = associated(row) if transport == "webpush" else associated_v3(row)
     row.sealed_subscription = sealing.seal(
-        key, associated(row), json.dumps(material, separators=(",", ":")).encode()
+        key, aad, json.dumps(material, separators=(",", ":")).encode()
     )
     try:
         with transaction.atomic():
@@ -195,9 +418,12 @@ def _store_subscription(
                 row.save(
                     update_fields=[
                         "platform",
+                        "transport",
+                        "app_id",
                         "version",
                         "revoked_at",
                         "endpoint_digest",
+                        "pushkey_digest",
                         "sealed_subscription",
                         "updated_at",
                     ]

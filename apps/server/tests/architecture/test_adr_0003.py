@@ -281,6 +281,10 @@ ALLOWED_SECRETS = {
         "public information: the uncompressed P-256 VAPID discovery point, validated by "
         "apps/notifications/push.py"
     ),
+    "KODERA_PUSH_GATEWAY_TOKEN": (
+        "an application secret: the bearer shared secret authenticating Synapse to the "
+        "Sygnal-compatible Matrix Push Gateway endpoint (/_matrix/push/v1/notify)"
+    ),
     "KODERA_MEMBERSHIP_CURSOR_KEY": "an application secret: the membership cursors' key",
     "KODERA_DISCOVERY_HMAC_KEY": "an application secret: realm discovery's HMAC key",
     # tests/test_billing_restricted_key.py proves the refusal of a full secret key.

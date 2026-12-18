@@ -97,6 +97,7 @@ ADMITTED_SECRET_NAMES = frozenset(
         "KODERA_AI_MISTRAL_API_KEY",  # optional EU-sovereign Mistral API key
         "KODERA_CALENDAR_SEAL_KEY",  # optional HKDF master key sealing CalDAV source credentials
         "KODERA_PUSH_VAPID_PUBLIC_KEY",  # public P-256 discovery point
+        "KODERA_PUSH_GATEWAY_TOKEN",  # bearer shared secret authenticating Synapse to the Matrix push gateway
         "KODERA_CONTACT_SEAL_KEY",  # application secrets
         "KODERA_OUTBOX_SEAL_KEY",
         "KODERA_EE_INTERNAL_TOKEN",

@@ -2,14 +2,15 @@
 
 from uuid import UUID
 
+from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest, HttpResponse
 
 from core.api.scopes import Operation, declares
 from services.identity.access_tokens import VerifiedAccessToken
 
-from .. import services as service
+from .. import gateway, services as service
 from ..services import RefusalError
-from . import http
+from . import http, responses
 
 
 @declares(Operation("GET", "listNotifications", "notification:read"))
@@ -64,8 +65,17 @@ def subscription(request: HttpRequest, device_id: UUID) -> HttpResponse:
     def put(verified: VerifiedAccessToken, request_id: str) -> HttpResponse:
         data = http.body(
             request,
-            {"endpoint", "p256dh", "auth", "platform"},
-            {"endpoint", "p256dh", "auth"},
+            {
+                "endpoint",
+                "p256dh",
+                "auth",
+                "platform",
+                "transport",
+                "token",
+                "appId",
+                "apnsEnvironment",
+            },
+            set(),
         )
         service.put_subscription(
             verified=verified, device_id=device_id, body=data, request_id=request_id
@@ -77,6 +87,31 @@ def subscription(request: HttpRequest, device_id: UUID) -> HttpResponse:
         return HttpResponse(status=204)
 
     return http.serve(request, {"PUT": put, "DELETE": delete})
+
+
+@declares(Operation("POST", "receiveMatrixPushNotify", "push_subscription:update"))
+def matrix_push_notify(request: HttpRequest) -> HttpResponse:
+    request_id = responses.request_id(request)
+    try:
+        if request.method != "POST":
+            response = http.problem(RefusalError(405), request_id)
+            response["Allow"] = "POST"
+            return responses.finish(response, request_id)
+        gateway.verify_gateway_bearer(request.headers.get("Authorization", ""))
+        if request.content_type != "application/json":
+            raise RefusalError(400, "malformed-request")
+        content_length = request.META.get("CONTENT_LENGTH", "")
+        if isinstance(content_length, str) and content_length.isdigit():
+            if int(content_length) > gateway.MAX_GATEWAY_BODY_BYTES:
+                raise RefusalError(400, "malformed-request")
+        raw_body = bytes(request.body[: gateway.MAX_GATEWAY_BODY_BYTES + 1])
+        result = gateway.notify_gateway(raw_body)
+        response = http.json_response(result, status=200)
+    except RequestDataTooBig:
+        response = http.problem(RefusalError(400, "malformed-request"), request_id)
+    except RefusalError as failure:
+        response = http.problem(failure, request_id)
+    return responses.finish(response, request_id)
 
 
 @declares(

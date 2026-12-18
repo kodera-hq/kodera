@@ -37,17 +37,29 @@ class Notification(StoredModel):
         ]
 
 
+PUSH_TRANSPORTS = ("webpush", "apns", "fcm", "unifiedpush")
+
+
 class PushSubscription(StoredModel):
     organisation = models.ForeignKey("orgs.Organisation", on_delete=models.RESTRICT)
     membership = models.ForeignKey("orgs.Membership", on_delete=models.RESTRICT)
     device_id = models.UUIDField()
     platform = models.TextField(default="web")
+    transport = models.TextField(default="webpush")
+    app_id = models.TextField(default="", blank=True)
     version = models.UUIDField()
     endpoint_digest = models.TextField()
+    pushkey_digest = models.TextField(default="", blank=True)
     sealed_subscription = models.BinaryField()
     revoked_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
+        indexes = [
+            models.Index(
+                fields=["pushkey_digest", "app_id"],
+                name="push_sub_pushkey_app_idx",
+            ),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=["organisation", "membership", "device_id"],
@@ -63,6 +75,25 @@ class PushSubscription(StoredModel):
             models.CheckConstraint(
                 condition=models.Q(platform__in=["web", "desktop", "ios", "android"]),
                 name="push_subscription_platform_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(transport__in=list(PUSH_TRANSPORTS)),
+                name="push_subscription_transport_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(app_id__length__lte=128),
+                name="push_subscription_app_id_bound",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(transport="webpush", app_id="", pushkey_digest="")
+                    | (
+                        ~models.Q(transport="webpush")
+                        & ~models.Q(app_id="")
+                        & models.Q(pushkey_digest__regex=r"^[a-f0-9]{64}$")
+                    )
+                ),
+                name="push_subscription_transport_fields_valid",
             ),
         ]
 

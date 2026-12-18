@@ -373,7 +373,9 @@ config/settings/deploy_worker.py
 !apps/media/api/views.py
 !apps/notifications/__init__.py
 !apps/notifications/apps.py
+!apps/notifications/gateway.py
 !apps/notifications/models.py
+!apps/notifications/providers.py
 !apps/notifications/push.py
 !apps/notifications/services.py
 !apps/notifications/api/__init__.py

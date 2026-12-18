@@ -599,3 +599,9 @@ the error and label-refusal assertions. Every remaining override has a deletion 
   `Workspace.can_create_channel`, `Workspace.can_manage_workspace`, omitted while `not_initialised`)
   to `getWorkspace`, each derived from the shared authoritative backend helper backing its
   corresponding write operation (`apps/workspaces/capabilities.py`).
+- `core-api.openapi.yaml` 0.76.0 → 0.77.0, additive: extends `PushSubscriptionRequest` with
+  optional native push transport fields (`transport`: `webpush` | `apns` | `fcm` | `unifiedpush`,
+  `token`, `appId`, `apnsEnvironment`) while preserving existing Web Push compatibility, and adds
+  `receiveMatrixPushNotify` (`POST /push/gateway/notify`, mounted at `/_matrix/push/v1/notify`),
+  a Sygnal-compatible Matrix Push Gateway endpoint authenticated fail-closed via bearer shared
+  secret with strict zero-plaintext (`DEC-3`) wakeup relay and `{"rejected": [...]}` pruning.

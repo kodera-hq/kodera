@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.76.0
+  version: 0.77.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -7774,6 +7774,44 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '429':
           $ref: '#/components/responses/RateLimited'
+  /push/gateway/notify:
+    post:
+      operationId: receiveMatrixPushNotify
+      summary: Receive a Sygnal-compatible Matrix Push Gateway wakeup notification
+      description: 'Sygnal-compatible Matrix Push Gateway v1 endpoint (mounted at `/_matrix/push/v1/notify`),
+        exempt from OIDC bearer tokens and authenticated fail-closed in constant time against the gateway
+        bearer shared secret. Strictly enforces the zero-plaintext invariant: message bodies, sender names,
+        and channel names are stripped and never logged, stored, or forwarded. Returns `{"rejected": [...]}`
+        for unknown, revoked, ineligible, or permanently provider-rejected pushkeys.'
+      tags:
+      - Workspace
+      security: []
+      x-kodera-scope: push_subscription:update
+      x-kodera-authz:
+        roles:
+        - anonymous
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MatrixPushNotifyRequest'
+      responses:
+        '200':
+          description: Notification processed; permanently rejected pushkeys are listed in `rejected`.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatrixPushNotifyResponse'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
   /organisations/{organisation_id}/workspace/documents:
     get:
       operationId: listWorkspaceDocuments
@@ -18894,11 +18932,17 @@ components:
       type: object
       title: PushSubscriptionRequest
       additionalProperties: false
-      required:
-      - endpoint
-      - p256dh
-      - auth
       properties:
+        transport:
+          type: string
+          enum:
+          - webpush
+          - apns
+          - fcm
+          - unifiedpush
+          description: Push transport kind. Defaults to `webpush` when omitted (requiring `endpoint`, `p256dh`, and `auth`).
+            Native transports (`apns`, `fcm`, `unifiedpush`) seal device tokens or UnifiedPush endpoints under
+            `KODERA_NOTIFICATION_SEAL_KEY` with a keyed blinded `pushkey_digest` for O(1) Matrix Push Gateway lookup.
         endpoint:
           type: string
           format: uri
@@ -18914,6 +18958,26 @@ components:
           minLength: 22
           maxLength: 22
           pattern: ^[A-Za-z0-9_-]+$
+        token:
+          type: string
+          minLength: 16
+          maxLength: 512
+          pattern: ^[!-~]+$
+          description: Native device registration token (`apns` hex token or `fcm` registration token). Sealed at rest;
+            never stored in cleartext.
+        appId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+          description: Reverse-DNS application identifier matching Matrix `/pushers/set` `app_id` (required for
+            `apns`, `fcm`, and `unifiedpush`; forbidden for `webpush`).
+        apnsEnvironment:
+          type: string
+          enum:
+          - production
+          - sandbox
+          description: Optional Apple Push Notification service environment for `apns` subscriptions (defaults to `production` when omitted).
         platform:
           type: string
           enum:
@@ -18922,9 +18986,86 @@ components:
           - ios
           - android
           default: web
-      description: Subscription belongs to this authenticated user and device only. Validate the decoded P-256
-        point and 16-byte auth secret. Endpoint uses the same public-address, pinned transport policy as unfurl;
-        do not permit a push endpoint to become an SSRF proxy. Dead 404/410 subscriptions are pruned.
+      description: Subscription belongs to this authenticated user and device only. For `webpush`, validate the
+        decoded P-256 point and 16-byte auth secret. For `apns` (`ios`), `fcm` (`android`), and `unifiedpush`
+        (`android`/`desktop`), validate the native token or HTTPS endpoint and `appId`. All HTTPS endpoints use
+        the public-address, pinned transport policy; dead 404/410/Unregistered subscriptions are pruned.
+    MatrixPushNotifyRequest:
+      type: object
+      title: MatrixPushNotifyRequest
+      additionalProperties: true
+      required:
+      - notification
+      properties:
+        notification:
+          type: object
+          additionalProperties: true
+          required:
+          - devices
+          properties:
+            event_id:
+              type: string
+              minLength: 1
+              maxLength: 255
+            room_id:
+              type: string
+              minLength: 1
+              maxLength: 255
+            type:
+              type: string
+              minLength: 1
+              maxLength: 128
+            prio:
+              type: string
+              enum:
+              - high
+              - low
+              default: high
+            counts:
+              type: object
+              additionalProperties: true
+              properties:
+                unread:
+                  type: integer
+                  minimum: 0
+                  maximum: 1000000
+            devices:
+              type: array
+              maxItems: 100
+              items:
+                type: object
+                additionalProperties: true
+                required:
+                - app_id
+                - pushkey
+                properties:
+                  app_id:
+                    type: string
+                    minLength: 1
+                    maxLength: 128
+                    pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+                  pushkey:
+                    type: string
+                    minLength: 1
+                    maxLength: 2048
+      description: Sygnal-compatible Matrix Push Gateway v1 request envelope. Any plaintext or metadata fields
+        such as `content`, `sender_display_name`, `room_name`, or `room_alias` are discarded before provider dispatch.
+    MatrixPushNotifyResponse:
+      type: object
+      title: MatrixPushNotifyResponse
+      additionalProperties: false
+      required:
+      - rejected
+      properties:
+        rejected:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 2048
+      examples:
+      - rejected: []
+      description: Sygnal-compatible list of pushkeys permanently rejected by the gateway or upstream push provider.
     NotificationPresenceRequest:
       type: object
       title: NotificationPresenceRequest
