@@ -6960,10 +6960,13 @@ class SessionController internal constructor(
         (enqueued || directConfirmed) && outcome.allClean
     }
 
-    private fun enqueueAndReplayMatrixPusherCleanup(pusher: ActiveMatrixPusherRecord): Boolean =
+    private fun enqueueAndReplayMatrixPusherCleanup(
+        pusher: ActiveMatrixPusherRecord,
+        owner: AcceptedOwner? = null,
+    ): Boolean =
         executePushTeardownOnWorker(
             captured = CapturedPushTeardown(issuer = pusher.issuer, pusher = pusher, coreDeviceId = null),
-            owner = null,
+            owner = owner,
             deleteCore = false,
             unregisterTransport = false,
             wipeStateStore = false,
@@ -7347,7 +7350,18 @@ class SessionController internal constructor(
                                         activeMemberOrganisation?.id == organisationId &&
                                         pushGeneration.get() == observedGen
                                     if (stillCurrent) {
-                                        synchronized(pushLifecycleLock) { activeMatrixPusher = record }
+                                        val displaced = synchronized(pushLifecycleLock) {
+                                            val prev = activeMatrixPusher
+                                            activeMatrixPusher = record
+                                            if (prev != null &&
+                                                (prev.homeserverOrigin != record.homeserverOrigin ||
+                                                    prev.appId != record.appId ||
+                                                    prev.pushkey != record.pushkey)
+                                            ) prev else null
+                                        }
+                                        if (displaced != null) {
+                                            enqueueAndReplayMatrixPusherCleanup(displaced, owner)
+                                        }
                                         // Supersede any deferred Matrix pusher cleanup for this exact restored pusher!
                                         runCatching {
                                             pushCleanupStore?.supersedeMatrixCleanup(

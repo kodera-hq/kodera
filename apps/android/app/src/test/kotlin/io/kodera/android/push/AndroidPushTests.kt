@@ -1202,6 +1202,72 @@ class AndroidPushTests {
             controller.reconcilePushIfPermitted(notificationsPermitted = true)
             assertEquals(2, setPusherCalls.size)
             assertEquals(orgCommunityId, setPusherCalls[1].organisationId)
+
+            // Displacing activeMatrixPusher A with rotated pusher B inside onSessionEstablished MUST delete A!
+            val matrixDeletes = CopyOnWriteArrayList<String>()
+            val cleanupDir = SessionStorage.pushCleanupDirectory(root)
+            val cleanupStore2 = PushCleanupStore(cleanupDir, SoftwareKeys(), LoopbackPolicy.REFUSE)
+            val controller2 = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = KoderaSignInService(config, InMemoryOidcSessionStore(), FakeBackend()),
+                main = immediate,
+                onMainThread = { true },
+                workers = immediate,
+                fetchMember = {
+                    MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
+                },
+                fetchWorkspace = { _, orgId ->
+                    WorkspaceOutcome.Loaded(
+                        WorkspaceSnapshot(
+                            organisationId = orgId,
+                            state = WorkspaceState.INITIALISED,
+                            setup = WorkspaceSetup(WorkspaceSetupState.READY, null),
+                            canInitialise = false,
+                            id = "77777777-7777-4777-8777-777777777777",
+                            categories = emptyList(),
+                            uncategorisedChannels = listOf(textChan),
+                        )
+                    )
+                },
+                sessionStateDir = SessionStorage.sessionDirectory(root),
+                matrixHttpStub = stub,
+                pushStateStore = PushStateStore(File(root, "push-state-2.bin"), SoftwareKeys()),
+                pushCleanupStore = cleanupStore2,
+                registerNativePush = { _, _, _ -> },
+                setMatrixPusher = { _, _, _ -> },
+                deleteMatrixPusher = { _, _, pushkey, _ ->
+                    matrixDeletes += pushkey
+                    true
+                },
+            )
+            try {
+                controller2.onForeground()
+                controller2.start()
+                controller2.signIn(issuerCommunity, orgCommunityId, "community")
+                controller2.registerNativePushEndpoint(PushEndpointRegistration.UnifiedPush(validUpEndpoint))
+                val fgTransport2 = buildMethod.invoke(controller2, orgCommunityId, SessionFence(), false, null, true, null)!!
+                val fgStrategy2 = strategyField.get(fgTransport2)!!
+                @Suppress("UNCHECKED_CAST")
+                val onFgSession2 = callbackField.get(fgStrategy2) as (PersistedMatrixSession) -> Unit
+                // 1. Establish session -> registers pusher A (validUpEndpoint) as activeMatrixPusher
+                onFgSession2(fgSession)
+                assertTrue(matrixDeletes.isEmpty())
+
+                // 2. Endpoint rotation provisions B (validUpEndpoint2) on telecomCoordinator BEFORE onSessionEstablished runs!
+                controller2.telecomCoordinator.provisionMatrixPusher(
+                    MatrixPusherRegistration.forCoreGateway(coreOrigin, validUpEndpoint2, organisationId = null)
+                )
+                // 3. onSessionEstablished runs first, registers B, displaces A -> MUST delete A!
+                onFgSession2(fgSession)
+                assertEquals(
+                    "Displaced older activeMatrixPusher A must be deleted when onSessionEstablished registers B",
+                    listOf(validUpEndpoint),
+                    matrixDeletes.toList(),
+                )
+            } finally {
+                controller2.close()
+            }
         } finally {
             controller.close()
             root.deleteRecursively()
