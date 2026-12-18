@@ -29,6 +29,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>3</string>
+	<key>KoderaAppIdentifierPrefix</key>
+	<string>$(AppIdentifierPrefix)</string>
 	<key>MinimumOSVersion</key>
 	<string>16.0</string>
 	<key>NSExtension</key>

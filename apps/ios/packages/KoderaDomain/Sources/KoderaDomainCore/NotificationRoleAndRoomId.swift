@@ -6,6 +6,55 @@ public enum MatrixSessionRole: String, Codable, Sendable {
     case notifications
 }
 
+/// Resolves Keychain access groups dynamically from the signed bundle's `KoderaAppIdentifierPrefix`
+/// (`$(AppIdentifierPrefix)`), avoiding hardcoded Apple Team IDs while returning `nil` only in
+/// unsigned host test environments where `$(AppIdentifierPrefix)` is absent or unexpanded.
+public enum KeychainAccessGroupResolver {
+    public static let infoPlistKey = "KoderaAppIdentifierPrefix"
+    public static let appPrivateSuffix = "io.kodera.app"
+    public static let notificationsSharedSuffix = "io.kodera.app.notifications"
+
+    public static func resolvedAppIdentifierPrefix(bundle: Bundle = .main) -> String? {
+        resolvedPrefix(from: bundle.object(forInfoDictionaryKey: infoPlistKey) as? String)
+    }
+
+    public static func resolvedPrefix(from raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("$"),
+              !trimmed.contains("("),
+              !trimmed.contains(")"),
+              trimmed.utf8.count <= 32,
+              trimmed.hasSuffix(".") else {
+            return nil
+        }
+        let stem = trimmed.dropLast()
+        guard !stem.isEmpty,
+              stem.utf8.allSatisfy({
+                  ($0 >= 0x30 && $0 <= 0x39)
+                      || ($0 >= 0x41 && $0 <= 0x5A)
+                      || ($0 >= 0x61 && $0 <= 0x7A)
+              }) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public static func resolve(suffix: String, bundle: Bundle = .main) -> String? {
+        guard let prefix = resolvedAppIdentifierPrefix(bundle: bundle) else { return nil }
+        return prefix + suffix
+    }
+
+    public static var appPrivateAccessGroup: String? {
+        resolve(suffix: appPrivateSuffix)
+    }
+
+    public static var notificationsSharedAccessGroup: String? {
+        resolve(suffix: notificationsSharedSuffix)
+    }
+}
+
 public extension TrustPolicy {
     /// Validates a Matrix room identifier (`!opaque` or `!opaque:server`, <= 255 visible ASCII bytes),
     /// matching `MatrixRoomId` without pulling the full invitation parser into extension targets.

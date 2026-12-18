@@ -19,9 +19,13 @@ public struct Dec3ApnsPayload: Equatable, Sendable {
 
 /// Strict fail-closed `DEC-3` parser for APNs `userInfo` dictionaries.
 ///
-/// Extracts only opaque `event_id`, `room_id`, and `aps.badge`, enforces a `16 KiB` serialized cap,
-/// and refuses any unexpected or cleartext fields (`sender`, `sender_display_name`, `room_name`,
-/// `room_alias`, `content`, `body`, `title`, `subtitle`, `message`, `text`, `tweaks`).
+/// Validates the exact two provider APNs shapes (`providers.py:132-144`):
+/// 1. Background wakeup: `{"aps": {"content-available": 1}}` (no `event_id`, no `room_id`, no `alert`, no `badge`).
+/// 2. Alert push: `{"aps": {"mutable-content": 1, "alert": {"loc-key": "push.new_message"|"push.new_confidential_message", ...}, "sound": "default"?, "badge": N?}, "event_id": "$...", "room_id": "!..."?}`.
+///
+/// Enforces a `16 KiB` serialized cap and refuses missing `aps`, empty alerts, unchecked `sound` /
+/// `thread-id`, mixed alert+background, or any cleartext fields (`sender`, `sender_display_name`,
+/// `room_name`, `room_alias`, `content`, `body`, `title`, `subtitle`, `message`, `text`, `tweaks`).
 public enum Dec3ApnsPayloadParser {
     public static let maxPayloadBytes = 16 * 1024
     public static let maxEventIdLength = 255
@@ -36,11 +40,8 @@ public enum Dec3ApnsPayloadParser {
     public static let routingIsDirectKey = "kodera_is_direct"
 
     private static let allowedTopLevelKeys: Set<String> = ["aps", "event_id", "room_id"]
-    private static let allowedApsKeys: Set<String> = [
-        "alert", "badge", "sound", "mutable-content", "content-available",
-        "interruption-level", "thread-id", "relevance-score",
-    ]
-    private static let allowedAlertKeys: Set<String> = ["loc-key", "loc-args"]
+    private static let allowedAlertApsKeys: Set<String> = ["mutable-content", "alert", "sound", "badge"]
+    private static let allowedAlertDictKeys: Set<String> = ["loc-key", "loc-args"]
     public static let forbiddenCleartextKeys: Set<String> = [
         "sender", "sender_display_name", "room_name", "room_alias",
         "content", "body", "title", "subtitle", "message", "text", "tweaks",
@@ -86,49 +87,25 @@ public enum Dec3ApnsPayloadParser {
             return nil
         }
 
-        var badge: Int?
-        var isBackground = false
-        if let rawAps = stringDict["aps"] {
-            guard let aps = rawAps as? [String: Any] else { return nil }
-            for (apsKey, apsVal) in aps {
-                if forbiddenCleartextKeys.contains(apsKey.lowercased()) || !allowedApsKeys.contains(apsKey) {
-                    return nil
-                }
-                if apsKey == "alert" {
-                    // Only structured loc-key alerts are admitted; plain string alerts or body/title/subtitle fail closed.
-                    guard let alertDict = apsVal as? [String: Any] else { return nil }
-                    for (alertKey, alertVal) in alertDict {
-                        if forbiddenCleartextKeys.contains(alertKey.lowercased()) || !allowedAlertKeys.contains(alertKey) {
-                            return nil
-                        }
-                        if alertKey == "loc-key" {
-                            guard let locKey = alertVal as? String,
-                                  locKey == NotificationRenderCopy.genericMessageKey
-                                  || locKey == NotificationRenderCopy.confidentialMessageKey else {
-                                return nil
-                            }
-                        } else if alertKey == "loc-args" {
-                            guard let args = alertVal as? [String], args.isEmpty else { return nil }
-                        }
-                    }
-                } else if apsKey == "badge" {
-                    guard let parsed = strictNonNegativeInt(apsVal), parsed <= maxBadgeCount else { return nil }
-                    badge = parsed
-                } else if apsKey == "content-available" {
-                    guard let flag = strictNonNegativeInt(apsVal), flag == 0 || flag == 1 else { return nil }
-                    isBackground = (flag == 1)
-                }
+        // `aps` is mandatory on every APNs payload.
+        guard let aps = stringDict["aps"] as? [String: Any], !aps.isEmpty else {
+            return nil
+        }
+
+        // Shape 1: Background wakeup `{"aps": {"content-available": 1}}` (zero event_id / room_id / alert / badge).
+        if aps["content-available"] != nil {
+            guard Set(stringDict.keys) == ["aps"],
+                  Set(aps.keys) == ["content-available"],
+                  strictNonNegativeInt(aps["content-available"] as Any) == 1 else {
+                return nil
             }
+            return Dec3ApnsPayload(eventId: nil, roomId: nil, badge: nil, isBackgroundWakeup: true)
         }
 
-        let eventId: String?
-        if let rawEvent = stringDict["event_id"] {
-            guard let str = rawEvent as? String, validEventId(str) else { return nil }
-            eventId = str
-        } else {
-            eventId = nil
+        // Shape 2: Alert push (`event_id` required, `mutable-content: 1`, structured `alert.loc-key`, optional `sound: "default"`, optional `badge`).
+        guard let rawEvent = stringDict["event_id"] as? String, validEventId(rawEvent) else {
+            return nil
         }
-
         let roomId: String?
         if let rawRoom = stringDict["room_id"] {
             guard let str = rawRoom as? String, validRoomId(str) else { return nil }
@@ -137,11 +114,36 @@ public enum Dec3ApnsPayloadParser {
             roomId = nil
         }
 
+        guard Set(aps.keys).isSubset(of: allowedAlertApsKeys),
+              strictNonNegativeInt(aps["mutable-content"] as Any) == 1,
+              let alertDict = aps["alert"] as? [String: Any],
+              !alertDict.isEmpty,
+              Set(alertDict.keys).isSubset(of: allowedAlertDictKeys),
+              let locKey = alertDict["loc-key"] as? String,
+              (locKey == NotificationRenderCopy.genericMessageKey
+                  || locKey == NotificationRenderCopy.confidentialMessageKey) else {
+            return nil
+        }
+
+        if let rawLocArgs = alertDict["loc-args"] {
+            guard let args = rawLocArgs as? [String], args.isEmpty else { return nil }
+        }
+
+        if let rawSound = aps["sound"] {
+            guard let sound = rawSound as? String, sound == "default" else { return nil }
+        }
+
+        var badge: Int?
+        if let rawBadge = aps["badge"] {
+            guard let parsed = strictNonNegativeInt(rawBadge), parsed <= maxBadgeCount else { return nil }
+            badge = parsed
+        }
+
         return Dec3ApnsPayload(
-            eventId: eventId,
+            eventId: rawEvent,
             roomId: roomId,
             badge: badge,
-            isBackgroundWakeup: isBackground && eventId == nil
+            isBackgroundWakeup: false
         )
     }
 

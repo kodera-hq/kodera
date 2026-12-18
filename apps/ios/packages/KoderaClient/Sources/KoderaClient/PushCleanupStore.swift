@@ -126,14 +126,23 @@ public protocol PushCleanupStorage: Sendable {
     func wipeAll() throws(PushCleanupStorageFailure)
 }
 
-/// Keychain-backed storage for pending push cleanup records:
+/// Keychain-backed storage for app-private push cleanup & ownership records:
+/// explicit app-private `kSecAttrAccessGroup` (`<AppIdentifierPrefix>io.kodera.app`),
 /// `AfterFirstUnlockThisDeviceOnly`, non-synchronizable, Data Protection Keychain.
 public struct KeychainPushCleanupStorage: PushCleanupStorage {
     public static let service = "io.kodera.app.push.cleanup"
-    public let service: String
+    public static let ownershipService = "io.kodera.app.push.ownership"
+    private static let maxDuplicateRetries = 3
 
-    public init(service: String = KeychainPushCleanupStorage.service) {
+    public let service: String
+    public let accessGroup: String?
+
+    public init(
+        service: String = KeychainPushCleanupStorage.service,
+        accessGroup: String? = KeychainAccessGroupResolver.appPrivateAccessGroup
+    ) {
         self.service = service
+        self.accessGroup = accessGroup
     }
 
     public func baseQuery(account: String? = nil) -> [String: Any] {
@@ -143,6 +152,9 @@ public struct KeychainPushCleanupStorage: PushCleanupStorage {
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecUseDataProtectionKeychain as String: true,
         ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
         if let account {
             query[kSecAttrAccount as String] = account
         }
@@ -183,11 +195,17 @@ public struct KeychainPushCleanupStorage: PushCleanupStorage {
     public func save(_ data: Data, account: String) throws(PushCleanupStorageFailure) {
         let query = baseQuery(account: account)
         let attrs = writeAttributes(data)
-        let updated = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
-        if updated == errSecSuccess { return }
-        guard updated == errSecItemNotFound else { throw .keychain(updated) }
-        let added = SecItemAdd(query.merging(attrs) { $1 } as CFDictionary, nil)
-        guard added == errSecSuccess else { throw .keychain(added) }
+        var lastStatus: OSStatus = errSecSuccess
+        for _ in 0..<Self.maxDuplicateRetries {
+            let updated = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+            if updated == errSecSuccess { return }
+            if updated != errSecItemNotFound { throw .keychain(updated) }
+            let added = SecItemAdd(query.merging(attrs) { $1 } as CFDictionary, nil)
+            if added == errSecSuccess { return }
+            lastStatus = added
+            if added != errSecDuplicateItem { throw .keychain(added) }
+        }
+        throw .keychain(lastStatus)
     }
 
     public func remove(account: String) throws(PushCleanupStorageFailure) {
@@ -205,33 +223,87 @@ public struct KeychainPushCleanupStorage: PushCleanupStorage {
 public final class InMemoryPushCleanupStorage: PushCleanupStorage, @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: Data] = [:]
+    private var injectedFailure: PushCleanupStorageFailure?
 
     public init() {}
 
+    public func setInjectedFailure(_ failure: PushCleanupStorageFailure?) {
+        lock.withLock { injectedFailure = failure }
+    }
+
     public func listAccounts() throws(PushCleanupStorageFailure) -> [String] {
-        lock.withLock { entries.keys.sorted() }
+        lock.lock()
+        defer { lock.unlock() }
+        if let injectedFailure { throw injectedFailure }
+        return entries.keys.sorted()
     }
 
     public func load(account: String) throws(PushCleanupStorageFailure) -> Data? {
-        lock.withLock { entries[account] }
+        lock.lock()
+        defer { lock.unlock() }
+        if let injectedFailure { throw injectedFailure }
+        return entries[account]
     }
 
     public func save(_ data: Data, account: String) throws(PushCleanupStorageFailure) {
-        lock.withLock { entries[account] = data }
+        lock.lock()
+        defer { lock.unlock() }
+        if let injectedFailure { throw injectedFailure }
+        entries[account] = data
     }
 
     public func remove(account: String) throws(PushCleanupStorageFailure) {
-        _ = lock.withLock { entries.removeValue(forKey: account) }
+        lock.lock()
+        defer { lock.unlock() }
+        if let injectedFailure { throw injectedFailure }
+        entries.removeValue(forKey: account)
     }
 
     public func wipeAll() throws(PushCleanupStorageFailure) {
-        lock.withLock { entries.removeAll() }
+        lock.lock()
+        defer { lock.unlock() }
+        if let injectedFailure { throw injectedFailure }
+        entries.removeAll()
+    }
+}
+
+/// Async FIFO mutual-exclusion gate that serializes remote DELETE operations against competing
+/// registrations so a stale in-flight DELETE can never revoke a freshly re-registered subscription or pusher.
+actor PushOperationSerializer {
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func runExclusive<T: Sendable>(_ operation: @Sendable () async -> T) async -> T {
+        await acquire()
+        defer { release() }
+        return await operation()
+    }
+
+    private func acquire() async {
+        if !isLocked {
+            isLocked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    private func release() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else {
+            isLocked = false
+        }
     }
 }
 
 /// Durable, serialized cleanup queue for Core push subscriptions and Matrix pushers.
 ///
 /// Guarantees:
+/// - Remote DELETE legs and external registration operations sharing `runExclusive` never overlap
+///   in flight (no lock-drop race letting a stale DELETE revoke a newly re-registered pusher!).
 /// - Concurrent `supersedeCoreCleanup` / `supersedeMatrixCleanup` and `replay` never race or
 ///   clobber each other: every leg is re-read under `gate` before sending and merged under `gate`
 ///   after completion.
@@ -246,6 +318,7 @@ public final class PushCleanupStore: @unchecked Sendable {
     private let storage: any PushCleanupStorage
     private let loopback: LoopbackPolicy
     private let clockMs: @Sendable () -> Int64
+    private let serializer = PushOperationSerializer()
 
     public init(
         storage: any PushCleanupStorage = KeychainPushCleanupStorage(),
@@ -255,6 +328,11 @@ public final class PushCleanupStore: @unchecked Sendable {
         self.storage = storage
         self.loopback = loopback
         self.clockMs = clockMs
+    }
+
+    /// Runs a push registration or teardown step mutually excluded from any in-flight remote DELETE replay.
+    public func runExclusive<T: Sendable>(_ work: @Sendable () async -> T) async -> T {
+        await serializer.runExclusive(work)
     }
 
     public func enqueue(_ cleanup: PendingPushCleanup) throws(PushCleanupStorageFailure) {
@@ -345,9 +423,27 @@ public final class PushCleanupStore: @unchecked Sendable {
         return count
     }
 
-    /// Replays all pending cleanups. Handlers return `true` when the remote side confirmed deletion
-    /// (or terminal `403`/`404`/`410`/`401 M_UNKNOWN_TOKEN`), or `false` on transient outage.
+    /// Replays all pending cleanups serialized under the store's operation mutex.
+    /// Handlers return `true` when the remote side confirmed deletion (or terminal
+    /// `403`/`404`/`410`/`401 M_UNKNOWN_TOKEN`/retired issuer grant), or `false` on transient outage.
     public func replay(
+        deleteCore: @escaping @Sendable (PendingPushCleanup) async -> Bool,
+        deleteMatrix: @escaping @Sendable (PendingPushCleanup) async -> Bool
+    ) async -> Bool {
+        await serializer.runExclusive { [self] in
+            await self.replayLocked(deleteCore: deleteCore, deleteMatrix: deleteMatrix)
+        }
+    }
+
+    /// Internal replay invoked when the caller already holds `runExclusive`.
+    public func replayWhileExclusive(
+        deleteCore: @Sendable (PendingPushCleanup) async -> Bool,
+        deleteMatrix: @Sendable (PendingPushCleanup) async -> Bool
+    ) async -> Bool {
+        await replayLocked(deleteCore: deleteCore, deleteMatrix: deleteMatrix)
+    }
+
+    private func replayLocked(
         deleteCore: @Sendable (PendingPushCleanup) async -> Bool,
         deleteMatrix: @Sendable (PendingPushCleanup) async -> Bool
     ) async -> Bool {
@@ -358,11 +454,9 @@ public final class PushCleanupStore: @unchecked Sendable {
         let now = clockMs()
 
         for account in accounts {
-            // Re-read under gate before Core leg so concurrent supersessions are observed.
             let beforeCore: PendingPushCleanup? = Self.gate.withLock {
                 guard let data = try? storage.load(account: account) else { return nil }
                 guard let loaded = try? decode(data) else {
-                    // Permanently corrupted entry: purge so it cannot wedge sign-out forever.
                     try? storage.remove(account: account)
                     return nil
                 }
@@ -384,7 +478,6 @@ public final class PushCleanupStore: @unchecked Sendable {
                 }
             }
 
-            // Re-read under gate before Matrix leg so concurrent supersedeMatrixCleanup is observed!
             let beforeMatrix: PendingPushCleanup? = Self.gate.withLock {
                 guard let data = try? storage.load(account: account),
                       let loaded = try? decode(data) else { return nil }
@@ -493,5 +586,144 @@ public final class PushCleanupStore: @unchecked Sendable {
         )
         try validate(record)
         return record
+    }
+}
+
+/// Durable app-private push ownership snapshot persisted in Keychain so cold recovery reconstructs
+/// pending APNs tokens, Core subscriptions, and Matrix pushers even after a crash.
+public struct PersistedPushOwnership: Equatable, Sendable {
+    public struct CoreRegistration: Equatable, Sendable {
+        public let issuer: String
+        public let deviceId: String
+        public let token: String
+        public init(issuer: String, deviceId: String, token: String) {
+            self.issuer = issuer
+            self.deviceId = deviceId
+            self.token = token
+        }
+    }
+
+    public struct MatrixPusher: Equatable, Sendable {
+        public let homeserverOrigin: String
+        public let pushkey: String
+        public let appId: String
+        public let accessToken: String
+        public let deviceId: String
+        public let organisationId: String
+        public let canonicalIssuer: String
+        public init(
+            homeserverOrigin: String,
+            pushkey: String,
+            appId: String,
+            accessToken: String,
+            deviceId: String,
+            organisationId: String,
+            canonicalIssuer: String
+        ) {
+            self.homeserverOrigin = homeserverOrigin
+            self.pushkey = pushkey
+            self.appId = appId
+            self.accessToken = accessToken
+            self.deviceId = deviceId
+            self.organisationId = organisationId
+            self.canonicalIssuer = canonicalIssuer
+        }
+    }
+
+    public var apnsDeviceToken: String?
+    public var coreRegistration: CoreRegistration?
+    public var matrixPusher: MatrixPusher?
+
+    public init(
+        apnsDeviceToken: String? = nil,
+        coreRegistration: CoreRegistration? = nil,
+        matrixPusher: MatrixPusher? = nil
+    ) {
+        self.apnsDeviceToken = apnsDeviceToken
+        self.coreRegistration = coreRegistration
+        self.matrixPusher = matrixPusher
+    }
+}
+
+/// Keychain-backed store for `PersistedPushOwnership` (app-private access group, non-sync, DP Keychain).
+public final class PushOwnershipStore: @unchecked Sendable {
+    private static let account = "active-ownership"
+    private let storage: any PushCleanupStorage
+    private let lock = NSLock()
+
+    public init(
+        storage: any PushCleanupStorage = KeychainPushCleanupStorage(service: KeychainPushCleanupStorage.ownershipService)
+    ) {
+        self.storage = storage
+    }
+
+    public func load() -> PersistedPushOwnership {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? storage.load(account: Self.account),
+              let dict = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
+            return PersistedPushOwnership()
+        }
+        let token = dict["apnsDeviceToken"] as? String
+        var core: PersistedPushOwnership.CoreRegistration?
+        if let c = dict["core"] as? [String: Any],
+           let issuer = c["issuer"] as? String,
+           let deviceId = c["deviceId"] as? String,
+           let cToken = c["token"] as? String {
+            core = .init(issuer: issuer, deviceId: deviceId, token: cToken)
+        }
+        var matrix: PersistedPushOwnership.MatrixPusher?
+        if let m = dict["matrix"] as? [String: Any],
+           let origin = m["homeserverOrigin"] as? String,
+           let pushkey = m["pushkey"] as? String,
+           let appId = m["appId"] as? String,
+           let access = m["accessToken"] as? String,
+           let deviceId = m["deviceId"] as? String,
+           let orgId = m["organisationId"] as? String,
+           let issuer = m["canonicalIssuer"] as? String {
+            matrix = .init(
+                homeserverOrigin: origin,
+                pushkey: pushkey,
+                appId: appId,
+                accessToken: access,
+                deviceId: deviceId,
+                organisationId: orgId,
+                canonicalIssuer: issuer
+            )
+        }
+        return PersistedPushOwnership(apnsDeviceToken: token, coreRegistration: core, matrixPusher: matrix)
+    }
+
+    public func save(_ ownership: PersistedPushOwnership) throws(PushCleanupStorageFailure) {
+        var dict: [String: Any] = [:]
+        if let token = ownership.apnsDeviceToken {
+            dict["apnsDeviceToken"] = token
+        }
+        if let c = ownership.coreRegistration {
+            dict["core"] = ["issuer": c.issuer, "deviceId": c.deviceId, "token": c.token]
+        }
+        if let m = ownership.matrixPusher {
+            dict["matrix"] = [
+                "homeserverOrigin": m.homeserverOrigin,
+                "pushkey": m.pushkey,
+                "appId": m.appId,
+                "accessToken": m.accessToken,
+                "deviceId": m.deviceId,
+                "organisationId": m.organisationId,
+                "canonicalIssuer": m.canonicalIssuer,
+            ]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else {
+            throw .invalidEntry
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        try storage.save(data, account: Self.account)
+    }
+
+    public func wipeAll() throws(PushCleanupStorageFailure) {
+        lock.lock()
+        defer { lock.unlock() }
+        try storage.wipeAll()
     }
 }

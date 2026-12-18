@@ -12,6 +12,7 @@
     </array>
     <key>keychain-access-groups</key>
     <array>
+        <string>$(AppIdentifierPrefix)io.kodera.app</string>
         <string>$(AppIdentifierPrefix)io.kodera.app.notifications</string>
     </array>
 </dict>

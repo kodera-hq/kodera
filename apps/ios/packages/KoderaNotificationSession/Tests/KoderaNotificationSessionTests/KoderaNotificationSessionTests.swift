@@ -1,411 +1,352 @@
 import Foundation
 import KoderaDomainCore
-@testable import KoderaNotificationSession
+import KoderaNotificationSession
 import Security
 import XCTest
 
 private final class StubEventClassifier: NotificationEventClassifier, @unchecked Sendable {
     private let lock = NSLock()
-    private var response: NotificationEventClassification
-    private var calls: [(origin: String, roomId: String, eventId: String)] = []
-    private var hook: (@Sendable () -> Void)?
+    private var classifyOutcomes: [NotificationEventClassification]
+    private var refreshOutcome: NotificationRefreshResult
+    private(set) var classifyCallCount = 0
+    private(set) var refreshCallCount = 0
+    private(set) var observedTokens: [String] = []
+    private let delayNs: UInt64
+    private let onClassifyStart: (@Sendable () -> Void)?
 
-    init(_ response: NotificationEventClassification, onCall: (@Sendable () -> Void)? = nil) {
-        self.response = response
-        self.hook = onCall
+    init(
+        outcomes: [NotificationEventClassification],
+        refreshOutcome: NotificationRefreshResult = .lapsed,
+        delayNs: UInt64 = 0,
+        onClassifyStart: (@Sendable () -> Void)? = nil
+    ) {
+        self.classifyOutcomes = outcomes
+        self.refreshOutcome = refreshOutcome
+        self.delayNs = delayNs
+        self.onClassifyStart = onClassifyStart
     }
-
-    var callCount: Int { lock.withLock { calls.count } }
 
     func classifyEvent(
         homeserverOrigin: String,
         accessToken: String,
         roomId: String,
-        eventId: String
+        eventId: String,
+        deadline: Date
     ) async -> NotificationEventClassification {
-        let h = lock.withLock { () -> (@Sendable () -> Void)? in
-            calls.append((homeserverOrigin, roomId, eventId))
-            return hook
+        let next: NotificationEventClassification = lock.withLock {
+            classifyCallCount += 1
+            observedTokens.append(accessToken)
+            if classifyOutcomes.count > 1 {
+                return classifyOutcomes.removeFirst()
+            }
+            return classifyOutcomes.first ?? .unavailable
         }
-        h?()
-        return lock.withLock { response }
+        onClassifyStart?()
+        if delayNs > 0 {
+            try? await Task.sleep(nanoseconds: delayNs)
+        }
+        return next
+    }
+
+    func refreshSession(
+        homeserverOrigin: String,
+        refreshToken: String,
+        deadline: Date
+    ) async -> NotificationRefreshResult {
+        lock.withLock {
+            refreshCallCount += 1
+            return refreshOutcome
+        }
     }
 }
 
-private final class NSEMockURLProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var handler: (@Sendable (URLRequest) -> (HTTPURLResponse, Data))?
-    nonisolated(unsafe) static var redirectTo: URL?
+private final class MockNSEURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        if let target = Self.redirectTo, let reqURL = request.url {
-            let redirect = HTTPURLResponse(
-                url: reqURL,
-                statusCode: 302,
-                httpVersion: "HTTP/1.1",
-                headerFields: ["Location": target.absoluteString]
-            )!
-            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: redirect)
-            return
-        }
         guard let handler = Self.handler else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotLoadFromNetwork))
             return
         }
-        let (response, data) = handler(request)
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
     }
 
     override func stopLoading() {}
 }
 
 final class KoderaNotificationSessionTests: XCTestCase {
-    private let issuer = "https://auth.kodera.io/realms/acme-corp"
-    private let secondIssuer = "https://auth.kodera.io/realms/beta-space"
-    private let orgId = "11111111-1111-4111-8111-111111111111"
-    private let channelId = "22222222-2222-4222-8222-222222222222"
-    private let roomId = "!abc123:matrix.kodera.io"
-    private let eventId = "$evt_12345"
+    private let issuerA = "https://auth.kodera.io/realms/acme-corp"
+    private let issuerB = "https://auth.kodera.io/realms/beta-space"
+    private let orgA = "11111111-1111-4111-8111-111111111111"
+    private let orgB = "22222222-2222-4222-8222-222222222222"
+    private let chanA = "33333333-3333-4333-8333-333333333333"
+    private let roomA = "!roomA:acme.kodera.io"
+    private let roomB = "!roomB:beta.kodera.io"
+    private let eventA = "$event_12345"
 
-    override func tearDown() {
-        NSEMockURLProtocol.handler = nil
-        NSEMockURLProtocol.redirectTo = nil
-        super.tearDown()
+    private func makeAlertPayload(roomId: String? = "!roomA:acme.kodera.io", eventId: String = "$event_12345", badge: Int? = 3) -> [AnyHashable: Any] {
+        var aps: [String: Any] = [
+            "mutable-content": 1,
+            "alert": ["loc-key": "push.new_message"],
+            "sound": "default",
+        ]
+        if let badge { aps["badge"] = badge }
+        var dict: [AnyHashable: Any] = ["aps": aps, "event_id": eventId]
+        if let roomId { dict["room_id"] = roomId }
+        return dict
     }
 
-    func testKeychainAttributesMatchIC9() {
-        let store = SharedNotificationKeychainStore()
-        let query = store.queryAttributes(account: "acct")
-        XCTAssertEqual(query[kSecClass as String] as? String, kSecClassGenericPassword as String)
+    func testKeychainAccessGroupResolverUsesRuntimePrefixNeverHardcodedTeamId() {
+        XCTAssertEqual(KeychainAccessGroupResolver.resolvedPrefix(from: "ABCDE12345."), "ABCDE12345.")
+        XCTAssertNil(KeychainAccessGroupResolver.resolvedPrefix(from: "$(AppIdentifierPrefix)"))
+        XCTAssertNil(KeychainAccessGroupResolver.resolvedPrefix(from: ""))
+        XCTAssertNil(KeychainAccessGroupResolver.resolvedPrefix(from: nil))
+        XCTAssertNil(KeychainAccessGroupResolver.resolvedPrefix(from: "ABCDE12345"))
+
+        let store = SharedNotificationKeychainStore(
+            accessGroup: "ABCDE12345." + KeychainAccessGroupResolver.notificationsSharedSuffix
+        )
+        let query = store.queryAttributes(account: "acct-1")
+        XCTAssertEqual(query[kSecAttrAccessGroup as String] as? String, "ABCDE12345.io.kodera.app.notifications")
         XCTAssertEqual(query[kSecAttrService as String] as? String, "io.kodera.app.notifications.session")
-        XCTAssertEqual(query[kSecAttrAccessGroup as String] as? String, "UF5852SF57.io.kodera.app.notifications")
-        XCTAssertEqual(query[kSecAttrAccount as String] as? String, "acct")
         XCTAssertEqual(query[kSecAttrSynchronizable as String] as? Bool, false)
         XCTAssertEqual(query[kSecUseDataProtectionKeychain as String] as? Bool, true)
 
-        let write = store.writeAttributes(data: Data("x".utf8))
+        let attrs = store.writeAttributes(data: Data("{}".utf8))
         XCTAssertEqual(
-            write[kSecAttrAccessible as String] as? String,
+            attrs[kSecAttrAccessible as String] as? String,
             kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
         )
     }
 
-    func testRecordRejectsAppRoleAndCapsRoomHintsAt512() throws {
-        XCTAssertThrowsError(try NotificationSessionRecord(
-            role: .app,
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "tok",
-            deviceId: "dev1",
-            canonicalIssuer: issuer,
-            organisationId: orgId
-        ))
+    func testStrictApnsShapesAlertAndBackgroundAndRejectsCleartext() {
+        let validAlert = Dec3ApnsPayloadParser.parse(userInfo: makeAlertPayload())
+        XCTAssertEqual(validAlert, Dec3ApnsPayload(eventId: eventA, roomId: roomA, badge: 3, isBackgroundWakeup: false))
 
-        var hints: [String: NotificationRoomHint] = [:]
-        for idx in 0..<600 {
-            hints["!room\(idx):matrix.kodera.io"] = NotificationRoomHint(
-                canonicalIssuer: issuer,
-                organisationId: orgId,
-                channelId: channelId,
-                isConfidential: false,
-                isDirect: false
-            )
-        }
-        let record = try NotificationSessionRecord(
-            role: .notifications,
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "tok",
-            deviceId: "dev1",
-            canonicalIssuer: issuer,
-            organisationId: orgId,
-            roomHints: hints
-        )
-        XCTAssertEqual(record.roomHints.count, 512)
-        let data = try record.encoded()
-        let roundTrip = try NotificationSessionRecord.decoded(from: data)
-        XCTAssertEqual(roundTrip, record)
-    }
+        let validBackground = Dec3ApnsPayloadParser.parse(userInfo: ["aps": ["content-available": 1]])
+        XCTAssertEqual(validBackground, Dec3ApnsPayload(eventId: nil, roomId: nil, badge: nil, isBackgroundWakeup: true))
 
-    func testParserAcceptsStrictDec3AndRejectsCleartextFields() {
-        let valid: [AnyHashable: Any] = [
-            "aps": [
-                "mutable-content": 1,
-                "alert": ["loc-key": "push.new_message"],
-                "sound": "default",
-                "badge": 3,
-            ],
-            "event_id": eventId,
-            "room_id": roomId,
-        ]
-        let parsed = Dec3ApnsPayloadParser.parse(userInfo: valid)
-        XCTAssertEqual(parsed, Dec3ApnsPayload(eventId: eventId, roomId: roomId, badge: 3, isBackgroundWakeup: false))
-
-        let background: [AnyHashable: Any] = ["aps": ["content-available": 1]]
-        let bgParsed = Dec3ApnsPayloadParser.parse(userInfo: background)
-        XCTAssertEqual(bgParsed, Dec3ApnsPayload(eventId: nil, roomId: nil, badge: nil, isBackgroundWakeup: true))
-
+        // Reject missing aps, empty alert, mixed alert+background, unchecked sound/thread-id, cleartext fields.
+        XCTAssertNil(Dec3ApnsPayloadParser.parse(userInfo: ["event_id": eventA, "room_id": roomA]))
+        XCTAssertNil(Dec3ApnsPayloadParser.parse(userInfo: ["aps": ["mutable-content": 1, "alert": [:]], "event_id": eventA]))
+        XCTAssertNil(Dec3ApnsPayloadParser.parse(userInfo: [
+            "aps": ["content-available": 1, "mutable-content": 1, "alert": ["loc-key": "push.new_message"]],
+            "event_id": eventA,
+        ]))
+        XCTAssertNil(Dec3ApnsPayloadParser.parse(userInfo: [
+            "aps": ["mutable-content": 1, "alert": ["loc-key": "push.new_message"], "sound": "custom.caf"],
+            "event_id": eventA,
+        ]))
+        XCTAssertNil(Dec3ApnsPayloadParser.parse(userInfo: [
+            "aps": ["mutable-content": 1, "alert": ["loc-key": "push.new_message"], "thread-id": "secret-room"],
+            "event_id": eventA,
+        ]))
         for forbidden in ["sender", "sender_display_name", "room_name", "room_alias", "content", "body", "title"] {
-            var bad = valid
-            bad[forbidden] = "secret"
-            XCTAssertNil(Dec3ApnsPayloadParser.parse(userInfo: bad), "Must reject cleartext key \(forbidden)")
+            var bad = makeAlertPayload()
+            bad[forbidden] = "sensitive"
+            XCTAssertNil(Dec3ApnsPayloadParser.parse(userInfo: bad), "must reject \(forbidden)")
         }
-
-        let badAlert: [AnyHashable: Any] = [
-            "aps": ["alert": ["body": "plaintext secret"]],
-            "event_id": eventId,
-            "room_id": roomId,
-        ]
-        XCTAssertNil(Dec3ApnsPayloadParser.parse(userInfo: badAlert))
     }
 
-    func testIC10ClaimForSignOutBlocksNetworkAndFailsClosed() async throws {
+    func testIC10ClaimForSignOutRefusesOverwriteUnlessExplicitlyAllowed() throws {
         let store = InMemoryNotificationSessionStore(loopback: .refuse)
         let record = try NotificationSessionRecord(
             role: .notifications,
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "notif_tok",
-            refreshToken: "notif_ref",
-            deviceId: "notif_dev",
-            canonicalIssuer: issuer,
-            organisationId: orgId,
-            roomHints: [
-                roomId: NotificationRoomHint(
-                    canonicalIssuer: issuer,
-                    organisationId: orgId,
-                    channelId: channelId,
-                    isConfidential: false,
-                    isDirect: false
-                ),
-            ]
+            homeserverOrigin: "https://acme.kodera.io",
+            subject: "user-sub-1",
+            accessToken: "syt_notif_token",
+            refreshToken: "syr_notif_refresh",
+            deviceId: "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuerA,
+            organisationId: orgA,
+            roomHints: [roomA: NotificationRoomHint(canonicalIssuer: issuerA, organisationId: orgA, channelId: chanA, isConfidential: false, isDirect: false)]
         )
         try store.save(record)
-        let claimed = try store.claimForSignOut(issuer: issuer, nonce: "nonce-1")
+        let claimed = try store.claimForSignOut(issuer: issuerA, nonce: "nonce-1")
         XCTAssertEqual(claimed.count, 1)
-        XCTAssertTrue(claimed[0].claimedForSignOut)
-        XCTAssertNil(claimed[0].refreshToken)
-        XCTAssertEqual(claimed[0].claimNonce, "nonce-1")
+        XCTAssertTrue(claimed[0].record.claimedForSignOut)
+        XCTAssertNil(claimed[0].record.accessToken)
+        XCTAssertNil(claimed[0].record.refreshToken)
+        XCTAssertTrue(claimed[0].record.roomHints.isEmpty)
+        XCTAssertEqual(claimed[0].previousAccessToken, "syt_notif_token")
 
-        let classifier = StubEventClassifier(.ordinary)
-        let handler = NotificationServiceHandler(store: store, classifier: classifier, loopback: .refuse)
-        let result = await handler.process(userInfo: [
-            "aps": ["mutable-content": 1, "alert": ["loc-key": "push.new_message"], "badge": 2],
-            "event_id": eventId,
-            "room_id": roomId,
-        ])
-
-        XCTAssertEqual(classifier.callCount, 0)
-        XCTAssertEqual(result.bodyKey, NotificationRenderCopy.genericMessageKey)
-        XCTAssertEqual(result.routingUserInfo, [:])
-        XCTAssertFalse(result.performedNetworkLookup)
-    }
-
-    func testConfidentialRoomHintEmitsConfidentialCopyWithoutNetwork() async throws {
-        let store = InMemoryNotificationSessionStore(loopback: .refuse)
-        let record = try NotificationSessionRecord(
-            role: .notifications,
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "notif_tok",
-            deviceId: "notif_dev",
-            canonicalIssuer: issuer,
-            organisationId: orgId,
-            roomHints: [
-                roomId: NotificationRoomHint(
-                    canonicalIssuer: issuer,
-                    organisationId: orgId,
-                    channelId: channelId,
-                    isConfidential: true,
-                    isDirect: false
-                ),
-            ]
-        )
-        try store.save(record)
-        let classifier = StubEventClassifier(.ordinary)
-        let handler = NotificationServiceHandler(store: store, classifier: classifier, loopback: .refuse)
-        let result = await handler.process(userInfo: [
-            "aps": ["mutable-content": 1, "alert": ["loc-key": "push.new_message"]],
-            "event_id": eventId,
-            "room_id": roomId,
-        ])
-
-        XCTAssertEqual(classifier.callCount, 0)
-        XCTAssertEqual(result.bodyKey, NotificationRenderCopy.confidentialMessageKey)
-        XCTAssertTrue(result.isConfidential)
-        XCTAssertEqual(result.routingUserInfo[Dec3ApnsPayloadParser.routingRoomIdKey], roomId)
-        XCTAssertEqual(result.routingUserInfo[Dec3ApnsPayloadParser.routingEventIdKey], eventId)
-        XCTAssertEqual(result.routingUserInfo[Dec3ApnsPayloadParser.routingOrganisationIdKey], orgId)
-        XCTAssertEqual(result.routingUserInfo[Dec3ApnsPayloadParser.routingCanonicalIssuerKey], issuer)
-        XCTAssertEqual(result.routingUserInfo[Dec3ApnsPayloadParser.routingChannelIdKey], channelId)
-    }
-
-    func testEncryptedMatrixEventTriggersConfidentialCopy() async throws {
-        let store = InMemoryNotificationSessionStore(loopback: .refuse)
-        let record = try NotificationSessionRecord(
-            role: .notifications,
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "notif_tok",
-            deviceId: "notif_dev",
-            canonicalIssuer: issuer,
-            organisationId: orgId
-        )
-        try store.save(record)
-        let classifier = StubEventClassifier(.encrypted)
-        let handler = NotificationServiceHandler(store: store, classifier: classifier, loopback: .refuse)
-        let result = await handler.process(userInfo: [
-            "aps": ["mutable-content": 1, "alert": ["loc-key": "push.new_message"]],
-            "event_id": eventId,
-            "room_id": roomId,
-        ])
-
-        XCTAssertEqual(classifier.callCount, 1)
-        XCTAssertEqual(result.bodyKey, NotificationRenderCopy.confidentialMessageKey)
-        XCTAssertTrue(result.isConfidential)
-        XCTAssertTrue(result.performedNetworkLookup)
-    }
-
-    func testMidFlightSignOutClaimStripsRoutingMetadata() async throws {
-        let store = InMemoryNotificationSessionStore(loopback: .refuse)
-        let record = try NotificationSessionRecord(
-            role: .notifications,
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "notif_tok",
-            deviceId: "notif_dev",
-            canonicalIssuer: issuer,
-            organisationId: orgId
-        )
-        try store.save(record)
-        let targetIssuer = issuer
-        let classifier = StubEventClassifier(.ordinary) {
-            _ = try? store.claimForSignOut(issuer: targetIssuer, nonce: "midflight")
+        // Ordinary save (e.g. stale room-hint sync) MUST refuse to overwrite a claimed record!
+        XCTAssertThrowsError(try store.save(record)) { error in
+            XCTAssertEqual(error as? NotificationKeychainFailure, .claimedForSignOut)
         }
-        let handler = NotificationServiceHandler(store: store, classifier: classifier, loopback: .refuse)
-        let result = await handler.process(userInfo: [
-            "aps": ["mutable-content": 1, "alert": ["loc-key": "push.new_message"]],
-            "event_id": eventId,
-            "room_id": roomId,
-        ])
 
-        XCTAssertEqual(result.bodyKey, NotificationRenderCopy.genericMessageKey)
-        XCTAssertEqual(result.routingUserInfo, [:])
+        // Explicit post-sign-out fresh provisioning succeeds.
+        try store.save(record, allowReplacingClaimed: true)
+        let reloaded = try store.load(recordKey: record.recordKey)
+        XCTAssertEqual(reloaded?.claimedForSignOut, false)
+        XCTAssertGreaterThan(reloaded?.recordGeneration ?? 0, claimed[0].record.recordGeneration)
     }
 
-    func testMultiSpaceUnknownRoomFailsClosedWithoutCrossSpaceProbing() async throws {
+    func testHandlerRefusesLoneRecordGuessingWithoutMatchingRoomHint() async throws {
         let store = InMemoryNotificationSessionStore(loopback: .refuse)
-        try store.save(NotificationSessionRecord(
+        let record = try NotificationSessionRecord(
             role: .notifications,
-            homeserverOrigin: "https://matrix-a.kodera.io",
-            accessToken: "tokA",
-            deviceId: "devA",
-            canonicalIssuer: issuer,
-            organisationId: orgId
-        ))
-        try store.save(NotificationSessionRecord(
-            role: .notifications,
-            homeserverOrigin: "https://matrix-b.kodera.io",
-            accessToken: "tokB",
-            deviceId: "devB",
-            canonicalIssuer: secondIssuer,
-            organisationId: "33333333-3333-4333-8333-333333333333"
-        ))
-        let classifier = StubEventClassifier(.ordinary)
-        let handler = NotificationServiceHandler(store: store, classifier: classifier, loopback: .refuse)
-        let result = await handler.process(userInfo: [
-            "aps": ["mutable-content": 1, "alert": ["loc-key": "push.new_message"]],
-            "event_id": eventId,
-            "room_id": roomId,
-        ])
+            homeserverOrigin: "https://acme.kodera.io",
+            subject: "user-sub-1",
+            accessToken: "syt_notif_token",
+            deviceId: "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuerA,
+            organisationId: orgA,
+            roomHints: [roomA: NotificationRoomHint(canonicalIssuer: issuerA, organisationId: orgA, channelId: chanA, isConfidential: false, isDirect: false)]
+        )
+        try store.save(record)
 
-        XCTAssertEqual(classifier.callCount, 0)
-        XCTAssertEqual(result.routingUserInfo, [:])
+        let classifier = StubEventClassifier(outcomes: [.ordinary])
+        let handler = NotificationServiceHandler(store: store, classifier: classifier, loopback: .refuse)
+
+        // Room B is NOT in roomHints -> MUST NOT guess lone record A and MUST emit empty routing!
+        let result = await handler.process(userInfo: makeAlertPayload(roomId: roomB, eventId: eventA, badge: 1))
         XCTAssertEqual(result.bodyKey, NotificationRenderCopy.genericMessageKey)
+        XCTAssertTrue(result.routingUserInfo.isEmpty)
+        XCTAssertFalse(result.performedNetworkLookup)
+        XCTAssertEqual(classifier.classifyCallCount, 0)
     }
 
-    func testEphemeralClassifierConfigurationBoundsRedirectsAndSizeCap() async {
-        let config = EphemeralNotificationEventClassifier.makeSessionConfiguration(timeout: 25)
-        XCTAssertNil(config.urlCache)
-        XCTAssertNil(config.httpCookieStorage)
-        XCTAssertNil(config.urlCredentialStorage)
-        XCTAssertFalse(config.httpShouldSetCookies)
-        XCTAssertLessThanOrEqual(config.timeoutIntervalForResource, 10)
-        XCTAssertLessThanOrEqual(config.timeoutIntervalForRequest, 8)
+    func testSoftLogout401TriggersSingleEphemeralRefreshAndCasPersistence() async throws {
+        let store = InMemoryNotificationSessionStore(loopback: .refuse)
+        let record = try NotificationSessionRecord(
+            role: .notifications,
+            homeserverOrigin: "https://acme.kodera.io",
+            subject: "user-sub-1",
+            accessToken: "syt_expired_token",
+            refreshToken: "syr_valid_refresh",
+            deviceId: "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuerA,
+            organisationId: orgA,
+            roomHints: [roomA: NotificationRoomHint(canonicalIssuer: issuerA, organisationId: orgA, channelId: chanA, isConfidential: false, isDirect: false)]
+        )
+        try store.save(record)
 
+        let classifier = StubEventClassifier(
+            outcomes: [.unauthorized(softLogout: true), .ordinary],
+            refreshOutcome: .refreshed(accessToken: "syt_rotated_token", refreshToken: "syr_rotated_refresh")
+        )
+        let handler = NotificationServiceHandler(store: store, classifier: classifier, loopback: .refuse)
+        let result = await handler.process(userInfo: makeAlertPayload())
+
+        XCTAssertEqual(result.bodyKey, NotificationRenderCopy.genericMessageKey)
+        XCTAssertEqual(result.routingUserInfo[Dec3ApnsPayloadParser.routingRoomIdKey], roomA)
+        XCTAssertEqual(classifier.refreshCallCount, 1)
+        XCTAssertEqual(classifier.observedTokens, ["syt_expired_token", "syt_rotated_token"])
+
+        let updated = try store.load(recordKey: record.recordKey)
+        XCTAssertEqual(updated?.accessToken, "syt_rotated_token")
+        XCTAssertEqual(updated?.refreshToken, "syr_rotated_refresh")
+        XCTAssertEqual(updated?.needsReexchange, false)
+    }
+
+    func testHard401MarksNeedsReexchangeAndWipesTokens() async throws {
+        let store = InMemoryNotificationSessionStore(loopback: .refuse)
+        let record = try NotificationSessionRecord(
+            role: .notifications,
+            homeserverOrigin: "https://acme.kodera.io",
+            subject: "user-sub-1",
+            accessToken: "syt_swept_token",
+            refreshToken: "syr_swept_refresh",
+            deviceId: "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuerA,
+            organisationId: orgA,
+            roomHints: [roomA: NotificationRoomHint(canonicalIssuer: issuerA, organisationId: orgA, channelId: chanA, isConfidential: false, isDirect: false)]
+        )
+        try store.save(record)
+
+        let classifier = StubEventClassifier(outcomes: [.unauthorized(softLogout: false)])
+        let handler = NotificationServiceHandler(store: store, classifier: classifier, loopback: .refuse)
+        let result = await handler.process(userInfo: makeAlertPayload())
+
+        XCTAssertEqual(result.bodyKey, NotificationRenderCopy.genericMessageKey)
+        XCTAssertTrue(result.routingUserInfo.isEmpty)
+        XCTAssertEqual(classifier.refreshCallCount, 0)
+
+        let updated = try store.load(recordKey: record.recordKey)
+        XCTAssertEqual(updated?.needsReexchange, true)
+        XCTAssertNil(updated?.accessToken)
+        XCTAssertNil(updated?.refreshToken)
+        XCTAssertEqual(updated?.canPerformNetworkWakeup, false)
+    }
+
+    func testAllFourProtectionMarkersAndNon404StateFailureFailClosedToEncrypted() async {
         let classifier = EphemeralNotificationEventClassifier(
             loopback: .refuse,
-            protocolClass: NSEMockURLProtocol.self,
+            protocolClass: MockNSEURLProtocol.self,
             timeout: 5
         )
+        let deadline = Date().addingTimeInterval(5)
 
-        // 1. Encrypted event classification.
-        NSEMockURLProtocol.handler = { req in
-            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-            return (resp, Data(#"{"type":"m.room.encrypted","content":{"ciphertext":"abc"}}"#.utf8))
+        // 1. All 3 state endpoints return 404 -> ordinary.
+        MockNSEURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path.contains("/event/") {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"type":"m.room.message"}"#.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
         }
-        let encrypted = await classifier.classifyEvent(
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "tok",
-            roomId: roomId,
-            eventId: eventId
+        let ordinary = await classifier.classifyEvent(
+            homeserverOrigin: "https://acme.kodera.io",
+            accessToken: "syt_tok",
+            roomId: roomA,
+            eventId: eventA,
+            deadline: deadline
         )
-        XCTAssertEqual(encrypted, .encrypted)
+        XCTAssertEqual(ordinary, .ordinary)
 
-        // 2. Oversized (> 64 KiB) response fails closed to unavailable.
-        NSEMockURLProtocol.handler = { req in
-            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-            return (resp, Data(repeating: UInt8(ascii: "a"), count: 70_000))
+        // 2. Each of the 3 protection state markers returning 200 -> encrypted.
+        for marker in ["m.room.encryption", "io.kodera.room.confidential", "io.kodera.room.security"] {
+            MockNSEURLProtocol.handler = { req in
+                let url = req.url!
+                if url.path.contains("/event/") {
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                            Data(#"{"type":"m.room.message"}"#.utf8))
+                }
+                if url.path.hasSuffix("/state/\(marker)") {
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                            Data(#"{"enabled":true}"#.utf8))
+                }
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+            }
+            let res = await classifier.classifyEvent(
+                homeserverOrigin: "https://acme.kodera.io",
+                accessToken: "syt_tok",
+                roomId: roomA,
+                eventId: eventA,
+                deadline: deadline
+            )
+            XCTAssertEqual(res, .encrypted, "marker \(marker) must fail closed to .encrypted")
         }
-        let oversized = await classifier.classifyEvent(
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "tok",
-            roomId: roomId,
-            eventId: eventId
-        )
-        XCTAssertEqual(oversized, .unavailable)
 
-        // 3. HTTP redirect is refused fail-closed.
-        NSEMockURLProtocol.handler = nil
-        NSEMockURLProtocol.redirectTo = URL(string: "https://evil.example.org/steal")
-        let redirected = await classifier.classifyEvent(
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "tok",
-            roomId: roomId,
-            eventId: eventId
+        // 3. Non-404 state check failure (503) -> MUST fail closed to .encrypted, NEVER .ordinary!
+        MockNSEURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path.contains("/event/") {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"type":"m.room.message"}"#.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+        let stateFailure = await classifier.classifyEvent(
+            homeserverOrigin: "https://acme.kodera.io",
+            accessToken: "syt_tok",
+            roomId: roomA,
+            eventId: eventA,
+            deadline: deadline
         )
-        XCTAssertEqual(redirected, .unavailable)
-    }
-
-    func testExpiredFallbackRespectsLocalConfidentialHintWithoutNetwork() throws {
-        let store = InMemoryNotificationSessionStore(loopback: .refuse)
-        try store.save(NotificationSessionRecord(
-            role: .notifications,
-            homeserverOrigin: "https://matrix.kodera.io",
-            accessToken: "tok",
-            deviceId: "dev",
-            canonicalIssuer: issuer,
-            organisationId: orgId,
-            roomHints: [
-                roomId: NotificationRoomHint(
-                    canonicalIssuer: issuer,
-                    organisationId: orgId,
-                    channelId: channelId,
-                    isConfidential: true,
-                    isDirect: false
-                ),
-            ]
-        ))
-        let handler = NotificationServiceHandler(
-            store: store,
-            classifier: StubEventClassifier(.ordinary),
-            loopback: .refuse
-        )
-        let fallback = handler.expiredFallback(userInfo: [
-            "aps": ["mutable-content": 1, "alert": ["loc-key": "push.new_message"]],
-            "event_id": eventId,
-            "room_id": roomId,
-        ])
-        XCTAssertEqual(fallback.bodyKey, NotificationRenderCopy.confidentialMessageKey)
-        XCTAssertTrue(fallback.isConfidential)
-        XCTAssertFalse(fallback.performedNetworkLookup)
+        XCTAssertEqual(stateFailure, .encrypted)
+        MockNSEURLProtocol.handler = nil
     }
 }

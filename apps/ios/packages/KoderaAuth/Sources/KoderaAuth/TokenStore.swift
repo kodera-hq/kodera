@@ -1,4 +1,5 @@
 import Foundation
+import KoderaDomain
 import Security
 
 public enum TokenStoreFailure: Error, Equatable, Sendable {
@@ -27,19 +28,31 @@ public final class InMemoryTokenStore: TokenStore, @unchecked Sendable {
 public struct KeychainTokenStore: TokenStore {
     public let service: String
     public let account: String
+    public let accessGroup: String?
 
-    public init(service: String = "io.kodera.app.session", account: String = "core") {
+    public init(
+        service: String = "io.kodera.app.session",
+        account: String = "core",
+        accessGroup: String? = KeychainAccessGroupResolver.appPrivateAccessGroup
+    ) {
         self.service = service
         self.account = account
+        self.accessGroup = accessGroup
     }
 
     /// The item's identity. `kSecUseDataProtectionKeychain` makes macOS honour the same attributes as iOS.
-    var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account,
-         kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
-         kSecUseDataProtectionKeychain as String: true]
+    public var query: [String: Any] {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+        if let accessGroup {
+            q[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return q
     }
 
     /// What `save` writes over an existing item: the grant and its accessibility, nothing else.
@@ -71,11 +84,20 @@ public struct KeychainTokenStore: TokenStore {
         if updated == errSecSuccess { return }
         guard updated == errSecItemNotFound else { throw .keychain(updated) }
         let added = SecItemAdd(addAttributes(data) as CFDictionary, nil)
-        guard added == errSecSuccess else { throw .keychain(added) }
+        if added == errSecSuccess { return }
+        if added == errSecDuplicateItem {
+            let retried = SecItemUpdate(query as CFDictionary, updateAttributes(data) as CFDictionary)
+            guard retried == errSecSuccess else { throw .keychain(retried) }
+            return
+        }
+        throw .keychain(added)
     }
 
-    static func accounts(in service: String) throws(TokenStoreFailure) -> [String] {
-        var request = Self(service: service).query
+    static func accounts(
+        in service: String,
+        accessGroup: String? = KeychainAccessGroupResolver.appPrivateAccessGroup
+    ) throws(TokenStoreFailure) -> [String] {
+        var request = Self(service: service, accessGroup: accessGroup).query
         request.removeValue(forKey: kSecAttrAccount as String)
         request[kSecReturnAttributes as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitAll
@@ -87,8 +109,11 @@ public struct KeychainTokenStore: TokenStore {
         return rows.compactMap { $0[kSecAttrAccount as String] as? String }
     }
 
-    static func wipeService(_ service: String) throws(TokenStoreFailure) {
-        var request = Self(service: service).query
+    static func wipeService(
+        _ service: String,
+        accessGroup: String? = KeychainAccessGroupResolver.appPrivateAccessGroup
+    ) throws(TokenStoreFailure) {
+        var request = Self(service: service, accessGroup: accessGroup).query
         request.removeValue(forKey: kSecAttrAccount as String)
         let status = SecItemDelete(request as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw .keychain(status) }

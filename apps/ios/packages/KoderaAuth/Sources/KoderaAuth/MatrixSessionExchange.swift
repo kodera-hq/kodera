@@ -149,14 +149,15 @@ public struct MatrixSessionExchangeWiring: Sendable {
         loopback: LoopbackPolicy,
         protocolClass: URLProtocol.Type? = nil,
         vault: KeychainSessionVault? = nil,
-        binding: (@Sendable () -> SessionVaultBinding?)? = nil
+        binding: (@Sendable () -> SessionVaultBinding?)? = nil,
+        role: MatrixSessionRole = .app
     ) -> MatrixSessionExchanger? {
         guard isEnabled else { return nil }
         let wiring = self
         return { request throws(MatrixClientFailure) -> MatrixExchangeResult in
             let client = MatrixSessionExchangeClient(lookup: lookup, installationId: installationId, idTokens: idTokens,
                 fence: fence, loopback: loopback, protocolClass: protocolClass, sleep: wiring.sleep, unit: wiring.unit,
-                now: wiring.now, deadlines: wiring.deadlines)
+                now: wiring.now, deadlines: wiring.deadlines, sessionRole: role)
             return try await client.exchange(serverName: request.serverName, expectedUserId: request.expectedUserId,
                                              shouldLogoutCancelled: request.shouldLogoutCancelled,
                                              beforeSubmit: request.beforeSubmit, vault: vault, binding: binding)
@@ -195,6 +196,33 @@ public struct MatrixSessionExchangeClient: Sendable {
     let unit: @Sendable () -> Double
     let now: @Sendable () -> Double
     let deadlines: MatrixSessionExchangeDeadlines
+    let sessionRole: MatrixSessionRole
+
+    init(
+        lookup: @escaping @Sendable (String) async -> TenantExchangeLookup,
+        installationId: @escaping @Sendable () throws -> String,
+        idTokens: any ExchangeIDTokenSource,
+        fence: SessionFence,
+        loopback: LoopbackPolicy,
+        protocolClass: URLProtocol.Type?,
+        sleep: @escaping @Sendable (Duration) async throws -> Void,
+        unit: @escaping @Sendable () -> Double,
+        now: @escaping @Sendable () -> Double,
+        deadlines: MatrixSessionExchangeDeadlines,
+        sessionRole: MatrixSessionRole = .app
+    ) {
+        self.lookup = lookup
+        self.installationId = installationId
+        self.idTokens = idTokens
+        self.fence = fence
+        self.loopback = loopback
+        self.protocolClass = protocolClass
+        self.sleep = sleep
+        self.unit = unit
+        self.now = now
+        self.deadlines = deadlines
+        self.sessionRole = sessionRole
+    }
 
     /// The counts one attempt carries, and keeps with a deadline.
     private struct Counts {
@@ -253,8 +281,7 @@ public struct MatrixSessionExchangeClient: Sendable {
                 first = (endpoint, installation, scope)
             }
             let key = endpoint.url.absoluteString
-            // Only the app role (B2, ruling 2).
-            let body = Data(#"{"installation_id":"\#(installation)","role":"\#(Self.role)"}"#.utf8)
+            let body = Data(#"{"installation_id":"\#(installation)","role":"\#(sessionRole.rawValue)"}"#.utf8)
             // Before every submission, this attempt's first and each retry: a wait the endpoint asked for and
             // that is not over (this attempt's own excepted) means nothing is sent and no ID token is asked for.
             try admit(key, attempt: attempt, counts: &counts)

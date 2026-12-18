@@ -165,6 +165,7 @@ final class AppSessionModel: ObservableObject {
     let coreChannelRoomRegistry = CoreChannelRoomRegistry()
     var observedChannelRoomIds: [String: (channelId: String, isConfidential: Bool)] = [:]
     var pendingPushTap: PushTapTarget?
+    var retiringIssuers: Set<String> = []
     let pushCoordinator: AppPushCoordinator
     private var lastConfirmedAuthorityLostState = false
     let directMessagesController = DirectMessagesController()
@@ -193,9 +194,9 @@ final class AppSessionModel: ObservableObject {
     typealias ConversationTransportFactory = @MainActor (ChannelConversationScope, CoreRequester?) -> (any ChannelConversationTransport)?
     private let conversationTransportFactory: ConversationTransportFactory?
     private let matrixSsoAuthorizerFactory: (@MainActor (SessionFence) -> MatrixSsoAuthorizer)?
-    private let matrixProtocolClass: URLProtocol.Type?
+    let matrixProtocolClass: URLProtocol.Type?
     /// Build and tenant gates for native session exchange.
-    private let matrixSessionExchange: MatrixSessionExchangeWiring
+    let matrixSessionExchange: MatrixSessionExchangeWiring
     private let matrixPusher: MatrixPusherRegistration?
     nonisolated static let reexchangeInterval: TimeInterval = 20 * 3600
     private var foregroundMaintenance: Task<Void, Never>?
@@ -205,7 +206,7 @@ final class AppSessionModel: ObservableObject {
     private let workspaceAuthority = SessionEpoch()
     let sessionVault: KeychainSessionVault
     private var vaultUnwiped = false
-    private var activeSessionFence: SessionFence
+    var activeSessionFence: SessionFence
     /// The signed-in session's own fence, for account-wide outcomes (a `403`'s record and removal, a recovery
     /// deciding a logout): it retires only when the sign-in ends or is replaced, never on an organisation switch,
     /// which rotates `activeSessionFence` while the account's cleanup must still finish.
@@ -226,7 +227,7 @@ final class AppSessionModel: ObservableObject {
     private var sessionEndListenerRegistered = false
     private static let wipeIssuerKey = "io.kodera.app.session.vault_wipe_issuer"
     var vaultIssuer: String?
-    private var vaultSubject: String?
+    var vaultSubject: String?
     var activeVaultOrganisationId: String?
     private var registeredPushDeviceId: String?
     private(set) var nativeCalls: NativeVoIPRuntime?
@@ -310,6 +311,7 @@ final class AppSessionModel: ObservableObject {
                       storage: KeychainPushCleanupStorage(),
                       loopback: AppConfiguration.loopback
                   ),
+                  pushOwnershipStore: PushOwnershipStore(),
                   pushBridge: SystemPushNotificationCenterBridge())
     }
 
@@ -350,6 +352,7 @@ final class AppSessionModel: ObservableObject {
          issuerStore: (any MultiIssuerTokenStore)? = nil,
          notificationSessionStore: (any NotificationSessionStore)? = nil,
          pushCleanupStore: PushCleanupStore? = nil,
+         pushOwnershipStore: PushOwnershipStore? = nil,
          pushBridge: (any PushNotificationCenterBridge)? = nil,
          apnsEnvironment: ApnsEnvironment = AppPushCoordinator.compiledApnsEnvironment,
          pushClock: @escaping @Sendable () -> Date = { Date() }) {
@@ -361,6 +364,7 @@ final class AppSessionModel: ObservableObject {
                 storage: InMemoryPushCleanupStorage(),
                 loopback: AppConfiguration.loopback
             ),
+            ownershipStore: pushOwnershipStore ?? PushOwnershipStore(storage: InMemoryPushCleanupStorage()),
             bridge: pushBridge ?? NoOpPushNotificationCenterBridge(),
             apnsEnvironment: apnsEnvironment,
             loopback: AppConfiguration.loopback,
@@ -577,7 +581,7 @@ final class AppSessionModel: ObservableObject {
                             profile: profile,
                             activeOrganisation: self.channels.loadedOrganisation
                         )
-                        self.pushCoordinator.syncNotificationSession(owner: self.currentPushOwnerContext())
+                        self.pushCoordinator.syncNotificationSessionHints(owner: self.currentPushOwnerContext())
                         if workspaceChanged {
                             self.pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
                         }
@@ -707,9 +711,35 @@ final class AppSessionModel: ObservableObject {
     /// The sign-in service ended the session the App is on. What belongs to it goes now: its fence rotates, which
     /// releases its failed sends (unsent message bodies included) and closes the open channel. Moving to the
     /// sign-in screen stays the coordinator's decision, on its own paths.
+    static func makeHasGrantCheck(service: (any SignInService)?) -> (@Sendable (String) async -> Bool)? {
+        guard let service else { return nil }
+        return { issuer in
+            await service.hasStoredGrant(issuer: issuer)
+        }
+    }
+
     private func signInServiceEndedSession(epoch ended: UInt64) {
-        guard sessionEpoch.current == ended, case .signedIn = phase else { return }
+        guard sessionEpoch.current == ended, case let .signedIn(endedSession) = phase else { return }
+        let endedCanonical = canonicalIssuerKey(endedSession.issuer)
         workspaceSignOutNotice = nil
+        pendingPushTap = nil
+        _ = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: endedCanonical)
+        let retiringRequester = core?.requester
+        let retiringService = service
+        if let endedCanonical { retiringIssuers.insert(endedCanonical) }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if let endedCanonical { self.retiringIssuers.remove(endedCanonical) }
+                self.updateSignOutFinishing()
+            }
+            _ = await self.pushCoordinator.retirePushForBoundary(
+                issuer: endedCanonical,
+                requester: retiringRequester,
+                isGlobalBoundary: false,
+                hasGrantForIssuer: Self.makeHasGrantCheck(service: retiringService)
+            )
+        }
         disconnectVoiceCallForAccountBoundary()
         rotateSessionFence()
         closeChannel()
@@ -765,10 +795,14 @@ final class AppSessionModel: ObservableObject {
             defaults.set(true, forKey: Self.reinstallVaultWipePendingKey)
         }
         do throws(TokenStoreFailure) {
-            if isNewInstall {
-                pushCoordinator.wipeAllForNewInstall()
-            }
-            try FirstLaunch.wipeIfNewInstall(store: store, issuerStore: issuerStore, defaults: defaults)
+            try FirstLaunch.wipeIfNewInstall(
+                store: store,
+                issuerStore: issuerStore,
+                defaults: defaults,
+                extraWipes: [
+                    { try self.pushCoordinator.wipeAllForNewInstall() }
+                ]
+            )
         } catch {
             channels.completeAuthentication(context, failed: true) {
                 phase = .signedOut
@@ -817,8 +851,8 @@ final class AppSessionModel: ObservableObject {
             // for the OIDC copy (an install whose vault was already wiped or written) never reaches here.
             defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
             defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
-            pushCoordinator.wipeAllForNewInstall()
             do {
+                try pushCoordinator.wipeAllForNewInstall()
                 try sessionVault.wipe()
                 try confidentialTrustStoreWipe()
                 defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
@@ -949,11 +983,17 @@ final class AppSessionModel: ObservableObject {
             // and mark the vault installed.
             defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
             defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
-            pushCoordinator.wipeAllForNewInstall()
             if !defaults.bool(forKey: FirstLaunch.markerKey) {
                 // The launch's OIDC wipe failed too: the old installation's grant goes before its vault does.
                 do throws(TokenStoreFailure) {
-                    try FirstLaunch.wipeIfNewInstall(store: store, issuerStore: issuerStore, defaults: defaults)
+                    try FirstLaunch.wipeIfNewInstall(
+                        store: store,
+                        issuerStore: issuerStore,
+                        defaults: defaults,
+                        extraWipes: [
+                            { try self.pushCoordinator.wipeAllForNewInstall() }
+                        ]
+                    )
                 } catch {
                     channels.completeAuthentication(context, failed: true) {
                         phase = .signedOut
@@ -963,6 +1003,7 @@ final class AppSessionModel: ObservableObject {
                 }
             }
             do {
+                try pushCoordinator.wipeAllForNewInstall()
                 try sessionVault.wipe()
                 try confidentialTrustStoreWipe()
                 defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
@@ -1132,6 +1173,21 @@ final class AppSessionModel: ObservableObject {
         proximityRadioSession.statusNote = ""
         resetProximity()
         let selectedOrgId = id ?? channels.loadedMemberProfile?.organisations.first(where: { $0.slug == slug })?.id
+        if let activeOrg = loadedOrganisationIdForMultiSpace,
+           selectedOrgId == nil || activeOrg != selectedOrgId {
+            pendingPushTap = nil
+            let outgoingIssuer = canonicalIssuerKey(core?.session.issuer)
+            let outgoingOrigin = activeMatrixSession?.homeserverOrigin
+            let outgoingSubject = vaultSubject
+            Task { @MainActor [weak self] in
+                await self?.pushCoordinator.retireMatrixOwnershipForWorkspace(
+                    issuer: outgoingIssuer,
+                    organisationId: activeOrg,
+                    homeserverOrigin: outgoingOrigin,
+                    subject: outgoingSubject
+                )
+            }
+        }
         if let activeVoiceOrg = voiceCallSession.target?.organisationId,
            selectedOrgId == nil || activeVoiceOrg != selectedOrgId {
             disconnectVoiceCallForAccountBoundary()
@@ -1607,6 +1663,7 @@ final class AppSessionModel: ObservableObject {
             guard receipt.status != .failed else { return .failure(.rejected) }
             // No authentication can start while this request owns the deletion fence. Close the
             // requester immediately; signOut rotates the workspace fences and cancels their work.
+            _ = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
             requester.invalidate()
             workspaceMatrixStart?.task.cancel()
             try? confidentialTrustStoreWipe()
@@ -1893,7 +1950,9 @@ final class AppSessionModel: ObservableObject {
         signingOut = true
         workspaceSignOutNotice = nil
         pendingPushTap = nil
-        pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
+        let singleCanonical = canonicalIssuerKey(session.issuer)
+        if let singleCanonical { retiringIssuers.insert(singleCanonical) }
+        _ = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
         resetProximity()
         disconnectVoiceCallForAccountBoundary()
         let departure = proximityDepartureTask
@@ -1933,15 +1992,17 @@ final class AppSessionModel: ObservableObject {
                 let retiredRequester = makeRetirementRequester(detachedGrant, basedOn: retirementRequesterBasis)
                 await replayRetirement(issuer: session.issuer, requester: retiredRequester, fence: fence,
                                        detached: detachedGrant, liveService: nil, allowUnwiped: true)
-                await pushCoordinator.retirePushForBoundary(
-                    issuer: canonicalIssuerKey(session.issuer),
+                let sharedCleared = await pushCoordinator.retirePushForBoundary(
+                    issuer: singleCanonical,
                     requester: retiredRequester,
-                    isGlobalBoundary: true
+                    isGlobalBoundary: true,
+                    hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
                 )
+                if let singleCanonical { retiringIssuers.remove(singleCanonical) }
                 await revokePushWakeup(pushDeviceId, requester: retiredRequester)
                 retiredRequester?.invalidate()
-                if vaultWiped && grantWiped { await finishDetachedGrant() }
-                if let context { channels.completeSignOut(context, notWiped: !vaultWiped || !grantWiped) }
+                if vaultWiped && grantWiped && sharedCleared { await finishDetachedGrant() }
+                if let context { channels.completeSignOut(context, notWiped: !vaultWiped || !grantWiped || !sharedCleared) }
             }
         } else {
             // A realm-only sign-out keeps the service's ordinary generation and revocation ordering.
@@ -1956,11 +2017,13 @@ final class AppSessionModel: ObservableObject {
                 await departure?.value
                 await replayRetirement(issuer: session.issuer, requester: requester, fence: fence, detached: nil,
                                        liveService: service)
-                await pushCoordinator.retirePushForBoundary(
-                    issuer: canonicalIssuerKey(session.issuer),
+                let sharedCleared = await pushCoordinator.retirePushForBoundary(
+                    issuer: singleCanonical,
                     requester: requester,
-                    isGlobalBoundary: true
+                    isGlobalBoundary: true,
+                    hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
                 )
+                if let singleCanonical { retiringIssuers.remove(singleCanonical) }
                 await revokePushWakeup(pushDeviceId, requester: requester)
                 requester?.invalidate()
                 signingOut = false
@@ -1969,12 +2032,12 @@ final class AppSessionModel: ObservableObject {
                 catch { serviceNotWiped = true }
                 if realmOnlySignOutID == id {
                     realmOnlySignOutID = nil
-                    if !serviceNotWiped && vaultWiped {
+                    if !serviceNotWiped && vaultWiped && sharedCleared {
                         defaults.removeObject(forKey: Self.explicitRetirementKey)
                     }
                 }
                 updateSignOutFinishing()
-                if let context { channels.completeSignOut(context, notWiped: serviceNotWiped || !vaultWiped) }
+                if let context { channels.completeSignOut(context, notWiped: serviceNotWiped || !vaultWiped || !sharedCleared) }
             }
         }
     }
@@ -2064,7 +2127,8 @@ final class AppSessionModel: ObservableObject {
         let retiringCanonical = canonicalIssuerKey(retiringIssuer)
         let retiringOwner = service.currentOwnerGenerationSnapshot()
         pendingPushTap = nil
-        pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
+        if let retiringCanonical { retiringIssuers.insert(retiringCanonical) }
+        let initialSharedClaim = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
         switchCommitGate.beginGlobalRetirement()
         service.beginGlobalSignOut(retiringOwner: retiringOwner)
         knownSpaceDirectoryQueue?.raiseSignOutDeletionBarrier()
@@ -2090,7 +2154,7 @@ final class AppSessionModel: ObservableObject {
         }
 
         // Wipe ALL issuers' vault slots + confidential trust store.
-        defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
+        // Keep `pushDeviceIdDefaultsKey` intact until `retirePushForBoundary` captures & enqueues it!
         registeredPushDeviceId = nil
         var vaultWiped = true
         do {
@@ -2137,17 +2201,21 @@ final class AppSessionModel: ObservableObject {
                 liveService: service,
                 allowUnwiped: true
             )
-            await pushCoordinator.retirePushForBoundary(
+            let sharedCleared = await pushCoordinator.retirePushForBoundary(
                 issuer: retiringCanonical,
                 requester: requester,
-                isGlobalBoundary: true
+                isGlobalBoundary: true,
+                hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
             )
+            if let retiringCanonical { retiringIssuers.remove(retiringCanonical) }
             await revokePushWakeup(pushDeviceId, requester: requester)
             requester?.invalidate()
             let oidcWiped = await service.signOutAllStrict()
             let remainingVaults = (try? sessionVault.hasAnyStoredSessions()) ?? true
             let remainingGrants = issuerStore?.hasAnyStoredGrant() ?? false
-            let allWiped = vaultWiped && oidcWiped && !remainingVaults && !remainingGrants
+            let remainingSharedNotifications = pushCoordinator.hasSurvivingSharedNotificationRecords()
+            let allWiped = vaultWiped && oidcWiped && initialSharedClaim.ok && sharedCleared
+                && !remainingVaults && !remainingGrants && !remainingSharedNotifications
             if allWiped {
                 finalizeGlobalRetirementSuccess()
             }
@@ -2277,7 +2345,8 @@ final class AppSessionModel: ObservableObject {
                                    liveService: service, excludingIssuer: detachedIssuer)
             _ = await pushCoordinator.replayPendingCleanupsNow(
                 requester: core?.requester,
-                activeIssuer: canonicalIssuerKey(core?.session.issuer)
+                activeIssuer: canonicalIssuerKey(core?.session.issuer),
+                hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
             )
             if let start = workspaceMatrixStart { _ = await start.task.value }
             if !fence.isInvalidated, let organisationId = channels.loadedOrganisation?.id {
@@ -2389,6 +2458,15 @@ final class AppSessionModel: ObservableObject {
                   channels.loadedOrganisation?.id == organisation.id else { return }
             let retired = rotateSessionFence()
             maintenanceByWorkspace.removeValue(forKey: organisation.id)?.invalidate()
+            let outgoingIssuer = canonicalIssuerKey(binding.issuer)
+            let outgoingOrigin = activeMatrixSession?.homeserverOrigin
+            let outgoingSubject = vaultSubject
+            await pushCoordinator.retireMatrixOwnershipForWorkspace(
+                issuer: outgoingIssuer,
+                organisationId: organisation.id,
+                homeserverOrigin: outgoingOrigin,
+                subject: outgoingSubject
+            )
             disconnectVoiceCallForAccountBoundary()
             closeChannel()
             do {
@@ -2447,7 +2525,8 @@ final class AppSessionModel: ObservableObject {
             retiringRequester.bindTokens(OwnerBoundAccessTokenProvider(service: service, owner: retiringOwner, issuer: canonicalIssuer))
         }
         pendingPushTap = nil
-        pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: canonicalIssuer)
+        retiringIssuers.insert(canonicalIssuer)
+        _ = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: canonicalIssuer)
         clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
         disconnectVoiceCallForAccountBoundary()
         let retiringFence = activeSessionFence
@@ -2482,16 +2561,18 @@ final class AppSessionModel: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                self.retiringIssuers.remove(canonicalIssuer)
                 self.signingOut = false
                 self.pendingSpaceTransitions -= 1
                 self.savePendingFailedIssuerCleanups()
                 self.updateSignOutFinishing()
             }
 
-            await pushCoordinator.retirePushForBoundary(
+            _ = await pushCoordinator.retirePushForBoundary(
                 issuer: canonicalIssuer,
                 requester: retiringRequester,
-                isGlobalBoundary: false
+                isGlobalBoundary: false,
+                hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
             )
             retiringRequester?.invalidate()
             let oidcOk = await service.signOutIssuer(canonicalIssuer)
@@ -2946,7 +3027,7 @@ final class AppSessionModel: ObservableObject {
                 isConfidential: true
             )
         } else {
-            pushCoordinator.syncNotificationSession(owner: currentPushOwnerContext())
+            pushCoordinator.syncNotificationSessionHints(owner: currentPushOwnerContext())
         }
         let boundary = confidentialBoundaryTracker.observeChannel(
             organisationId: scope.organisationId,
@@ -3904,7 +3985,7 @@ final class AppSessionModel: ObservableObject {
 
     /// The active workspace's vault slot. Its homeserver is the organisation's slug while the exchange is off;
     /// with the exchange on, the resolved tenant's slug once Core gave it (the two can differ).
-    private func vaultBinding() -> SessionVaultBinding? {
+    func vaultBinding() -> SessionVaultBinding? {
         guard let parts = vaultBindingParts(), let org = channels.loadedOrganisation else { return nil }
         guard matrixSessionExchange.isEnabled else { return parts.binding(slug: org.slug) }
         // Never the organisation's slug as a stand-in: until Core named the tenant there is no slot.
@@ -4188,8 +4269,18 @@ final class AppSessionModel: ObservableObject {
             && activeMatrixSession?.userId == account.userId
         let matchesActiveWorkspace = vaultBinding().map { $0.account == account } ?? true
         if matchesActiveMatrix, generationCurrent {
+            let endedOrigin = activeMatrixSession?.homeserverOrigin
+            let endedIssuer = canonicalIssuerKey(core?.session.issuer)
+            let endedOrg = loadedOrganisationIdForMultiSpace
+            let endedSubject = vaultSubject
             activeMatrixSession = nil
             resetReportSenderResolution()
+            await pushCoordinator.retireMatrixOwnershipForWorkspace(
+                issuer: endedIssuer,
+                organisationId: endedOrg,
+                homeserverOrigin: endedOrigin,
+                subject: endedSubject
+            )
         }
         if generationCurrent, (matchesActiveMatrix || matchesActiveWorkspace) {
             directRefreshBootstrapTask?.cancel()

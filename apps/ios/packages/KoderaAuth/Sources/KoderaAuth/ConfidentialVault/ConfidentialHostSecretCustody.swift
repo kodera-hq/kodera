@@ -1,4 +1,5 @@
 import Foundation
+import KoderaDomain
 import Security
 import CryptoKit
 import Darwin
@@ -24,11 +25,28 @@ public protocol ConfidentialKeychainBackend: Sendable {
 }
 
 public struct ConfidentialSystemKeychainBackend: ConfidentialKeychainBackend {
-    public init() {}
+    public let accessGroup: String?
+
+    public init(accessGroup: String? = KeychainAccessGroupResolver.appPrivateAccessGroup) {
+        self.accessGroup = accessGroup
+    }
+
+    public func queryAttributes(alias: String) -> [String: Any] {
+        query(alias)
+    }
+
     private func query(_ alias: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: ConfidentialVaultNamespace.keychainService,
-         kSecAttrAccount as String: alias, kSecAttrSynchronizable as String: false]
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: ConfidentialVaultNamespace.keychainService,
+            kSecAttrAccount as String: alias,
+            kSecAttrSynchronizable as String: false,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+        if let accessGroup {
+            q[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return q
     }
     private func checked(_ status: OSStatus, absentOK: Bool = false) throws {
         guard status == errSecSuccess || (absentOK && status == errSecItemNotFound) else {
@@ -53,15 +71,24 @@ public struct ConfidentialSystemKeychainBackend: ConfidentialKeychainBackend {
         if status == errSecItemNotFound {
             var q = query(alias)
             q.merge(attributes) { _, value in value }
-            try checked(SecItemAdd(q as CFDictionary, nil))
+            let added = SecItemAdd(q as CFDictionary, nil)
+            if added == errSecDuplicateItem {
+                try checked(SecItemUpdate(query(alias) as CFDictionary, attributes as CFDictionary))
+            } else {
+                try checked(added)
+            }
         } else { try checked(status) }
     }
     public func delete(_ alias: String) throws { try checked(SecItemDelete(query(alias) as CFDictionary), absentOK: true) }
     public func aliases(prefix: String) throws -> [String] {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+        var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: ConfidentialVaultNamespace.keychainService,
             kSecAttrSynchronizable as String: false,
+            kSecUseDataProtectionKeychain as String: true,
             kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
+        if let accessGroup {
+            q[kSecAttrAccessGroup as String] = accessGroup
+        }
         // Service scoping prevents enumeration/deletion of session custody.
         var result: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary, &result)
@@ -71,9 +98,16 @@ public struct ConfidentialSystemKeychainBackend: ConfidentialKeychainBackend {
         return rows.compactMap { $0[kSecAttrAccount as String] as? String }.filter { $0.hasPrefix(prefix) }
     }
     private func keyQuery(_ alias: String) -> [String: Any] {
-        [kSecClass as String: kSecClassKey, kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-         kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
-         kSecAttrApplicationTag as String: Data(alias.utf8), kSecAttrSynchronizable as String: false]
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassKey, kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrApplicationTag as String: Data(alias.utf8), kSecAttrSynchronizable as String: false,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+        if let accessGroup {
+            q[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return q
     }
     public func createSecureEnclaveKey(_ alias: String) throws {
         var error: Unmanaged<CFError>?
@@ -82,11 +116,21 @@ public struct ConfidentialSystemKeychainBackend: ConfidentialKeychainBackend {
             _ = error?.takeRetainedValue()
             throw ConfidentialKeychainFailure(errSecNotAvailable)
         }
-        let attributes: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+        var privateKeyAttrs: [String: Any] = [
+            kSecAttrIsPermanent as String: true,
+            kSecAttrApplicationTag as String: Data(alias.utf8),
+            kSecAttrAccessControl as String: access,
+            kSecAttrSynchronizable as String: false,
+        ]
+        if let accessGroup {
+            privateKeyAttrs[kSecAttrAccessGroup as String] = accessGroup
+        }
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeySizeInBits as String: 256, kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
-            kSecPrivateKeyAttrs as String: [kSecAttrIsPermanent as String: true,
-                kSecAttrApplicationTag as String: Data(alias.utf8), kSecAttrAccessControl as String: access,
-                kSecAttrSynchronizable as String: false]]
+            kSecUseDataProtectionKeychain as String: true,
+            kSecPrivateKeyAttrs as String: privateKeyAttrs,
+        ]
         guard SecKeyCreateRandomKey(attributes as CFDictionary, &error) != nil else {
             throw ConfidentialKeychainFailure(OSStatus(truncatingIfNeeded: error.map { CFErrorGetCode($0.takeRetainedValue()) } ?? Int(errSecNotAvailable)))
         }
@@ -122,11 +166,15 @@ public struct ConfidentialSystemKeychainBackend: ConfidentialKeychainBackend {
     }
     public func deleteKey(_ alias: String) throws { try checked(SecItemDelete(keyQuery(alias) as CFDictionary), absentOK: true) }
     public func keyAliases(prefix: String) throws -> [String] {
-        let query: [String: Any] = [kSecClass as String: kSecClassKey,
+        var query: [String: Any] = [kSecClass as String: kSecClassKey,
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
             kSecAttrSynchronizable as String: false,
+            kSecUseDataProtectionKeychain as String: true,
             kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return [] }

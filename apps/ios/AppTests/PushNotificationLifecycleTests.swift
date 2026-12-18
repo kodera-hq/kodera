@@ -1,23 +1,18 @@
 import Foundation
-@testable import Kodera
 import KoderaAuth
 @testable import KoderaClient
 import KoderaDomain
 import KoderaNotificationSession
 import XCTest
+@testable import Kodera
 
-private final class StubPushBridge: PushNotificationCenterBridge, @unchecked Sendable {
+private final class RecordingPushBridge: PushNotificationCenterBridge, @unchecked Sendable {
     private let lock = NSLock()
-    var status: PushAuthorizationState
-    var grantResult: Bool
-    var requestCount = 0
-    var registerRemoteCount = 0
-    var clearBadgeCount = 0
-
-    init(status: PushAuthorizationState = .notDetermined, grantResult: Bool = true) {
-        self.status = status
-        self.grantResult = grantResult
-    }
+    var status: PushAuthorizationState = .notDetermined
+    var grantOnRequest = false
+    private(set) var requestCount = 0
+    private(set) var registerRemoteCount = 0
+    private(set) var clearedCount = 0
 
     func authorizationStatus() async -> PushAuthorizationState {
         lock.withLock { status }
@@ -26,8 +21,10 @@ private final class StubPushBridge: PushNotificationCenterBridge, @unchecked Sen
     func requestAuthorization() async -> Bool {
         lock.withLock {
             requestCount += 1
-            if grantResult { status = .authorized }
-            return grantResult
+            if grantOnRequest {
+                status = .authorized
+            }
+            return grantOnRequest
         }
     }
 
@@ -38,249 +35,355 @@ private final class StubPushBridge: PushNotificationCenterBridge, @unchecked Sen
     @MainActor func unregisterForRemoteNotifications() {}
 
     @MainActor func clearDeliveredNotificationsAndBadge() {
-        lock.withLock { clearBadgeCount += 1 }
+        lock.withLock { clearedCount += 1 }
     }
 }
 
-private final class PushLifecycleClock: @unchecked Sendable {
-    private let lock = NSLock()
-    var now: Date
-    init(_ date: Date) { self.now = date }
-    func get() -> Date { lock.withLock { now } }
-    func advance(by seconds: TimeInterval) { lock.withLock { now = now.addingTimeInterval(seconds) } }
-}
-
-private final class PushAppMockURLProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var handler: (@Sendable (URLRequest) -> (HTTPURLResponse, Data))?
-    nonisolated(unsafe) static var requests: [URLRequest] = []
-    static let lock = NSLock()
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        var copy = request
-        if copy.httpBody == nil, let stream = copy.httpBodyStream {
-            stream.open()
-            var data = Data()
-            var buf = [UInt8](repeating: 0, count: 4096)
-            while stream.hasBytesAvailable {
-                let n = stream.read(&buf, maxLength: buf.count)
-                if n > 0 { data.append(buf, count: n) } else { break }
-            }
-            stream.close()
-            copy.httpBody = data
-        }
-        Self.lock.withLock { Self.requests.append(copy) }
-        guard let handler = Self.handler else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-            return
-        }
-        let (resp, body) = handler(copy)
-        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: body)
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    override func stopLoading() {}
-}
-
-private struct PushTestTokenProvider: AccessTokenProvider {
+private struct StaticAccessTokenProvider: AccessTokenProvider {
+    let token: String
     func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken {
-        AccessToken(value: "core-access-tok", session: 1)
+        AccessToken(value: token, session: 1)
     }
     func signOut() async throws(SessionNotWiped) {}
     func endSessionLocally(servedBy session: UInt64) async throws(SessionNotWiped) {}
 }
 
+private final class MutableClockBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seconds: TimeInterval
+    init(_ seconds: TimeInterval) { self.seconds = seconds }
+    func now() -> Date { lock.withLock { Date(timeIntervalSince1970: seconds) } }
+    func advance(by delta: TimeInterval) { lock.withLock { seconds += delta } }
+}
+
+private final class PushAppMockURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+    private static let recordedLock = NSLock()
+    nonisolated(unsafe) static var recordedRequests: [(method: String, url: String, body: String)] = []
+
+    static func reset() {
+        recordedLock.withLock { recordedRequests.removeAll() }
+        handler = nil
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var bodyData = request.httpBody
+        if bodyData == nil, let stream = request.httpBodyStream {
+            stream.open()
+            var data = Data()
+            let bufSize = 4096
+            let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: bufSize)
+            defer { buf.deallocate(); stream.close() }
+            while stream.hasBytesAvailable {
+                let read = stream.read(buf, maxLength: bufSize)
+                if read > 0 { data.append(buf, count: read) } else { break }
+            }
+            bodyData = data
+        }
+        let method = request.httpMethod ?? "GET"
+        let urlString = request.url?.absoluteString ?? ""
+        let bodyString = bodyData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        Self.recordedLock.withLock {
+            Self.recordedRequests.append((method, urlString, bodyString))
+        }
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotLoadFromNetwork))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
 @MainActor
 final class PushNotificationLifecycleTests: XCTestCase {
-    private let issuer = "https://auth.kodera.io/realms/acme-corp"
-    private let orgId = "11111111-1111-4111-8111-111111111111"
-    private let channelId = "22222222-2222-4222-8222-222222222222"
-    private let roomId = "!room1:matrix.kodera.io"
-    private let eventId = "$evt1"
-    private let tokenA = String(repeating: "aa", count: 32)
-    private let tokenB = String(repeating: "bb", count: 32)
+    private var defaults: UserDefaults!
+    private var suiteName: String!
 
-    private func makeDefaults() -> UserDefaults {
-        let suite = "io.kodera.tests.push.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        return defaults
+    override func setUp() {
+        super.setUp()
+        suiteName = "io.kodera.push.tests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)!
+        PushAppMockURLProtocol.reset()
     }
 
     override func tearDown() {
-        PushAppMockURLProtocol.handler = nil
-        PushAppMockURLProtocol.lock.withLock { PushAppMockURLProtocol.requests.removeAll() }
+        PushAppMockURLProtocol.reset()
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults = nil
+        suiteName = nil
         super.tearDown()
     }
 
     func testFirstChannelPermissionCooldownHandlesClockRollback() async throws {
-        let defaults = makeDefaults()
-        let clock = PushLifecycleClock(Date(timeIntervalSince1970: 1_700_000_000))
-        let bridge = StubPushBridge(status: .notDetermined, grantResult: false)
+        let bridge = RecordingPushBridge()
+        bridge.status = .notDetermined
+        bridge.grantOnRequest = false
+
+        let clockBox = MutableClockBox(1_750_000_000)
         let coordinator = AppPushCoordinator(
             defaults: defaults,
             deviceIdDefaultsKey: "test.push.device_id",
-            notificationSessionStore: InMemoryNotificationSessionStore(loopback: .refuse),
-            cleanupStore: PushCleanupStore(storage: InMemoryPushCleanupStorage(), loopback: .refuse),
+            notificationSessionStore: InMemoryNotificationSessionStore(loopback: .admitForDevelopment),
+            cleanupStore: PushCleanupStore(storage: InMemoryPushCleanupStorage(), loopback: .admitForDevelopment),
+            ownershipStore: PushOwnershipStore(storage: InMemoryPushCleanupStorage()),
             bridge: bridge,
             apnsEnvironment: .sandbox,
-            loopback: .refuse,
-            clock: { clock.get() }
+            loopback: .admitForDevelopment,
+            clock: { clockBox.now() }
         )
 
-        // 1. Initial denial sets cooldown timestamp.
         coordinator.requestAuthorizationAfterFirstChannelIfNeeded { nil }
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(bridge.requestCount, 1)
 
-        // 2. Retry within 7 days is suppressed.
-        clock.advance(by: 3 * 24 * 60 * 60)
+        // Within 7 days: suppressed.
+        clockBox.advance(by: 3 * 24 * 60 * 60)
         coordinator.requestAuthorizationAfterFirstChannelIfNeeded { nil }
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(bridge.requestCount, 1)
 
-        // 3. Clock rollback backward clamps timestamp instead of locking out forever.
-        clock.advance(by: -10 * 24 * 60 * 60)
+        // Clock rolled backward 10 years: clamps refusal timestamp to `now` and stays suppressed!
+        clockBox.advance(by: -10 * 365 * 24 * 60 * 60)
         coordinator.requestAuthorizationAfterFirstChannelIfNeeded { nil }
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(bridge.requestCount, 1)
 
-        // 4. Advancing 7 days + 1s from clamped time re-prompts and grants.
-        bridge.grantResult = true
-        clock.advance(by: AppPushCoordinator.refusalCooldownSeconds + 1)
+        // 7 days after the clamped time: eligible to prompt again.
+        clockBox.advance(by: 7 * 24 * 60 * 60 + 1)
+        bridge.grantOnRequest = true
         coordinator.requestAuthorizationAfterFirstChannelIfNeeded { nil }
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(bridge.requestCount, 2)
         XCTAssertEqual(bridge.registerRemoteCount, 1)
     }
 
-    func testRotationSupersedesNewPusherBeforeCleaningDisplacedPusherAndIC10Claim() async throws {
-        let defaults = makeDefaults()
-        let nsStore = InMemoryNotificationSessionStore(loopback: .refuse)
-        let cleanupStore = PushCleanupStore(storage: InMemoryPushCleanupStorage(), loopback: .refuse)
-        let bridge = StubPushBridge(status: .authorized, grantResult: true)
+    func testDedicatedNotificationSessionExchangeNeverCopiesAppTokenAndSupersedesDisplacedPusher() async throws {
+        let issuer = "https://auth.kodera.io/realms/acme-corp"
+        let subject = "user-sub-1"
+        let orgId = "11111111-1111-4111-8111-111111111111"
+        let coreOrigin = "https://api.kodera.io"
+        let hsOrigin = "https://acme.kodera.io"
+        let token1 = String(repeating: "aa", count: 32)
+        let token2 = String(repeating: "bb", count: 32)
 
         PushAppMockURLProtocol.handler = { req in
-            let status = req.httpMethod == "PUT" ? 204 : 200
-            let resp = HTTPURLResponse(url: req.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
-            return (resp, Data("{}".utf8))
+            let url = req.url!
+            if url.path.hasPrefix("/api/v1/push/subscriptions/") {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if url.path == "/_matrix/client/v3/pushers/set" || url.path == "/_matrix/client/v3/logout" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
         }
 
         let requester = try CoreRequester(
-            coreApiOrigin: "https://core.kodera.io",
+            coreApiOrigin: coreOrigin,
             loopback: .refuse,
-            tokens: PushTestTokenProvider(),
+            tokens: StaticAccessTokenProvider(token: "oidc-access"),
             protocolClass: PushAppMockURLProtocol.self,
-            timeout: 5
+            timeout: 15
         )
-        let session = try PersistedMatrixSession(
-            homeserverOrigin: "https://matrix.kodera.io",
-            serverName: "matrix.kodera.io",
-            userId: "@alice:matrix.kodera.io",
-            deviceId: "DEV1",
-            accessToken: "mat-access-1",
-            refreshToken: nil
+        let appMatrixSession = try PersistedMatrixSession(
+            homeserverOrigin: hsOrigin,
+            serverName: "acme.kodera.io",
+            userId: "@alice:acme.kodera.io",
+            deviceId: "KDRAPPAAAAAAAAAAAAAAAAAAAAAAA",
+            accessToken: "syt_app_secret_never_shared",
+            refreshToken: "syr_app_refresh"
         )
-        let owner = PushOwnerContext(
-            canonicalIssuer: issuer,
-            organisationId: orgId,
-            coreApiOrigin: "https://core.kodera.io",
-            requester: requester,
-            matrixSession: session,
-            roomHints: [
-                roomId: NotificationRoomHint(
-                    canonicalIssuer: issuer,
-                    organisationId: orgId,
-                    channelId: channelId,
-                    isConfidential: true,
-                    isDirect: false
-                ),
-            ]
+        let notifMatrixSession = try PersistedMatrixSession(
+            homeserverOrigin: hsOrigin,
+            serverName: "acme.kodera.io",
+            userId: "@alice:acme.kodera.io",
+            deviceId: "KDRNOTIFAAAAAAAAAAAAAAAAAAAAA",
+            accessToken: "syt_dedicated_notif_token",
+            refreshToken: "syr_dedicated_notif_refresh"
         )
+
+        let notifStore = InMemoryNotificationSessionStore(loopback: .refuse)
+        let cleanupStore = PushCleanupStore(storage: InMemoryPushCleanupStorage(), loopback: .refuse)
+        let ownershipStore = PushOwnershipStore(storage: InMemoryPushCleanupStorage())
+        let bridge = RecordingPushBridge()
+        bridge.status = .authorized
 
         let coordinator = AppPushCoordinator(
             defaults: defaults,
             deviceIdDefaultsKey: "test.push.device_id",
-            notificationSessionStore: nsStore,
+            notificationSessionStore: notifStore,
             cleanupStore: cleanupStore,
+            ownershipStore: ownershipStore,
             bridge: bridge,
             apnsEnvironment: .production,
             loopback: .refuse,
             matrixProtocolClass: PushAppMockURLProtocol.self
         )
 
-        // Register token A.
-        coordinator.didReceiveApnsToken(tokenA) { owner }
-        await coordinator.awaitPendingQueue()
+        let owner = PushOwnerContext(
+            canonicalIssuer: issuer,
+            subject: subject,
+            organisationId: orgId,
+            coreApiOrigin: coreOrigin,
+            requester: requester,
+            matrixSession: appMatrixSession,
+            roomHints: [
+                "!room1:acme.kodera.io": NotificationRoomHint(
+                    canonicalIssuer: issuer,
+                    organisationId: orgId,
+                    channelId: "33333333-3333-4333-8333-333333333333",
+                    isConfidential: true,
+                    isDirect: false
+                ),
+            ],
+            exchangeNotificationSession: { _, _ in notifMatrixSession }
+        )
 
-        let storedRecord = try XCTUnwrap(try nsStore.load(issuer: issuer))
-        XCTAssertEqual(storedRecord.role, .notifications)
-        XCTAssertFalse(storedRecord.claimedForSignOut)
-        XCTAssertEqual(storedRecord.roomHints[roomId]?.isConfidential, true)
-
-        // Seed a stale pending deletion for token B before rotating A -> B (#528 r7 regression).
+        // Seed stale Matrix cleanup for token2 to verify #528 r7 supersession before displaced cleanup.
         try cleanupStore.enqueue(PendingPushCleanup(
             appId: "io.kodera.app",
-            pushkey: tokenB,
-            coreDeviceId: nil,
-            issuer: issuer,
-            organisationId: orgId,
-            matrixHomeserverOrigin: "https://matrix.kodera.io",
-            matrixAccessToken: "old-tok",
+            pushkey: token2,
+            matrixHomeserverOrigin: hsOrigin,
+            matrixAccessToken: "syt_old",
             corePending: false,
             matrixPending: true
         ))
 
-        PushAppMockURLProtocol.lock.withLock { PushAppMockURLProtocol.requests.removeAll() }
-
-        // Rotate A -> B: must register B, supersede stale deletion for B, and delete displaced A ONLY!
-        coordinator.didReceiveApnsToken(tokenB) { owner }
+        coordinator.didReceiveApnsToken(token1) { owner }
         await coordinator.awaitPendingQueue()
 
-        let rotationRequests = PushAppMockURLProtocol.lock.withLock { PushAppMockURLProtocol.requests }
-        let matrixDeletes = rotationRequests.compactMap { req -> String? in
-            guard req.url?.path == "/_matrix/client/v3/pushers/set",
-                  let body = req.httpBody,
-                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-                  obj["kind"] is NSNull else { return nil }
-            return obj["pushkey"] as? String
-        }
-        XCTAssertEqual(matrixDeletes, [tokenA], "Only displaced pusher A may be deleted; stale deletion for B must be superseded")
+        let storedKey = NotificationSessionRecord.makeRecordKey(
+            canonicalIssuer: issuer,
+            subject: subject,
+            homeserverOrigin: hsOrigin
+        )
+        let storedNotif = try notifStore.load(recordKey: storedKey)
+        // P0-02: shared store MUST hold dedicated `.notifications` credentials, NEVER `.app` token/device!
+        XCTAssertEqual(storedNotif?.accessToken, "syt_dedicated_notif_token")
+        XCTAssertEqual(storedNotif?.deviceId, "KDRNOTIFAAAAAAAAAAAAAAAAAAAAA")
+        XCTAssertNotEqual(storedNotif?.accessToken, appMatrixSession.accessToken)
+        XCTAssertNotEqual(storedNotif?.deviceId, appMatrixSession.deviceId)
 
-        // IC-10 retirement: claim -> delete Core + Matrix -> clear shared Keychain + badge.
-        await coordinator.retirePushForBoundary(issuer: issuer, requester: requester, isGlobalBoundary: true)
-        XCTAssertNil(try nsStore.load(issuer: issuer))
+        // Rotate to token2: supersedes stale token2 cleanup BEFORE cleaning displaced token1!
+        coordinator.didReceiveApnsToken(token2) { owner }
+        await coordinator.awaitPendingQueue()
+
+        let matrixDeletes = PushAppMockURLProtocol.recordedRequests.filter {
+            $0.url.hasSuffix("/_matrix/client/v3/pushers/set") && $0.body.contains("\"kind\":null")
+        }
+        XCTAssertEqual(matrixDeletes.count, 1)
+        XCTAssertTrue(matrixDeletes[0].body.contains(token1))
+        XCTAssertFalse(matrixDeletes[0].body.contains(token2))
+
+        // Global retirement: claims IC-10, deletes Core + Matrix pusher + logs out `.notifications` device, clears shared store!
+        let cleared = await coordinator.retirePushForBoundary(issuer: issuer, requester: requester, isGlobalBoundary: true)
+        XCTAssertTrue(cleared)
+        XCTAssertEqual(try notifStore.hasAnyRecords(), false)
         XCTAssertFalse(cleanupStore.hasPending())
-        XCTAssertEqual(bridge.clearBadgeCount, 1)
+        XCTAssertTrue(PushAppMockURLProtocol.recordedRequests.contains {
+            $0.method == "DELETE" && $0.url.contains("/api/v1/push/subscriptions/")
+        })
+        XCTAssertTrue(PushAppMockURLProtocol.recordedRequests.contains {
+            $0.method == "POST" && $0.url.hasSuffix("/_matrix/client/v3/logout")
+        })
+    }
+
+    func testTokensNeverLeakedWhenNotificationExchangeUnavailable() async throws {
+        let issuer = "https://auth.kodera.io/realms/acme-corp"
+        let subject = "user-sub-1"
+        let orgId = "11111111-1111-4111-8111-111111111111"
+        let hsOrigin = "https://acme.kodera.io"
+
+        let requester = try CoreRequester(
+            coreApiOrigin: "https://api.kodera.io",
+            loopback: .refuse,
+            tokens: StaticAccessTokenProvider(token: "oidc-access"),
+            protocolClass: PushAppMockURLProtocol.self,
+            timeout: 15
+        )
+        let appMatrixSession = try PersistedMatrixSession(
+            homeserverOrigin: hsOrigin,
+            serverName: "acme.kodera.io",
+            userId: "@alice:acme.kodera.io",
+            deviceId: "KDRAPPAAAAAAAAAAAAAAAAAAAAAAA",
+            accessToken: "syt_app_secret_never_shared",
+            refreshToken: "syr_app_refresh"
+        )
+        let notifStore = InMemoryNotificationSessionStore(loopback: .refuse)
+        let coordinator = AppPushCoordinator(
+            defaults: defaults,
+            deviceIdDefaultsKey: "test.push.device_id",
+            notificationSessionStore: notifStore,
+            cleanupStore: PushCleanupStore(storage: InMemoryPushCleanupStorage(), loopback: .refuse),
+            ownershipStore: PushOwnershipStore(storage: InMemoryPushCleanupStorage()),
+            bridge: RecordingPushBridge(),
+            apnsEnvironment: .production,
+            loopback: .refuse
+        )
+
+        let owner = PushOwnerContext(
+            canonicalIssuer: issuer,
+            subject: subject,
+            organisationId: orgId,
+            coreApiOrigin: "https://api.kodera.io",
+            requester: requester,
+            matrixSession: appMatrixSession,
+            roomHints: [
+                "!room1:acme.kodera.io": NotificationRoomHint(
+                    canonicalIssuer: issuer,
+                    organisationId: orgId,
+                    channelId: nil,
+                    isConfidential: true,
+                    isDirect: true
+                ),
+            ],
+            exchangeNotificationSession: nil
+        )
+
+        coordinator.syncNotificationSessionHints(owner: owner)
+        let stored = try notifStore.load(
+            recordKey: NotificationSessionRecord.makeRecordKey(
+                canonicalIssuer: issuer,
+                subject: subject,
+                homeserverOrigin: hsOrigin
+            )
+        )
+        XCTAssertNotNil(stored)
+        XCTAssertNil(stored?.accessToken)
+        XCTAssertNil(stored?.deviceId)
+        XCTAssertEqual(stored?.canPerformNetworkWakeup, false)
     }
 
     func testPushTapTargetParserValidatesOpaqueFieldsAndRejectsInvalid() {
         let valid = PushTapTarget.parse(
             userInfo: [
-                Dec3ApnsPayloadParser.routingRoomIdKey: roomId,
-                Dec3ApnsPayloadParser.routingEventIdKey: eventId,
-                Dec3ApnsPayloadParser.routingOrganisationIdKey: orgId,
-                Dec3ApnsPayloadParser.routingCanonicalIssuerKey: issuer,
-                Dec3ApnsPayloadParser.routingChannelIdKey: channelId,
+                Dec3ApnsPayloadParser.routingRoomIdKey: "!room1:acme.kodera.io",
+                Dec3ApnsPayloadParser.routingEventIdKey: "$ev123",
+                Dec3ApnsPayloadParser.routingOrganisationIdKey: "11111111-1111-4111-8111-111111111111",
+                Dec3ApnsPayloadParser.routingCanonicalIssuerKey: "https://auth.kodera.io/realms/acme-corp",
+                Dec3ApnsPayloadParser.routingChannelIdKey: "33333333-3333-4333-8333-333333333333",
                 Dec3ApnsPayloadParser.routingIsDirectKey: "0",
             ],
             loopback: .refuse
         )
-        XCTAssertEqual(
-            valid,
-            PushTapTarget(
-                canonicalIssuer: issuer,
-                organisationId: orgId,
-                roomId: roomId,
-                eventId: eventId,
-                channelId: channelId,
-                isDirect: false
-            )
-        )
+        XCTAssertEqual(valid?.roomId, "!room1:acme.kodera.io")
+        XCTAssertEqual(valid?.eventId, "$ev123")
+        XCTAssertEqual(valid?.organisationId, "11111111-1111-4111-8111-111111111111")
+        XCTAssertEqual(valid?.canonicalIssuer, "https://auth.kodera.io/realms/acme-corp")
+        XCTAssertEqual(valid?.channelId, "33333333-3333-4333-8333-333333333333")
+        XCTAssertEqual(valid?.isDirect, false)
 
-        XCTAssertNil(PushTapTarget.parse(userInfo: ["kodera_room_id": "not-a-room-id"], loopback: .refuse))
+        XCTAssertNil(PushTapTarget.parse(userInfo: [Dec3ApnsPayloadParser.routingRoomIdKey: "not-a-room"], loopback: .refuse))
     }
 }

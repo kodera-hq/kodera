@@ -106,7 +106,14 @@ ASSOCIATED_DOMAINS = (
 )
 APP_ENTITLEMENTS = "App/Kodera.entitlements"
 NSE_ENTITLEMENTS = "NotificationService/KoderaNotificationService.entitlements"
-KEYCHAIN_ACCESS_GROUPS = ("$(AppIdentifierPrefix)io.kodera.app.notifications",)
+NSE_INFO_PLIST = "NotificationService/Info.plist"
+NSE_LOCALIZABLE = "NotificationService/Resources/Localizable.xcstrings"
+APP_KEYCHAIN_ACCESS_GROUPS = (
+    "$(AppIdentifierPrefix)io.kodera.app",
+    "$(AppIdentifierPrefix)io.kodera.app.notifications",
+)
+NSE_KEYCHAIN_ACCESS_GROUPS = ("$(AppIdentifierPrefix)io.kodera.app.notifications",)
+NSE_REQUIRED_APPEX_NAME = "KoderaNotificationService.appex"
 NSE_ALLOWED_DEPENDENCIES = frozenset({"KoderaDomain", "KoderaNotificationSession"})
 NSE_FORBIDDEN_DEPENDENCIES = ("KoderaAuth", "KoderaClient", "KoderaMedia", "KoderaCryptoFFI", "SnapshotTesting")
 APP_TEAM_ID = "UF5852SF57"
@@ -380,10 +387,10 @@ def association_findings(root):
             errors.append("App/Kodera.entitlements must declare exactly the three approved associated domains")
         if entitlements.get("aps-environment") != "$(APS_ENVIRONMENT)":
             errors.append("aps environment must follow the reviewed build setting")
-        if entitlements.get("keychain-access-groups") != list(KEYCHAIN_ACCESS_GROUPS):
+        if entitlements.get("keychain-access-groups") != list(APP_KEYCHAIN_ACCESS_GROUPS):
             errors.append(
                 "App/Kodera.entitlements keychain-access-groups must be exactly "
-                '["$(AppIdentifierPrefix)io.kodera.app.notifications"]'
+                '["$(AppIdentifierPrefix)io.kodera.app", "$(AppIdentifierPrefix)io.kodera.app.notifications"]'
             )
 
     nse_path = root / NSE_ENTITLEMENTS
@@ -405,10 +412,34 @@ def association_findings(root):
                     "NotificationService/KoderaNotificationService.entitlements must declare only "
                     "keychain-access-groups"
                 )
-            elif nse_entitlements.get("keychain-access-groups") != list(KEYCHAIN_ACCESS_GROUPS):
+            elif nse_entitlements.get("keychain-access-groups") != list(NSE_KEYCHAIN_ACCESS_GROUPS):
                 errors.append(
                     "NotificationService/KoderaNotificationService.entitlements keychain-access-groups must be "
                     'exactly ["$(AppIdentifierPrefix)io.kodera.app.notifications"]'
+                )
+
+    nse_info_path = root / NSE_INFO_PLIST
+    if not nse_info_path.is_file() or nse_info_path.is_symlink():
+        errors.append("NotificationService/Info.plist must be a regular, nonsymlink plist")
+    else:
+        try:
+            nse_info = plistlib.loads(read_bytes(nse_info_path))
+        except (plistlib.InvalidFileException, ValueError, ExpatError):
+            errors.append("NotificationService/Info.plist must be a valid plist")
+        else:
+            ns_ext = nse_info.get("NSExtension") if isinstance(nse_info, dict) else None
+            if (
+                not isinstance(ns_ext, dict)
+                or ns_ext.get("NSExtensionPointIdentifier") != "com.apple.usernotifications.service"
+                or ns_ext.get("NSExtensionPrincipalClass") != "$(PRODUCT_MODULE_NAME).NotificationService"
+            ):
+                errors.append(
+                    "NotificationService/Info.plist NSExtension must bind NSExtensionPointIdentifier "
+                    "= com.apple.usernotifications.service and NSExtensionPrincipalClass = $(PRODUCT_MODULE_NAME).NotificationService"
+                )
+            if not isinstance(nse_info, dict) or nse_info.get("KoderaAppIdentifierPrefix") != "$(AppIdentifierPrefix)":
+                errors.append(
+                    "NotificationService/Info.plist must declare KoderaAppIdentifierPrefix = $(AppIdentifierPrefix)"
                 )
 
     project = read_bytes(root / "project.yml").decode("utf-8", "replace")
@@ -472,6 +503,27 @@ def association_findings(root):
         errors.append(
             "project.yml KoderaNotificationService must depend only on KoderaDomain and KoderaNotificationSession"
         )
+    elif not re.search(
+        r"^      - package:[ \t]*KoderaDomain[ \t]*\n        product:[ \t]*KoderaDomainCore[ \t]*$",
+        nse_deps_block,
+        re.MULTILINE,
+    ):
+        errors.append(
+            "project.yml KoderaNotificationService must link KoderaDomain with exact product: KoderaDomainCore"
+        )
+
+    app_deps_match = re.search(
+        r"^    dependencies:\n((?:      - [^\n]+\n(?:        [^\n]+\n)*)+)",
+        target.group(1) if target else "",
+        re.MULTILINE,
+    )
+    app_deps_block = app_deps_match.group(1) if app_deps_match else ""
+    if not re.search(
+        r"^      - target:[ \t]*KoderaNotificationService[ \t]*\n(?:        [^\n]+\n)*?        embed:[ \t]*true[ \t]*$",
+        app_deps_block,
+        re.MULTILINE,
+    ):
+        errors.append("project.yml Kodera target must embed KoderaNotificationService with embed: true")
 
     exclusions = re.search(
         r"^    sources:\n      - path: App\n        excludes:\n((?:          - [^\n]+\n)+)",
@@ -1057,6 +1109,7 @@ def dg3_size_budget_findings(path):
                 other_frameworks_bytes += _stripped_arm64_binary_bytes(entry)
 
     plugins_dir = app_path / "PlugIns"
+    found_nse_appex = False
     if plugins_dir.is_symlink():
         raise Unreadable(f"D-G3 {plugins_dir} must not be a symlink")
     if plugins_dir.is_dir():
@@ -1066,6 +1119,8 @@ def dg3_size_budget_findings(path):
             if entry.name.endswith(".dSYM"):
                 continue
             if entry.is_dir() and entry.suffix == ".appex":
+                if entry.name == NSE_REQUIRED_APPEX_NAME:
+                    found_nse_appex = True
                 ext_plist = entry / "Info.plist"
                 if ext_plist.is_symlink() or not ext_plist.is_file():
                     raise Unreadable(f"D-G3 {ext_plist} must be a regular, nonsymlink file")
@@ -1098,12 +1153,17 @@ def dg3_size_budget_findings(path):
         f"kodera_rs_ffi_baseline={DG3_RUST_FFI_BASELINE_BYTES:,} B"
     )
     summary = f"D-G3 size budget: {combined_bytes:,} B / {DG3_COMBINED_BUDGET_BYTES:,} B ({breakdown})"
+    dg3_errors = []
+    if not found_nse_appex:
+        dg3_errors.append(
+            f"D-G3 release bundle must embed PlugIns/{NSE_REQUIRED_APPEX_NAME}"
+        )
     if combined_bytes >= DG3_COMBINED_BUDGET_BYTES:
-        return [
+        dg3_errors.append(
             f"D-G3 combined release binary size ({combined_bytes:,} B) reaches or exceeds the "
             f"{DG3_COMBINED_BUDGET_BYTES:,} B budget ({breakdown})"
-        ], summary
-    return [], summary
+        )
+    return dg3_errors, summary
 
 
 def _paeth(a, b, c):
@@ -1395,6 +1455,26 @@ def findings(root):
             errors.append("Info.plist requests location access; proximity uses no location permission")
     if info.get("CFBundleDevelopmentRegion") != SOURCE_LANGUAGE:
         errors.append(f"Info.plist CFBundleDevelopmentRegion must be {SOURCE_LANGUAGE}")
+    if info.get("KoderaAppIdentifierPrefix") != "$(AppIdentifierPrefix)":
+        errors.append("Info.plist must declare KoderaAppIdentifierPrefix = $(AppIdentifierPrefix)")
+    nse_cat_path = root / NSE_LOCALIZABLE
+    if not nse_cat_path.is_file() or nse_cat_path.is_symlink():
+        errors.append("NotificationService/Resources/Localizable.xcstrings must exist as a regular file")
+    else:
+        nse_cat = read_json(nse_cat_path)
+        nse_strings = nse_cat.get("strings", {}) if isinstance(nse_cat, dict) else {}
+        nse_required = {"push.new_message", "push.new_confidential_message"}
+        if nse_cat.get("sourceLanguage") != SOURCE_LANGUAGE or set(nse_strings) != nse_required:
+            errors.append("NotificationService/Resources/Localizable.xcstrings must define exactly push.new_message and push.new_confidential_message")
+        else:
+            for key in sorted(nse_required):
+                for lang in LANGUAGES:
+                    nse_val = (nse_strings.get(key) or {}).get("localizations", {}).get(lang, {}).get("stringUnit", {}).get("value")
+                    app_val = (strings.get(key) or {}).get("localizations", {}).get(lang, {}).get("stringUnit", {}).get("value")
+                    if not nse_val or (app_val and nse_val != app_val):
+                        errors.append(f"NotificationService/Resources/Localizable.xcstrings: {key} ({lang}) must match App/Resources/Localizable.xcstrings")
+    if "path: NotificationService/Resources/Localizable.xcstrings" not in read_bytes(root / "project.yml").decode("utf-8"):
+        errors.append("project.yml must bundle NotificationService/Resources/Localizable.xcstrings")
     privacy = read_json(app / "Resources/InfoPlist.xcstrings")
     privacy_keys = {
         "NSBluetoothAlwaysUsageDescription",

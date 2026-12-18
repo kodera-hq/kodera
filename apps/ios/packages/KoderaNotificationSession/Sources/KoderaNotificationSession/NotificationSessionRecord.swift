@@ -79,50 +79,81 @@ public struct NotificationRoomHint: Equatable, Sendable {
 /// Extension-safe Matrix notification session record stored in the shared Keychain access group (`IC-9`).
 ///
 /// Strictly limited to `role == .notifications` Matrix metadata and opaque room hints (capped at 512).
-/// Never stores OIDC tokens, vault keys, room titles, or sender names.
+/// Keyed by composite `(canonicalIssuer, subject, homeserverOrigin)` with a monotonic `recordGeneration`.
+/// Never stores OIDC tokens, vault keys, `.app` tokens, room titles, or sender names.
 public struct NotificationSessionRecord: Equatable, Sendable {
     public static let maxRoomHints = 512
     public static let maxEncodedBytes = 128 * 1024
 
     public let role: MatrixSessionRole
     public let homeserverOrigin: String
-    public let accessToken: String
+    public let subject: String
+    public let accessToken: String?
     public let refreshToken: String?
-    public let deviceId: String
+    public let deviceId: String?
     public let canonicalIssuer: String
     public let organisationId: String
+    public let recordGeneration: UInt64
     public let claimedForSignOut: Bool
     public let claimNonce: String?
+    public let needsReexchange: Bool
     public let roomHints: [String: NotificationRoomHint]
+
+    public var recordKey: String {
+        Self.makeRecordKey(
+            canonicalIssuer: canonicalIssuer,
+            subject: subject,
+            homeserverOrigin: homeserverOrigin
+        )
+    }
+
+    public static func makeRecordKey(
+        canonicalIssuer: String,
+        subject: String,
+        homeserverOrigin: String
+    ) -> String {
+        "\(canonicalIssuer)\u{0000}\(subject)\u{0000}\(homeserverOrigin)"
+    }
 
     public init(
         role: MatrixSessionRole = .notifications,
         homeserverOrigin: String,
-        accessToken: String,
+        subject: String,
+        accessToken: String?,
         refreshToken: String? = nil,
-        deviceId: String,
+        deviceId: String?,
         canonicalIssuer: String,
         organisationId: String,
+        recordGeneration: UInt64 = 1,
         claimedForSignOut: Bool = false,
         claimNonce: String? = nil,
+        needsReexchange: Bool = false,
         roomHints: [String: NotificationRoomHint] = [:]
     ) throws(NotificationKeychainFailure) {
         guard role == .notifications else { throw .invalidRecord }
         self.role = role
         self.homeserverOrigin = homeserverOrigin
+        self.subject = subject
         self.accessToken = accessToken
         self.refreshToken = refreshToken
         self.deviceId = deviceId
         self.canonicalIssuer = canonicalIssuer
         self.organisationId = organisationId.lowercased()
+        self.recordGeneration = max(1, recordGeneration)
         self.claimedForSignOut = claimedForSignOut
         self.claimNonce = claimNonce
+        self.needsReexchange = needsReexchange
         self.roomHints = Self.boundedHints(roomHints)
     }
 
-    /// True only when this record holds a live `.notifications` session not claimed for sign-out (`IC-10`).
+    /// True only when this record holds a live `.notifications` session not claimed for sign-out
+    /// and not awaiting re-exchange (`IC-10` + `ADR-0027`).
     public var canPerformNetworkWakeup: Bool {
-        role == .notifications && !claimedForSignOut
+        role == .notifications
+            && !claimedForSignOut
+            && !needsReexchange
+            && accessToken != nil
+            && deviceId != nil
     }
 
     public func withClaimedForSignOut(nonce: String) throws(NotificationKeychainFailure) -> NotificationSessionRecord {
@@ -130,14 +161,95 @@ public struct NotificationSessionRecord: Equatable, Sendable {
         return try NotificationSessionRecord(
             role: role,
             homeserverOrigin: homeserverOrigin,
-            accessToken: accessToken,
+            subject: subject,
+            accessToken: nil,
             refreshToken: nil,
             deviceId: deviceId,
             canonicalIssuer: canonicalIssuer,
             organisationId: organisationId,
+            recordGeneration: recordGeneration &+ 1,
             claimedForSignOut: true,
             claimNonce: nonce,
+            needsReexchange: false,
             roomHints: [:]
+        )
+    }
+
+    public func withRotatedTokens(
+        accessToken: String,
+        refreshToken: String?
+    ) throws(NotificationKeychainFailure) -> NotificationSessionRecord {
+        try NotificationSessionRecord(
+            role: role,
+            homeserverOrigin: homeserverOrigin,
+            subject: subject,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            deviceId: deviceId,
+            canonicalIssuer: canonicalIssuer,
+            organisationId: organisationId,
+            recordGeneration: recordGeneration &+ 1,
+            claimedForSignOut: false,
+            claimNonce: nil,
+            needsReexchange: false,
+            roomHints: roomHints
+        )
+    }
+
+    public func withNeedsReexchange() throws(NotificationKeychainFailure) -> NotificationSessionRecord {
+        try NotificationSessionRecord(
+            role: role,
+            homeserverOrigin: homeserverOrigin,
+            subject: subject,
+            accessToken: nil,
+            refreshToken: nil,
+            deviceId: deviceId,
+            canonicalIssuer: canonicalIssuer,
+            organisationId: organisationId,
+            recordGeneration: recordGeneration &+ 1,
+            claimedForSignOut: claimedForSignOut,
+            claimNonce: claimNonce,
+            needsReexchange: true,
+            roomHints: roomHints
+        )
+    }
+
+    public func withUpdatedRoomHints(
+        _ newHints: [String: NotificationRoomHint],
+        organisationId: String? = nil
+    ) throws(NotificationKeychainFailure) -> NotificationSessionRecord {
+        try NotificationSessionRecord(
+            role: role,
+            homeserverOrigin: homeserverOrigin,
+            subject: subject,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            deviceId: deviceId,
+            canonicalIssuer: canonicalIssuer,
+            organisationId: organisationId ?? self.organisationId,
+            recordGeneration: recordGeneration &+ 1,
+            claimedForSignOut: claimedForSignOut,
+            claimNonce: claimNonce,
+            needsReexchange: needsReexchange,
+            roomHints: newHints
+        )
+    }
+
+    public func withGeneration(_ generation: UInt64) throws(NotificationKeychainFailure) -> NotificationSessionRecord {
+        try NotificationSessionRecord(
+            role: role,
+            homeserverOrigin: homeserverOrigin,
+            subject: subject,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            deviceId: deviceId,
+            canonicalIssuer: canonicalIssuer,
+            organisationId: organisationId,
+            recordGeneration: generation,
+            claimedForSignOut: claimedForSignOut,
+            claimNonce: claimNonce,
+            needsReexchange: needsReexchange,
+            roomHints: roomHints
         )
     }
 
@@ -146,14 +258,28 @@ public struct NotificationSessionRecord: Equatable, Sendable {
         guard (try? IssuerAdmission.validateOrigin(homeserverOrigin, loopback: loopback)) != nil else {
             throw .invalidRecord
         }
-        guard Self.validVisibleToken(accessToken, maxLength: 4096),
-              Self.validVisibleToken(deviceId, maxLength: 255),
+        guard Self.validVisibleToken(subject, maxLength: 255),
               TrustPolicy.canonicalNonNilUUID(organisationId),
-              NotificationRoomHint.validCanonicalIssuer(canonicalIssuer, loopback: loopback) else {
+              NotificationRoomHint.validCanonicalIssuer(canonicalIssuer, loopback: loopback),
+              recordGeneration >= 1 else {
             throw .invalidRecord
         }
-        if let refreshToken, !Self.validVisibleToken(refreshToken, maxLength: 4096) {
-            throw .invalidRecord
+        if let accessToken {
+            guard !claimedForSignOut, !needsReexchange,
+                  Self.validVisibleToken(accessToken, maxLength: 4096),
+                  let deviceId, Self.validVisibleToken(deviceId, maxLength: 255) else {
+                throw .invalidRecord
+            }
+        } else if let deviceId {
+            guard Self.validVisibleToken(deviceId, maxLength: 255) else {
+                throw .invalidRecord
+            }
+        }
+        if let refreshToken {
+            guard !claimedForSignOut, !needsReexchange, accessToken != nil,
+                  Self.validVisibleToken(refreshToken, maxLength: 4096) else {
+                throw .invalidRecord
+            }
         }
         if let claimNonce, !Self.validVisibleToken(claimNonce, maxLength: 128) {
             throw .invalidRecord
@@ -178,14 +304,17 @@ public struct NotificationSessionRecord: Equatable, Sendable {
         var dict: [String: Any] = [
             "role": role.rawValue,
             "homeserverOrigin": homeserverOrigin,
-            "accessToken": accessToken,
-            "deviceId": deviceId,
+            "subject": subject,
             "canonicalIssuer": canonicalIssuer,
             "organisationId": organisationId,
+            "recordGeneration": NSNumber(value: recordGeneration),
             "claimedForSignOut": claimedForSignOut,
+            "needsReexchange": needsReexchange,
             "roomHints": rawHints,
         ]
+        if let accessToken { dict["accessToken"] = accessToken }
         if let refreshToken { dict["refreshToken"] = refreshToken }
+        if let deviceId { dict["deviceId"] = deviceId }
         if let claimNonce { dict["claimNonce"] = claimNonce }
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
               data.count <= Self.maxEncodedBytes else {
@@ -202,13 +331,20 @@ public struct NotificationSessionRecord: Equatable, Sendable {
               let rawRole = dict["role"] as? String,
               let role = MatrixSessionRole(rawValue: rawRole),
               let origin = dict["homeserverOrigin"] as? String,
-              let accessToken = dict["accessToken"] as? String,
-              let deviceId = dict["deviceId"] as? String,
+              let subject = dict["subject"] as? String,
               let issuer = dict["canonicalIssuer"] as? String,
               let orgId = dict["organisationId"] as? String,
               let claimed = dict["claimedForSignOut"] as? Bool else {
             throw .invalidRecord
         }
+        let genNumber = dict["recordGeneration"] as? NSNumber
+        let generation: UInt64
+        if let genNumber, CFGetTypeID(genNumber) != CFBooleanGetTypeID(), genNumber.uint64Value >= 1 {
+            generation = genNumber.uint64Value
+        } else {
+            throw .invalidRecord
+        }
+        let needsReexchange = (dict["needsReexchange"] as? Bool) ?? false
         var hints: [String: NotificationRoomHint] = [:]
         if let rawHints = dict["roomHints"] as? [String: Any] {
             guard rawHints.count <= maxRoomHints else { throw .invalidRecord }
@@ -223,13 +359,16 @@ public struct NotificationSessionRecord: Equatable, Sendable {
         let record = try NotificationSessionRecord(
             role: role,
             homeserverOrigin: origin,
-            accessToken: accessToken,
+            subject: subject,
+            accessToken: dict["accessToken"] as? String,
             refreshToken: dict["refreshToken"] as? String,
-            deviceId: deviceId,
+            deviceId: dict["deviceId"] as? String,
             canonicalIssuer: issuer,
             organisationId: orgId,
+            recordGeneration: generation,
             claimedForSignOut: claimed,
             claimNonce: dict["claimNonce"] as? String,
+            needsReexchange: needsReexchange,
             roomHints: hints
         )
         try record.validate(loopback: loopback)

@@ -94,8 +94,11 @@ targets:
     sources:
       - path: NotificationService
         excludes:
+          - Resources/**
           - Info.plist
           - KoderaNotificationService.entitlements
+      - path: NotificationService/Resources/Localizable.xcstrings
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.kodera.app.notification-service
