@@ -349,11 +349,14 @@ final class MultiIssuerTokenStoreTests: XCTestCase {
             return FreshToken(accessToken: "fresh-a", grant: rotatedGrant, idToken: "id-a")
         }
 
-        let refreshTask = Task { try await service.accessToken(forceRefresh: true) }
+        let targetIssuer = Self.acmeIssuer
+        let refreshTask = Task.detached { [service] in try await service.accessToken(forceRefresh: true) }
         await fulfillment(of: [refreshStarted], timeout: 2)
 
         // Start switching to issuer B while refresh on issuer A is in flight
-        let switchTask = Task { await service.switchIssuer(to: Self.acmeIssuer) }
+        let switchTask = Task.detached { [service, targetIssuer] in
+            await service.switchIssuer(to: targetIssuer, shouldCommit: { true })
+        }
         try await Task.sleep(for: .milliseconds(30))
         allowRefreshFinish.continuation.yield(())
         allowRefreshFinish.continuation.finish()
@@ -382,7 +385,10 @@ final class MultiIssuerTokenStoreTests: XCTestCase {
             return StoredGrant(issuer: admitted.issuer, archive: Data("raced".utf8), subject: "sub")
         }
 
-        let signInTask = Task { try await service.signIn(issuer: Self.acmeIssuer) }
+        let targetIssuer = Self.acmeIssuer
+        let signInTask = Task.detached { [service, targetIssuer] in
+            try await service.signIn(issuer: targetIssuer, prompt: nil)
+        }
         await fulfillment(of: [authStarted], timeout: 2)
 
         // Global sign-out fires concurrently while authorize() is in flight
