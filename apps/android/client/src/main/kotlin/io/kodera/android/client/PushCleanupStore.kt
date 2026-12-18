@@ -1,6 +1,7 @@
 package io.kodera.android.client
 
 import com.google.gson.Gson
+import com.google.gson.annotations.SerializedName
 import io.kodera.android.domain.IssuerAdmission
 import io.kodera.android.domain.LoopbackPolicy
 import io.kodera.android.domain.TrustPolicy
@@ -11,6 +12,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 
@@ -19,23 +21,38 @@ import javax.crypto.spec.GCMParameterSpec
  * Matrix `/_matrix/client/v3/pushers/set` (`kind: null`) cannot complete immediately due to
  * a transient network or storage outage.
  *
- * Sealed at rest with AES-256-GCM under a dedicated Keystore key inside `filesDir/session/push-cleanup`
- * (excluded from cloud backup and device transfer).
+ * All serialized keys are pinned via [@SerializedName] so R8/ProGuard minification never breaks
+ * compatibility across releases. Sealed at rest with AES-256-GCM under a dedicated Keystore key
+ * inside `filesDir/session/push-cleanup` (excluded from cloud backup and device transfer).
  */
 class PendingPushCleanup(
+    @SerializedName("id")
     val id: String,
+    @SerializedName("app_id")
     val appId: String,
+    @SerializedName("pushkey")
     val pushkey: String,
+    @SerializedName("core_device_id")
     val coreDeviceId: String? = null,
+    @SerializedName("issuer")
     val issuer: String? = null,
+    @SerializedName("organisation_id")
     val organisationId: String? = null,
+    @SerializedName("matrix_homeserver_origin")
     val matrixHomeserverOrigin: String? = null,
+    @SerializedName("matrix_access_token")
     val matrixAccessToken: String? = null,
+    @SerializedName("core_pending")
     val corePending: Boolean = coreDeviceId != null,
+    @SerializedName("matrix_pending")
     val matrixPending: Boolean = matrixHomeserverOrigin != null && matrixAccessToken != null,
+    @SerializedName("created_at_ms")
     val createdAtMs: Long = System.currentTimeMillis(),
 ) {
     val isComplete: Boolean get() = !corePending && !matrixPending
+
+    fun isExpired(nowMs: Long, ttlMs: Long = PushCleanupStore.MAX_PENDING_AGE_MS): Boolean =
+        createdAtMs <= 0L || (nowMs > createdAtMs && (nowMs - createdAtMs) >= ttlMs)
 
     fun markCoreDone(): PendingPushCleanup = PendingPushCleanup(
         id = id,
@@ -86,81 +103,142 @@ class PendingPushCleanup(
 /**
  * AEAD-sealed, owner-only (`0600`), atomic write-fsync-rename store for pending push cleanups.
  *
- * Ensures transient offline/5xx failures during space switch, scoped workspace sign-out,
- * global sign-out, account deletion, or transport switch are durably tracked and retried until
- * confirmed complete.
+ * Durability & safety invariants:
+ * - Storage failures during [enqueue] propagate as [TokenStoreException] (never silently swallowed).
+ * - Unreadable sealed files are treated as unresolved (`hasPendingOrUnresolved() == true`,
+ *   [replay] returns `false`) rather than silently dropped; only authenticated-tag corruption
+ *   ([AEADBadTagException]) or malformed payloads are not retried as valid credentials, while
+ *   transient Keystore/IO outages leave files intact for retry.
+ * - Abandoned records older than [MAX_PENDING_AGE_MS] (7 days) are purged during [replay] so
+ *   stale Matrix access tokens cannot remain persisted indefinitely.
  */
 class PushCleanupStore(
     private val directory: File,
     private val keys: SessionKeys,
     private val loopback: LoopbackPolicy = LoopbackPolicy.REFUSE,
+    private val clockMs: () -> Long = System::currentTimeMillis,
     private val sync: (File) -> Unit = RustSessionVault::fsync,
 ) {
+    /**
+     * Durably seals [cleanup] on disk before returning.
+     * @throws TokenStoreException on storage, Keystore, or validation refusal.
+     */
     fun enqueue(cleanup: PendingPushCleanup): Unit = synchronized(GATE) {
-        validate(cleanup)
-        if (cleanup.isComplete) return@synchronized
-        val file = File(directory, "${cleanup.id}.sealed")
-        write(file, cleanup)
+        storage {
+            validate(cleanup)
+            if (cleanup.isComplete) return@storage
+            val file = File(directory, "${cleanup.id}.sealed")
+            write(file, cleanup)
+        }
     }
 
+    /** Returns all currently readable pending cleanup records; throws [TokenStoreException] if directory is unreadable. */
     fun pending(): List<PendingPushCleanup> = synchronized(GATE) {
-        entries().mapNotNull { file ->
-            runCatching { read(file) }.getOrNull()
+        val list = ArrayList<PendingPushCleanup>()
+        for (file in entries()) {
+            try {
+                list += read(file)
+            } catch (_: Exception) {
+                // Keep unreadable files on disk; callers check [hasPendingOrUnresolved] for unresolved state.
+            }
+        }
+        list
+    }
+
+    /** True when any `.sealed` cleanup file exists on disk (including transiently unreadable entries). */
+    fun hasPendingOrUnresolved(): Boolean = synchronized(GATE) {
+        try {
+            entries().isNotEmpty()
+        } catch (_: Exception) {
+            true
         }
     }
 
     fun updateOrRemove(cleanup: PendingPushCleanup): Unit = synchronized(GATE) {
-        val file = File(directory, "${cleanup.id}.sealed")
-        if (cleanup.isComplete) {
-            if (file.exists()) remove(file)
-        } else {
-            validate(cleanup)
-            write(file, cleanup)
+        storage {
+            val file = File(directory, "${cleanup.id}.sealed")
+            if (cleanup.isComplete) {
+                if (file.exists()) remove(file)
+            } else {
+                validate(cleanup)
+                write(file, cleanup)
+            }
         }
     }
 
     fun removeById(id: String): Unit = synchronized(GATE) {
         if (!HEX_ID.matches(id)) return@synchronized
-        val file = File(directory, "$id.sealed")
-        if (file.exists()) remove(file)
+        storage {
+            val file = File(directory, "$id.sealed")
+            if (file.exists()) remove(file)
+        }
     }
 
     /**
-     * Replays all pending cleanups using the supplied [deleteCore] and [deleteMatrix] handlers.
-     * Each handler returns `true` when the remote side confirmed deletion (or terminal 404/M_UNKNOWN_TOKEN),
-     * or `false` when a transient error requires keeping the record for a later retry.
+     * Replays all pending cleanups using [deleteCore] and [deleteMatrix].
+     * Each handler returns `true` when the remote side confirmed deletion (or terminal
+     * `403`/`404`/`410`/`401 M_UNKNOWN_TOKEN`), or `false` when a transient outage requires retry.
      *
-     * Returns `true` when zero pending cleanups remain.
+     * Purges records whose age exceeds [MAX_PENDING_AGE_MS] so abandoned tokens cannot sit forever.
+     * Returns `true` ONLY when zero pending or unresolved files remain on disk.
      */
     fun replay(
         deleteCore: (PendingPushCleanup) -> Boolean,
         deleteMatrix: (PendingPushCleanup) -> Boolean,
     ): Boolean {
-        val snapshot = pending()
-        for (item in snapshot) {
-            val claimed = synchronized(GATE) { CLAIMS.add(item.id) }
-            if (!claimed) continue
+        val files = try {
+            synchronized(GATE) { entries() }
+        } catch (_: Exception) {
+            return false
+        }
+        val now = clockMs()
+        var sawUnresolved = false
+        for (file in files) {
+            val claimed = synchronized(GATE) { CLAIMS.add(file.absolutePath) }
+            if (!claimed) {
+                sawUnresolved = true
+                continue
+            }
             try {
-                var current = item
+                val loaded = try {
+                    synchronized(GATE) { if (file.exists()) read(file) else null }
+                } catch (_: AEADBadTagException) {
+                    sawUnresolved = true
+                    continue
+                } catch (_: Exception) {
+                    sawUnresolved = true
+                    continue
+                } ?: continue
+
+                if (loaded.isExpired(now)) {
+                    runCatching { synchronized(GATE) { if (file.exists()) remove(file) } }
+                        .onFailure { sawUnresolved = true }
+                    continue
+                }
+
+                var current = loaded
                 if (current.matrixPending) {
                     val ok = runCatching { deleteMatrix(current) }.getOrDefault(false)
                     if (ok) {
                         current = current.markMatrixDone()
-                        updateOrRemove(current)
+                        runCatching { updateOrRemove(current) }.onFailure { sawUnresolved = true }
                     }
                 }
                 if (current.corePending) {
                     val ok = runCatching { deleteCore(current) }.getOrDefault(false)
                     if (ok) {
                         current = current.markCoreDone()
-                        updateOrRemove(current)
+                        runCatching { updateOrRemove(current) }.onFailure { sawUnresolved = true }
                     }
                 }
+                if (!current.isComplete) {
+                    sawUnresolved = true
+                }
             } finally {
-                synchronized(GATE) { CLAIMS.remove(item.id) }
+                synchronized(GATE) { CLAIMS.remove(file.absolutePath) }
             }
         }
-        return pending().isEmpty()
+        return !sawUnresolved && !hasPendingOrUnresolved()
     }
 
     private fun validate(cleanup: PendingPushCleanup) {
@@ -185,21 +263,24 @@ class PushCleanupStore(
 
     private fun entries(): List<File> {
         if (Files.notExists(directory.toPath())) return emptyList()
-        return (directory.listFiles() ?: return emptyList())
+        val listing = directory.listFiles() ?: throw IOException("push cleanup directory unreadable")
+        return listing
             .filter { it.isFile && it.name.endsWith(".sealed") }
             .sortedBy { it.name }
     }
 
     private fun read(file: File): PendingPushCleanup {
         val bytes = file.readBytes()
-        require(bytes.size in 29..65536)
-        val key = checkNotNull(keys.existing())
+        if (bytes.size !in 29..65536) throw AEADBadTagException("invalid sealed push cleanup length")
+        val key = keys.existing() ?: throw IOException("push cleanup key unavailable")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, 12))
         cipher.updateAAD(aad(file.name))
         val plaintext = cipher.doFinal(bytes, 12, bytes.size - 12)
         return try {
-            Gson().fromJson(String(plaintext, Charsets.UTF_8), PendingPushCleanup::class.java).also(::validate)
+            val decoded = Gson().fromJson(String(plaintext, Charsets.UTF_8), PendingPushCleanup::class.java)
+                ?: throw IllegalArgumentException("null cleanup record")
+            decoded.also(::validate)
         } finally {
             plaintext.fill(0)
         }
@@ -250,11 +331,21 @@ class PushCleanupStore(
     private fun aad(fileName: String): ByteArray =
         "io.kodera.app push-cleanup v1:$fileName".toByteArray(Charsets.UTF_8)
 
-    private companion object {
-        val GATE = Any()
-        val CLAIMS = HashSet<String>()
-        val HEX_ID = Regex("^[0-9a-f]{64}$")
-        val FILE_PERMS = PosixFilePermissions.fromString("rw-------")
-        val DIR_PERMS = PosixFilePermissions.fromString("rwx------")
+    private inline fun <T> storage(block: () -> T): T = try {
+        block()
+    } catch (err: TokenStoreException) {
+        throw err
+    } catch (_: Exception) {
+        throw TokenStoreException("push cleanup store unavailable", isTransient = true)
+    }
+
+    companion object {
+        /** Abandoned cleanup entries older than 7 days are purged so old tokens cannot sit indefinitely. */
+        const val MAX_PENDING_AGE_MS: Long = 7L * 24L * 60L * 60L * 1000L
+        private val GATE = Any()
+        private val CLAIMS = HashSet<String>()
+        private val HEX_ID = Regex("^[0-9a-f]{64}$")
+        private val FILE_PERMS = PosixFilePermissions.fromString("rw-------")
+        private val DIR_PERMS = PosixFilePermissions.fromString("rwx------")
     }
 }

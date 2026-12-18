@@ -1180,7 +1180,7 @@ fresh; replace $M/AndroidManifest.xml 'android:roundIcon="@mipmap/ic_launcher_ro
 expect_refusal "an unapproved round launcher icon reference" 1 'AndroidManifest.xml does not set android:roundIcon="@mipmap/ic_launcher_round"'
 
 fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET"/></manifest>\n' > "$work/$M/AndroidManifest.xml"
-expect_refusal "a manifest with no application element" 15 'AndroidManifest.xml does not set android:allowBackup="false"'
+expect_refusal "a manifest with no application element" 17 'AndroidManifest.xml does not set android:allowBackup="false"'
 
 fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/><application'
 expect_refusal "an extra permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
@@ -1865,7 +1865,7 @@ expect_merged_refusal "an unexpected merged application attribute" 1 'merged man
 
 # Every application guard speaks; there are no components to read.
 merged_fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET" /></manifest>\n' > "$work/merged.xml"
-expect_merged_refusal "a manifest with no application element" 13 'merged manifest does not set android:allowBackup="false"'
+expect_merged_refusal "a manifest with no application element" 15 'merged manifest does not set android:allowBackup="false"'
 
 # AppAuth's redirect receiver: exactly VIEW + DEFAULT + BROWSABLE and the one scheme.
 RA="net.openid.appauth.RedirectUriReceiverActivity"
@@ -2058,13 +2058,57 @@ expect_merged_refusal "merged manifest MainActivity without PiP opt-in" 1 'merge
 merged_fresh; replace $F '</application>' '<service android:name="io.livekit.android.room.track.screencapture.ScreenCaptureService" android:exported="false" /></application>'
 expect_merged_refusal "merged manifest retaining non-exported ScreenCaptureService" 1 "merged manifest retains forbidden service io.livekit.android.room.track.screencapture.ScreenCaptureService"
 
-# UnifiedPush connector receiver source & merged manifest pins.
+# UnifiedPush connector receiver & <queries> source & merged manifest pins.
+fresh; replace $M/AndroidManifest.xml '<queries>
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>
+    </queries>' ''
+expect_refusal "source manifest missing UnifiedPush <queries>" 1 "AndroidManifest.xml must declare exactly one UnifiedPush distributor <queries> intent"
+fresh; replace $M/AndroidManifest.xml '</queries>' '<package android:name="com.example.other" /></queries>'
+expect_refusal "source manifest with unreviewed <queries> package" 1 "AndroidManifest.xml <queries> declares unreviewed entry <package>"
+fresh; replace $M/AndroidManifest.xml '<receiver
+            android:name=".push.UnifiedPushBroadcastReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+            </intent-filter>
+        </receiver>' ''
+expect_refusal "source manifest missing UnifiedPush receiver" 1 "AndroidManifest.xml must declare exactly one exported UnifiedPushBroadcastReceiver with one intent-filter"
+fresh; replace $M/AndroidManifest.xml 'android:name=".push.UnifiedPushBroadcastReceiver"
+            android:exported="true"' 'android:name=".push.UnifiedPushBroadcastReceiver"
+            android:exported="false"'
+expect_refusal "source manifest non-exported UnifiedPush receiver" 2 "AndroidManifest.xml must declare exactly one exported UnifiedPushBroadcastReceiver with one intent-filter"
 fresh; replace $M/AndroidManifest.xml 'org.unifiedpush.android.connector.UNREGISTERED' 'android.intent.action.BOOT_COMPLETED'
 expect_refusal "UnifiedPush receiver accepting another action" 1 "UnifiedPush receiver must carry only the standard connector actions"
 fresh; replace $M/AndroidManifest.xml '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" />' '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" /><category android:name="android.intent.category.DEFAULT" />'
 expect_refusal "UnifiedPush receiver with a category" 1 "UnifiedPush receiver must carry only the standard connector actions"
 fresh; replace $M/AndroidManifest.xml '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" />' '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" /><data android:scheme="https" />'
 expect_refusal "UnifiedPush receiver with a data element" 1 "UnifiedPush receiver must carry only the standard connector actions"
+merged_fresh; replace $F '<intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>' ''
+expect_merged_refusal "merged manifest missing UnifiedPush <queries>" 1 "merged manifest must declare exactly one UnifiedPush distributor <queries> intent"
+merged_fresh; replace $F '</queries>' '<package android:name="com.example.other" /></queries>'
+expect_merged_refusal "merged manifest with unreviewed <queries> package" 1 "merged manifest <queries> declares unreviewed entry <package>"
+merged_fresh; replace $F '<receiver
+            android:name="io.kodera.android.push.UnifiedPushBroadcastReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+            </intent-filter>
+        </receiver>' ''
+expect_merged_refusal "merged manifest missing UnifiedPush receiver" 1 "merged manifest must retain exactly one exported UnifiedPushBroadcastReceiver with one intent-filter"
+merged_fresh; replace $F 'android:name="io.kodera.android.push.UnifiedPushBroadcastReceiver"
+            android:exported="true"' 'android:name="io.kodera.android.push.UnifiedPushBroadcastReceiver"
+            android:exported="false"'
+expect_merged_refusal "merged manifest non-exported UnifiedPush receiver" 1 "merged manifest must retain exactly one exported UnifiedPushBroadcastReceiver with one intent-filter"
 merged_fresh; replace $F 'org.unifiedpush.android.connector.UNREGISTERED' 'android.intent.action.BOOT_COMPLETED'
 expect_merged_refusal "merged UnifiedPush receiver accepting another action" 1 "merged manifest gives io.kodera.android.push.UnifiedPushBroadcastReceiver an intent filter outside the allowlist"
 merged_fresh; replace $F '<receiver
@@ -2077,9 +2121,9 @@ replace $F '<action android:name="org.unifiedpush.android.connector.UNREGISTERED
         </receiver>' '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
             </intent-filter>
         </service>'
-expect_merged_refusal "merged UnifiedPush receiver exported as service" 1 "merged manifest exports io.kodera.android.push.UnifiedPushBroadcastReceiver as <service>, not <receiver>"
+expect_merged_refusal "merged UnifiedPush receiver exported as service" 2 "merged manifest exports io.kodera.android.push.UnifiedPushBroadcastReceiver as <service>, not <receiver>"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=279
+expected_cases=287
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

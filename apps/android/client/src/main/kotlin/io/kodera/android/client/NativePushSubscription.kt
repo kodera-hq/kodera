@@ -92,6 +92,10 @@ object NativePushValidation {
     const val ANDROID_PLATFORM: String = "android"
     const val MAX_ENDPOINT_LENGTH: Int = 2048
     const val MAX_PUSHKEY_LENGTH: Int = 2048
+    /** Matrix Client-Server spec `/_matrix/client/v3/pushers/set` byte cap on `pushkey`. */
+    const val MAX_MATRIX_PUSHKEY_BYTES: Int = 512
+    /** Matrix Client-Server spec `/_matrix/client/v3/pushers/set` length cap on `app_id`. */
+    const val MAX_MATRIX_APP_ID_LENGTH: Int = 64
 
     private val APP_ID_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     private val FCM_TOKEN_REGEX = Regex("^[!-~]{16,512}$")
@@ -107,6 +111,11 @@ object NativePushValidation {
         return raw
     }
 
+    fun validateMatrixAppId(raw: String?): String? {
+        val valid = validateAppId(raw) ?: return null
+        return valid.takeIf { it.length <= MAX_MATRIX_APP_ID_LENGTH }
+    }
+
     fun validateFcmToken(raw: String?): String? {
         if (raw == null || !FCM_TOKEN_REGEX.matches(raw)) return null
         return raw
@@ -116,6 +125,11 @@ object NativePushValidation {
         if (raw == null || raw.length !in 1..MAX_PUSHKEY_LENGTH) return null
         if (raw.any { it.code < 0x20 || it.code == 0x7F }) return null
         return raw
+    }
+
+    fun validateMatrixPushkey(raw: String?): String? {
+        val valid = validatePushkey(raw) ?: return null
+        return valid.takeIf { it.toByteArray(Charsets.UTF_8).size in 1..MAX_MATRIX_PUSHKEY_BYTES }
     }
 
     /**

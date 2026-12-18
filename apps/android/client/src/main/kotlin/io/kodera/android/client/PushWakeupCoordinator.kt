@@ -141,7 +141,7 @@ class PushWakeupCoordinator(private val requester: CoreRequester) {
         val reply = requester.delete(path = deviceWakeupPath(deviceId)) { it.code }
         when (reply) {
             is CoreReply.Answered -> when (reply.value) {
-                200, 204, 404 -> Unit
+                200, 204, 404, 410 -> Unit
                 429 -> throw PushWakeupException(PushWakeupError.RATE_LIMITED)
                 in 500..599 -> throw PushWakeupException(PushWakeupError.SERVICE_UNAVAILABLE)
                 else -> throw PushWakeupException(PushWakeupError.PROTOCOL_VIOLATION)

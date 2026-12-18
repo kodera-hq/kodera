@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Process-wide hook bridging [UnifiedPushBroadcastReceiver] (which Android can instantiate in a
  * cold background process) to the active [SessionController] when alive, or to a zero-vault
- * fail-closed [PushNotificationDisplayer] when woken in the background.
+ * fail-closed [PushNotificationDisplayer] + durable pending-transition recorder when woken cold.
  */
 internal object PushRuntimeBridge {
     val foregroundTracker = ForegroundConversationTracker()
@@ -24,32 +24,71 @@ internal object PushRuntimeBridge {
         activeReceiverHandler.compareAndSet(handler, null)
     }
 
-    fun onUnifiedPushBroadcast(context: Context, intent: Intent?): Boolean {
+    fun onUnifiedPushBroadcast(
+        context: Context,
+        intent: Intent?,
+        stateStoreOverride: PushStateStore? = null,
+        displayerOverride: PushNotificationDisplayer? = null,
+        distributorResolverOverride: (() -> List<UnifiedPushDistributorInfo>)? = null,
+    ): Boolean {
         if (intent == null || intent.action !in UnifiedPushTransport.CONNECTOR_ACTIONS) return false
-        activeReceiverHandler.get()?.let { liveHandler ->
-            return liveHandler(intent)
+        if (stateStoreOverride == null && displayerOverride == null && distributorResolverOverride == null) {
+            activeReceiverHandler.get()?.let { liveHandler ->
+                return liveHandler(intent)
+            }
         }
-        // Cold-process background fallback: verify constant-time instanceToken against sealed
-        // PushStateStore and display strict DEC-3 fail-closed notification with zero vault/FFI access.
+        // Cold-process background fallback:
+        // - Verifies constant-time instanceToken + pinned distributor signing-cert digest.
+        // - Persists pending NEW_ENDPOINT / UNREGISTERED transitions durably for next SignedIn reconciliation.
+        // - Drops MESSAGE wakeups fail-closed when signedInActive is false.
+        // - Displays strict DEC-3 fail-closed notification with zero vault/FFI access and HMAC tap signing.
         val appContext = context.applicationContext ?: context
-        val stateStore = SessionStorage.pushStateStore(appContext)
-        val displayer = PushNotificationDisplayer(appContext, foregroundTracker)
-        val coldTransport = UnifiedPushTransport(appContext, stateStore)
+        val stateStore = stateStoreOverride ?: SessionStorage.pushStateStore(appContext)
+        val displayer = displayerOverride ?: PushNotificationDisplayer(
+            context = appContext,
+            foregroundTracker = foregroundTracker,
+            tapHmacKeyProvider = { stateStore.getOrCreateTapHmacKey() },
+        )
+        val coldTransport = UnifiedPushTransport(
+            context = appContext,
+            stateStore = stateStore,
+            distributorResolver = distributorResolverOverride ?: { UnifiedPushTransport.discoverDistributors(appContext) },
+        )
         coldTransport.start(object : AndroidPushTransportListener {
             override fun onEndpointRegistered(registration: PushEndpointRegistration) {
-                stateStore.update { prev ->
-                    prev.copy(
-                        activeTransport = registration.transport.wireValue,
-                        activePushkey = registration.pushkey,
-                        activeAppId = registration.appId,
-                    )
+                runCatching {
+                    stateStore.update { prev ->
+                        prev.copy(
+                            pendingTransport = registration.transport.wireValue,
+                            pendingEndpoint = registration.pushkey,
+                            pendingUnregister = false,
+                        )
+                    }
                 }
             }
 
-            override fun onEndpointUnregistered(reason: String?) = Unit
+            override fun onEndpointUnregistered(reason: String?) {
+                runCatching {
+                    stateStore.update { prev ->
+                        prev.copy(
+                            pendingTransport = null,
+                            pendingEndpoint = null,
+                            pendingUnregister = true,
+                        )
+                    }
+                }
+            }
+
+            override fun onRegistrationFailed(reason: String?) = Unit
 
             override fun onWakeupReceived(wakeup: Dec3WakeupPayload) {
-                val hint = wakeup.roomId?.let { stateStore.load().roomDirectory[it] }
+                val state = try {
+                    stateStore.loadStrict()
+                } catch (_: Exception) {
+                    return
+                }
+                if (!state.signedInActive) return
+                val hint = wakeup.roomId?.let { state.roomDirectory[it] }
                 displayer.displayWakeup(wakeup, hint)
             }
         })
@@ -64,8 +103,7 @@ internal object PushRuntimeBridge {
  * - Admits ONLY the 4 standard UnifiedPush v2 connector actions (`MESSAGE`, `NEW_ENDPOINT`,
  *   `REGISTRATION_FAILED`, `UNREGISTERED`).
  * - Every broadcast is authenticated by constant-time verification of the secret per-registration
- *   `token` inside [UnifiedPushTransport.handleBroadcast]; unauthenticated or malformed broadcasts
- *   are silently dropped.
+ *   `token` AND pinned distributor signing-certificate digest inside [UnifiedPushTransport.handleBroadcast].
  */
 class UnifiedPushBroadcastReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {

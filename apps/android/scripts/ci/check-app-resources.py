@@ -250,6 +250,17 @@ CALL_SERVICE = "io.kodera.android.calls.KoderaConnectionService"
 CALL_BIND_PERMISSION = "android.permission.BIND_TELECOM_CONNECTION_SERVICE"
 CALL_SERVICE_ACTION = "android.telecom.ConnectionService"
 UNIFIED_PUSH_RECEIVER = "io.kodera.android.push.UnifiedPushBroadcastReceiver"
+UNIFIED_PUSH_DISTRIBUTOR_REGISTER_ACTION = "org.unifiedpush.android.distributor.REGISTER"
+UNIFIED_PUSH_QUERY_INTENT = (
+    frozenset({UNIFIED_PUSH_DISTRIBUTOR_REGISTER_ACTION}),
+    frozenset(),
+    frozenset(),
+)
+APPAUTH_BROWSER_QUERY_INTENT = (
+    frozenset({"android.intent.action.VIEW"}),
+    frozenset({"android.intent.category.BROWSABLE"}),
+    frozenset({frozenset({("scheme", "https")})}),
+)
 UNIFIED_PUSH_ACTIONS = {
     "org.unifiedpush.android.connector.MESSAGE",
     "org.unifiedpush.android.connector.NEW_ENDPOINT",
@@ -799,6 +810,11 @@ def findings(root):
     call_services = [c for c in services if c.get(ANDROID + "name") == ".calls.KoderaConnectionService"]
     if len(call_services) != 1 or call_services[0].get(ANDROID + "foregroundServiceType") != "phoneCall|microphone|camera":
         errors.append("Call service must declare exactly phoneCall|microphone|camera foreground ownership")
+    up_receivers = [c for c in manifest.iter("receiver") if c.get(ANDROID + "name") == ".push.UnifiedPushBroadcastReceiver"]
+    if (len(up_receivers) != 1 or up_receivers[0].get(ANDROID + "exported") != "true"
+            or len(up_receivers[0].findall("intent-filter")) != 1):
+        errors.append("AndroidManifest.xml must declare exactly one exported UnifiedPushBroadcastReceiver with one intent-filter")
+    errors += queries_findings(manifest, allowed_intents={UNIFIED_PUSH_QUERY_INTENT}, where="AndroidManifest.xml")
     errors += backup_findings(main)
     errors += launcher_icon_findings(main)
     errors += network_findings(src)
@@ -1032,6 +1048,34 @@ def filter_parts(intent_filter):
     )
 
 
+def queries_findings(manifest, allowed_intents, where):
+    errors = []
+    queries_blocks = manifest.findall("queries")
+    seen_intents = []
+    for block in queries_blocks:
+        if block.attrib:
+            errors.append(f"{where} <queries> carries unexpected attributes")
+        for child in list(block):
+            if child.tag != "intent" or child.attrib:
+                errors.append(f"{where} <queries> declares unreviewed entry <{child.tag}>")
+                continue
+            if any(sub.tag not in ("action", "category", "data") for sub in list(child)):
+                errors.append(f"{where} <queries> <intent> carries unexpected child element")
+                continue
+            actions, categories, data = filter_parts(child)
+            if len(child.findall("data")) != len(data):
+                errors.append(f"{where} <queries> <intent> carries duplicate <data> elements")
+                continue
+            spec = (frozenset(actions), frozenset(categories), data)
+            if spec not in allowed_intents:
+                errors.append(f"{where} <queries> declares unreviewed intent ({sorted(actions)})")
+            else:
+                seen_intents.append(spec)
+    if seen_intents.count(UNIFIED_PUSH_QUERY_INTENT) != 1:
+        errors.append(f"{where} must declare exactly one UnifiedPush distributor <queries> intent")
+    return errors
+
+
 def verified_sso_filter(intent_filter):
     return (intent_filter is not None and intent_filter.get(ANDROID + "autoVerify") == "true"
             and len(intent_filter.findall("data")) == 1
@@ -1117,6 +1161,15 @@ def merged_findings(path, release=False):
     merged_call_services = [c for c in components if c.tag == "service" and c.get(ANDROID + "name") == CALL_SERVICE]
     if len(merged_call_services) != 1 or merged_call_services[0].get(ANDROID + "foregroundServiceType") != "phoneCall|microphone|camera":
         errors.append("merged call service must declare exactly phoneCall|microphone|camera foreground ownership")
+    merged_up_receivers = [c for c in components if c.tag == "receiver" and c.get(ANDROID + "name") == UNIFIED_PUSH_RECEIVER]
+    if (len(merged_up_receivers) != 1 or merged_up_receivers[0].get(ANDROID + "exported") != "true"
+            or len(merged_up_receivers[0].findall("intent-filter")) != 1):
+        errors.append("merged manifest must retain exactly one exported UnifiedPushBroadcastReceiver with one intent-filter")
+    errors += queries_findings(
+        manifest,
+        allowed_intents={UNIFIED_PUSH_QUERY_INTENT, APPAUTH_BROWSER_QUERY_INTENT},
+        where="merged manifest",
+    )
     for component in components:
         comp_name = component.get(ANDROID + "name")
         if component.tag == "service" and comp_name in ALLOWED_MANIFEST_SERVICE_REMOVALS:

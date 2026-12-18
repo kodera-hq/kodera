@@ -2502,8 +2502,8 @@ class MatrixRoomClient private constructor(
             if (runCatching { IssuerAdmission.validateOrigin(homeserverOrigin, loopback) }.isFailure ||
                 matrixAccessToken.isEmpty() ||
                 !TrustPolicy.isVisibleASCII(matrixAccessToken) ||
-                NativePushValidation.validateAppId(appId) == null ||
-                NativePushValidation.validatePushkey(pushkey) == null
+                NativePushValidation.validateMatrixAppId(appId) == null ||
+                NativePushValidation.validateMatrixPushkey(pushkey) == null
             ) {
                 return false
             }
@@ -2521,13 +2521,15 @@ class MatrixRoomClient private constructor(
                     .build()
                 runCatching {
                     client.newCall(req).execute().use { response ->
-                        if (response.code == 200) true
-                        else if (response.code != 401) false
-                        else {
-                            val bytes = readBounded(response, JSON_BYTE_LIMIT)
-                            val root = bytes?.let { runCatching { StrictJson.parse(it, JSON_BYTE_LIMIT).objectValue() }.getOrNull() }
-                            root?.get("errcode") == JsonValue.StringValue("M_UNKNOWN_TOKEN") &&
-                                (root["soft_logout"] == null || root["soft_logout"] == JsonValue.BooleanValue(false))
+                        when (response.code) {
+                            200, 403, 404, 410 -> true
+                            401 -> {
+                                val bytes = readBounded(response, JSON_BYTE_LIMIT)
+                                val root = bytes?.let { runCatching { StrictJson.parse(it, JSON_BYTE_LIMIT).objectValue() }.getOrNull() }
+                                root?.get("errcode") == JsonValue.StringValue("M_UNKNOWN_TOKEN") &&
+                                    (root["soft_logout"] == null || root["soft_logout"] == JsonValue.BooleanValue(false))
+                            }
+                            else -> false
                         }
                     }
                 }.getOrDefault(false)

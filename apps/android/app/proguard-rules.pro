@@ -15,3 +15,18 @@
 -keepclassmembers class io.kodera.android.client.SignOutIntent {
     private final <fields>;
 }
+
+# Preserve Gson @SerializedName annotations and sealed push cleanup / state DTO fields under R8.
+-keepattributes RuntimeVisibleAnnotations,Signature
+-keep,allowobfuscation class io.kodera.android.client.PendingPushCleanup
+-keepclassmembers class io.kodera.android.client.PendingPushCleanup {
+    <fields>;
+}
+-keep,allowobfuscation class io.kodera.android.push.PersistedPushState
+-keepclassmembers class io.kodera.android.push.PersistedPushState {
+    <fields>;
+}
+-keep,allowobfuscation class io.kodera.android.push.PushRoomRouteHint
+-keepclassmembers class io.kodera.android.push.PushRoomRouteHint {
+    <fields>;
+}

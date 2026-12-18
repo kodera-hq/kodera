@@ -95,7 +95,9 @@ class MainActivity : ComponentActivity() {
         deepLinkSequence++
     }
     private fun receivePushTarget(intent: Intent?) {
-        val target = PushTapTarget.fromIntent(intent) ?: return
+        if (intent?.action != PushTapTarget.ACTION_OPEN_PUSH_TARGET) return
+        if (!::session.isInitialized) return
+        val target = PushTapTarget.fromIntent(intent, session.pushTapHmacKey()) ?: return
         incomingPushTarget = target
         pushTargetSequence++
     }
@@ -140,6 +142,10 @@ class MainActivity : ComponentActivity() {
     private val postNotificationsPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         session.onNotificationPermissionResult(granted)
     }
+
+    private fun areNotificationsPermitted(): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
     private fun maybePromptNotificationPermission() {
         if (Build.VERSION.SDK_INT < 33) return
@@ -323,6 +329,7 @@ class MainActivity : ComponentActivity() {
         model = ViewModelProvider(this)[OrganisationEntryViewModel::class.java]
         model.bindRecentStore(applicationContext)
         session = SessionController.get(this)
+        session.resetNotificationPermissionPromptInFlight()
         session.attachPresenter(presenter)
         // A fresh instance cannot receive the result of a browser step an earlier one opened (its task
         // was removed, say): that sign-in is cancelled rather than left waiting.
@@ -380,6 +387,11 @@ class MainActivity : ComponentActivity() {
                             joinSpaceOpen = false
                         }
                     }
+                    LaunchedEffect(session.phase, session.navigationFenceId, session.workspace) {
+                        if (session.phase is SessionPhase.SignedIn) {
+                            session.reconcilePushIfPermitted(areNotificationsPermitted())
+                        }
+                    }
                     LaunchedEffect(session.channelOpenedPromptSequence) {
                         if (session.channelOpenedPromptSequence > 0 && session.phase is SessionPhase.SignedIn) {
                             maybePromptNotificationPermission()
@@ -390,6 +402,8 @@ class MainActivity : ComponentActivity() {
                         session.workspace,
                         session.pendingPushTapTarget,
                         session.directMessagesController?.directs,
+                        session.directMessagesController?.hasLoadedOnce,
+                        session.directMessagesController?.isLoading,
                         pushTargetSequence,
                     ) {
                         incomingPushTarget?.let { target ->
@@ -679,6 +693,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         session.setVoiceVideoSubscriptionsPaused(false)
         session.resumeMainActivity()
+        if (session.phase is SessionPhase.SignedIn) {
+            session.reconcilePushIfPermitted(areNotificationsPermitted())
+        }
     }
     // Lifecycle RESUMED is delivered after onResume; never bootstrap from a STARTED result callback.
     override fun onPostResume() { super.onPostResume(); completeProximityPermissionWhenResumed() }

@@ -375,4 +375,174 @@ class NativePushSubscriptionTests {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun matrixPusherEnforcesSpecCapsAndTreats403And410AsTerminal() {
+        val over512Pushkey = "https://push.example.org/" + "a".repeat(500)
+        assertTrue(over512Pushkey.toByteArray(Charsets.UTF_8).size > NativePushValidation.MAX_MATRIX_PUSHKEY_BYTES)
+        assertNull(NativePushValidation.validateMatrixPushkey(over512Pushkey))
+        assertThrows(IllegalArgumentException::class.java) {
+            MatrixPusherRegistration.forCoreGateway(
+                coreOrigin = "https://api.kodera.io",
+                pushkey = over512Pushkey,
+            )
+        }
+        val over64AppId = "io.kodera." + "a".repeat(60)
+        assertTrue(over64AppId.length > NativePushValidation.MAX_MATRIX_APP_ID_LENGTH)
+        assertNull(NativePushValidation.validateMatrixAppId(over64AppId))
+        assertThrows(IllegalArgumentException::class.java) {
+            MatrixPusherRegistration.forCoreGateway(
+                coreOrigin = "https://api.kodera.io",
+                pushkey = validFcmToken,
+                appId = over64AppId,
+            )
+        }
+
+        // HTTP 403, 404, 410 are terminal on both MatrixSessionExchangeClient and MatrixRoomClient standalone paths.
+        val responses = ArrayDeque(
+            listOf(
+                MatrixHttpReply(403, "{}".toByteArray()),
+                MatrixHttpReply(404, "{}".toByteArray()),
+                MatrixHttpReply(410, "{}".toByteArray()),
+            )
+        )
+        val stub = MatrixHttpStub { responses.removeFirst() }
+        val client = MatrixSessionExchangeClient(stub, { 0L }, { _, _ -> }, { 0.0 })
+        val origin = "https://atelier.matrix.kodera.io"
+        assertTrue(client.deletePusher(origin, "mtx_tok", validFcmToken))
+        assertTrue(client.deletePusher(origin, "mtx_tok", validFcmToken))
+        assertTrue(client.deletePusher(origin, "mtx_tok", validFcmToken))
+
+        val standaloneResponses = ArrayDeque(
+            listOf(
+                MatrixHttpReply(403, "{}".toByteArray()),
+                MatrixHttpReply(410, "{}".toByteArray()),
+            )
+        )
+        val standaloneStub = MatrixHttpStub { standaloneResponses.removeFirst() }
+        assertTrue(
+            MatrixRoomClient.deletePusherStandalone(
+                homeserverOrigin = origin,
+                matrixAccessToken = "mtx_tok",
+                pushkey = validFcmToken,
+                loopback = LoopbackPolicy.REFUSE,
+                httpStub = standaloneStub,
+            )
+        )
+        assertTrue(
+            MatrixRoomClient.deletePusherStandalone(
+                homeserverOrigin = origin,
+                matrixAccessToken = "mtx_tok",
+                pushkey = validFcmToken,
+                loopback = LoopbackPolicy.REFUSE,
+                httpStub = standaloneStub,
+            )
+        )
+
+        // Core DELETE treats 410 as idempotent success as well.
+        WireFixture(reply = { WireReply(status = 410, body = ByteArray(0)) }).use { wire ->
+            CoreRequester("https://core.test", MemoryTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                PushWakeupCoordinator(requester).deleteNativeSubscription(deviceId)
+            }
+        }
+    }
+
+    @Test
+    fun pushCleanupStoreHonorsSerializedNamesPropagatesStorageFailuresTracksCorruptFilesAndExpiresAfterTtl() {
+        // 1. Fixed versioned JSON fixture compatibility for @SerializedName R8 safety
+        val fixtureId = "deadbeef".repeat(8)
+        val fixedJson = """
+            {
+              "id": "$fixtureId",
+              "app_id": "io.kodera.app",
+              "pushkey": "$validFcmToken",
+              "core_device_id": "$deviceId",
+              "issuer": "https://id.kodera.test/realms/acme",
+              "organisation_id": "$orgId",
+              "matrix_homeserver_origin": "https://acme.matrix.kodera.test",
+              "matrix_access_token": "mtx_fixture_tok",
+              "core_pending": true,
+              "matrix_pending": true,
+              "created_at_ms": 1700000000000
+            }
+        """.trimIndent()
+        val gson = com.google.gson.Gson()
+        val decoded = gson.fromJson(fixedJson, PendingPushCleanup::class.java)
+        assertEquals(fixtureId, decoded.id)
+        assertEquals("io.kodera.app", decoded.appId)
+        assertEquals(validFcmToken, decoded.pushkey)
+        assertEquals(deviceId, decoded.coreDeviceId)
+        assertEquals("https://id.kodera.test/realms/acme", decoded.issuer)
+        assertEquals(orgId, decoded.organisationId)
+        assertEquals("https://acme.matrix.kodera.test", decoded.matrixHomeserverOrigin)
+        assertEquals("mtx_fixture_tok", decoded.matrixAccessToken)
+        assertTrue(decoded.corePending)
+        assertTrue(decoded.matrixPending)
+        assertEquals(1_700_000_000_000L, decoded.createdAtMs)
+        val reencoded = JsonParser.parseString(gson.toJson(decoded)).asJsonObject
+        assertEquals("io.kodera.app", reencoded["app_id"].asString)
+        assertEquals(deviceId, reencoded["core_device_id"].asString)
+        assertEquals(1_700_000_000_000L, reencoded["created_at_ms"].asLong)
+
+        // 2. Storage/Keystore failure propagates out of enqueue() as TokenStoreException (never swallowed)
+        val brokenDir = Files.createTempDirectory("kodera-push-cleanup-fail").toFile()
+        try {
+            val failingKeys = object : SessionKeys {
+                override fun existing(): SecretKey? = throw IllegalStateException("keystore offline")
+                override fun getOrCreate(): SecretKey = throw IllegalStateException("keystore offline")
+                override fun destroy() = Unit
+            }
+            val brokenStore = PushCleanupStore(brokenDir, failingKeys, LoopbackPolicy.REFUSE)
+            assertThrows(TokenStoreException::class.java) {
+                brokenStore.enqueue(decoded)
+            }
+        } finally {
+            brokenDir.deleteRecursively()
+        }
+
+        // 3. Corrupt/unreadable .sealed file is reported as unresolved (NOT silently dropped)
+        val dir = Files.createTempDirectory("kodera-push-cleanup-ttl").toFile()
+        try {
+            var nowMs = 1_700_000_000_000L
+            val keys = SoftwareKeys()
+            val store = PushCleanupStore(dir, keys, LoopbackPolicy.REFUSE, clockMs = { nowMs })
+            val corruptFile = File(dir, "corrupt99.sealed").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            assertTrue("Unreadable .sealed file must be flagged unresolved", store.hasPendingOrUnresolved())
+            assertFalse("replay() must fail closed when unreadable .sealed files exist", store.replay({ true }, { true }))
+            corruptFile.delete()
+            assertFalse(store.hasPendingOrUnresolved())
+
+            // 4. Abandoned cleanup records past bounded 7-day TTL are purged so old Matrix tokens cannot linger forever
+            val ttlRecord = PendingPushCleanup(
+                id = decoded.id,
+                appId = decoded.appId,
+                pushkey = decoded.pushkey,
+                coreDeviceId = decoded.coreDeviceId,
+                issuer = decoded.issuer,
+                organisationId = decoded.organisationId,
+                matrixHomeserverOrigin = decoded.matrixHomeserverOrigin,
+                matrixAccessToken = decoded.matrixAccessToken,
+                corePending = true,
+                matrixPending = true,
+                createdAtMs = nowMs,
+            )
+            store.enqueue(ttlRecord)
+            assertTrue(store.hasPendingOrUnresolved())
+            nowMs += PushCleanupStore.MAX_PENDING_AGE_MS - 1_000L
+            assertFalse(store.replay(deleteCore = { false }, deleteMatrix = { false }))
+            assertEquals(1, store.pending().size)
+
+            nowMs += 2_000L
+            var replayCalls = 0
+            assertTrue(
+                "Expired record beyond 7-day TTL must be purged cleanly",
+                store.replay(deleteCore = { replayCalls++; false }, deleteMatrix = { replayCalls++; false }),
+            )
+            assertEquals(0, replayCalls)
+            assertFalse(store.hasPendingOrUnresolved())
+            assertTrue(store.pending().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

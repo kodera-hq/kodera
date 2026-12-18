@@ -851,8 +851,8 @@ class MatrixSessionExchangeClient internal constructor(
         fence: SessionFence = SessionFence(),
     ): Boolean {
         if (!validToken(accessToken) ||
-            NativePushValidation.validateAppId(appId) == null ||
-            NativePushValidation.validatePushkey(pushkey) == null
+            NativePushValidation.validateMatrixAppId(appId) == null ||
+            NativePushValidation.validateMatrixPushkey(pushkey) == null
         ) {
             return false
         }
@@ -862,12 +862,14 @@ class MatrixSessionExchangeClient internal constructor(
             .post(oneShotBody(body)).build()
         return try {
             fencedRequest(request, fence) { response ->
-                if (response.code == 200) true
-                else if (response.code != 401) false
-                else {
-                    val root = readBounded(response)?.let { runCatching { StrictJson.parse(it).objectValue() }.getOrNull() }
-                    root?.get("errcode") == JsonValue.StringValue("M_UNKNOWN_TOKEN") &&
-                        (root["soft_logout"] == null || root["soft_logout"] == JsonValue.BooleanValue(false))
+                when (response.code) {
+                    200, 403, 404, 410 -> true
+                    401 -> {
+                        val root = readBounded(response)?.let { runCatching { StrictJson.parse(it).objectValue() }.getOrNull() }
+                        root?.get("errcode") == JsonValue.StringValue("M_UNKNOWN_TOKEN") &&
+                            (root["soft_logout"] == null || root["soft_logout"] == JsonValue.BooleanValue(false))
+                    }
+                    else -> false
                 }
             }
         } catch (_: IOException) {
@@ -1077,8 +1079,8 @@ class MatrixPusherRegistration(
     val append: Boolean = false,
 ) {
     init {
-        require(NativePushValidation.validatePushkey(pushkey) != null) { "invalid pushkey" }
-        require(NativePushValidation.validateAppId(appId) != null) { "invalid appId" }
+        require(NativePushValidation.validateMatrixPushkey(pushkey) != null) { "invalid pushkey" }
+        require(NativePushValidation.validateMatrixAppId(appId) != null) { "invalid appId" }
         require(gatewayUrl.startsWith("https://") && TrustPolicy.isVisibleASCII(gatewayUrl) && gatewayUrl.length <= 2048) {
             "invalid gatewayUrl"
         }

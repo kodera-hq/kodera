@@ -11,15 +11,17 @@ import android.os.Build
 import io.kodera.android.MainActivity
 import io.kodera.android.R
 import io.kodera.android.client.Dec3WakeupPayload
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Thread-safe tracker of the currently foreground-visible conversation `(orgId, channelId, roomId)`
+ * Thread-safe tracker of the currently foreground-visible conversation `(canonicalIssuer, orgId, channelId, roomId)`
  * used for DEC-3 foreground notification suppression.
  */
 class ForegroundConversationTracker {
     data class ActiveTarget(
         val isForeground: Boolean = false,
+        val canonicalIssuer: String? = null,
         val organisationId: String? = null,
         val channelId: String? = null,
         val roomId: String? = null,
@@ -35,9 +37,19 @@ class ForegroundConversationTracker {
         }
     }
 
-    fun setActiveConversation(organisationId: String?, channelId: String?, roomId: String? = null) {
+    fun setActiveConversation(
+        organisationId: String?,
+        channelId: String?,
+        roomId: String? = null,
+        canonicalIssuer: String? = null,
+    ) {
         current.updateAndGet { prev ->
-            prev.copy(organisationId = organisationId, channelId = channelId, roomId = roomId)
+            prev.copy(
+                canonicalIssuer = canonicalIssuer,
+                organisationId = organisationId,
+                channelId = channelId,
+                roomId = roomId,
+            )
         }
     }
 
@@ -47,12 +59,20 @@ class ForegroundConversationTracker {
 
     /**
      * Returns `true` when the app is actively in the foreground AND the user is already viewing
-     * the exact matching `(organisationId, channelId/roomId)`.
+     * the exact matching `(canonicalIssuer, organisationId, channelId/roomId)`.
      */
-    fun isViewing(organisationId: String?, channelId: String?, roomId: String?): Boolean {
+    fun isViewing(
+        organisationId: String?,
+        channelId: String?,
+        roomId: String?,
+        canonicalIssuer: String? = null,
+    ): Boolean {
         val state = current.get()
         if (!state.isForeground) return false
         if (state.organisationId == null) return false
+        if (canonicalIssuer != null && state.canonicalIssuer != null && state.canonicalIssuer != canonicalIssuer) {
+            return false
+        }
         if (organisationId != null && state.organisationId != organisationId) return false
         if (roomId != null && state.roomId != null && state.roomId == roomId) return true
         if (channelId != null && state.channelId != null && state.channelId == channelId) return true
@@ -69,13 +89,15 @@ class ForegroundConversationTracker {
  * - Confidential/encrypted OR unknown/unmapped rooms ALWAYS render generic localized copy
  *   (`R.string.push_new_confidential_message` / `R.string.push_new_message`) with ZERO vault/FFI
  *   access and ZERO cleartext message/sender/channel leak.
- * - Tap routing uses an explicit `PendingIntent.getActivity` targeting `MainActivity` with custom
- *   action [PushTapTarget.ACTION_OPEN_PUSH_TARGET] and `FLAG_IMMUTABLE or FLAG_UPDATE_CURRENT`.
+ * - Tap routing uses an explicit, HMAC-SHA256-authenticated `PendingIntent.getActivity` targeting
+ *   `MainActivity` with custom action [PushTapTarget.ACTION_OPEN_PUSH_TARGET], per-room intent
+ *   identifier disambiguation, and `FLAG_IMMUTABLE or FLAG_UPDATE_CURRENT`.
  */
 class PushNotificationDisplayer(
     private val context: Context,
     private val foregroundTracker: ForegroundConversationTracker,
     private val notificationManager: NotificationManager? = context.getSystemService(NotificationManager::class.java),
+    private val tapHmacKeyProvider: () -> ByteArray? = { null },
     private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
     private val hasPostPermission: () -> Boolean = {
         Build.VERSION.SDK_INT < 33 ||
@@ -108,10 +130,11 @@ class PushNotificationDisplayer(
         if (!wakeup.shouldNotifyUser) return false
         val roomId = wakeup.roomId
         val organisationId = roomHint?.organisationId
+        val canonicalIssuer = roomHint?.canonicalIssuer
         val channelId = roomHint?.channelId
 
-        // Foreground suppression for matching active (orgId, channelId/roomId).
-        if (foregroundTracker.isViewing(organisationId, channelId, roomId)) {
+        // Foreground suppression for matching active (canonicalIssuer, orgId, channelId/roomId).
+        if (foregroundTracker.isViewing(organisationId, channelId, roomId, canonicalIssuer)) {
             return false
         }
         if (sdkIntProvider() >= 33 && !hasPostPermission()) {
@@ -129,22 +152,28 @@ class PushNotificationDisplayer(
         val title = context.getString(R.string.brand_name)
         val body = context.getString(bodyRes)
 
-        val contentIntent = roomId?.let { validRoom ->
+        val hmacKey = runCatching { tapHmacKeyProvider() }.getOrNull()
+        val contentIntent = if (roomId != null && hmacKey != null && hmacKey.size == PushTapTarget.HMAC_KEY_BYTES) {
             val tapTarget = runCatching {
                 PushTapTarget(
-                    roomId = validRoom,
+                    roomId = validRoomOrNull(roomId) ?: return@runCatching null,
                     eventId = wakeup.eventId,
+                    canonicalIssuer = canonicalIssuer,
                     organisationId = organisationId,
                     channelId = channelId,
                 )
-            }.getOrNull() ?: return@let null
-            val intent = tapTarget.toActivityIntent(context, MainActivity::class.java)
-            PendingIntent.getActivity(
-                context,
-                notificationIdFor(validRoom, wakeup.eventId),
-                intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
+            }.getOrNull()
+            tapTarget?.let { target ->
+                val intent = target.toActivityIntent(context, MainActivity::class.java, hmacKey)
+                PendingIntent.getActivity(
+                    context,
+                    requestCodeForRoom(canonicalIssuer, organisationId, roomId),
+                    intent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+            }
+        } else {
+            null
         }
 
         val notification = Notification.Builder(context, CHANNEL_ID_MESSAGES)
@@ -178,12 +207,27 @@ class PushNotificationDisplayer(
         }
     }
 
+    private fun validRoomOrNull(roomId: String): String? =
+        roomId.takeIf { io.kodera.android.client.Dec3PushWakeupParser.validRoomId(it) }
+
     companion object {
         const val CHANNEL_ID_MESSAGES: String = "kodera_messages"
         const val NOTIFICATION_TAG_PREFIX: String = "kodera.msg:"
         private const val DEFAULT_TAG: String = "wakeup"
 
         fun notificationIdFor(roomId: String?, eventId: String?): Int =
-            (roomId ?: eventId ?: DEFAULT_TAG).hashCode() and 0x7FFFFFFF
+            stablePositiveInt("notif|${roomId ?: eventId ?: DEFAULT_TAG}")
+
+        fun requestCodeForRoom(canonicalIssuer: String?, organisationId: String?, roomId: String): Int =
+            stablePositiveInt("tap|${canonicalIssuer.orEmpty()}|${organisationId.orEmpty()}|$roomId")
+
+        private fun stablePositiveInt(input: String): Int {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            val raw = ((digest[0].toInt() and 0x7F) shl 24) or
+                ((digest[1].toInt() and 0xFF) shl 16) or
+                ((digest[2].toInt() and 0xFF) shl 8) or
+                (digest[3].toInt() and 0xFF)
+            return raw
+        }
     }
 }

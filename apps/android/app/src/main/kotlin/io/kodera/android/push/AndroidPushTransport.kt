@@ -1,5 +1,6 @@
 package io.kodera.android.push
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -44,9 +45,16 @@ sealed interface PushEndpointRegistration {
     }
 }
 
+/** Discovered UnifiedPush distributor pinned by both package name and signing-certificate SHA-256 digest. */
+data class UnifiedPushDistributorInfo(
+    val packageName: String,
+    val signingCertSha256: String,
+)
+
 interface AndroidPushTransportListener {
     fun onEndpointRegistered(registration: PushEndpointRegistration)
     fun onEndpointUnregistered(reason: String? = null)
+    fun onRegistrationFailed(reason: String? = null) {}
     fun onWakeupReceived(wakeup: Dec3WakeupPayload)
 }
 
@@ -120,7 +128,7 @@ class FcmBridgePushTransport(
 
     internal fun handleToken(rawToken: String): Boolean {
         val validated = NativePushValidation.validateFcmToken(rawToken) ?: return false
-        val validAppId = NativePushValidation.validateAppId(appId) ?: return false
+        val validAppId = NativePushValidation.validateMatrixAppId(appId) ?: return false
         listener?.onEndpointRegistered(PushEndpointRegistration.Fcm(validated, validAppId))
         return true
     }
@@ -139,19 +147,25 @@ class FcmBridgePushTransport(
  * Native zero-dependency UnifiedPush v2 connector transport.
  *
  * Security invariants:
+ * - Distributor hijack prevention: NEVER auto-picks when multiple distributors are installed!
+ *   Auto-selects ONLY when `distributors.size == 1`, or reuses an explicitly saved distributor
+ *   ONLY when BOTH package name AND signing-certificate SHA-256 digest match in constant time.
  * - Binds every registration to a fresh 256-bit cryptographically random `instanceToken` persisted
  *   in [PushStateStore] (AES-256-GCM sealed, excluded from backup).
- * - Verifies `token` in constant time (`MessageDigest.isEqual`) on EVERY incoming broadcast so
- *   untrusted third-party apps cannot spoof endpoints, unregister Kodera, or inject wakeups.
- * - Validates and canonicalizes every `NEW_ENDPOINT` URL with [NativePushValidation.validateAndCanonicalizeUnifiedPushEndpoint].
- * - Parses every `MESSAGE` payload strictly with [Dec3PushWakeupParser.parseUnifiedPushBytes].
+ * - Verifies `token` AND pinned distributor signing-cert digest on EVERY incoming broadcast.
+ * - Treats `REGISTRATION_FAILED` as a soft failure that keeps any existing working subscription intact.
+ * - Sends `org.unifiedpush.android.distributor.MESSAGE_ACK` when an incoming `MESSAGE` carries
+ *   a `messageIdentifier` (`id`) extra, and attaches an immutable `PendingIntent` `pi` identity
+ *   extra on `REGISTER` broadcasts.
+ * - Validates and canonicalizes every `NEW_ENDPOINT` URL with [NativePushValidation.validateAndCanonicalizeUnifiedPushEndpoint]
+ *   and Matrix spec `<= 512`-byte pushkey cap.
  */
 class UnifiedPushTransport(
     private val context: Context,
     private val stateStore: PushStateStore,
     private val appId: String = NativePushValidation.DEFAULT_APP_ID,
     private val broadcastSender: (Intent) -> Unit = { context.sendBroadcast(it) },
-    private val distributorResolver: () -> List<String> = { discoverDistributors(context) },
+    private val distributorResolver: () -> List<UnifiedPushDistributorInfo> = { discoverDistributors(context) },
     private val random: SecureRandom = SecureRandom(),
 ) : AndroidPushTransport {
     override val kind: NativePushTransport = NativePushTransport.UNIFIED_PUSH
@@ -165,22 +179,66 @@ class UnifiedPushTransport(
 
     fun registerWithDistributor(preferredPackage: String?): Boolean {
         val distributors = distributorResolver()
-        val selected = preferredPackage?.takeIf { it in distributors }
-            ?: stateStore.load().unifiedPushDistributorPackage?.takeIf { it in distributors }
-            ?: distributors.firstOrNull()
-            ?: return false
-        val currentState = stateStore.load()
-        val instanceToken = currentState.unifiedPushInstanceToken ?: generateInstanceToken(random)
-        stateStore.update { prev ->
-            prev.copy(
-                unifiedPushInstanceToken = instanceToken,
-                unifiedPushDistributorPackage = selected,
-            )
+        val currentState = try {
+            stateStore.loadStrict()
+        } catch (_: Exception) {
+            return false
         }
+        val selected: UnifiedPushDistributorInfo = when {
+            preferredPackage != null -> {
+                val match = distributors.firstOrNull { it.packageName == preferredPackage } ?: return false
+                // If this package was already pinned, its signing certificate digest MUST still match!
+                if (currentState.unifiedPushDistributorPackage == match.packageName &&
+                    currentState.unifiedPushDistributorCertSha256 != null &&
+                    !constantTimeEquals(currentState.unifiedPushDistributorCertSha256, match.signingCertSha256)
+                ) {
+                    return false
+                }
+                match
+            }
+            currentState.unifiedPushDistributorPackage != null -> {
+                val pinnedPkg = currentState.unifiedPushDistributorPackage
+                val pinnedCert = currentState.unifiedPushDistributorCertSha256 ?: return false
+                distributors.firstOrNull {
+                    it.packageName == pinnedPkg && constantTimeEquals(pinnedCert, it.signingCertSha256)
+                } ?: return false
+            }
+            // Never silently auto-pick among multiple installed distributors (prevents hijacker app win).
+            distributors.size == 1 -> distributors[0]
+            else -> return false
+        }
+
+        val switchingDistributor = currentState.unifiedPushDistributorPackage != null &&
+            currentState.unifiedPushDistributorPackage != selected.packageName
+        val instanceToken = if (switchingDistributor || currentState.unifiedPushInstanceToken == null) {
+            generateInstanceToken(random)
+        } else {
+            currentState.unifiedPushInstanceToken
+        }
+
+        try {
+            stateStore.update { prev ->
+                prev.copy(
+                    unifiedPushInstanceToken = instanceToken,
+                    unifiedPushDistributorPackage = selected.packageName,
+                    unifiedPushDistributorCertSha256 = selected.signingCertSha256,
+                )
+            }
+        } catch (_: Exception) {
+            return false
+        }
+
+        val appIdentity = PendingIntent.getBroadcast(
+            context,
+            0,
+            Intent(ACTION_DISTRIBUTOR_REGISTER).setPackage(context.packageName),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
         val registerIntent = Intent(ACTION_DISTRIBUTOR_REGISTER).apply {
-            setPackage(selected)
+            setPackage(selected.packageName)
             putExtra(EXTRA_APPLICATION, context.packageName)
             putExtra(EXTRA_TOKEN, instanceToken)
+            putExtra(EXTRA_PENDING_INTENT, appIdentity)
             putStringArrayListExtra(EXTRA_FEATURES, arrayListOf(FEATURE_BYTES_MESSAGE))
         }
         return runCatching {
@@ -193,21 +251,32 @@ class UnifiedPushTransport(
         val current = stateStore.load()
         val token = current.unifiedPushInstanceToken
         val distributor = current.unifiedPushDistributorPackage
-        // Rotate/clear instance token immediately so any late distributor broadcast is ignored.
-        stateStore.update { prev ->
-            prev.copy(
-                unifiedPushInstanceToken = null,
-                unifiedPushDistributorPackage = null,
-                activeTransport = if (prev.parsedTransport == NativePushTransport.UNIFIED_PUSH) null else prev.activeTransport,
-                activePushkey = if (prev.parsedTransport == NativePushTransport.UNIFIED_PUSH) null else prev.activePushkey,
-            )
-        }
-        if (token != null && distributor != null) {
-            val unregisterIntent = Intent(ACTION_DISTRIBUTOR_UNREGISTER).apply {
-                setPackage(distributor)
-                putExtra(EXTRA_TOKEN, token)
+        val pinnedCert = current.unifiedPushDistributorCertSha256
+        // Clear instance token & distributor pin immediately so late broadcasts are rejected.
+        runCatching {
+            stateStore.update { prev ->
+                prev.copy(
+                    unifiedPushInstanceToken = null,
+                    unifiedPushDistributorPackage = null,
+                    unifiedPushDistributorCertSha256 = null,
+                    activeTransport = if (prev.parsedTransport == NativePushTransport.UNIFIED_PUSH) null else prev.activeTransport,
+                    activePushkey = if (prev.parsedTransport == NativePushTransport.UNIFIED_PUSH) null else prev.activePushkey,
+                    pendingTransport = if (prev.parsedPendingTransport == NativePushTransport.UNIFIED_PUSH) null else prev.pendingTransport,
+                    pendingEndpoint = if (prev.parsedPendingTransport == NativePushTransport.UNIFIED_PUSH) null else prev.pendingEndpoint,
+                )
             }
-            runCatching { broadcastSender(unregisterIntent) }
+        }
+        if (token != null && distributor != null && pinnedCert != null) {
+            val stillTrusted = distributorResolver().any {
+                it.packageName == distributor && constantTimeEquals(pinnedCert, it.signingCertSha256)
+            }
+            if (stillTrusted) {
+                val unregisterIntent = Intent(ACTION_DISTRIBUTOR_UNREGISTER).apply {
+                    setPackage(distributor)
+                    putExtra(EXTRA_TOKEN, token)
+                }
+                runCatching { broadcastSender(unregisterIntent) }
+            }
         }
     }
 
@@ -217,46 +286,72 @@ class UnifiedPushTransport(
 
     /**
      * Validates and dispatches an incoming UnifiedPush v2 connector broadcast.
-     * Returns `true` only when the action is allowlisted, `token` matches the persisted
-     * `instanceToken` in constant time, and the payload passes strict validation.
+     * Verifies:
+     * 1. Allowlisted UnifiedPush v2 connector action.
+     * 2. Constant-time match of secret `instanceToken`.
+     * 3. Pinned distributor package + signing-certificate SHA-256 digest still match.
+     * 4. Strict endpoint canonicalization & Matrix 512-byte cap (`NEW_ENDPOINT`) or strict DEC-3 (`MESSAGE`).
      */
     fun handleBroadcast(intent: Intent?): Boolean {
         val action = intent?.action ?: return false
         if (action !in CONNECTOR_ACTIONS) return false
         val incomingToken = intent.getStringExtra(EXTRA_TOKEN) ?: return false
-        val expectedToken = stateStore.load().unifiedPushInstanceToken ?: return false
+        val currentState = try {
+            stateStore.loadStrict()
+        } catch (_: Exception) {
+            return false
+        }
+        val expectedToken = currentState.unifiedPushInstanceToken ?: return false
         if (!constantTimeEquals(expectedToken, incomingToken)) return false
+        val pinnedPkg = currentState.unifiedPushDistributorPackage ?: return false
+        val pinnedCert = currentState.unifiedPushDistributorCertSha256 ?: return false
+        val verifiedDistributor = distributorResolver().firstOrNull {
+            it.packageName == pinnedPkg && constantTimeEquals(pinnedCert, it.signingCertSha256)
+        } ?: return false
 
         return when (action) {
             ACTION_NEW_ENDPOINT -> {
                 val rawEndpoint = intent.getStringExtra(EXTRA_ENDPOINT) ?: return false
                 val canonical = NativePushValidation.validateAndCanonicalizeUnifiedPushEndpoint(rawEndpoint)
+                    ?.let(NativePushValidation::validateMatrixPushkey)
                     ?: return false
-                val validAppId = NativePushValidation.validateAppId(appId) ?: return false
+                val validAppId = NativePushValidation.validateMatrixAppId(appId) ?: return false
                 listener?.onEndpointRegistered(PushEndpointRegistration.UnifiedPush(canonical, validAppId))
                 true
             }
             ACTION_MESSAGE -> {
                 val bytes = extractMessageBytes(intent) ?: return false
                 val wakeup = Dec3PushWakeupParser.parseUnifiedPushBytes(bytes) ?: return false
+                val msgId = extractMessageId(intent)
+                if (msgId != null) {
+                    val ackIntent = Intent(ACTION_DISTRIBUTOR_MESSAGE_ACK).apply {
+                        setPackage(verifiedDistributor.packageName)
+                        putExtra(EXTRA_TOKEN, expectedToken)
+                        putExtra(EXTRA_MESSAGE_ID, msgId)
+                    }
+                    runCatching { broadcastSender(ackIntent) }
+                }
                 listener?.onWakeupReceived(wakeup)
                 true
             }
             ACTION_UNREGISTERED -> {
-                // Rotate/clear instance token so a spoofed/stale endpoint is never reused.
-                stateStore.update { prev ->
-                    prev.copy(
-                        unifiedPushInstanceToken = null,
-                        activeTransport = if (prev.parsedTransport == NativePushTransport.UNIFIED_PUSH) null else prev.activeTransport,
-                        activePushkey = if (prev.parsedTransport == NativePushTransport.UNIFIED_PUSH) null else prev.activePushkey,
-                    )
+                runCatching {
+                    stateStore.update { prev ->
+                        prev.copy(
+                            unifiedPushInstanceToken = null,
+                            pendingTransport = null,
+                            pendingEndpoint = null,
+                            pendingUnregister = true,
+                        )
+                    }
                 }
                 listener?.onEndpointUnregistered("distributor-unregistered")
                 true
             }
             ACTION_REGISTRATION_FAILED -> {
+                // Soft failure: preserve any existing working subscription and instanceToken!
                 val reason = intent.getStringExtra(EXTRA_MESSAGE)?.take(128) ?: "registration-failed"
-                listener?.onEndpointUnregistered(reason)
+                listener?.onRegistrationFailed(reason)
                 true
             }
             else -> false
@@ -266,6 +361,7 @@ class UnifiedPushTransport(
     companion object {
         const val ACTION_DISTRIBUTOR_REGISTER: String = "org.unifiedpush.android.distributor.REGISTER"
         const val ACTION_DISTRIBUTOR_UNREGISTER: String = "org.unifiedpush.android.distributor.UNREGISTER"
+        const val ACTION_DISTRIBUTOR_MESSAGE_ACK: String = "org.unifiedpush.android.distributor.MESSAGE_ACK"
 
         const val ACTION_MESSAGE: String = "org.unifiedpush.android.connector.MESSAGE"
         const val ACTION_NEW_ENDPOINT: String = "org.unifiedpush.android.connector.NEW_ENDPOINT"
@@ -281,9 +377,12 @@ class UnifiedPushTransport(
 
         const val EXTRA_APPLICATION: String = "application"
         const val EXTRA_TOKEN: String = "token"
+        const val EXTRA_PENDING_INTENT: String = "pi"
         const val EXTRA_ENDPOINT: String = "endpoint"
         const val EXTRA_MESSAGE: String = "message"
         const val EXTRA_BYTES_MESSAGE: String = "bytesMessage"
+        const val EXTRA_MESSAGE_ID: String = "id"
+        const val EXTRA_MESSAGE_IDENTIFIER: String = "messageIdentifier"
         const val EXTRA_FEATURES: String = "features"
         const val FEATURE_BYTES_MESSAGE: String = "org.unifiedpush.android.distributor.feature.BYTES_MESSAGE"
 
@@ -301,6 +400,13 @@ class UnifiedPushTransport(
             )
         }
 
+        fun extractMessageId(intent: Intent): String? {
+            val raw = intent.getStringExtra(EXTRA_MESSAGE_ID)
+                ?: intent.getStringExtra(EXTRA_MESSAGE_IDENTIFIER)
+                ?: return null
+            return raw.takeIf { it.length in 1..128 && it.all { c -> c.code in 0x21..0x7E } }
+        }
+
         fun extractMessageBytes(intent: Intent): ByteArray? {
             val rawBytes = intent.getByteArrayExtra(EXTRA_BYTES_MESSAGE)
             if (rawBytes != null) {
@@ -312,7 +418,43 @@ class UnifiedPushTransport(
             return utf8.takeIf { it.isNotEmpty() && it.size <= Dec3PushWakeupParser.MAX_WAKEUP_BYTES }
         }
 
-        fun discoverDistributors(context: Context): List<String> {
+        fun signingCertificateSha256(context: Context, packageName: String): String? {
+            return runCatching {
+                val pm = context.packageManager
+                val rawSignatures: Array<android.content.pm.Signature>? = if (Build.VERSION.SDK_INT >= 28) {
+                    val info = if (Build.VERSION.SDK_INT >= 33) {
+                        pm.getPackageInfo(
+                            packageName,
+                            PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                    }
+                    val signingInfo = info.signingInfo ?: return null
+                    if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
+                    else signingInfo.signingCertificateHistory
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES).signatures
+                }
+                val digests = rawSignatures.orEmpty()
+                    .map { sig ->
+                        MessageDigest.getInstance("SHA-256")
+                            .digest(sig.toByteArray())
+                            .joinToString("") { "%02x".format(it) }
+                    }
+                    .distinct()
+                    .sorted()
+                if (digests.isEmpty()) return null
+                if (digests.size == 1) digests[0]
+                else MessageDigest.getInstance("SHA-256")
+                    .digest(digests.joinToString("|").toByteArray(Charsets.US_ASCII))
+                    .joinToString("") { "%02x".format(it) }
+            }.getOrNull()
+        }
+
+        fun discoverDistributors(context: Context): List<UnifiedPushDistributorInfo> {
             val queryIntent = Intent(ACTION_DISTRIBUTOR_REGISTER)
             val resolved = if (Build.VERSION.SDK_INT >= 33) {
                 context.packageManager.queryBroadcastReceivers(
@@ -328,6 +470,10 @@ class UnifiedPushTransport(
                 .filter { it.isNotBlank() && it != context.packageName }
                 .distinct()
                 .sorted()
+                .mapNotNull { pkg ->
+                    val cert = signingCertificateSha256(context, pkg) ?: return@mapNotNull null
+                    UnifiedPushDistributorInfo(packageName = pkg, signingCertSha256 = cert)
+                }
         }
     }
 }
