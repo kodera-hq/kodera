@@ -145,6 +145,13 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
     ) async throws -> UUID {
         let previousRoom = room
         let previousProxy = delegateProxy
+        let priorHandle = activeHandle
+        let priorDriver = roomDriver
+        // Synchronously capture any live track on the retiring room & register the single shared
+        // retiring stop task BEFORE replacing `activeHandle` or disconnecting!
+        let stopCameraTask: Task<Bool, Never>? = priorHandle.map { prevHandle in
+            cameraCoordinator.beginRetiringStop(handle: prevHandle, explicitRoom: priorDriver)
+        }
         let handle = UUID()
         let (previousHandle, previousDriver) = cameraCoordinator.beginReplacingConnection(newHandle: handle)
 
@@ -166,10 +173,6 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             } else {
                 nil
             }
-            // Synchronously register the single shared retired-room stop task BEFORE awaiting disconnect!
-            let stopCameraTask: Task<Bool, Never>? = previousHandle.map { prevHandle in
-                cameraCoordinator.beginRetiringStop(handle: prevHandle, explicitRoom: previousDriver)
-            }
             let audioToken = beginRetiringAudioSuppression(for: previousRoom)
             await previousRoom.disconnect()
             endRetiringAudioSuppression(audioToken)
@@ -184,8 +187,8 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             } else if let cleanupProxy {
                 previousRoom.remove(delegate: cleanupProxy)
             }
-        } else if let previousHandle {
-            let stopped = await cameraCoordinator.stopForTeardown(handle: previousHandle, explicitRoom: previousDriver)
+        } else if let stopCameraTask {
+            let stopped = await stopCameraTask.value
             if !stopped {
                 onEvent?(.cameraShutdownFailed)
             }

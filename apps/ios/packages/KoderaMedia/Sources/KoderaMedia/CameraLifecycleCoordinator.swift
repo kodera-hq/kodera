@@ -79,6 +79,7 @@ internal final class CameraLifecycleCoordinator {
     /// handle is detached for disconnect / room move / replacement so concurrent `setCameraEnabled(false)`
     /// or `stopForTeardown` calls coalesce onto the retired room driver cleanup instead of seeing `room == nil`.
     private var retiringStopTasksByHandle: [UUID: Task<Bool, Never>] = [:]
+    internal private(set) var retiringStopCoalesceCount = 0
     private var operationTail: Task<Void, Never>?
 
     init(deviceResolver: any CameraDeviceResolver) {
@@ -174,6 +175,7 @@ internal final class CameraLifecycleCoordinator {
             // If this handle is already retiring with an active retired-room stop task, coalesce onto it
             // so callers receive the real retired-room hardware verification result instead of seeing `room == nil`!
             if let retiringTask = retiringStopTasksByHandle[handle] {
+                retiringStopCoalesceCount += 1
                 return await retiringTask.value
             }
             return await enqueue { [weak self] in
@@ -276,6 +278,9 @@ internal final class CameraLifecycleCoordinator {
         onCleanupComplete: (@MainActor () -> Void)? = nil
     ) {
         let wasActive = (activeHandle == handle)
+        // Synchronously capture any live camera track on `room` and register the single shared
+        // retiring stop task BEFORE clearing activeHandle or starting `room.disconnectRoom()`!
+        let stopTask = beginRetiringStop(handle: handle, explicitRoom: room)
         if wasActive {
             // Only cut process-wide audio capture for the active call; stale/detached room moves
             // still disconnect immediately without cutting a replacement call's live audio!
@@ -295,9 +300,6 @@ internal final class CameraLifecycleCoordinator {
         let disconnectTask = Task { @MainActor in
             await room.disconnectRoom()
         }
-
-        // Synchronously register the single shared retired-room stop task BEFORE any await!
-        let stopTask = beginRetiringStop(handle: handle, explicitRoom: room)
 
         // Independently observe both stop verification and disconnect completion.
         Task { @MainActor [weak self] in
@@ -365,7 +367,14 @@ internal final class CameraLifecycleCoordinator {
             isFlipInFlight = false
             cameraIntentVersion &+= 1
         }
+        // SYNCHRONOUSLY capture & retain any live camera track on `explicitRoom` BEFORE launching
+        // the queued cleanup task or awaiting `room.disconnect()`, so clearing/removing the
+        // publication while the camera FIFO is blocked can NEVER lose the physical track reference!
+        if let liveTrack = explicitRoom?.currentCameraTrack {
+            retainTrack(liveTrack, for: handle)
+        }
         if let existing = retiringStopTasksByHandle[handle] {
+            retiringStopCoalesceCount += 1
             return existing
         }
         let task = Task<Bool, Never> { @MainActor [weak self] in

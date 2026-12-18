@@ -508,8 +508,10 @@ final class VoiceCameraSessionTests: XCTestCase {
         }
         XCTAssertEqual(session.cameraState, .off)
 
-        // 2. Camera shutdown failure during reconnect emits .cameraShutdownFailed -> fail-closed
-        // with .unavailable / .cameraUnavailable (NEVER .microphoneDenied!), and retry() stays fail-closed!
+        // 2. Camera shutdown failure during reconnect with hardware refusing to stop emits
+        // .cameraShutdownFailed -> fail-closed with .unavailable / .cameraUnavailable (NEVER .microphoneDenied!),
+        // and retry() stays fail-closed while hardware remains unverified!
+        engine.cameraOffResult = false
         let connectsBeforeFail = engine.ops.filter { if case .connect = $0 { return true }; return false }.count
         var failDisconnectCont: CheckedContinuation<Void, Never>?
         engine.onOp = { op in
@@ -1010,6 +1012,32 @@ final class VoiceCameraSessionTests: XCTestCase {
         XCTAssertNil(session.videoProblem)
 
         // Subsequent join(roomB) MUST succeed cleanly!
+        await session.join(roomB)
+        XCTAssertEqual(session.phase, .connected)
+        XCTAssertEqual(session.target?.channelId, roomB.channelId)
+        await session.leave()
+    }
+
+    @MainActor
+    func testFailClosedCameraShutdownRecoveryWhenTeardownVerifiesHardwareStop() async {
+        let engine = CameraTestMediaEngine()
+        let session = makeSession(engine: engine, bridge: CameraTestSystemBridge())
+
+        await session.join(roomA)
+        // Trigger failClosedCameraShutdown via `.shutdownFailed`, while teardown's own hardware stop succeeds (`true`).
+        engine.cameraOnError = VoiceCameraFailure.shutdownFailed
+        engine.cameraOffResult = true
+        await session.setCameraEnabled(true)
+
+        XCTAssertEqual(session.phase, .ended)
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+
+        // Because teardown positively verified hardware stop for Room A's handle, subsequent retry() & join(roomB) recover cleanly!
+        engine.cameraOnError = nil
+        await session.retry()
+        XCTAssertEqual(session.phase, .connected, "retry() must recover once handle-scoped teardown verified hardware stop")
+        XCTAssertNil(session.errorBanner)
+
         await session.join(roomB)
         XCTAssertEqual(session.phase, .connected)
         XCTAssertEqual(session.target?.channelId, roomB.channelId)

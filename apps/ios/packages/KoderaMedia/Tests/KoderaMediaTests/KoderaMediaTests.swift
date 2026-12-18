@@ -523,18 +523,62 @@ final class KoderaMediaTests: XCTestCase {
         let callerStopTask = Task {
             try await coordinator.setCameraEnabled(handle: handle, enabled: false, facing: .front)
         }
+        // Deterministically wait until caller enters the coalescing branch before releasing unpublish!
+        await waitUntil { coordinator.retiringStopCoalesceCount == 1 }
         // Release retired room driver's suspended unpublish; rogueTrack refuses to stop -> BOTH return false!
         room.resumeUnpublish()
         let retiringResult = await retiringTask.value
         let callerResult = try await callerStopTask.value
         XCTAssertFalse(retiringResult)
         XCTAssertFalse(callerResult, "Detached setCameraEnabled(false) must await retired-room cleanup and propagate false on unverified stop")
-        XCTAssertGreaterThan(rogueTrack.stopCaptureCallCount, 0)
+        XCTAssertEqual(rogueTrack.stopCaptureCallCount, 8, "Coalesced stop must share one single 8-attempt verification pass")
 
         // Once hardware stops cleanly, retry cleanup succeeds!
         rogueTrack.stopsCleanly = true
         let retryResult = try await coordinator.setCameraEnabled(handle: handle, enabled: false, facing: .front)
         XCTAssertTrue(retryResult)
+    }
+
+    @MainActor
+    func testBeginRetiringStopRetainsTrackSynchronouslyBeforeBlockedFIFOPublicationRemoval() async throws {
+        let resolver = FakeCameraDeviceResolver()
+        let room = FakeCameraDriverRoom()
+        let coordinator = CameraLifecycleCoordinator(deviceResolver: resolver)
+        let handle = UUID()
+        coordinator.bindConnection(handle: handle, room: room, listenOnly: false, pausedForHold: false)
+
+        // Block the camera FIFO queue inside `resolveDeviceId`.
+        resolver.suspendNextResolve = true
+        let blockedStart = Task { try await coordinator.setCameraEnabled(handle: handle, enabled: true, facing: .front) }
+        await waitUntil { resolver.resolveContinuation != nil }
+
+        // Attach an unexpected live track ONLY on the room driver (never retained by start), then call
+        // `beginRetiringStop` while the FIFO is blocked — track MUST be retained SYNCHRONOUSLY!
+        let rogueTrack = FakeCameraDriverTrack(facing: .front, stopsCleanly: false)
+        room.activeTrack = rogueTrack
+        room.isCameraEnabled = true
+
+        let retiringTask = coordinator.beginRetiringStop(handle: handle, explicitRoom: room)
+        _ = coordinator.detachActiveConnection(expectedHandle: handle)
+
+        // Simulate `room.disconnect()` removing the publication BEFORE the FIFO unblocks!
+        room.activeTrack = nil
+        room.isCameraEnabled = false
+
+        let callerStopTask = Task {
+            try await coordinator.setCameraEnabled(handle: handle, enabled: false, facing: .front)
+        }
+        await waitUntil { coordinator.retiringStopCoalesceCount == 1 }
+
+        // Now unblock the FIFO -> synchronously retained rogueTrack MUST still be drained and fail verification!
+        resolver.resumeResolve("front-cam")
+        _ = try? await blockedStart.value
+
+        let retiringResult = await retiringTask.value
+        let callerResult = try await callerStopTask.value
+        XCTAssertFalse(retiringResult, "Synchronous track capture before FIFO unblock must detect unverified hardware stop")
+        XCTAssertFalse(callerResult, "Coalesced caller must also receive false when synchronously retained track fails stop")
+        XCTAssertEqual(rogueTrack.stopCaptureCallCount, 8)
     }
 
     @MainActor
