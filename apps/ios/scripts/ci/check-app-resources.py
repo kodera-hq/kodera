@@ -1274,7 +1274,12 @@ def findings(root):
     if info.get("CFBundleDevelopmentRegion") != SOURCE_LANGUAGE:
         errors.append(f"Info.plist CFBundleDevelopmentRegion must be {SOURCE_LANGUAGE}")
     privacy = read_json(app / "Resources/InfoPlist.xcstrings")
-    privacy_keys = {"NSBluetoothAlwaysUsageDescription", "NSLocalNetworkUsageDescription", "NSMicrophoneUsageDescription"}
+    privacy_keys = {
+        "NSBluetoothAlwaysUsageDescription",
+        "NSCameraUsageDescription",
+        "NSLocalNetworkUsageDescription",
+        "NSMicrophoneUsageDescription",
+    }
     if privacy.get("sourceLanguage") != SOURCE_LANGUAGE or set(privacy.get("strings", {})) != privacy_keys:
         errors.append("InfoPlist.xcstrings must contain exactly the English-source proximity permission descriptions")
     for key in sorted(privacy_keys):

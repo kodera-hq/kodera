@@ -589,13 +589,30 @@ run() {
   if _out="$(python3 "$check" "$work" "$@" 2>&1)"; then _status=0; else _status=$?; fi
 }
 
+# Probe APFS copy-on-write cloning once so repeated scratch copies stay fast
+# while preserving independent writable files for every mutation case.
+cp_tree() {
+  cp -R "$@"
+}
+if [ "$(uname -s)" = "Darwin" ]; then
+  _cow_probe_src="$scratch/.cow-src"
+  _cow_probe_dst="$scratch/.cow-dst"
+  printf 'x' > "$_cow_probe_src"
+  if cp -c "$_cow_probe_src" "$_cow_probe_dst" 2>/dev/null; then
+    cp_tree() {
+      cp -c -R "$@"
+    }
+  fi
+  rm -f "$_cow_probe_src" "$_cow_probe_dst"
+fi
+
 fresh() {
   cp "$here/jargon-allowlist.json" "$work/scripts/ci/jargon-allowlist.json"
   if [ -d "$work/App" ]; then rm -r -- "$work/App"; fi
   if [ -d "$work/Config" ]; then rm -r -- "$work/Config"; fi
   if [ -d "$work/AppTests" ]; then rm -r -- "$work/AppTests"; fi
-  cp -R "$root/App" "$work/App"
-  cp -R "$root/AppTests" "$work/AppTests"
+  cp_tree "$root/App" "$work/App"
+  cp_tree "$root/AppTests" "$work/AppTests"
   mkdir "$work/Config"
   # Tracked files only: a developer's untracked Local.xcconfig is not under test.
   cp "$root/Config/Kodera.xcconfig" "$root/Config/Local.xcconfig.example" "$root/Config/ExportOptions.plist" "$work/Config/"
@@ -609,7 +626,7 @@ fresh() {
     name="$(basename "$package")"
     mkdir -p "$work/packages/$name"
     cp "$package/Package.swift" "$work/packages/$name/"
-    cp -R "$package/Sources" "$work/packages/$name/Sources"
+    cp_tree "$package/Sources" "$work/packages/$name/Sources"
   done
 }
 
@@ -793,12 +810,12 @@ fresh; edit_json Resources/Localizable.xcstrings 'd["strings"]["fixture.unused"]
 printf 'let k = "fixture.unused"\n' > "$work/App/DeadFixture.swift"
 expect_clean "a key referenced from release code is not dead"
 
-# InfoPlist.xcstrings is outside the rule: its three keys have no Swift reference and still pass.
+# InfoPlist.xcstrings is outside the rule: its four keys have no Swift reference and still pass.
 fresh
-for key in NSBluetoothAlwaysUsageDescription NSLocalNetworkUsageDescription NSMicrophoneUsageDescription; do
+for key in NSBluetoothAlwaysUsageDescription NSCameraUsageDescription NSLocalNetworkUsageDescription NSMicrophoneUsageDescription; do
   if grep -rqF --include='*.swift' -e "\"$key\"" "$work/App"; then fail "$key gained a Swift reference; the InfoPlist case no longer proves the exemption"; fi
 done
-expect_clean "the three InfoPlist keys pass with no Swift reference"
+expect_clean "the four InfoPlist keys pass with no Swift reference"
 
 # p0-copy R5: the committed allowlist is empty, in canonical form, and the real catalogues still pass.
 python3 - "$here/jargon-allowlist.json" <<'PY_EMPTY' || fail "the committed jargon allowlist is not empty"
@@ -832,6 +849,10 @@ expect_refusal "Universal Link admission drifting from signed hosts" 1 \
 fresh; edit_plist Info.plist 'del d["NSBluetoothAlwaysUsageDescription"]'
 expect_refusal "missing Bluetooth consent description" 1 \
   "Info.plist lacks the foreground proximity permission description NSBluetoothAlwaysUsageDescription"
+
+fresh; edit_plist Info.plist 'del d["NSCameraUsageDescription"]'
+expect_refusal "missing Camera consent description" 1 \
+  "Info.plist lacks the foreground proximity permission description NSCameraUsageDescription"
 
 fresh; edit_plist Info.plist 'd["CFBundleDevelopmentRegion"] = "fr"'
 expect_refusal "CFBundleDevelopmentRegion set to fr with English-source catalogues" 1 \
@@ -2073,6 +2094,6 @@ ln -s "$work/nonexistent-target.framework" "$release_app/Frameworks/Dangling.fra
 expect_unreadable "D-G3 dangling symlink under Frameworks" --release-app "$release_app"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=305
+expected_cases=306
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

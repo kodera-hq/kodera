@@ -1,22 +1,31 @@
 import AVKit
 import SwiftUI
 import KoderaClient
+import KoderaMedia
 
-/// Full voice channel sheet replacing `VoiceSoonSheet`.
+/// Full voice & video channel sheet.
 ///
-/// Displays live call state, participants with active speaker rings, audio output route picker
-/// (Speaker / Phone / Bluetooth / Wired + system AirPlay/Bluetooth picker), mute toggle, and leave.
+/// Displays adaptive video stage (grid, spotlight, receive-only screen share pinch-to-zoom),
+/// live call state, participants with active speaker rings, audio output route picker,
+/// camera controls (hidden when listen-only), mute toggle, and leave.
 struct VoiceCallSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.kodera) private var kodera
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @ObservedObject var callSession: VoiceCallSession
+    let videoTrackRegistry: LiveKitVideoTrackRegistry?
     let channelName: String
 
-    init(callSession: VoiceCallSession, channelName: String? = nil) {
+    init(
+        callSession: VoiceCallSession,
+        videoTrackRegistry: LiveKitVideoTrackRegistry? = nil,
+        channelName: String? = nil
+    ) {
         self.callSession = callSession
+        self.videoTrackRegistry = videoTrackRegistry
         self.channelName = channelName ?? callSession.target?.channelName ?? ""
     }
 
@@ -32,8 +41,25 @@ struct VoiceCallSheet: View {
                     errorBanner(for: failure)
                 }
 
+                if let videoProblem = callSession.videoProblem {
+                    KBanner(
+                        Text(LocalizedStringKey(Self.videoProblemKey(for: videoProblem))),
+                        tone: .warn,
+                        actionLabel: Text("kit.sheet.close"),
+                        announcesOnAppear: true,
+                        onAction: callSession.dismissVideoProblem
+                    )
+                }
+
                 if callSession.isListenOnly && callSession.isActive {
                     KBanner(Text("voice.listen_only_notice"), tone: .info)
+                }
+
+                if callSession.isActive && !callSession.videoFeeds.isEmpty {
+                    VideoStageView(
+                        callSession: callSession,
+                        videoTrackRegistry: videoTrackRegistry
+                    )
                 }
 
                 participantsSection(palette: palette)
@@ -210,12 +236,40 @@ struct VoiceCallSheet: View {
 
     @ViewBuilder
     private func activeControlsSection(palette: KoderaTokens.Palette) -> some View {
+        let isHeld = callSession.phase == .held
+        let canUseCamera = !callSession.isListenOnly && callSession.phase == .connected
+        let cameraOnOrStarting = callSession.cameraState != .off
+
         VStack(spacing: KoderaTokens.Space.s3) {
+            if !callSession.isListenOnly {
+                HStack(spacing: KoderaTokens.Space.s2) {
+                    cameraControlButton(
+                        titleKey: cameraOnOrStarting ? "voice.action_camera_off" : "voice.action_camera_on",
+                        systemImage: cameraOnOrStarting ? "video.fill" : "video.slash",
+                        isActive: cameraOnOrStarting,
+                        isLoading: callSession.cameraState == .starting,
+                        isEnabled: canUseCamera || cameraOnOrStarting,
+                        palette: palette
+                    ) {
+                        Task { await callSession.toggleCamera() }
+                    }
+
+                    if callSession.cameraState == .on {
+                        cameraFlipButton(
+                            isEnabled: !callSession.isFlippingCamera,
+                            palette: palette
+                        ) {
+                            Task { await callSession.flipCamera() }
+                        }
+                    }
+                }
+            }
+
             KButton(
                 callSession.isMuted ? Text("voice.action_unmute") : Text("voice.action_mute"),
                 variant: callSession.isMuted ? .primary : .secondary,
                 leadingIcon: callSession.isMuted ? .micOff : .mic,
-                isEnabled: !callSession.isListenOnly,
+                isEnabled: !callSession.isListenOnly && !isHeld,
                 fullWidth: true
             ) {
                 Task { await callSession.toggleMute() }
@@ -233,6 +287,86 @@ struct VoiceCallSheet: View {
                 }
             }
         }
+    }
+
+    private func cameraControlButton(
+        titleKey: LocalizedStringKey,
+        systemImage: String,
+        isActive: Bool,
+        isLoading: Bool,
+        isEnabled: Bool,
+        palette: KoderaTokens.Palette,
+        action: @escaping () -> Void
+    ) -> some View {
+        let colors = KButtonColors.resolve(
+            variant: isActive ? .primary : .secondary,
+            isEnabled: isEnabled,
+            palette: palette
+        )
+        let shape = RoundedRectangle(cornerRadius: KoderaTokens.Radius.md, style: .continuous)
+
+        return Button(action: action) {
+            ZStack {
+                HStack(spacing: KoderaTokens.Space.s2) {
+                    Image(systemName: systemImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: KoderaTokens.Mobile.Icon.md, height: KoderaTokens.Mobile.Icon.md)
+                        .accessibilityHidden(true)
+                    Text(titleKey)
+                        .multilineTextAlignment(.center)
+                }
+                .opacity(isLoading ? 0 : 1)
+
+                if isLoading {
+                    ProgressView()
+                        .tint(colors.foreground)
+                        .accessibilityHidden(true)
+                }
+            }
+            .koderaTextStyle(.headline)
+            .foregroundStyle(colors.foreground)
+            .padding(.horizontal, KoderaTokens.Space.s4)
+            .padding(.vertical, KoderaTokens.Space.s1)
+            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Mobile.Row.member)
+            .background(colors.background, in: shape)
+            .overlay {
+                if let border = colors.border {
+                    shape.strokeBorder(border, lineWidth: kodera.metrics.hairline(displayScale: displayScale))
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        // Keep tappable while `.starting` (isActive == true) so the user can cancel an in-flight camera start.
+        .disabled(!isEnabled)
+        .accessibilityLabel(Text(titleKey))
+    }
+
+    private func cameraFlipButton(
+        isEnabled: Bool,
+        palette: KoderaTokens.Palette,
+        action: @escaping () -> Void
+    ) -> some View {
+        let colors = KButtonColors.resolve(variant: .secondary, isEnabled: isEnabled, palette: palette)
+        let shape = RoundedRectangle(cornerRadius: KoderaTokens.Radius.md, style: .continuous)
+
+        return Button(action: action) {
+            Image(systemName: "arrow.triangle.2.circlepath.camera")
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: KoderaTokens.Mobile.Icon.md, height: KoderaTokens.Mobile.Icon.md)
+                .foregroundStyle(colors.foreground)
+                .frame(minWidth: KoderaTokens.Mobile.Row.member, minHeight: KoderaTokens.Mobile.Row.member)
+                .background(colors.background, in: shape)
+                .overlay {
+                    if let border = colors.border {
+                        shape.strokeBorder(border, lineWidth: kodera.metrics.hairline(displayScale: displayScale))
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .accessibilityLabel(Text("voice.action_camera_flip"))
     }
 
     @ViewBuilder
@@ -274,6 +408,14 @@ struct VoiceCallSheet: View {
         case .roomClosed: "voice.error_closed"
         case .elsewhere: "voice.error_elsewhere"
         case .microphoneDenied: "voice.error_microphone_denied"
+        }
+    }
+
+    static func videoProblemKey(for problem: VoiceVideoProblem) -> String {
+        switch problem {
+        case .cameraDenied: "voice.error_camera_denied"
+        case .cameraUnavailable: "voice.error_camera_unavailable"
+        case .cameraInUse: "voice.error_camera_in_use"
         }
     }
 }

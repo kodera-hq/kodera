@@ -62,7 +62,7 @@ struct VoiceCallBar: View {
                         accessibilityKey: callSession.isMuted ? "voice.action_unmute" : "voice.action_mute",
                         background: callSession.isMuted ? palette.onInverse : palette.inverse2,
                         foreground: callSession.isMuted ? palette.inverse : palette.onInverse,
-                        isEnabled: !callSession.isListenOnly
+                        isEnabled: !callSession.isListenOnly && callSession.phase != .held
                     ) {
                         Task { await callSession.toggleMute() }
                     }
