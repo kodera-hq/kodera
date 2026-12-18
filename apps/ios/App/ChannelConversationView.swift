@@ -7,13 +7,15 @@ import KoderaDomain
 struct ChannelConversationScope: Equatable, Hashable, Identifiable, Sendable {
     let organisationId: String
     let channelId: String
+    let directRoomId: String?
     let channelName: String
     let channelTopic: String
     let kind: WorkspaceChannelKind
     let isConfidential: Bool?
     let roomState: WorkspaceChannelRoomState
 
-    var id: String { "\(organisationId):\(channelId)" }
+    var isDirectMessage: Bool { directRoomId != nil }
+    var id: String { "\(organisationId):\(directRoomId ?? channelId)" }
 
     init?(organisationId: String, channel: WorkspaceChannel) {
         guard TrustPolicy.canonicalNonNilUUID(organisationId),
@@ -23,11 +25,28 @@ struct ChannelConversationScope: Equatable, Hashable, Identifiable, Sendable {
         }
         self.organisationId = organisationId
         self.channelId = channel.id
+        self.directRoomId = nil
         self.channelName = channel.name
         self.channelTopic = channel.topic
         self.kind = channel.kind
         self.roomState = channel.roomState
         self.isConfidential = channel.isConfidential
+    }
+
+    init?(organisationId: String, directRoomId: String, title: String, isConfidential: Bool? = false) {
+        guard TrustPolicy.canonicalNonNilUUID(organisationId),
+              DirectConversations.isMatrixRoomId(directRoomId) else {
+            return nil
+        }
+        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.organisationId = organisationId
+        self.channelId = directRoomId
+        self.directRoomId = directRoomId
+        self.channelName = cleaned.isEmpty ? directRoomId : cleaned
+        self.channelTopic = ""
+        self.kind = .text
+        self.roomState = .ready
+        self.isConfidential = isConfidential
     }
 }
 
@@ -63,6 +82,56 @@ final class ChannelConversationModel: ObservableObject {
     private let onMessagesChanged: () -> Void
     private var reducer: MatrixTimelineReducer
     @Published private var roomId: String?
+    var loadedRoomId: String? { roomId }
+    private final class UploadTicketState: @unchecked Sendable {
+        enum TicketOutcome {
+            case recorded
+            case cancelImmediately(String)
+            case alreadyClosed
+        }
+
+        private let lock = NSLock()
+        private var ticketId: String?
+        private var closed = false
+        private var cancelled = false
+
+        func recordTicket(_ id: String) -> TicketOutcome {
+            lock.withLock {
+                if closed { return .alreadyClosed }
+                if cancelled { return .cancelImmediately(id) }
+                ticketId = id
+                return .recorded
+            }
+        }
+
+        func markCancelled() -> String? {
+            lock.withLock {
+                cancelled = true
+                let id = ticketId
+                ticketId = nil
+                return id
+            }
+        }
+
+        func closeIfNotCancelled() -> Bool {
+            lock.withLock {
+                if cancelled { return false }
+                closed = true
+                ticketId = nil
+                return true
+            }
+        }
+    }
+
+    @Published private(set) var activeUploadTransactionIds: [String] = []
+    private var activeUploadCancels: [String: () -> Void] = [:]
+    private var activeUploadTickets: [String: String] = [:]
+    private var activeUploadStepBoxes: [String: UploadTicketState] = [:]
+    private var cancelledUploadTransactions: Set<String> = []
+    var inFlightUploadAttachmentId: String? {
+        activeUploadTransactionIds.last.flatMap { activeUploadTickets[$0] }
+    }
+    var canCancelInFlightUpload: Bool { !activeUploadTransactionIds.isEmpty && !fence.isInvalidated }
     private var requiresFullSync = false
     private var sinceToken: String?
     /// Every send not confirmed yet (sending or failed), with what Try again needs.
@@ -444,11 +513,19 @@ final class ChannelConversationModel: ObservableObject {
         loadFailed = false
         defer { isSyncing = false }
         do {
-            let bootstrapped = try await transport.bootstrapRoom(
-                organisationId: scope.organisationId,
-                channelId: scope.channelId,
-                allowsInteractiveFallback: allowsInteractiveFallback
-            )
+            let bootstrapped: (roomId: String, initialBatch: MatrixSyncBatch)
+            if let dmRoomId = scope.directRoomId {
+                bootstrapped = try await transport.bootstrapDirectRoom(
+                    roomId: dmRoomId,
+                    allowsInteractiveFallback: allowsInteractiveFallback
+                )
+            } else {
+                bootstrapped = try await transport.bootstrapRoom(
+                    organisationId: scope.organisationId,
+                    channelId: scope.channelId,
+                    allowsInteractiveFallback: allowsInteractiveFallback
+                )
+            }
             guard !fence.isInvalidated, !Task.isCancelled else { return false }
             if reducer.ownUserId != transport.ownUserId {
                 reducer = MatrixTimelineReducer(ownUserId: transport.ownUserId)
@@ -600,6 +677,77 @@ final class ChannelConversationModel: ObservableObject {
         stagedAttachments.remove(at: index)
     }
 
+    /// Cancels strictly an in-flight, uncompleted upload transaction on the MainActor.
+    /// Marks the transaction cancelled synchronously, cancels its task, removes active tracking,
+    /// clears its optimistic sending row, and fires best-effort DELETE for its uncompleted ticket.
+    func cancelInFlightUpload(transactionId: String? = nil) {
+        guard !fence.isInvalidated,
+              let targetTxn = transactionId ?? activeUploadTransactionIds.last else { return }
+        cancelledUploadTransactions.insert(targetTxn)
+        let boxTicket = activeUploadStepBoxes.removeValue(forKey: targetTxn)?.markCancelled()
+        let mapTicket = activeUploadTickets.removeValue(forKey: targetTxn)
+        let cancelUpload = activeUploadCancels.removeValue(forKey: targetTxn)
+        activeUploadTransactionIds.removeAll { $0 == targetTxn }
+        cancelUpload?()
+
+        // Remove the cancelled optimistic sending entry cleanly so it neither sends nor lingers.
+        reducer.markOptimisticFailed(transactionId: targetTxn)
+        _ = reducer.removeFailedOptimistic(transactionId: targetTxn)
+        outbounds.removeValue(forKey: targetTxn)
+        failedSends.remove(transactionId: targetTxn, organisationId: scope.organisationId, channelId: scope.channelId)
+        messages = reducer.messages
+
+        if let ticketId = boxTicket ?? mapTicket, let transport {
+            let orgId = scope.organisationId
+            launchFencedTask {
+                try? await transport.cancelAttachmentUpload(organisationId: orgId, attachmentId: ticketId)
+            }
+        }
+    }
+
+    /// Resolves short-lived download metadata for an ordinary attachment in this conversation.
+    func resolveAttachmentDownload(attachmentId: String) async throws -> AttachmentDownloadResolution {
+        guard !fence.isInvalidated, isConfidential == false, let transport else {
+            throw MatrixClientFailure.plaintextForbidden
+        }
+        return try await transport.resolveAttachmentDownload(
+            organisationId: scope.organisationId,
+            attachmentId: attachmentId
+        )
+    }
+
+    /// Downloads bounded, SHA-256-verified ordinary attachment bytes.
+    func downloadAttachmentBytes(
+        resolution: AttachmentDownloadResolution,
+        expectedSha256: String? = nil,
+        expectedSizeBytes: Int? = nil
+    ) async throws -> Data {
+        guard !fence.isInvalidated, isConfidential == false, let transport else {
+            throw MatrixClientFailure.plaintextForbidden
+        }
+        return try await transport.downloadAttachmentBytes(
+            resolution: resolution,
+            expectedSha256: expectedSha256,
+            expectedSizeBytes: expectedSizeBytes
+        )
+    }
+
+    /// Client-side search across currently loaded messages in this conversation (`B7`).
+    func searchLoadedMessages(query: String) -> MessageSearchResult {
+        let searchable = messages.map { message in
+            SearchableMessage(
+                id: message.key,
+                eventId: message.eventId,
+                body: message.body,
+                senderDisplayName: message.senderDisplayName,
+                attachmentFilenames: message.attachments.map(\.filename),
+                originServerTs: message.originServerTs,
+                isRedacted: message.isRedacted
+            )
+        }
+        return MessageSearchMatcher.searchMessages(searchable, query: query)
+    }
+
     func sendComposerMessage() async {
         guard canSend,
               let mintedTxn = (try? UuidV7Identifier.mint())?.description else {
@@ -662,6 +810,7 @@ final class ChannelConversationModel: ObservableObject {
         }
         // Tried again, it moves to the end of the timeline, after what arrived since it was written, with the
         // same key.
+        cancelledUploadTransactions.remove(transactionId)
         putBack(failed, as: .sending)
         messages = reducer.messages
         localSendScrollRevision &+= 1
@@ -802,6 +951,17 @@ final class ChannelConversationModel: ObservableObject {
         composerText = ""
         activeReplyTarget = nil
         stagedAttachments = []
+        for (_, cancelUpload) in activeUploadCancels {
+            cancelUpload()
+        }
+        activeUploadCancels.removeAll()
+        for (_, box) in activeUploadStepBoxes {
+            _ = box.markCancelled()
+        }
+        activeUploadStepBoxes.removeAll()
+        activeUploadTickets.removeAll()
+        activeUploadTransactionIds = []
+        cancelledUploadTransactions.removeAll()
         outbounds.removeAll()
         roomId = nil
         sinceToken = nil
@@ -841,22 +1001,136 @@ final class ChannelConversationModel: ObservableObject {
 
         var completedRefs = uploadedRefs
         var remainingPayloads = stagedPayloads
-        do {
-            while !remainingPayloads.isEmpty {
-                guard !fence.isInvalidated, !Task.isCancelled else { return }
-                let nextPayload = remainingPayloads[0]
-                let ref = try await transport.uploadAttachment(
-                    organisationId: scope.organisationId,
-                    channelId: scope.channelId,
-                    payload: nextPayload
-                )
-                guard !fence.isInvalidated, !Task.isCancelled else { return }
-                completedRefs.append(ref)
-                remainingPayloads.removeFirst()
-                // Kept as it goes: if the channel closes before the send ends, Try again does not upload it again.
-                updateOutbound(transactionId, stagedPayloads: remainingPayloads, uploadedRefs: completedRefs)
+
+        if !remainingPayloads.isEmpty {
+            enum UploadStepOutcome {
+                case succeeded([AttachmentMetadataRef], [AttachmentUploadPayload])
+                case failed(MatrixClientFailure, [AttachmentMetadataRef], [AttachmentUploadPayload])
+                case cancelled
             }
-            guard !fence.isInvalidated, !Task.isCancelled else { return }
+            let uploadTask = Task<UploadStepOutcome, Never> { @MainActor [weak self] in
+                guard let self else { return .cancelled }
+                var localCompleted = completedRefs
+                var localRemaining = remainingPayloads
+                do throws(MatrixClientFailure) {
+                    while !localRemaining.isEmpty {
+                        guard !self.fence.isInvalidated,
+                              !Task.isCancelled,
+                              !self.cancelledUploadTransactions.contains(transactionId) else {
+                            return .cancelled
+                        }
+                        let nextPayload = localRemaining[0]
+                        let stepBox = UploadTicketState()
+                        self.activeUploadStepBoxes[transactionId] = stepBox
+                        let orgId = self.scope.organisationId
+                        let onTicket: @Sendable (String) -> Void = { [weak self] ticketId in
+                            switch stepBox.recordTicket(ticketId) {
+                            case .alreadyClosed:
+                                return
+                            case let .cancelImmediately(cancelledTicketId):
+                                Task { @MainActor [weak self] in
+                                    guard let self, !self.fence.isInvalidated else { return }
+                                    self.launchFencedTask {
+                                        try? await transport.cancelAttachmentUpload(
+                                            organisationId: orgId,
+                                            attachmentId: cancelledTicketId
+                                        )
+                                    }
+                                }
+                            case .recorded:
+                                Task { @MainActor [weak self] in
+                                    guard let self,
+                                          !self.fence.isInvalidated,
+                                          !self.cancelledUploadTransactions.contains(transactionId),
+                                          self.activeUploadStepBoxes[transactionId] === stepBox else { return }
+                                    self.activeUploadTickets[transactionId] = ticketId
+                                }
+                            }
+                        }
+                        let ref: AttachmentMetadataRef
+                        if let dmRoomId = self.scope.directRoomId {
+                            ref = try await transport.uploadRoomAttachment(
+                                organisationId: orgId,
+                                roomId: dmRoomId,
+                                payload: nextPayload,
+                                onTicketCreated: onTicket
+                            )
+                        } else {
+                            ref = try await transport.uploadAttachment(
+                                organisationId: orgId,
+                                channelId: self.scope.channelId,
+                                payload: nextPayload,
+                                onTicketCreated: onTicket
+                            )
+                        }
+                        let stillEligible = stepBox.closeIfNotCancelled()
+                        if self.activeUploadStepBoxes[transactionId] === stepBox {
+                            self.activeUploadStepBoxes.removeValue(forKey: transactionId)
+                        }
+                        self.activeUploadTickets.removeValue(forKey: transactionId)
+                        guard stillEligible,
+                              !self.cancelledUploadTransactions.contains(transactionId),
+                              !Task.isCancelled,
+                              !self.fence.isInvalidated else {
+                            return .cancelled
+                        }
+                        localCompleted.append(ref)
+                        localRemaining.removeFirst()
+                        // Kept as it goes: if the channel closes before the send ends, Try again does not upload it again.
+                        self.updateOutbound(transactionId, stagedPayloads: localRemaining, uploadedRefs: localCompleted)
+                    }
+                    return .succeeded(localCompleted, localRemaining)
+                } catch {
+                    if let box = self.activeUploadStepBoxes.removeValue(forKey: transactionId) {
+                        _ = box.closeIfNotCancelled()
+                    }
+                    self.activeUploadTickets.removeValue(forKey: transactionId)
+                    return .failed(error, localCompleted, localRemaining)
+                }
+            }
+            activeUploadCancels[transactionId] = { uploadTask.cancel() }
+            if !activeUploadTransactionIds.contains(transactionId) {
+                activeUploadTransactionIds.append(transactionId)
+            }
+            let uploadOutcome = await withTaskCancellationHandler {
+                await uploadTask.value
+            } onCancel: {
+                uploadTask.cancel()
+            }
+            // Atomically close cancellation eligibility on MainActor BEFORE calling `sendMessage`.
+            activeUploadCancels.removeValue(forKey: transactionId)
+            activeUploadStepBoxes.removeValue(forKey: transactionId)
+            activeUploadTickets.removeValue(forKey: transactionId)
+            activeUploadTransactionIds.removeAll { $0 == transactionId }
+
+            guard !fence.isInvalidated,
+                  !Task.isCancelled,
+                  !cancelledUploadTransactions.contains(transactionId) else {
+                return
+            }
+            switch uploadOutcome {
+            case let .succeeded(doneRefs, doneRemaining):
+                completedRefs = doneRefs
+                remainingPayloads = doneRemaining
+            case let .failed(uploadError, doneRefs, doneRemaining):
+                guard !fence.isInvalidated,
+                      !Task.isCancelled,
+                      !cancelledUploadTransactions.contains(transactionId) else { return }
+                onTransportFailure(uploadError)
+                // Preserve already-completed refs so retrying multi-attachment sends never re-uploads completed items.
+                recordFailedSend(transactionId: transactionId, stagedPayloads: doneRemaining, uploadedRefs: doneRefs)
+                reducer.markOptimisticFailed(transactionId: transactionId)
+                messages = reducer.messages
+                return
+            case .cancelled:
+                return
+            }
+        }
+
+        do {
+            guard !fence.isInvalidated,
+                  !Task.isCancelled,
+                  !cancelledUploadTransactions.contains(transactionId) else { return }
             let eventId = try await transport.sendMessage(
                 roomId: currentRoomId,
                 transactionId: transactionId,
@@ -876,7 +1150,9 @@ final class ChannelConversationModel: ObservableObject {
             // Sent, it joins the channel's history; messages still unsent stay after it.
             applyFromServer([]) {}
         } catch {
-            guard !fence.isInvalidated, !Task.isCancelled else { return }
+            guard !fence.isInvalidated,
+                  !Task.isCancelled,
+                  !cancelledUploadTransactions.contains(transactionId) else { return }
             onTransportFailure(error)
             recordFailedSend(transactionId: transactionId, stagedPayloads: remainingPayloads, uploadedRefs: completedRefs)
             // The failure shows on the message row ("Not sent", Try again, Delete), never as a channel status.
@@ -1006,6 +1282,9 @@ final class ChannelConversationModel: ObservableObject {
 struct ChannelConversationView: View {
     @ObservedObject var model: ChannelConversationModel
     let onBack: () -> Void
+    var liveCanInvite: Bool = false
+    var onOpenInvite: (() -> Void)? = nil
+    var initialHighlightEventId: String? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.kodera) private var kodera
@@ -1026,6 +1305,11 @@ struct ChannelConversationView: View {
     @State private var actionMessageKey: String?
     @State private var copiedFromSheet = false
     @State private var copyToastID: UUID?
+    @State private var isSearchVisible = false
+    @State private var searchQuery = ""
+    @State private var pendingScrollTargetKey: String?
+    @State private var highlightedMessageKey: String?
+    @State private var previewingAttachment: AttachmentMetadataRef?
     /// VoiceOver focus on the timeline state, moved there after "Try again" so focus is not lost when the
     /// button it was on goes away.
     @AccessibilityFocusState private var focusedTimelineState: ChannelConversationModel.TimelinePlaceholder?
@@ -1083,9 +1367,28 @@ struct ChannelConversationView: View {
                 )
             }
         }
+        .sheet(item: $previewingAttachment) { attachment in
+            AttachmentPreviewSheet(
+                attachment: attachment,
+                resolve: { try await model.resolveAttachmentDownload(attachmentId: attachment.id) },
+                download: { resolution in
+                    try await model.downloadAttachmentBytes(
+                        resolution: resolution,
+                        expectedSizeBytes: attachment.sizeBytes
+                    )
+                },
+                onDismiss: { previewingAttachment = nil }
+            )
+            .kSheetChrome(detents: [.medium, .large])
+        }
         .onAppear {
             if model.isConfidential == false {
                 model.startSyncLoop()
+            }
+            if let eventId = initialHighlightEventId,
+               let match = model.messages.first(where: { $0.eventId == eventId }) {
+                pendingScrollTargetKey = match.key
+                highlightedMessageKey = match.key
             }
         }
         .onDisappear {
@@ -1121,6 +1424,23 @@ struct ChannelConversationView: View {
                     channelHeading
                 }
                 if model.hasLoaded {
+                    if model.isConfidential == false {
+                        KIconButton(
+                            .search,
+                            accessibilityLabel: Text("search.conversation_action"),
+                            isSelected: isSearchVisible
+                        ) {
+                            isSearchVisible.toggle()
+                            if !isSearchVisible { searchQuery = "" }
+                        }
+                    }
+                    if liveCanInvite, !model.scope.isDirectMessage, let onOpenInvite {
+                        KIconButton(
+                            .personPlus,
+                            accessibilityLabel: Text("invite.open_action"),
+                            action: onOpenInvite
+                        )
+                    }
                     if let actionKey, showsStandaloneAction, !dynamicTypeSize.isAccessibilitySize {
                         KButton(Text(LocalizedStringKey(actionKey)), variant: .secondary, size: .sm,
                                 isEnabled: !model.isSyncing, action: reloadTimeline)
@@ -1129,6 +1449,9 @@ struct ChannelConversationView: View {
                                     isEnabled: !model.isSyncing, action: reloadTimeline)
                     }
                 }
+            }
+            if isSearchVisible, model.isConfidential == false {
+                conversationSearchPanel
             }
             if dynamicTypeSize.isAccessibilitySize {
                 channelHeading
@@ -1153,9 +1476,68 @@ struct ChannelConversationView: View {
         .background(palette.surface)
     }
 
+    private var conversationSearchPanel: some View {
+        let searchResult = model.searchLoadedMessages(query: searchQuery)
+        let foldedCount = MessageSearchMatcher.foldForSearch(searchQuery)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ")).count
+        return VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+            KTextField(
+                text: $searchQuery,
+                accessibilityLabel: Text("search.conversation_placeholder"),
+                prompt: Text("search.conversation_placeholder"),
+                clearLabel: Text("input.clear"),
+                onClear: { searchQuery = "" },
+                submitLabel: .search,
+                focusOnAppear: true
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+
+            if foldedCount >= MessageSearchMatcher.minQueryLength {
+                if searchResult.matches.isEmpty {
+                    Text("search.no_results_title")
+                        .koderaTextStyle(.footnote)
+                        .foregroundStyle(palette.ink2)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
+                            ForEach(searchResult.matches) { match in
+                                Button {
+                                    isSearchVisible = false
+                                    pendingScrollTargetKey = match.id
+                                    highlightedMessageKey = match.id
+                                } label: {
+                                    VStack(alignment: .leading, spacing: KoderaTokens.Space.s1 / 2) {
+                                        Text(verbatim: match.senderDisplayName)
+                                            .koderaTextStyle(.caption)
+                                            .foregroundStyle(palette.accentInk)
+                                        Text(verbatim: MessageSearchMatcher.excerptOf(match.body))
+                                            .koderaTextStyle(.footnote)
+                                            .foregroundStyle(palette.ink)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                    .padding(KoderaTokens.Space.s2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .kHitTarget()
+                                    .background(palette.sunken, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 200)
+                }
+            }
+        }
+    }
+
     private var channelHeading: some View {
         HStack(alignment: .top, spacing: KoderaTokens.Space.s2) {
-            KIcon(model.isConfidential == true ? .lock : (model.scope.kind == .audio ? .voice : .hash), size: .sm)
+            KIcon(
+                model.isConfidential == true ? .lock : (model.scope.isDirectMessage ? .person : (model.scope.kind == .audio ? .voice : .hash)),
+                size: .sm
+            )
                 .foregroundStyle(palette.ink3)
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
                 Text(verbatim: model.scope.channelName)
@@ -1225,6 +1607,15 @@ struct ChannelConversationView: View {
                                 },
                                 onDeleteFailedSend: { txnId in
                                     model.deleteFailedMessage(transactionId: txnId)
+                                },
+                                isHighlighted: highlightedMessageKey == message.key,
+                                onOpenAttachment: (model.isConfidential == false && message.deliveryStatus == .sent && model.hasLiveTransport)
+                                    ? { ref in previewingAttachment = ref }
+                                    : nil,
+                                canCancelUpload: message.deliveryStatus == .sending
+                                    && message.transactionId.map { model.activeUploadTransactionIds.contains($0) } == true,
+                                onCancelUpload: { txnId in
+                                    model.cancelInFlightUpload(transactionId: txnId)
                                 }
                             )
                             .padding(.top, grouped ? KoderaTokens.Space.s1 : KoderaTokens.Space.s3)
@@ -1284,6 +1675,21 @@ struct ChannelConversationView: View {
             }
             .onChange(of: model.messages.isEmpty) { empty in
                 if empty { jumpState = ConversationJumpState() }
+            }
+            .onChange(of: pendingScrollTargetKey) { targetKey in
+                guard let targetKey else { return }
+                pendingScrollTargetKey = nil
+                withAnimation(Self.timelineSpring(reduceMotion: reduceMotion)) {
+                    proxy.scrollTo(targetKey, anchor: .center)
+                }
+            }
+            .onChange(of: model.messages.count) { _ in
+                if let eventId = initialHighlightEventId,
+                   highlightedMessageKey == nil,
+                   let match = model.messages.first(where: { $0.eventId == eventId }) {
+                    highlightedMessageKey = match.key
+                    proxy.scrollTo(match.key, anchor: .center)
+                }
             }
             .overlay(alignment: .bottomTrailing) {
                 if jumpState.shouldShowJumpButton, !model.messages.isEmpty {
@@ -1531,6 +1937,23 @@ struct ChannelConversationView: View {
                 .clipShape(RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
             }
 
+            if model.canCancelInFlightUpload {
+                HStack(spacing: KoderaTokens.Space.s2) {
+                    ProgressView()
+                        .tint(palette.action)
+                    Text("attachment.uploading_status")
+                        .koderaTextStyle(.caption)
+                        .foregroundStyle(palette.ink2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    KButton(Text("attachment.cancel_upload_action"), variant: .secondary, size: .sm) {
+                        model.cancelInFlightUpload()
+                    }
+                }
+                .padding(.horizontal, KoderaTokens.Space.s3)
+                .padding(.vertical, KoderaTokens.Space.s1)
+                .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
+            }
+
             if !model.stagedAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: KoderaTokens.Space.s2) {
@@ -1666,6 +2089,10 @@ struct ConversationMessageRow: View {
     let onSelectEmoji: (String) -> Void
     let onRetrySend: (String) -> Void
     let onDeleteFailedSend: (String) -> Void
+    var isHighlighted: Bool = false
+    var onOpenAttachment: ((AttachmentMetadataRef) -> Void)? = nil
+    var canCancelUpload: Bool = false
+    var onCancelUpload: ((String) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
@@ -1842,12 +2269,48 @@ struct ConversationMessageRow: View {
         if !message.attachments.isEmpty {
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
                 ForEach(message.attachments, id: \.id) { ref in
-                    Text(verbatim: "\(ref.contentType.isAudio ? "🎤" : "📎") \(ref.filename)")
-                        .font(NativeTypography.monoCaption)
-                        .foregroundStyle(palette.accentInk)
-                        .padding(.horizontal, KoderaTokens.Space.s3)
-                        .padding(.vertical, KoderaTokens.Space.s2)
-                        .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
+                    if let onOpenAttachment {
+                        Button {
+                            onOpenAttachment(ref)
+                        } label: {
+                            HStack(spacing: KoderaTokens.Space.s2) {
+                                Text(verbatim: "\(ref.contentType.isAudio ? "🎤" : "📎") \(ref.filename)")
+                                    .font(NativeTypography.monoCaption)
+                                    .foregroundStyle(palette.accentInk)
+                                    .lineLimit(1)
+                                Text(verbatim: AttachmentPreviewSheet.formattedSize(ref.sizeBytes))
+                                    .koderaTextStyle(.caption)
+                                    .foregroundStyle(palette.ink3)
+                            }
+                            .padding(.horizontal, KoderaTokens.Space.s3)
+                            .padding(.vertical, KoderaTokens.Space.s2)
+                            .kHitTarget()
+                            .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(verbatim: "\(ref.filename), \(AttachmentPreviewSheet.formattedSize(ref.sizeBytes))"))
+                    } else {
+                        Text(verbatim: "\(ref.contentType.isAudio ? "🎤" : "📎") \(ref.filename)")
+                            .font(NativeTypography.monoCaption)
+                            .foregroundStyle(palette.accentInk)
+                            .padding(.horizontal, KoderaTokens.Space.s3)
+                            .padding(.vertical, KoderaTokens.Space.s2)
+                            .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
+                    }
+                }
+                if canCancelUpload, let txnId = message.transactionId, let onCancelUpload {
+                    HStack(spacing: KoderaTokens.Space.s2) {
+                        ProgressView()
+                            .tint(palette.action)
+                        Text("attachment.uploading_status")
+                            .koderaTextStyle(.caption)
+                            .foregroundStyle(palette.ink2)
+                        Spacer(minLength: 0)
+                        KButton(Text("attachment.cancel_upload_action"), variant: .secondary, size: .sm) {
+                            onCancelUpload(txnId)
+                        }
+                    }
+                    .padding(.top, KoderaTokens.Space.s1)
                 }
             }
         }
@@ -1877,6 +2340,11 @@ struct ConversationMessageRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(isHighlighted ? KoderaTokens.Space.s2 : 0)
+        .background(
+            isHighlighted ? palette.accentSoft : Color.clear,
+            in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md)
+        )
         .contentShape(Rectangle())
         .offset(x: canReply ? swipeOffset : 0)
         .animation(swipeOffset == 0 ? ChannelConversationView.timelineSpring(reduceMotion: reduceMotion) : nil,

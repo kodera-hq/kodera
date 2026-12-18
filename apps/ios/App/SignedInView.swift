@@ -4,12 +4,15 @@ import KoderaAuth
 import KoderaClient
 import KoderaDomain
 
-/// The signed-in workspace shell: channels, `#proximity` and the member's profile, each in its own tab.
+/// The signed-in workspace shell: channels, direct messages, `#proximity`, and the member's profile.
 @MainActor
 struct SignedInView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.kodera) private var kodera
+    @Environment(\.locale) private var locale
     @State private var lastAnnouncement: String? = nil
+    @State private var isShowingWorkspaceSearch = false
+    @State private var activeInviteTarget: InviteTarget? = nil
 #if DEBUG
     @State private var isShowingDiagnostics = false
     @State private var presentedKeyBackup: KeyBackupModel? = nil
@@ -17,11 +20,25 @@ struct SignedInView: View {
     @ObservedObject var session: AppSessionModel
     @ObservedObject private var router: AppRouter
     @ObservedObject private var voiceCallSession: VoiceCallSession
+    @ObservedObject private var invitationsController: InvitationsController
+    @ObservedObject private var directMessagesController: DirectMessagesController
+    @ObservedObject private var workspaceSearchCache: WorkspaceSearchCache
+
+    private struct InviteTarget: Equatable, Identifiable {
+        let organisationId: String
+        let channelId: String?
+        let channelName: String?
+        let roomId: String?
+        var id: String { "\(organisationId):\(channelId ?? "workspace")" }
+    }
 
     init(session: AppSessionModel) {
         self.session = session
         self.router = session.router
         self.voiceCallSession = session.voiceCallSession
+        self.invitationsController = session.invitationsController
+        self.directMessagesController = session.directMessagesController
+        self.workspaceSearchCache = session.workspaceSearchCache
     }
 
     private var palette: KoderaTokens.Palette {
@@ -78,6 +95,134 @@ struct SignedInView: View {
             ConfidentialUnsupportedSheet(reason: prompt.reason, channelName: prompt.channelName)
                 .kSheetChrome()
         }
+        // Incoming invite deep links render whenever signed in, even before any workspace is joined!
+        .sheet(item: Binding(
+            get: { invitationsController.pendingIncomingInvite },
+            set: { if $0 == nil { invitationsController.dismissIncomingInvite() } }
+        )) { _ in
+            IncomingInviteSheet(
+                controller: invitationsController,
+                onConfirm: { await session.confirmIncomingInvite() },
+                onDismiss: { invitationsController.dismissIncomingInvite() }
+            )
+            .onAppear {
+                invitationsController.loadIncomingPreviewIfNeeded(client: session.makeInvitationsClient())
+            }
+            .kSheetChrome(detents: [.medium, .large])
+        }
+        .sheet(isPresented: $isShowingWorkspaceSearch) {
+            WorkspaceSearchSheet(
+                invalidationToken: "\(workspaceSearchCache.revision):\(session.searchInvalidationRevision):\(directMessagesController.membershipRevision)",
+                search: { query in await session.searchWorkspaceAsync(query: query) },
+                onSelectChannel: { channel in
+                    if case let .loaded(snapshot) = session.workspace {
+                        router.openChannel(channel, organisationId: snapshot.organisationId)
+                    }
+                },
+                onSelectDirect: { summary in
+                    if case let .loaded(snapshot) = session.workspace {
+                        router.openDirectMessage(
+                            roomId: summary.roomId,
+                            title: summary.name,
+                            organisationId: snapshot.organisationId
+                        )
+                    }
+                },
+                onSelectMessageHit: { hit in
+                    if hit.isDirect {
+                        router.openDirectMessage(
+                            roomId: hit.roomKey,
+                            title: hit.roomTitle,
+                            organisationId: hit.organisationId,
+                            highlightEventId: hit.message.eventId
+                        )
+                    } else if case let .loaded(snapshot) = session.workspace,
+                              let channel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
+                                .first(where: { $0.id == hit.roomKey }) {
+                        router.openChannel(channel, organisationId: hit.organisationId, highlightEventId: hit.message.eventId)
+                    }
+                },
+                onDismiss: { isShowingWorkspaceSearch = false }
+            )
+            .kSheetChrome(detents: [.medium, .large])
+        }
+        .sheet(item: $activeInviteTarget, onDismiss: {
+            invitationsController.clearLastCreatedLink()
+        }) { target in
+            let liveCanInvite = target.channelId.map {
+                session.liveCanInvite(organisationId: target.organisationId, channelId: $0)
+            } ?? session.liveWorkspaceCanInvite(organisationId: target.organisationId)
+            let liveCanManage = session.liveCanManageWorkspace(organisationId: target.organisationId)
+            let inviteLocale = locale.language.languageCode?.identifier == "fr" ? "fr" : "en"
+            InviteSheet(
+                controller: invitationsController,
+                organisationId: target.organisationId,
+                channelId: target.channelId,
+                channelName: target.channelName,
+                loadedRoomId: target.roomId,
+                liveCanInvite: liveCanInvite,
+                liveCanManageWorkspace: liveCanManage,
+                onLoad: {
+                    invitationsController.loadManagementLists(
+                        organisationId: target.organisationId,
+                        includeOrganisationInvitations: liveCanManage,
+                        client: session.makeInvitationsClient()
+                    )
+                },
+                onCreateLink: { hours, maxUses in
+                    await invitationsController.createWorkspaceLink(
+                        organisationId: target.organisationId,
+                        channelId: target.channelId,
+                        expiresInHours: hours,
+                        maxUses: maxUses,
+                        client: session.makeInvitationsClient()
+                    )
+                },
+                onRevokeLink: { linkId in
+                    await invitationsController.revokeWorkspaceLink(
+                        organisationId: target.organisationId,
+                        linkId: linkId,
+                        client: session.makeInvitationsClient()
+                    )
+                },
+                onSendEmail: { email, role in
+                    await invitationsController.sendEmailInvitation(
+                        organisationId: target.organisationId,
+                        email: email,
+                        role: role,
+                        locale: inviteLocale,
+                        client: session.makeInvitationsClient()
+                    )
+                },
+                onResendEmail: { invitationId in
+                    await invitationsController.resendOrganisationInvitation(
+                        invitationId: invitationId,
+                        client: session.makeInvitationsClient()
+                    )
+                },
+                onRevokeEmail: { invitationId in
+                    await invitationsController.revokeOrganisationInvitation(
+                        invitationId: invitationId,
+                        client: session.makeInvitationsClient()
+                    )
+                },
+                onInviteMemberToChannel: target.roomId == nil ? nil : { userId in
+                    await invitationsController.inviteMemberToChannel(
+                        roomId: target.roomId,
+                        userId: userId,
+                        transport: await session.resolveSharedDirectMessagesTransport(organisationId: target.organisationId)
+                    )
+                },
+                onDismiss: {
+                    invitationsController.clearLastCreatedLink()
+                    activeInviteTarget = nil
+                }
+            )
+            .onChange(of: target.id) { _ in
+                invitationsController.clearLastCreatedLink()
+            }
+            .kSheetChrome(detents: [.medium, .large])
+        }
     }
 
     private var workspaceShell: some View {
@@ -91,6 +236,15 @@ struct SignedInView: View {
             }
                 .tabItem { Label("workspace.tab_channels", systemImage: "bubble.left.and.bubble.right") }
                 .tag(AppTab.channels)
+            NavigationStack(path: $router.messagesPath) {
+                messagesTab
+                    .toolbar(.hidden, for: .navigationBar)
+                    .navigationDestination(for: AppRoute.self) { route in
+                        directMessageDestination(route)
+                    }
+            }
+                .tabItem { Label("workspace.tab_messages", systemImage: "message") }
+                .tag(AppTab.messages)
             NavigationStack {
                 proximityTab
                     .toolbar(.hidden, for: .navigationBar)
@@ -109,6 +263,11 @@ struct SignedInView: View {
         .toolbarBackground(.visible, for: .tabBar)
         .onAppear { announceStatus() }
         .onChange(of: announcementKey) { _ in announceStatus() }
+        .onChange(of: router.tab) { tab in
+            if tab == .messages {
+                session.refreshDirectMessages(allowsSignInPrompt: false)
+            }
+        }
     }
 
     @ViewBuilder
@@ -124,7 +283,24 @@ struct SignedInView: View {
             } else if let conversation = session.activeConversation,
                       conversation.scope.organisationId == ref.organisationId,
                       conversation.scope.channelId == ref.channelId {
-                ChannelConversationView(model: conversation, onBack: router.popChannel)
+                let liveCanInvite = session.liveCanInvite(
+                    organisationId: ref.organisationId,
+                    channelId: ref.channelId
+                )
+                ChannelConversationView(
+                    model: conversation,
+                    onBack: router.popChannel,
+                    liveCanInvite: liveCanInvite,
+                    onOpenInvite: {
+                        activeInviteTarget = InviteTarget(
+                            organisationId: ref.organisationId,
+                            channelId: ref.channelId,
+                            channelName: conversation.scope.channelName,
+                            roomId: conversation.loadedRoomId
+                        )
+                    },
+                    initialHighlightEventId: session.activeConversationHighlightEventId
+                )
                     .environment(\.safetyReportActions, SafetyReportActions(
                         revision: session.reportSendersRevision,
                         submission: { [weak session] message in
@@ -134,6 +310,31 @@ struct SignedInView: View {
                             session?.resolveReportSenderIfNeeded(for: message)
                         }
                     ))
+                    .background(ChannelBackGesture())
+                    .toolbar(.hidden, for: .navigationBar)
+                    .toolbar(.hidden, for: .tabBar)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func directMessageDestination(_ route: AppRoute) -> some View {
+        if case let .directMessage(ref) = route {
+            if let confidential = session.activeConfidentialConversation,
+               confidential.scope.organisationId == ref.organisationId,
+               confidential.scope.directRoomId == ref.roomId {
+                ConfidentialConversationView(model: confidential, onBack: router.popDirectMessage)
+                    .background(ChannelBackGesture())
+                    .toolbar(.hidden, for: .navigationBar)
+                    .toolbar(.hidden, for: .tabBar)
+            } else if let conversation = session.activeConversation,
+                      conversation.scope.organisationId == ref.organisationId,
+                      conversation.scope.directRoomId == ref.roomId {
+                ChannelConversationView(
+                    model: conversation,
+                    onBack: router.popDirectMessage,
+                    initialHighlightEventId: session.activeConversationHighlightEventId
+                )
                     .background(ChannelBackGesture())
                     .toolbar(.hidden, for: .navigationBar)
                     .toolbar(.hidden, for: .tabBar)
@@ -160,6 +361,9 @@ struct SignedInView: View {
 
     private var channelsTab: some View {
         let snapshot = session.presentationWorkspace
+        let liveWorkspaceCanInvite = snapshot.map {
+            session.liveWorkspaceCanInvite(organisationId: $0.organisationId)
+        } ?? false
         return ChannelListScreen(
             organisationName: session.presentationOrganisationName,
             snapshot: snapshot,
@@ -172,12 +376,55 @@ struct SignedInView: View {
             onRefresh: session.retryChannels,
             onOpenProximity: { router.tab = .aroundMe },
             onSignOutWorkspace: session.signOutWorkspace,
-            onOpenChannel: router.openChannel,
+            onOpenChannel: { channel, orgId in router.openChannel(channel, organisationId: orgId) },
             onEnterVoiceChannel: session.enterVoiceChannel,
             activeVoiceChannelId: voiceCallSession.isActive ? voiceCallSession.target?.channelId : nil,
-            confidentialChannelIds: snapshot.map(session.confidentialOrQuarantinedChannelIds(in:)) ?? []
+            confidentialChannelIds: snapshot.map(session.confidentialOrQuarantinedChannelIds(in:)) ?? [],
+            canInviteWorkspace: liveWorkspaceCanInvite,
+            onOpenWorkspaceInvite: snapshot.map { snap in
+                {
+                    activeInviteTarget = InviteTarget(
+                        organisationId: snap.organisationId,
+                        channelId: nil,
+                        channelName: nil,
+                        roomId: nil
+                    )
+                }
+            },
+            onOpenWorkspaceSearch: { isShowingWorkspaceSearch = true }
         )
         .id(snapshot?.organisationId)
+    }
+
+    // MARK: Messages
+
+    private var messagesTab: some View {
+        let orgId = session.presentationWorkspace?.organisationId
+        return DirectMessagesView(
+            controller: session.directMessagesController,
+            organisationId: orgId,
+            onRefresh: { session.refreshDirectMessages(allowsSignInPrompt: true) },
+            onOpenSearch: { isShowingWorkspaceSearch = true },
+            onOpenDirect: { summary in
+                guard let orgId else { return }
+                router.openDirectMessage(roomId: summary.roomId, title: summary.name, organisationId: orgId)
+            },
+            onStartDirect: { invitees in
+                await session.startDirectConversation(invitees: invitees)
+            },
+            onAcceptInvite: { invite in
+                await session.acceptDirectInvite(invite)
+            },
+            onDeclineInvite: { invite in
+                await session.declineDirectInvite(invite)
+            },
+            onSearchDirectory: { query in
+                session.searchDirectDirectory(query: query)
+            },
+            onClearDirectory: {
+                session.directMessagesController.clearDirectorySearch()
+            }
+        )
     }
 
     // MARK: Proximity

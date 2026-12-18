@@ -12,11 +12,36 @@ struct WorkspaceMenuSheet: View {
     let onRefresh: () -> Void
     let onOpenProximity: () -> Void
     let onSignOutWorkspace: () -> Void
+    var canInvite: Bool = false
+    var onOpenInvite: (() -> Void)? = nil
+    var onOpenSearch: (() -> Void)? = nil
 
     var body: some View {
         KSheetContainer(title: NSLocalizedString("workspace.menu_title", comment: ""), onDismiss: { dismiss() }) {
             workspaceCard
             KListGroup {
+                if let onOpenSearch {
+                    KSettingsRow(
+                        title: NSLocalizedString("search.workspace_title", comment: ""),
+                        icon: .search,
+                        accessory: .chevron
+                    ) {
+                        dismiss()
+                        onOpenSearch()
+                    }
+                    KListDivider()
+                }
+                if canInvite, let onOpenInvite {
+                    KSettingsRow(
+                        title: NSLocalizedString("invite.open_action", comment: ""),
+                        icon: .personPlus,
+                        accessory: .chevron
+                    ) {
+                        dismiss()
+                        onOpenInvite()
+                    }
+                    KListDivider()
+                }
                 KSettingsRow(
                     title: NSLocalizedString("workspace.refresh", comment: ""),
                     icon: .refresh,

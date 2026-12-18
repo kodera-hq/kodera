@@ -288,9 +288,8 @@ final class AppRouterAndDeepLinkTests: XCTestCase {
         let pending = router.pendingDeepLink
         for path in [
             "/invitations/accept/abc",
-            "/invitations/accept/22222222-2222-4222-8222-222222222222/atelier#secret-token",
-            "/join#invite-code",
             "/spaces/foo",
+            "/",
         ] {
             router.handleIncomingURL(try XCTUnwrap(URL(string: "https://app.kodera.test" + path)), allowedHosts: hosts)
             XCTAssertEqual(router.deepLinkNoticeKey, "deeplink.unsupported")
@@ -300,7 +299,7 @@ final class AppRouterAndDeepLinkTests: XCTestCase {
             XCTAssertNil(router.deepLinkNoticeKey)
         }
         // An unsupported link received before session entry survives reset(clearPending: false) across cold launch.
-        router.handleIncomingURL(try XCTUnwrap(URL(string: "https://app.kodera.test/invitations/accept/22222222-2222-4222-8222-222222222222/atelier#tok")), allowedHosts: hosts)
+        router.handleIncomingURL(try XCTUnwrap(URL(string: "https://app.kodera.test/invitations/accept/abc")), allowedHosts: hosts)
         router.reset(clearPending: false)
         XCTAssertEqual(router.deepLinkNoticeKey, "deeplink.unsupported")
         XCTAssertEqual(router.pendingDeepLink, pending)

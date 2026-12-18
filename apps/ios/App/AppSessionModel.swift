@@ -117,6 +117,21 @@ final class AppSessionModel: ObservableObject {
     @Published private(set) var activeConversation: ChannelConversationModel?
     @Published private(set) var activeConfidentialConversation: ConfidentialConversationModel?
     @Published var confidentialUnsupportedPrompt: ConfidentialUnsupportedPrompt?
+    @Published private(set) var activeConversationHighlightEventId: String?
+    @Published private(set) var activeMatrixCapabilities: MatrixCapabilities = .failClosed
+    @Published private(set) var searchInvalidationRevision: UInt64 = 0
+    private var capabilitiesRequestGeneration: UInt64 = 0
+    private var directRefreshBootstrapTask: Task<Void, Never>?
+    private var pendingDirectOpenTask: Task<Void, Never>?
+    private var pendingDirectOpenGeneration: UInt64 = 0
+    var currentWorkspaceOperationFence: SessionFence { workspaceOperationFence }
+    private var workspaceOperationFence = SessionFence()
+    private var workspaceOperationParentRegistration: (fence: SessionFence, token: UUID?)?
+    private let coreChannelRoomRegistry = CoreChannelRoomRegistry()
+    private var lastConfirmedAuthorityLostState = false
+    let directMessagesController = DirectMessagesController()
+    let invitationsController = InvitationsController()
+    let workspaceSearchCache = WorkspaceSearchCache()
     var activeChannelScope: ChannelConversationScope? {
         activeConfidentialConversation?.scope ?? activeConversation?.scope
     }
@@ -220,6 +235,7 @@ final class AppSessionModel: ObservableObject {
                 disconnectVoiceCallForAccountBoundary()
                 closeChannel()
                 confidentialBoundaryTracker.clear()
+                resetParityControllers(clearPendingIncoming: true)
             }
         }
     }
@@ -317,6 +333,10 @@ final class AppSessionModel: ObservableObject {
         self.matrixAccessEndedAccounts = MatrixAccessEndedAccounts(store: matrixAccessEndedStore)
         let sessionFence = SessionFence()
         self.activeSessionFence = sessionFence
+        let wsFence = SessionFence()
+        let wsReg = sessionFence.registerCancellation { wsFence.invalidate() }
+        self.workspaceOperationFence = wsFence
+        self.workspaceOperationParentRegistration = (sessionFence, wsReg)
         self.failedSends = FailedSendStore(fence: sessionFence)
         let (reportedEnds, sessionEnds) = AsyncStream.makeStream(of: UInt64.self)
         self.sessionEnds = sessionEnds
@@ -341,8 +361,23 @@ final class AppSessionModel: ObservableObject {
             self?.presentationOrganisationName = state.presentationOrganisationName
             self?.member = state.member
             self?.workspace = state.workspace
+            if let self, Self.workspaceAuthorityConfirmedLost(state) {
+                self.retireWorkspaceParityOnConfirmedAuthorityLoss()
+            }
             if let self, case let .loaded(snapshot) = state.workspace {
+                self.lastConfirmedAuthorityLostState = false
+                self.searchInvalidationRevision &+= 1
                 self.observeWorkspaceConfidentialBoundaries(snapshot)
+                // Only channels explicitly confirmed ordinary (`isConfidential == false`) remain searchable.
+                let ordinaryActiveChannelIds = Set(
+                    (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
+                        .filter { $0.lifecycle == .active && $0.isConfidential == false }
+                        .map(\.id)
+                )
+                self.workspaceSearchCache.reconcileActiveRooms(
+                    organisationId: snapshot.organisationId,
+                    activeChannelIds: ordinaryActiveChannelIds
+                )
                 if let activeVoiceOrg = self.voiceCallSession.target?.organisationId,
                    activeVoiceOrg != snapshot.organisationId {
                     self.disconnectVoiceCallForAccountBoundary()
@@ -384,6 +419,7 @@ final class AppSessionModel: ObservableObject {
                             isConfidential: channel.isConfidential
                         )
                         if case let .quarantined(reason) = boundary {
+                            self.workspaceSearchCache.evictRoom(organisationId: snapshot.organisationId, roomKey: channel.id)
                             confidential.applyQuarantine(reason)
                         }
                     }
@@ -392,7 +428,7 @@ final class AppSessionModel: ObservableObject {
             if let self, let conversation = self.activeConversation {
                 if Self.conversationAuthorityLost(scope: conversation.scope, state: state) {
                     self.closeChannel()
-                } else if case let .loaded(snapshot) = state.workspace {
+                } else if !conversation.scope.isDirectMessage, case let .loaded(snapshot) = state.workspace {
                     let channels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
                     if let channel = channels.first(where: { $0.id == conversation.scope.channelId }) {
                         let boundary = self.confidentialBoundaryTracker.observeChannel(
@@ -404,6 +440,7 @@ final class AppSessionModel: ObservableObject {
                             // P0: Always revoke plaintext and tear down activeConversation BEFORE
                             // attempting confidential replacement so an early return in openChannel
                             // (e.g. setup not ready) never leaves a plaintext composer/transport live.
+                            self.workspaceSearchCache.evictRoom(organisationId: snapshot.organisationId, roomKey: channel.id)
                             self.revokeAndClearPlaintextConversation()
                             self.openChannel(channel, organisationId: snapshot.organisationId)
                             if self.activeConfidentialConversation == nil {
@@ -521,6 +558,7 @@ final class AppSessionModel: ObservableObject {
         await voiceCallSession.disconnectForAccountBoundary()
         isPresentingVoiceCallSheet = false
         closeChannel()
+        resetParityControllers(clearPendingIncoming: true)
         handleScenePhase(.background)
         let startTask = workspaceMatrixStart?.task
         let maintenanceTask = foregroundMaintenance
@@ -559,6 +597,7 @@ final class AppSessionModel: ObservableObject {
         disconnectVoiceCallForAccountBoundary()
         rotateSessionFence()
         closeChannel()
+        resetParityControllers(clearPendingIncoming: true)
     }
 
     var canSignIn: Bool {
@@ -2266,7 +2305,11 @@ final class AppSessionModel: ObservableObject {
         }
         conversationParentRegistration = (activeSessionFence, parentFenceToken)
         activeConfidentialConversation = confidentialModel
-        router.conversationOpened(ChannelRef(organisationId: scope.organisationId, channelId: scope.channelId))
+        if let dmRoomId = scope.directRoomId {
+            router.directMessageOpened(DirectMessageRef(organisationId: scope.organisationId, roomId: dmRoomId))
+        } else {
+            router.conversationOpened(ChannelRef(organisationId: scope.organisationId, channelId: scope.channelId))
+        }
     }
 
     private func consumeMatrixEncryptionEvidence(
@@ -2283,10 +2326,11 @@ final class AppSessionModel: ObservableObject {
         let observedEncrypted = batch.encryptedRooms.contains(roomId) || algorithm != nil || hasEncryptedTimelineEvent
         guard observedEncrypted else { return }
 
+        let boundaryKey = scope.directRoomId ?? scope.channelId
         let boundary = confidentialBoundaryTracker.observeChannel(
             organisationId: scope.organisationId,
-            channelId: scope.channelId,
-            isConfidential: scope.isConfidential,
+            channelId: boundaryKey,
+            isConfidential: scope.isDirectMessage ? true : scope.isConfidential,
             algorithm: algorithm,
             encrypted: true
         )
@@ -2297,15 +2341,16 @@ final class AppSessionModel: ObservableObject {
         )
         let unsupported = confidentialBoundaryTracker.unsupportedReason(
             organisationId: scope.organisationId,
-            channelId: scope.channelId
+            channelId: boundaryKey
         ) ?? ConfidentialBoundaryTracker.unsupportedReason(forAlgorithm: algorithm)
         if activeConversation?.scope == scope {
+            workspaceSearchCache.evictRoom(organisationId: scope.organisationId, roomKey: boundaryKey)
             revokeAndClearPlaintextConversation()
             activateConfidentialConversation(scope: scope, boundary: boundary, unsupportedReason: unsupported)
         }
     }
 
-    func openChannel(_ channel: WorkspaceChannel, organisationId: String) {
+    func openChannel(_ channel: WorkspaceChannel, organisationId: String, highlightEventId: String? = nil) {
         guard case .signedIn = phase, !workspaceIsSignedOut(organisationId),
               case .loaded = member,
               case let .loaded(snapshot) = workspace,
@@ -2326,11 +2371,14 @@ final class AppSessionModel: ObservableObject {
             organisationId: organisationId,
             channelId: currentChannel.id
         )
+        cancelPendingDirectOpen()
         revokeAndClearPlaintextConversation()
         activeConfidentialConversation?.wipeAndClose()
         activeConfidentialConversation = nil
+        activeConversationHighlightEventId = highlightEventId
 
         if !boundary.permitsPlaintext || stickyUnsupported != nil {
+            workspaceSearchCache.evictRoom(organisationId: organisationId, roomKey: currentChannel.id)
             activateConfidentialConversation(
                 scope: scope,
                 boundary: boundary,
@@ -2370,6 +2418,7 @@ final class AppSessionModel: ObservableObject {
             onTransportFailure: { [weak self] failure in
                 guard !conversationFence.isInvalidated else { return }
                 if failure == .accessEnded {
+                    self?.workspaceSearchCache.evictRoom(organisationId: scope.organisationId, roomKey: scope.channelId)
                     self?.resetReportSenderResolution()
                     self?.activeConfidentialConversation?.handleAccessEnded()
                 }
@@ -2403,20 +2452,79 @@ final class AppSessionModel: ObservableObject {
                 }
             },
             onMessagesChanged: { [weak self] in
-                guard !conversationFence.isInvalidated else { return }
-                self?.resolveActiveConversationReportSenders()
+                guard let self, !conversationFence.isInvalidated else { return }
+                self.resolveActiveConversationReportSenders()
+                if let current = self.activeConversation, current.scope == scope {
+                    self.workspaceSearchCache.recordOrdinaryMessages(
+                        organisationId: scope.organisationId,
+                        roomKey: scope.channelId,
+                        roomTitle: scope.channelName,
+                        isDirect: false,
+                        isConfidential: current.isConfidential,
+                        boundary: self.confidentialBoundaryTracker,
+                        messages: current.messages
+                    )
+                }
             },
             exchangeNoticeKey: exchangeNoticeKey
         )
         router.conversationOpened(ChannelRef(organisationId: organisationId, channelId: currentChannel.id))
     }
 
+    static func workspaceAuthorityConfirmedLost(_ state: OrganisationChannelsLoader.State) -> Bool {
+        state.member == .unavailable(.noOrganisationYet)
+            || state.workspace == .unavailable(.forbidden)
+            || state.workspace == .unavailable(.notFound)
+            || state.workspace == .targetUnavailable
+    }
+
+    /// Rotates `workspaceOperationFence` (fencing all workspace-level Matrix requests & transport installs)
+    /// and links the new fence as a child of `activeSessionFence`.
+    @discardableResult
+    private func rotateWorkspaceOperationFence() -> SessionFence {
+        if let reg = workspaceOperationParentRegistration {
+            reg.fence.unregisterCancellation(reg.token)
+            workspaceOperationParentRegistration = nil
+        }
+        let retiring = workspaceOperationFence
+        let next = SessionFence()
+        let token = activeSessionFence.registerCancellation {
+            next.invalidate()
+        }
+        workspaceOperationFence = next
+        workspaceOperationParentRegistration = (activeSessionFence, token)
+        retiring.invalidate()
+        return retiring
+    }
+
+    /// Centralizes confirmed workspace authority loss retirement (transition-only):
+    /// rotates `workspaceOperationFence` to cancel outstanding workspace Matrix work, clears
+    /// Core-channel room bindings, DMs, search cache, workspace-scoped invitations, and capabilities,
+    /// while ALWAYS preserving account-level `pendingIncomingInvite` and never firing twice across
+    /// repeated reloads in the same lost state.
+    private func retireWorkspaceParityOnConfirmedAuthorityLoss() {
+        guard !lastConfirmedAuthorityLostState else { return }
+        lastConfirmedAuthorityLostState = true
+        rotateWorkspaceOperationFence()
+        coreChannelRoomRegistry.clear()
+        workspaceMatrixStart?.task.cancel()
+        workspaceMatrixStart = nil
+        workspaceMatrixTransport = nil
+        resolvedTenantSlug = nil
+        workspaceMessages = .idle
+        // Incoming invitations belong to the signed-in account, not the lost workspace.
+        resetParityControllers(clearPendingIncoming: false)
+        searchInvalidationRevision &+= 1
+    }
+
     static func conversationAuthorityLost(scope: ChannelConversationScope, state: OrganisationChannelsLoader.State) -> Bool {
         if state.member == .unavailable(.noOrganisationYet) { return true }
         if case let .loaded(snapshot) = state.workspace {
+            if snapshot.organisationId != scope.organisationId { return true }
+            // Direct messages are Matrix rooms, not Core channel UUIDs: workspace refresh must NEVER close an active DM.
+            if scope.isDirectMessage { return false }
             let channels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
-            return snapshot.organisationId != scope.organisationId ||
-                !channels.contains(where: { $0.id == scope.channelId && $0.lifecycle == .active })
+            return !channels.contains(where: { $0.id == scope.channelId && $0.lifecycle == .active })
         }
         // Reloading and transient failures preserve drafts; confirmed access loss clears them.
         return state.workspace == .unavailable(.forbidden) || state.workspace == .unavailable(.notFound) || state.workspace == .targetUnavailable
@@ -2438,10 +2546,12 @@ final class AppSessionModel: ObservableObject {
     }
 
     func closeChannel() {
+        cancelPendingDirectOpen()
         nativeCalls?.stop(); nativeCalls = nil
         resetReportSenderResolution()
         activeConversation?.clear()
         activeConversation = nil
+        activeConversationHighlightEventId = nil
         activeConfidentialConversation?.wipeAndClose()
         activeConfidentialConversation = nil
         activeMatrixTransport = nil
@@ -2464,14 +2574,543 @@ final class AppSessionModel: ObservableObject {
         if case .signedIn = phase { isSignedIn = true } else { isSignedIn = false }
         router.reset(clearPending: isSignedIn && !preservingPendingDeepLink)
         activeSessionFence = SessionFence()
+        lastConfirmedAuthorityLostState = false
+        rotateWorkspaceOperationFence()
+        coreChannelRoomRegistry.clear()
         // The workspace start is fenced by the retiring session: it stops with it.
         workspaceMatrixStart = nil
         workspaceMatrixTransport = nil
         resolvedTenantSlug = nil
         workspaceMessages = .idle
+        resetParityControllers(clearPendingIncoming: !preservingPendingDeepLink)
+        searchInvalidationRevision &+= 1
         retiring.invalidate()
         replaceFailedSends()
         return retiring
+    }
+
+    private func cancelPendingDirectOpen() {
+        pendingDirectOpenGeneration &+= 1
+        pendingDirectOpenTask?.cancel()
+        pendingDirectOpenTask = nil
+    }
+
+    /// Resets all mobile parity controllers (DMs, pending DM invites, search cache, invitations, capabilities)
+    /// at every sign-out, workspace sign-out, account deletion, owner retirement, and authority boundary.
+    func resetParityControllers(clearPendingIncoming: Bool = true) {
+        cancelPendingDirectOpen()
+        directRefreshBootstrapTask?.cancel()
+        directRefreshBootstrapTask = nil
+        capabilitiesRequestGeneration &+= 1
+        directMessagesController.resetAll()
+        workspaceSearchCache.clearAll()
+        invitationsController.resetAll(clearPendingIncoming: clearPendingIncoming)
+        activeMatrixCapabilities = .failClosed
+    }
+
+    // MARK: - B3 Live Capabilities, B6 Direct Messages, B7 Workspace Search & B14 Invitations
+
+    /// Reads live per-channel `canInvite` from the latest `WorkspaceSnapshot` (fail-closed `false`).
+    func liveCanInvite(organisationId: String, channelId: String) -> Bool {
+        guard case let .loaded(snapshot) = workspace,
+              snapshot.organisationId == organisationId else { return false }
+        let channels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
+        guard let channel = channels.first(where: { $0.id == channelId && $0.lifecycle == .active }) else {
+            return false
+        }
+        return channel.effectiveCanInvite
+    }
+
+    /// Reads live workspace `canInvite` from the latest `WorkspaceSnapshot` (fail-closed `false`).
+    func liveWorkspaceCanInvite(organisationId: String) -> Bool {
+        guard case let .loaded(snapshot) = workspace,
+              snapshot.organisationId == organisationId else { return false }
+        return snapshot.effectiveCanInvite
+    }
+
+    /// Reads live workspace `canManageWorkspace` from the latest `WorkspaceSnapshot` (fail-closed `false`).
+    func liveCanManageWorkspace(organisationId: String) -> Bool {
+        guard case let .loaded(snapshot) = workspace,
+              snapshot.organisationId == organisationId else { return false }
+        return snapshot.effectiveCanManageWorkspace
+    }
+
+    func makeInvitationsClient() -> CoreInvitationsClient? {
+        guard let requester = core?.requester else { return nil }
+        return CoreInvitationsClient(requester: requester, loopback: AppConfiguration.loopback)
+    }
+
+    func receiveIncomingInvite(_ invite: PendingIncomingInvite) {
+        guard case .signedIn = phase else { return }
+        invitationsController.queueIncomingInvite(invite, client: makeInvitationsClient())
+    }
+
+    func confirmIncomingInvite() async {
+        await invitationsController.confirmIncomingInvite(client: makeInvitationsClient()) { [weak self] organisationId in
+            guard let self else { return }
+            self.selectOrganisation(id: organisationId)
+        }
+    }
+
+    /// Reuses the single workspace Matrix transport (fenced by `workspaceOperationFence`) so workspace start,
+    /// DM overview, DM conversation bootstrap, and directory search share one session/token transport and
+    /// refresh-token rotations never race.
+    func sharedDirectMessagesTransport(organisationId: String) -> MatrixChannelConversationTransport? {
+        if let existing = workspaceMatrixTransport,
+           !workspaceOperationFence.isInvalidated,
+           channels.loadedOrganisation?.id == organisationId {
+            return existing
+        }
+        // While `startWorkspaceMessages` is resolving and creating the single workspace transport,
+        // return `nil` so async callers coalesce via `resolveSharedDirectMessagesTransport` instead of
+        // spinning up a competing transport.
+        if workspaceMatrixStart?.organisationId == organisationId {
+            return nil
+        }
+        guard case .signedIn = phase, !workspaceIsSignedOut(organisationId),
+              !workspaceOperationFence.isInvalidated,
+              case .loaded = member,
+              case let .loaded(snapshot) = workspace,
+              snapshot.organisationId == organisationId else { return nil }
+        let fence = workspaceOperationFence
+        let homeserver: HomeserverSource
+        if matrixSessionExchange.isEnabled {
+            homeserver = .tenant { [weak self] () async throws(MatrixClientFailure) -> String in
+                guard let self else { throw .signedOut }
+                return try await self.workspaceTenantSlug(organisationId: organisationId, fence: fence)
+            }
+        } else {
+            homeserver = .organisation
+        }
+        let created = makeMatrixTransport(
+            organisationId: organisationId,
+            fence: fence,
+            accountFence: signInFence,
+            homeserver: homeserver
+        )
+        if let created, !fence.isInvalidated {
+            workspaceMatrixTransport = created
+        }
+        return created
+    }
+
+    /// Coalesces with an in-flight `startWorkspaceMessages` before reusing or creating the single
+    /// workspace Matrix transport.
+    func resolveSharedDirectMessagesTransport(organisationId: String) async -> MatrixChannelConversationTransport? {
+        let fence = workspaceOperationFence
+        var awaitedStartIds: Set<UUID> = []
+        while !Task.isCancelled, !fence.isInvalidated {
+            if let start = workspaceMatrixStart,
+               start.organisationId == organisationId,
+               awaitedStartIds.insert(start.id).inserted {
+                _ = await Self.firstValue(of: start.task, fence: fence)
+                continue
+            }
+            if let existing = workspaceMatrixTransport,
+               channels.loadedOrganisation?.id == organisationId {
+                return existing
+            }
+            break
+        }
+        guard !Task.isCancelled, !fence.isInvalidated else { return nil }
+        return sharedDirectMessagesTransport(organisationId: organisationId)
+    }
+
+    /// Pure read-only lookup for whether a DM room is protected, quarantined, or uses unsupported encryption.
+    /// DMs have no Core confidentiality marker, so NEVER call `observeChannel(..., isConfidential: false)` on a DM.
+    func isDirectRoomProtected(organisationId: String, roomId: String) -> Bool {
+        confidentialBoundaryTracker.isProtected(organisationId: organisationId, channelId: roomId)
+            || confidentialBoundaryTracker.quarantineReason(organisationId: organisationId, channelId: roomId) != nil
+            || confidentialBoundaryTracker.unsupportedReason(organisationId: organisationId, channelId: roomId) != nil
+    }
+
+    /// Records positive Matrix encryption/confidentiality evidence observed on a DM room and evicts search cache.
+    func observeDirectEncryptedBoundary(
+        organisationId: String,
+        roomId: String,
+        algorithm: String?
+    ) {
+        _ = confidentialBoundaryTracker.observeChannel(
+            organisationId: organisationId,
+            channelId: roomId,
+            isConfidential: true,
+            algorithm: algorithm,
+            encrypted: true
+        )
+        workspaceSearchCache.evictRoom(organisationId: organisationId, roomKey: roomId)
+    }
+
+    func refreshDirectMessages(allowsSignInPrompt: Bool = false) {
+        guard case .signedIn = phase, case .loaded = member,
+              case let .loaded(snapshot) = workspace,
+              snapshot.setup.state == .ready else { return }
+        let orgId = snapshot.organisationId
+        let fence = workspaceOperationFence
+        directRefreshBootstrapTask?.cancel()
+        if let transport = sharedDirectMessagesTransport(organisationId: orgId) {
+            runDirectMessagesRefresh(
+                organisationId: orgId,
+                transport: transport,
+                allowsSignInPrompt: allowsSignInPrompt,
+                fence: fence
+            )
+            return
+        }
+        directRefreshBootstrapTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let transport = await self.resolveSharedDirectMessagesTransport(organisationId: orgId),
+                  !fence.isInvalidated, !Task.isCancelled else { return }
+            self.runDirectMessagesRefresh(
+                organisationId: orgId,
+                transport: transport,
+                allowsSignInPrompt: allowsSignInPrompt,
+                fence: fence
+            )
+        }
+    }
+
+    private func runDirectMessagesRefresh(
+        organisationId: String,
+        transport: MatrixChannelConversationTransport,
+        allowsSignInPrompt: Bool,
+        fence: SessionFence
+    ) {
+        directMessagesController.refresh(
+            organisationId: organisationId,
+            transport: transport,
+            allowsSignInPrompt: allowsSignInPrompt,
+            onObserveEncryptedRoom: { [weak self] orgId, roomId, algorithm in
+                self?.observeDirectEncryptedBoundary(
+                    organisationId: orgId,
+                    roomId: roomId,
+                    algorithm: algorithm
+                )
+            },
+            isRoomConfidential: { [weak self] orgId, roomId in
+                guard let self else { return true }
+                return self.isDirectRoomProtected(organisationId: orgId, roomId: roomId)
+            },
+            onDirectRoomsChanged: { [weak self] orgId, activeDirectRoomIds, leftRoomIds in
+                guard let self else { return }
+                for leftRoom in leftRoomIds {
+                    self.workspaceSearchCache.evictRoom(organisationId: orgId, roomKey: leftRoom)
+                }
+                self.workspaceSearchCache.reconcileActiveRooms(
+                    organisationId: orgId,
+                    joinedDirectRoomIds: activeDirectRoomIds
+                )
+            }
+        )
+        capabilitiesRequestGeneration &+= 1
+        let requestGen = capabilitiesRequestGeneration
+        Task { @MainActor [weak self] in
+            guard let self, !fence.isInvalidated, self.capabilitiesRequestGeneration == requestGen else { return }
+            let caps = (try? await transport.fetchCapabilities()) ?? .failClosed
+            guard !fence.isInvalidated, self.capabilitiesRequestGeneration == requestGen else { return }
+            self.activeMatrixCapabilities = caps
+        }
+    }
+
+    func openDirectMessage(
+        roomId: String,
+        title: String,
+        organisationId: String,
+        highlightEventId: String? = nil
+    ) {
+        guard case .signedIn = phase, !workspaceIsSignedOut(organisationId),
+              case .loaded = member,
+              case let .loaded(snapshot) = workspace,
+              snapshot.organisationId == organisationId,
+              snapshot.setup.state == .ready else { return }
+        cancelPendingDirectOpen()
+
+        let summaryConfidential = directMessagesController.summaries.first(where: { $0.roomId == roomId })?.isConfidential == true
+        let initialProtected = summaryConfidential
+            || isDirectRoomProtected(organisationId: organisationId, roomId: roomId)
+        if !initialProtected, conversationTransportFactory == nil {
+            let resolved = sharedDirectMessagesTransport(organisationId: organisationId)
+            if resolved == nil, workspaceMatrixStart?.organisationId == organisationId {
+                let sessionFence = activeSessionFence
+                let wsFence = workspaceOperationFence
+                pendingDirectOpenGeneration &+= 1
+                let openGen = pendingDirectOpenGeneration
+                pendingDirectOpenTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let awaitedTransport = await self.resolveSharedDirectMessagesTransport(organisationId: organisationId)
+                    guard !Task.isCancelled,
+                          self.pendingDirectOpenGeneration == openGen,
+                          !sessionFence.isInvalidated,
+                          !wsFence.isInvalidated,
+                          case .signedIn = self.phase,
+                          !self.workspaceIsSignedOut(organisationId),
+                          case .loaded = self.member,
+                          case let .loaded(currentSnapshot) = self.workspace,
+                          currentSnapshot.organisationId == organisationId,
+                          currentSnapshot.setup.state == .ready else { return }
+                    self.pendingDirectOpenTask = nil
+                    self.installDirectConversation(
+                        roomId: roomId,
+                        title: title,
+                        organisationId: organisationId,
+                        highlightEventId: highlightEventId,
+                        transport: awaitedTransport
+                    )
+                }
+                return
+            }
+            installDirectConversation(
+                roomId: roomId,
+                title: title,
+                organisationId: organisationId,
+                highlightEventId: highlightEventId,
+                transport: resolved
+            )
+            return
+        }
+
+        let transport: (any ChannelConversationTransport)?
+        if let customFactory = conversationTransportFactory,
+           let scope = ChannelConversationScope(
+               organisationId: organisationId,
+               directRoomId: roomId,
+               title: title,
+               isConfidential: initialProtected
+           ) {
+            transport = customFactory(scope, core?.requester)
+        } else {
+            transport = nil
+        }
+        installDirectConversation(
+            roomId: roomId,
+            title: title,
+            organisationId: organisationId,
+            highlightEventId: highlightEventId,
+            transport: transport
+        )
+    }
+
+    private func installDirectConversation(
+        roomId: String,
+        title: String,
+        organisationId: String,
+        highlightEventId: String?,
+        transport: (any ChannelConversationTransport)?
+    ) {
+        let summaryConfidential = directMessagesController.summaries.first(where: { $0.roomId == roomId })?.isConfidential == true
+        let boundary: ConfidentialBoundaryState
+        if summaryConfidential {
+            boundary = confidentialBoundaryTracker.observeChannel(
+                organisationId: organisationId,
+                channelId: roomId,
+                isConfidential: true,
+                encrypted: true
+            )
+        } else if let reason = confidentialBoundaryTracker.quarantineReason(organisationId: organisationId, channelId: roomId) {
+            boundary = .quarantined(reason)
+        } else if isDirectRoomProtected(organisationId: organisationId, roomId: roomId) {
+            boundary = .confidentialUnavailable
+        } else {
+            boundary = .ordinary
+        }
+        guard let scope = ChannelConversationScope(
+            organisationId: organisationId,
+            directRoomId: roomId,
+            title: title,
+            isConfidential: boundary.permitsPlaintext ? false : true
+        ) else { return }
+
+        let stickyUnsupported = confidentialBoundaryTracker.unsupportedReason(
+            organisationId: organisationId,
+            channelId: roomId
+        )
+        revokeAndClearPlaintextConversation()
+        activeConfidentialConversation?.wipeAndClose()
+        activeConfidentialConversation = nil
+        activeConversationHighlightEventId = highlightEventId
+
+        if !boundary.permitsPlaintext || stickyUnsupported != nil {
+            workspaceSearchCache.evictRoom(organisationId: organisationId, roomKey: roomId)
+            activateConfidentialConversation(
+                scope: scope,
+                boundary: boundary,
+                unsupportedReason: stickyUnsupported
+            )
+            return
+        }
+
+        let conversationFence = SessionFence()
+        let parentFenceToken = activeSessionFence.registerCancellation {
+            conversationFence.invalidate()
+        }
+        conversationParentRegistration = (activeSessionFence, parentFenceToken)
+        var exchangeNoticeKey: ((MatrixClientFailure) -> String?)?
+        if matrixSessionExchange.isEnabled {
+            exchangeNoticeKey = { failure in Self.messagesNoticeKey(for: failure) }
+        }
+        activeConversation = ChannelConversationModel(
+            scope: scope,
+            transport: transport,
+            fence: conversationFence,
+            initialForeground: isSceneVisible,
+            failedSends: failedSends,
+            onAuthenticatedSync: { [weak self] syncedRoomId, batch in
+                guard !conversationFence.isInvalidated else { return }
+                self?.consumeMatrixEncryptionEvidence(scope: scope, roomId: syncedRoomId, batch: batch)
+            },
+            onTransportFailure: { [weak self] failure in
+                guard !conversationFence.isInvalidated else { return }
+                if failure == .accessEnded {
+                    self?.workspaceSearchCache.evictRoom(organisationId: organisationId, roomKey: roomId)
+                    self?.resetReportSenderResolution()
+                }
+            },
+            onSecurityBoundaryChanged: { [weak self] in
+                guard let self, !conversationFence.isInvalidated else { return }
+                self.workspaceSearchCache.evictRoom(organisationId: organisationId, roomKey: roomId)
+            },
+            onMessagesChanged: { [weak self] in
+                guard let self, !conversationFence.isInvalidated else { return }
+                if let current = self.activeConversation, current.scope == scope {
+                    self.workspaceSearchCache.recordOrdinaryMessages(
+                        organisationId: scope.organisationId,
+                        roomKey: roomId,
+                        roomTitle: scope.channelName,
+                        isDirect: true,
+                        isConfidential: current.isConfidential,
+                        boundary: self.confidentialBoundaryTracker,
+                        messages: current.messages
+                    )
+                }
+            },
+            exchangeNoticeKey: exchangeNoticeKey
+        )
+        router.directMessageOpened(DirectMessageRef(organisationId: organisationId, roomId: roomId))
+    }
+
+    func startDirectConversation(invitees: [String]) async -> Result<(roomId: String, title: String), MatrixClientFailure> {
+        guard case let .loaded(snapshot) = workspace else { return .failure(.serviceUnavailable) }
+        let orgId = snapshot.organisationId
+        let transport = await resolveSharedDirectMessagesTransport(organisationId: orgId)
+        let result = await directMessagesController.startDirectConversation(
+            organisationId: orgId,
+            invitees: invitees,
+            transport: transport,
+            isRoomConfidential: { [weak self] org, room in
+                guard let self else { return true }
+                return self.isDirectRoomProtected(organisationId: org, roomId: room)
+            }
+        )
+        if case let .success((roomId, title)) = result {
+            router.openDirectMessage(roomId: roomId, title: title, organisationId: orgId)
+        }
+        return result
+    }
+
+    func acceptDirectInvite(_ invite: PendingDirectInvite) async {
+        guard case let .loaded(snapshot) = workspace else { return }
+        let orgId = snapshot.organisationId
+        let transport = await resolveSharedDirectMessagesTransport(organisationId: orgId)
+        let result = await directMessagesController.acceptInvite(
+            invite,
+            organisationId: orgId,
+            transport: transport,
+            isRoomConfidential: { [weak self] org, room in
+                guard let self else { return true }
+                return self.isDirectRoomProtected(organisationId: org, roomId: room)
+            }
+        )
+        if case let .success(roomId) = result {
+            refreshDirectMessages(allowsSignInPrompt: false)
+            router.openDirectMessage(
+                roomId: roomId,
+                title: invite.roomName ?? invite.inviterDisplayName,
+                organisationId: orgId
+            )
+        }
+    }
+
+    func declineDirectInvite(_ invite: PendingDirectInvite) async {
+        guard case let .loaded(snapshot) = workspace else { return }
+        let orgId = snapshot.organisationId
+        let transport = await resolveSharedDirectMessagesTransport(organisationId: orgId)
+        await directMessagesController.declineInvite(
+            invite,
+            organisationId: orgId,
+            transport: transport,
+            isRoomConfidential: { [weak self] org, room in
+                guard let self else { return true }
+                return self.isDirectRoomProtected(organisationId: org, roomId: room)
+            },
+            onDirectRoomsChanged: { [weak self] org, activeDirectRoomIds, leftRoomIds in
+                guard let self else { return }
+                for leftRoom in leftRoomIds {
+                    self.workspaceSearchCache.evictRoom(organisationId: org, roomKey: leftRoom)
+                }
+                self.workspaceSearchCache.reconcileActiveRooms(
+                    organisationId: org,
+                    joinedDirectRoomIds: activeDirectRoomIds
+                )
+            }
+        )
+    }
+
+    func searchDirectDirectory(query: String) {
+        guard case let .loaded(snapshot) = workspace else { return }
+        let orgId = snapshot.organisationId
+        if let transport = sharedDirectMessagesTransport(organisationId: orgId) {
+            directMessagesController.searchDirectory(query: query, transport: transport)
+            return
+        }
+        let fence = activeSessionFence
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let transport = await self.resolveSharedDirectMessagesTransport(organisationId: orgId),
+                  !fence.isInvalidated else { return }
+            self.directMessagesController.searchDirectory(query: query, transport: transport)
+        }
+    }
+
+    func searchWorkspace(query: String) -> WorkspaceSearchResults {
+        guard case let .loaded(snapshot) = workspace else { return .empty }
+        let orgId = snapshot.organisationId
+        let allChannels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
+        let confidentialIds = confidentialOrQuarantinedChannelIds(in: snapshot)
+        return workspaceSearchCache.search(
+            organisationId: orgId,
+            query: query,
+            boundary: confidentialBoundaryTracker,
+            channels: allChannels,
+            directs: directMessagesController.summaries,
+            confirmedJoinedDirectRoomIds: directMessagesController.activeDirectRoomIds,
+            isChannelConfidential: { roomKey in
+                confidentialIds.contains(roomKey)
+                    || self.isDirectRoomProtected(organisationId: orgId, roomId: roomKey)
+                    || self.directMessagesController.summaries.first(where: { $0.roomId == roomKey })?.isConfidential == true
+            }
+        )
+    }
+
+    func searchWorkspaceAsync(query: String) async -> WorkspaceSearchResults {
+        guard case let .loaded(snapshot) = workspace else { return .empty }
+        let orgId = snapshot.organisationId
+        let allChannels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
+        let confidentialIds = confidentialOrQuarantinedChannelIds(in: snapshot)
+        let fence = workspaceOperationFence
+        let computed = await workspaceSearchCache.searchAsync(
+            organisationId: orgId,
+            query: query,
+            boundary: confidentialBoundaryTracker,
+            channels: allChannels,
+            directs: directMessagesController.summaries,
+            confirmedJoinedDirectRoomIds: directMessagesController.activeDirectRoomIds,
+            isChannelConfidential: { roomKey in
+                confidentialIds.contains(roomKey)
+                    || self.isDirectRoomProtected(organisationId: orgId, roomId: roomKey)
+                    || self.directMessagesController.summaries.first(where: { $0.roomId == roomKey })?.isConfidential == true
+            }
+        )
+        guard !fence.isInvalidated, !Task.isCancelled else { return .empty }
+        return computed
     }
 
     /// The sign-in ended or was replaced: account-wide work tied to it (a `403`'s cleanup, a recovery's logout
@@ -2658,37 +3297,52 @@ final class AppSessionModel: ObservableObject {
               let requester = core?.requester, service is any ExchangeIDTokenSource else { return }
         let fence = SessionFence()
         let parent = activeSessionFence
+        let wsParent = workspaceOperationFence
         let accountFence = signInFence
-        // Let go again if the start fails, so retries leave no handler behind on the session's fence.
+        // Register on both the session fence and the workspace operation fence; release both on failure.
         let registration = parent.registerCancellation { fence.invalidate() }
-        let release = { parent.unregisterCancellation(registration) }
+        let wsRegistration = wsParent.registerCancellation { fence.invalidate() }
+        let release = {
+            parent.unregisterCancellation(registration)
+            wsParent.unregisterCancellation(wsRegistration)
+        }
         workspaceMessages = .connecting
         let id = UUID()
         let task = Task { @MainActor [weak self] () -> String? in
             let resolution = await CoreTenantClient(requester: requester).resolveTenant(organisationId: organisationId)
             guard let self, !fence.isInvalidated else { return nil }
+            guard self.workspaceMatrixStart?.id == id else {
+                fence.invalidate()
+                release()
+                return nil
+            }
             guard case let .tenant(tenant) = resolution else {
                 // Core could not say which homeserver: nothing is exchanged, nothing opens by itself.
-                self.workspaceStartFailed(id: id, .serviceUnavailable, release: release)
+                self.workspaceStartFailed(id: id, .serviceUnavailable, fence: fence, release: release)
                 return nil
             }
             self.resolvedTenantSlug = (organisationId, tenant.slug)
-            guard let transport = self.makeMatrixTransport(organisationId: organisationId, fence: fence,
-                                                           accountFence: accountFence, homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
-                                                               tenant.slug
-                                                           })) else {
-                self.workspaceStartFailed(id: id, .serviceUnavailable, release: release)
+            let transport: MatrixChannelConversationTransport
+            if let existing = self.workspaceMatrixTransport, !parent.isInvalidated, !wsParent.isInvalidated {
+                transport = existing
+            } else if let created = self.makeMatrixTransport(organisationId: organisationId, fence: fence,
+                                                             accountFence: accountFence, homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
+                                                                 tenant.slug
+                                                             })) {
+                self.workspaceMatrixTransport = created
+                transport = created
+            } else {
+                self.workspaceStartFailed(id: id, .serviceUnavailable, fence: fence, release: release)
                 return tenant.slug
             }
-            self.workspaceMatrixTransport = transport
             do throws(MatrixClientFailure) {
                 let renew = self.renewalCheck(organisationId: organisationId, tenant: tenant)
                 _ = try await transport.syncWorkspace(renew: renew)
-                if !fence.isInvalidated { self.workspaceMessages = .synced }
+                if !fence.isInvalidated, self.workspaceMatrixStart?.id == id { self.workspaceMessages = .synced }
             } catch {
-                if !fence.isInvalidated { self.workspaceStartFailed(id: id, error, release: release) }
+                if !fence.isInvalidated { self.workspaceStartFailed(id: id, error, fence: fence, release: release) }
             }
-            if self.isSceneVisible && !fence.isInvalidated { self.startForegroundMaintenance() }
+            if self.isSceneVisible && !fence.isInvalidated && self.workspaceMatrixStart?.id == id { self.startForegroundMaintenance() }
             return tenant.slug
         }
         workspaceMatrixStart = (organisationId, id, task)
@@ -2711,24 +3365,24 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
-    /// The workspace start `id` failed: its state says why, and it no longer stands in the way of the next start.
-    /// `release` unregisters its fence from the session's.
-    private func workspaceStartFailed(id: UUID, _ failure: MatrixClientFailure, release: () -> Void) {
+    /// The workspace start `id` failed: invalidates its transport fence, unregisters parent handlers,
+    /// records the failure, and clears startup state so no retained transport can outlive authority loss.
+    private func workspaceStartFailed(id: UUID, _ failure: MatrixClientFailure, fence: SessionFence, release: () -> Void) {
+        fence.invalidate()
         release()
-        workspaceMessages = .failed(failure)
         if workspaceMatrixStart?.id == id {
+            workspaceMessages = .failed(failure)
             workspaceMatrixStart = nil
             workspaceMatrixTransport = nil
         }
     }
 
-    /// The homeserver slug a channel of the active workspace uses (exchange on): the workspace start's tenant
-    /// once it finished (so the channel restores the session it stored rather than exchanging again), else a
-    /// fresh tenant read. When Core cannot say (an outage, the page bound), the channel fails with
-    /// `.serviceUnavailable` and resolves nothing: the organisation's slug never names the homeserver, no vault
-    /// slot is opened for it, and the next attempt (Try again, a poll) reads Core again. Closing the channel
-    /// stops the wait.
+    /// The homeserver slug a channel of the active workspace uses (exchange on): returns an already-resolved
+    /// tenant slug immediately (avoiding self-deadlock when called while `startWorkspaceMessages` is syncing),
+    /// otherwise waits for the in-flight workspace start or performs a fresh Core tenant read.
     private func workspaceTenantSlug(organisationId: String, fence: SessionFence) async throws(MatrixClientFailure) -> String {
+        try fence.checkActive()
+        if let resolved = resolvedTenantSlug, resolved.organisationId == organisationId { return resolved.slug }
         if let start = workspaceMatrixStart, start.organisationId == organisationId,
            let slug = await Self.firstValue(of: start.task, fence: fence) {
             return slug
@@ -2897,12 +3551,19 @@ final class AppSessionModel: ObservableObject {
             activeMatrixSession = nil
             resetReportSenderResolution()
         }
-        if generationCurrent, (matchesActiveMatrix || matchesActiveWorkspace),
-           let confidential = activeConfidentialConversation {
-            confidential.handleAccessEnded()
-            activeConfidentialConversation = nil
-            releaseConversationParent()
-            router.conversationClosed()
+        if generationCurrent, (matchesActiveMatrix || matchesActiveWorkspace) {
+            directRefreshBootstrapTask?.cancel()
+            directRefreshBootstrapTask = nil
+            capabilitiesRequestGeneration &+= 1
+            directMessagesController.resetAll()
+            workspaceSearchCache.clearAll()
+            activeMatrixCapabilities = .failClosed
+            if let confidential = activeConfidentialConversation {
+                confidential.handleAccessEnded()
+                activeConfidentialConversation = nil
+                releaseConversationParent()
+                router.conversationClosed()
+            }
         }
         await workspaceMatrixTransport?.forgetCachedSession(matchingServerName: account.serverName,
                                                             userId: account.userId, generationAtMost: endedGeneration)
@@ -3051,6 +3712,7 @@ final class AppSessionModel: ObservableObject {
             coreRequester: clients.requester,
             loopback: AppConfiguration.loopback,
             fence: fence,
+            coreChannelRoomRegistry: coreChannelRoomRegistry,
             protocolClass: matrixProtocolClass
         )
         // Nil while the exchange is switched off, or without an ID token source: today's path, and no tenant read.

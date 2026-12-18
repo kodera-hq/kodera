@@ -4,10 +4,17 @@ import Foundation
 public enum DeepLinkTarget: Equatable, Sendable {
     case channel(organisationSlug: String, channelId: String, eventId: String?)
     case joinWorkspace(organisationSlug: String)
+    /// Fragment-only workspace invite link (`/join#<code>`). Secret code stays in memory only.
+    case workspaceInvite(code: String)
+    /// Fragment-only organisation email invitation (`/invitations/accept/<organisationId>/<slug>#<token>`).
+    case organisationInvite(organisationId: String, organisationSlug: String, token: String)
 
-    public var organisationSlug: String {
+    public var organisationSlug: String? {
         switch self {
-        case let .channel(slug, _, _), let .joinWorkspace(slug): slug
+        case let .channel(slug, _, _), let .joinWorkspace(slug), let .organisationInvite(_, slug, _):
+            slug
+        case .workspaceInvite:
+            nil
         }
     }
 }
@@ -40,11 +47,38 @@ public enum KoderaDeepLinkParser {
               !path.contains("%"), !path.contains("..") else { return nil }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard path == "/" || !parts.dropFirst().contains(where: { $0.isEmpty || $0 == "." }) else { return nil }
+        if parts.count == 2, parts[0].isEmpty, parts[1] == "join" {
+            // Workspace invite link: fragment-only `/join#<code>`, never query-string secrets.
+            guard components.query == nil,
+                  let fragment = components.percentEncodedFragment,
+                  !fragment.contains("%"),
+                  validWorkspaceInviteCode(fragment) else {
+                return nil
+            }
+            return .target(.workspaceInvite(code: fragment))
+        }
         if parts.count == 3, parts[0].isEmpty, parts[1] == "join",
            TrustPolicy.canonicalSlug(parts[2]), components.query == nil, components.fragment == nil {
             return .target(.joinWorkspace(organisationSlug: parts[2]))
         }
         if parts.count == 3, parts[1] == "join" { return nil }
+        if parts.count == 5, parts[0].isEmpty, parts[1] == "invitations", parts[2] == "accept" {
+            // Organisation email invitation: `/invitations/accept/<organisationId>/<slug>#<token>`,
+            // fragment-only so secrets never enter URL query strings or proxy logs.
+            guard components.query == nil,
+                  TrustPolicy.canonicalNonNilUUID(parts[3]),
+                  TrustPolicy.canonicalSlug(parts[4]),
+                  let fragment = components.percentEncodedFragment,
+                  !fragment.contains("%"),
+                  validOrganisationInviteToken(fragment) else {
+                return nil
+            }
+            return .target(.organisationInvite(
+                organisationId: parts[3],
+                organisationSlug: parts[4],
+                token: fragment
+            ))
+        }
         let channelId: String
         if parts.count == 4, parts[2] == "workspace" {
             channelId = parts[3]
@@ -64,6 +98,25 @@ public enum KoderaDeepLinkParser {
             eventId = event
         }
         return .target(.channel(organisationSlug: parts[1], channelId: channelId, eventId: eventId))
+    }
+
+    private static func validWorkspaceInviteCode(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard (6...256).contains(bytes.count) else { return false }
+        return bytes.allSatisfy(isInviteSecretByte)
+    }
+
+    private static func validOrganisationInviteToken(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard (32...256).contains(bytes.count) else { return false }
+        return bytes.allSatisfy(isInviteSecretByte)
+    }
+
+    private static func isInviteSecretByte(_ byte: UInt8) -> Bool {
+        (byte >= 0x30 && byte <= 0x39)
+            || (byte >= 0x41 && byte <= 0x5A)
+            || (byte >= 0x61 && byte <= 0x7A)
+            || byte == 0x2D || byte == 0x5F
     }
 
     private static func validEventId(_ value: String) -> Bool {

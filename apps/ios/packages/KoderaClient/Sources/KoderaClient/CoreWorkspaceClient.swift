@@ -39,6 +39,9 @@ public struct WorkspaceChannel: Equatable, Sendable {
     public let canInvite: Bool?
     public let roomState: WorkspaceChannelRoomState
 
+    /// Fail-closed caller invite capability (`false` whenever absent or `false`).
+    public var effectiveCanInvite: Bool { canInvite == true }
+
     public init(
         id: String,
         kind: WorkspaceChannelKind,
@@ -78,9 +81,21 @@ public struct WorkspaceSnapshot: Equatable, Sendable {
     public let id: String?
     public let categories: [WorkspaceCategory]
     public let uncategorisedChannels: [WorkspaceChannel]
+    public let displayName: String?
+    public let logoUrl: String?
+    public let defaultUiMode: String?
+    public let defaultChannelId: String?
+    public let allowMemberChannelCreation: Bool
+    public let allowMemberInvites: Bool
+    public let allowLinkPreviews: Bool
     public let canInvite: Bool?
     public let canCreateChannel: Bool?
     public let canManageWorkspace: Bool?
+
+    /// Fail-closed workspace capabilities (`false` whenever absent or `false`).
+    public var effectiveCanInvite: Bool { canInvite == true }
+    public var effectiveCanCreateChannel: Bool { canCreateChannel == true }
+    public var effectiveCanManageWorkspace: Bool { canManageWorkspace == true }
 
     public init(
         organisationId: String,
@@ -90,6 +105,13 @@ public struct WorkspaceSnapshot: Equatable, Sendable {
         id: String?,
         categories: [WorkspaceCategory],
         uncategorisedChannels: [WorkspaceChannel],
+        displayName: String? = nil,
+        logoUrl: String? = nil,
+        defaultUiMode: String? = nil,
+        defaultChannelId: String? = nil,
+        allowMemberChannelCreation: Bool = false,
+        allowMemberInvites: Bool = false,
+        allowLinkPreviews: Bool = false,
         canInvite: Bool? = nil,
         canCreateChannel: Bool? = nil,
         canManageWorkspace: Bool? = nil
@@ -101,6 +123,13 @@ public struct WorkspaceSnapshot: Equatable, Sendable {
         self.id = id
         self.categories = categories
         self.uncategorisedChannels = uncategorisedChannels
+        self.displayName = displayName
+        self.logoUrl = logoUrl
+        self.defaultUiMode = defaultUiMode
+        self.defaultChannelId = defaultChannelId
+        self.allowMemberChannelCreation = allowMemberChannelCreation
+        self.allowMemberInvites = allowMemberInvites
+        self.allowLinkPreviews = allowLinkPreviews
         self.canInvite = canInvite
         self.canCreateChannel = canCreateChannel
         self.canManageWorkspace = canManageWorkspace
@@ -174,6 +203,16 @@ public actor CoreWorkspaceClient {
         let canInvite = try optionalBool(root["can_invite"])
         let canCreateChannel = try optionalBool(root["can_create_channel"])
         let canManageWorkspace = try optionalBool(root["can_manage_workspace"])
+        let allowMemberChannelCreation = try optionalBool(root["allow_member_channel_creation"]) ?? false
+        let allowMemberInvites = try optionalBool(root["allow_member_invites"]) ?? false
+        let allowLinkPreviews = try optionalBool(root["allow_link_previews"]) ?? false
+        let displayName = try optionalNullableText(root["display_name"], maxScalars: 200)
+        let logoUrl = try optionalNullableText(root["logo_url"], maxScalars: 2048)
+        let defaultUiMode = try optionalNullableText(root["default_ui_mode"], maxScalars: 64)
+        let defaultChannelId = try optionalNullableText(root["default_channel_id"], maxScalars: 36)
+        if let defaultChannelId, !TrustPolicy.canonicalNonNilUUID(defaultChannelId) {
+            throw WorkspaceFailure.protocolViolation
+        }
         let setup = try setup(root["setup"])
         let id = try optionalText(root["id"])
         if let id, !TrustPolicy.canonicalNonNilUUID(id) { throw WorkspaceFailure.protocolViolation }
@@ -196,6 +235,11 @@ public actor CoreWorkspaceClient {
         guard !canInitialise || setup.state == .ready else { throw WorkspaceFailure.protocolViolation }
         return WorkspaceSnapshot(organisationId: returnedOrganisation, state: state, setup: setup,
             canInitialise: canInitialise, id: id, categories: categories, uncategorisedChannels: uncategorised,
+            displayName: displayName, logoUrl: logoUrl, defaultUiMode: defaultUiMode,
+            defaultChannelId: defaultChannelId,
+            allowMemberChannelCreation: allowMemberChannelCreation,
+            allowMemberInvites: allowMemberInvites,
+            allowLinkPreviews: allowLinkPreviews,
             canInvite: canInvite, canCreateChannel: canCreateChannel, canManageWorkspace: canManageWorkspace)
     }
 
@@ -272,6 +316,14 @@ public actor CoreWorkspaceClient {
         guard let value else { throw WorkspaceFailure.protocolViolation }
         if value.isNull { return nil }
         return try text(value)
+    }
+
+    private static func optionalNullableText(_ value: StrictJSONValue?, maxScalars: Int) throws -> String? {
+        guard let value else { return nil }
+        if value.isNull { return nil }
+        let parsed = try text(value)
+        guard parsed.unicodeScalars.count <= maxScalars else { throw WorkspaceFailure.protocolViolation }
+        return parsed
     }
 
     private static func uuid(_ value: StrictJSONValue?) throws -> String {

@@ -133,6 +133,7 @@ def test_apple_app_site_association_serves_direct_200_json_without_redirect() ->
     assert "/invite/*" in paths
     assert "/workspace/*" in paths
     assert "/?*/workspace/?*" in paths
+    assert "/join" in paths
     assert "/join/?*" in paths
     workspace_index = components.index({"/": "/?*/workspace/?*"})
     for excluded_path in ("/espace/*", "/api/*", "/admin/*", "/.well-known/*"):
@@ -147,6 +148,7 @@ def test_apple_app_site_association_serves_direct_200_json_without_redirect() ->
     [
         ("/samourai/workspace/0195a3d8-2f10-7c4e-9a12-4b8d1f2e3a4c", True),
         ("/samourai/workspace/channels/0195a3d8-2f10-7c4e-9a12-4b8d1f2e3a4c", True),
+        ("/join", True),
         ("/join/samourai", True),
         ("/workspace/general", True),
         ("/invitations/accept/org/slug", True),

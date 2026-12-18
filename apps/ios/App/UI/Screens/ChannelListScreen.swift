@@ -25,6 +25,9 @@ struct ChannelListScreen: View {
     var onEnterVoiceChannel: (WorkspaceChannel, String) -> Void = { _, _ in }
     var activeVoiceChannelId: String? = nil
     var confidentialChannelIds: Set<String> = []
+    var canInviteWorkspace: Bool = false
+    var onOpenWorkspaceInvite: (() -> Void)? = nil
+    var onOpenWorkspaceSearch: (() -> Void)? = nil
     var collapseStore = ChannelSectionCollapseStore()
 
     private enum Sheet: Hashable, Identifiable {
@@ -111,7 +114,10 @@ struct ChannelListScreen: View {
                         isWorkspaceLoaded: isWorkspaceLoaded,
                         onRefresh: onRefresh,
                         onOpenProximity: onOpenProximity,
-                        onSignOutWorkspace: onSignOutWorkspace
+                        onSignOutWorkspace: onSignOutWorkspace,
+                        canInvite: canInviteWorkspace,
+                        onOpenInvite: onOpenWorkspaceInvite,
+                        onOpenSearch: onOpenWorkspaceSearch
                     )
                 case let .confidentialCallsRefused(channelName):
                     ConfidentialUnsupportedSheet(reason: .confidentialCalls, channelName: channelName)
@@ -145,6 +151,13 @@ struct ChannelListScreen: View {
             .accessibilityLabel(Text(verbatim: workspaceName))
             .accessibilityHint(Text("workspace.menu_hint"))
 
+            if canInviteWorkspace, let onOpenWorkspaceInvite {
+                KIconButton(
+                    .personPlus,
+                    accessibilityLabel: Text("invite.open_action"),
+                    action: onOpenWorkspaceInvite
+                )
+            }
             KIconButton(
                 .search,
                 accessibilityLabel: Text("channels.search_placeholder"),

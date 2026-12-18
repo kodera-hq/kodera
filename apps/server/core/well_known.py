@@ -30,6 +30,7 @@ UNIVERSAL_LINK_COMPONENTS = (
     {"/": "/workspace/*"},
     {"/": "/spaces/*"},
     {"/": "/?*/workspace/?*"},
+    {"/": "/join"},
     {"/": "/join/?*"},
 )
 
