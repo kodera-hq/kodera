@@ -358,6 +358,14 @@ class VoiceCallSession private constructor(
             scheduleDelay
         }
 
+    /**
+     * Optional hook invoked synchronously whenever any call teardown starts (explicit leave, PiP
+     * leave, Telecom `onDisconnect`, notification Hang Up, remote disconnect, or session end) with
+     * the [CompletableFuture] that settles ONLY AFTER serial media teardown completes cleanly
+     * (`true`) or fails/throws/rejects (`false`).
+     */
+    @Volatile var onTeardownStarted: ((java.util.concurrent.CompletableFuture<Boolean>) -> Unit)? = null
+
     private val lock = Any()
     private val observers = LinkedHashMap<Any, (VoiceCallSnapshot) -> Unit>()
 
@@ -1916,7 +1924,18 @@ class VoiceCallSession private constructor(
             runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
             runCatching { systemBridge.endVoiceRoomCall(callId) }
         }
-        if (handle != null || onComplete != null) {
+        val needsMediaTeardown = handle != null || hadInFlightConnect
+        val listener = if (needsMediaTeardown) onTeardownStarted else null
+        if (needsMediaTeardown || onComplete != null) {
+            val completion = java.util.concurrent.CompletableFuture<Boolean>()
+            if (onComplete != null) {
+                completion.whenComplete { ok, _ ->
+                    runCatching { onComplete(ok == true) }
+                }
+            }
+            if (listener != null) {
+                runCatching { listener(completion) }
+            }
             val submitted = runCatching {
                 mediaExecutor.execute {
                     var teardownSucceeded = true
@@ -1941,14 +1960,14 @@ class VoiceCallSession private constructor(
                             if (staleConnectFailed) teardownSucceeded = false
                         }
                     } finally {
-                        onComplete?.let { cb -> runCatching { cb(teardownSucceeded) } }
+                        completion.complete(teardownSucceeded)
                     }
                 }
                 true
             }.getOrDefault(false)
             if (!submitted) {
                 // Fail closed when a live handle or in-flight connect exists and teardown could not be scheduled.
-                onComplete?.let { cb -> runCatching { cb(handle == null && !hadInFlightConnect) } }
+                completion.complete(handle == null && !hadInFlightConnect)
             }
         }
     }

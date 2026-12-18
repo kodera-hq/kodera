@@ -540,15 +540,19 @@ class KoderaSignInService private constructor(
         val targetCanonical = canonicalIssuerOrNull(targetAdmitted.issuer) ?: return null
         val startedGlobalRetirement = globalRetirementGeneration.get()
 
-        // Phase 1: Load candidate grant and capture (originalOwner, originalGeneration) under [lock],
-        // then release ALL monitors BEFORE calling backend.authenticatedSubject() so concurrent
-        // readers like hasStoredGrant() never block!
+        // Phase 1 (strictly read-only): Load candidate grant and capture (originalOwner,
+        // originalGeneration) under [lock], then release ALL monitors BEFORE calling
+        // backend.authenticatedSubject() so concurrent readers like hasStoredGrant() never block!
         val phase1: Triple<StoredGrant, AcceptedOwner?, Long> = synchronized(lock) {
             if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                 return null
             }
-            retryPendingRetireIssuersLocked(multi)
             if (targetCanonical in pendingRetireIssuers) {
+                // Only retry pending retirements if directory snapshot is healthy (ZERO mutations on transient outage).
+                val check = try { multi.loadKnownSpacesChecked() } catch (_: TokenStoreException) { null }
+                if (check != null && check !is KnownSpaceDirectoryLoad.TransientFailure) {
+                    retryPendingRetireIssuersLocked(multi)
+                }
                 return null
             }
             val currentOwner = acceptedOwner
@@ -580,7 +584,7 @@ class KoderaSignInService private constructor(
 
         // Phase 3: Serialize commit with in-flight refresh (strict lock order: refreshing -> lock)
         // and revalidate (originalOwner, originalGeneration), candidate grant, retirement
-        // generation, and shouldCommit() atomically.
+        // generation, shouldCommit(), and directory snapshot BEFORE any mutating store op!
         return refreshing.withLock {
             synchronized(lock) {
                 if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
@@ -589,7 +593,6 @@ class KoderaSignInService private constructor(
                 if (acceptedOwner !== originalOwner || generation != originalGeneration) {
                     return@synchronized null
                 }
-                retryPendingRetireIssuersLocked(multi)
                 if (targetCanonical in pendingRetireIssuers) {
                     return@synchronized null
                 }
@@ -620,8 +623,9 @@ class KoderaSignInService private constructor(
                 if (globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                     return@synchronized null
                 }
-                // Snapshot complete previous active pointer (issuer + organisationId) BEFORE mutating.
-                // Abort immediately on transient read failure so rollback state is ALWAYS known!
+                // Snapshot complete previous active pointer (issuer + organisationId) BEFORE ANY
+                // mutating store op (including retryPendingRetireIssuersLocked!). Abort immediately
+                // on transient failure with ZERO mutations!
                 val previousDir: KnownSpaceDirectory? = when (val previousLoad = try {
                     multi.loadKnownSpacesChecked()
                 } catch (_: TokenStoreException) {
@@ -630,6 +634,10 @@ class KoderaSignInService private constructor(
                     is KnownSpaceDirectoryLoad.TransientFailure -> return@synchronized null
                     is KnownSpaceDirectoryLoad.Loaded -> previousLoad.directory
                     KnownSpaceDirectoryLoad.Absent -> null
+                }
+                retryPendingRetireIssuersLocked(multi)
+                if (targetCanonical in pendingRetireIssuers || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
+                    return@synchronized null
                 }
                 fun restorePreviousActivePointerLocked() {
                     try {

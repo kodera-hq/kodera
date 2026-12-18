@@ -3186,4 +3186,375 @@ class MultiSpaceControllerTests {
             root.deleteRecursively()
         }
     }
+
+    @Test fun systemOriginatedHangUpSharesTeardownBarrierAndFailsClosedOnDisconnectError() {
+        val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val immediate = Executor { it.run() }
+
+        // Part A: Blocked disconnect on system-originated hang-up (Telecom onDisconnect / FGS Hang Up)
+        // holds immediate workspace switch until media teardown finishes cleanly!
+        run {
+            val disconnectEntered = java.util.concurrent.CountDownLatch(1)
+            val allowDisconnect = java.util.concurrent.CountDownLatch(1)
+            val disconnects = java.util.concurrent.atomic.AtomicInteger(0)
+            var systemHangUp: (() -> Unit)? = null
+            val bridge = object : io.kodera.android.client.VoiceSystemCallBridge {
+                override fun startOutgoingVoiceRoomCall(
+                    callId: String,
+                    channelName: String,
+                    onHeld: () -> Unit,
+                    onUnhold: () -> Unit,
+                    onMuteFromSystem: (Boolean) -> Unit,
+                    onRouteChanged: (io.kodera.android.client.VoiceAudioRoute, Set<io.kodera.android.client.VoiceAudioRoute>) -> Unit,
+                    onEndedFromSystem: () -> Unit,
+                    onFailedFromSystem: () -> Unit,
+                ) { systemHangUp = onEndedFromSystem }
+                override fun markVoiceRoomCallActive(callId: String) = Unit
+                override fun setVoiceRoomAudioRoute(callId: String, route: io.kodera.android.client.VoiceAudioRoute) = Unit
+                override fun endVoiceRoomCall(callId: String) = Unit
+            }
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks) =
+                    VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) {
+                    disconnectEntered.countDown()
+                    allowDisconnect.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    disconnects.incrementAndGet()
+                }
+            }
+            val mainTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+            val mainArrived = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+            val mainExec = Executor {
+                mainTasks.add(it)
+                mainArrived.get()?.countDown()
+            }
+            fun drainMain() { while (true) { (mainTasks.poll() ?: break).run() } }
+            fun awaitMain(desc: String, cond: () -> Boolean) {
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                while (System.nanoTime() < deadline) {
+                    val latch = java.util.concurrent.CountDownLatch(1)
+                    mainArrived.set(latch)
+                    drainMain()
+                    if (cond()) { mainArrived.set(null); return }
+                    latch.await((deadline - System.nanoTime()).coerceAtLeast(1L), java.util.concurrent.TimeUnit.NANOSECONDS)
+                }
+                mainArrived.set(null)
+                org.junit.Assert.fail("Timed out waiting for $desc")
+            }
+            val store = InMemoryOidcSessionStore()
+            val service = KoderaSignInService(config, store, TestBackend())
+            val testMainThread = Thread.currentThread()
+            val controller = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = service,
+                main = mainExec,
+                onMainThread = { Thread.currentThread() === testMainThread },
+                workers = immediate,
+                fetchMember = {
+                    val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                    val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                    MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+                },
+                fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                voiceMediaEngine = mediaEngine,
+                voiceSystemCallBridge = bridge,
+                voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+            )
+            try {
+                controller.onForeground()
+                controller.start(); drainMain()
+                controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug); drainMain()
+                controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug); drainMain()
+                val commSpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+                val betaSpace = controller.knownSpaces.first { it.organisationId == orgBeta.id }
+                controller.requestSwitchSpace(commSpace); drainMain()
+
+                controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+                awaitMain("call connected") {
+                    controller.voiceCallSnapshot.isActive && controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+                }
+                // Fire Telecom / FGS system hang-up directly!
+                checkNotNull(systemHangUp).invoke()
+                assertTrue("System hang-up started disconnect", disconnectEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                controller.requestSwitchSpace(betaSpace); drainMain()
+                assertEquals("Beta waits for system hang-up teardown barrier", issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
+                assertEquals(0, disconnects.get())
+
+                allowDisconnect.countDown()
+                awaitMain("Beta activates after system hang-up finishes") {
+                    (controller.phase as? SessionPhase.SignedIn)?.session?.issuer == issuerBeta
+                }
+                assertEquals(1, disconnects.get())
+            } finally {
+                allowDisconnect.countDown()
+                controller.close()
+            }
+        }
+
+        // Part B: Throwing disconnect on system-originated hang-up latches unresolved failure fail-closed!
+        run {
+            var systemHangUp: (() -> Unit)? = null
+            val bridge = object : io.kodera.android.client.VoiceSystemCallBridge {
+                override fun startOutgoingVoiceRoomCall(
+                    callId: String,
+                    channelName: String,
+                    onHeld: () -> Unit,
+                    onUnhold: () -> Unit,
+                    onMuteFromSystem: (Boolean) -> Unit,
+                    onRouteChanged: (io.kodera.android.client.VoiceAudioRoute, Set<io.kodera.android.client.VoiceAudioRoute>) -> Unit,
+                    onEndedFromSystem: () -> Unit,
+                    onFailedFromSystem: () -> Unit,
+                ) { systemHangUp = onEndedFromSystem }
+                override fun markVoiceRoomCallActive(callId: String) = Unit
+                override fun setVoiceRoomAudioRoute(callId: String, route: io.kodera.android.client.VoiceAudioRoute) = Unit
+                override fun endVoiceRoomCall(callId: String) = Unit
+            }
+            val throwingMediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks) =
+                    VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) { throw IllegalStateException("system hang-up disconnect failed") }
+            }
+            val mainTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+            val mainArrived = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+            val mainExec = Executor { mainTasks.add(it); mainArrived.get()?.countDown() }
+            fun drainMain() { while (true) { (mainTasks.poll() ?: break).run() } }
+            fun awaitMain(desc: String, cond: () -> Boolean) {
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                while (System.nanoTime() < deadline) {
+                    val latch = java.util.concurrent.CountDownLatch(1)
+                    mainArrived.set(latch)
+                    drainMain()
+                    if (cond()) { mainArrived.set(null); return }
+                    latch.await((deadline - System.nanoTime()).coerceAtLeast(1L), java.util.concurrent.TimeUnit.NANOSECONDS)
+                }
+                mainArrived.set(null)
+                org.junit.Assert.fail("Timed out waiting for $desc")
+            }
+            val store = InMemoryOidcSessionStore()
+            val service = KoderaSignInService(config, store, TestBackend())
+            val testMainThread = Thread.currentThread()
+            val controller = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = service,
+                main = mainExec,
+                onMainThread = { Thread.currentThread() === testMainThread },
+                workers = immediate,
+                fetchMember = {
+                    val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                    val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                    MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+                },
+                fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                voiceMediaEngine = throwingMediaEngine,
+                voiceSystemCallBridge = bridge,
+                voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+            )
+            try {
+                controller.onForeground()
+                controller.start(); drainMain()
+                controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug); drainMain()
+                controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug); drainMain()
+                val commSpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+                val betaSpace = controller.knownSpaces.first { it.organisationId == orgBeta.id }
+                controller.requestSwitchSpace(commSpace); drainMain()
+
+                controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+                awaitMain("call connected") {
+                    controller.voiceCallSnapshot.isActive && controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+                }
+                checkNotNull(systemHangUp).invoke()
+                awaitMain("system hang-up failure latched") {
+                    controller.spaceReauthNotice == io.kodera.android.R.string.voice_call_error_unavailable
+                }
+                controller.requestSwitchSpace(betaSpace); drainMain()
+                assertEquals(
+                    "Workspace switch stays blocked fail-closed after throwing system hang-up",
+                    issuerCommunity,
+                    (controller.phase as SessionPhase.SignedIn).session.issuer,
+                )
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
+    @Test fun enterVoiceChannelIsBlockedWhileSpaceTransitionIsInFlight() {
+        val store = InMemoryOidcSessionStore()
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, TestBackend())
+        val workerTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+        var holdWorkers = false
+        val controllableWorkers = Executor { task ->
+            if (holdWorkers) workerTasks.add(task) else task.run()
+        }
+        val immediate = Executor { it.run() }
+        var connectCalls = 0
+        val mediaEngine = object : VoiceMediaEngine {
+            override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult {
+                connectCalls++
+                return VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+            }
+            override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+            override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+            override fun disconnect(handle: Any) = Unit
+        }
+        val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediate,
+            onMainThread = { true },
+            workers = controllableWorkers,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            voiceMediaEngine = mediaEngine,
+            voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+            val commSpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+            val betaSpace = controller.knownSpaces.first { it.organisationId == orgBeta.id }
+            controller.requestSwitchSpace(commSpace)
+            assertEquals(issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
+
+            // Hold transition worker, start switching Community -> Beta, then attempt enterVoiceChannel()!
+            holdWorkers = true
+            controller.requestSwitchSpace(betaSpace)
+            controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+            assertEquals("enterVoiceChannel blocked while workspace transition is queued/in-flight", 0, connectCalls)
+            assertFalse(controller.voiceCallSnapshot.isActive)
+            assertEquals(io.kodera.android.R.string.voice_call_error_unavailable, controller.spaceReauthNotice)
+
+            // Release worker -> Beta activates cleanly with zero leaked call!
+            holdWorkers = false
+            while (true) { (workerTasks.poll() ?: break).run() }
+            assertEquals(issuerBeta, (controller.phase as SessionPhase.SignedIn).session.issuer)
+            assertEquals(0, connectCalls)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test fun issuerFilteredMatrixExchangeNeverClearsSiblingSignOutIntentBanner() {
+        val root = Files.createTempDirectory("kodera-filtered-exchange-banner").toFile()
+        val sessionDir = SessionStorage.sessionDirectory(root)
+        val store = InMemoryOidcSessionStore()
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, TestBackend())
+        val immediate = Executor { it.run() }
+
+        val exchangeClient = MatrixSessionExchangeClient(
+            httpStub = MatrixHttpStub { req ->
+                when {
+                    req.url.contains("/_kodera/session/exchange") -> io.kodera.android.client.MatrixHttpReply(
+                        200,
+                        """{"access_token":"syt_comm_exch","device_id":"KDR_COMM","user_id":"@sub-grant-for-community:community.kodera.test","homeserver":"${url(ConnectionPolicy.HTTPS, "community.kodera.test")}","expires_in_ms":86400000}""".toByteArray(),
+                    )
+                    else -> throw java.io.IOException("beta homeserver offline")
+                }
+            },
+            clockMillis = { 1_000_000L },
+            sleep = { _, _ -> },
+            jitter = { 0.0 },
+        )
+        val intents = SignOutIntentStore(
+            directory = SessionStorage.signOutDirectory(root),
+            keys = SoftwareKeys(),
+            client = exchangeClient,
+        )
+        val vault = RustSessionVault(
+            directory = SessionStorage.vaultV2Directory(root),
+            issuerKeys = { SoftwareKeys() },
+            legacyFile = SessionStorage.rustVaultFile(root),
+            legacyKeys = SoftwareKeys(),
+            sync = {},
+        )
+        val exchangeWiring = MatrixSessionExchangeWiring(true, exchangeClient) { false }
+        val commRoomStub = MatrixHttpStub { req ->
+            when {
+                req.url.contains("/_matrix/client/v3/directory/room/") -> io.kodera.android.client.MatrixHttpReply(200, """{"room_id":"!comm:community.kodera.test"}""".toByteArray())
+                req.url.contains("/messages") -> io.kodera.android.client.MatrixHttpReply(200, """{"chunk":[]}""".toByteArray())
+                else -> io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray())
+            }
+        }
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediate,
+            onMainThread = { true },
+            workers = immediate,
+            fetchMember = {
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", listOf(orgCommunity)))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            fetchTenant = { _, _ ->
+                io.kodera.android.client.TenantResolution.Tenant(
+                    io.kodera.android.client.ResolvedTenant(
+                        slug = "community",
+                        exchangeUrl = url(ConnectionPolicy.HTTPS, "community.kodera.test/_kodera/session/exchange"),
+                    )
+                )
+            },
+            rustSessionVault = vault,
+            sessionStateDir = sessionDir,
+            matrixSessionExchange = exchangeWiring,
+            signOutIntents = intents,
+            matrixHttpStub = commRoomStub,
+        )
+        try {
+            // Seed a pending sign-out intent for Beta BEFORE Community signs in and exchanges!
+            intents.seal(
+                SignOutIntent(
+                    issuerBeta,
+                    "sub-beta",
+                    url(ConnectionPolicy.HTTPS, "beta-corp.kodera.test"),
+                    "beta-corp.kodera.test",
+                    null,
+                    null,
+                    "tok-b",
+                )
+            )
+            controller.onForeground()
+            controller.start()
+            assertTrue("Unreplayed Beta intent shows signOutFinishing on boot", controller.signOutFinishing)
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            assertTrue("Community sign-in preserves signOutFinishing while Beta intent pending", controller.signOutFinishing)
+
+            // Open a channel on Community -> triggers issuer-filtered Matrix exchange for issuerCommunity!
+            val textChan = (controller.workspace as WorkspaceViewState.Loaded).snapshot.uncategorisedChannels.first {
+                it.kind == io.kodera.android.domain.ChannelKind.TEXT
+            }
+            controller.openChannel(textChan, orgCommunity.id)
+
+            // Beta's sign-out intent is STILL sealed on disk -> Community's issuer-filtered exchange
+            // MUST NOT clear signOutFinishing!
+            assertTrue("Beta intent remains pending", intents.pending(issuerBeta).isNotEmpty())
+            assertTrue(
+                "Issuer-filtered Community Matrix exchange MUST NOT clear signOutFinishing while Beta intent remains",
+                controller.signOutFinishing,
+            )
+        } finally {
+            controller.close()
+            root.deleteRecursively()
+        }
+    }
 }

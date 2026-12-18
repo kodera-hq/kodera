@@ -869,6 +869,10 @@ class SessionController internal constructor(
     private var voiceCallTeardownUnresolved = false
     /** True once [voiceCallTeardownBarrier]'s completion result has been applied on the main thread. */
     private var voiceCallTeardownResultApplied = true
+    /** True while [startVoiceCallTeardownBarrier] is itself registering a managed teardown barrier. */
+    private var registeringManagedVoiceTeardown = false
+    /** Latest system-originated teardown future captured synchronously (including off-main Telecom callbacks). */
+    @Volatile private var pendingExternalVoiceTeardown: CompletableFuture<Boolean>? = null
     private var voiceCallTeardownBarrier: CompletableFuture<Boolean>? = null
     private var voiceCallTeardownTimeout: Timer? = null
     internal var voiceCallTeardownTimeoutMillis: Long = 10_000L
@@ -1019,7 +1023,8 @@ class SessionController internal constructor(
             )
             return
         }
-        if (voiceCallTeardownInProgress || voiceCallTeardownUnresolved) {
+        if (voiceCallTeardownInProgress || voiceCallTeardownUnresolved || hasPendingExternalVoiceTeardown()) {
+            adoptPendingExternalVoiceTeardownOnMain()
             if (voiceCallTeardownUnresolved && voiceCallTeardownBarrier?.isDone != false) {
                 spaceReauthNotice = R.string.voice_call_error_unavailable
                 return
@@ -1211,7 +1216,8 @@ class SessionController internal constructor(
             )
             return
         }
-        if (voiceCallTeardownInProgress || voiceCallTeardownUnresolved) {
+        if (voiceCallTeardownInProgress || voiceCallTeardownUnresolved || hasPendingExternalVoiceTeardown()) {
+            adoptPendingExternalVoiceTeardownOnMain()
             if (voiceCallTeardownUnresolved && voiceCallTeardownBarrier?.isDone != false) {
                 spaceReauthNotice = R.string.voice_call_error_unavailable
                 return
@@ -4316,7 +4322,8 @@ class SessionController internal constructor(
                                 activeCallChannelName = voiceCallSnapshot.target?.channelName,
                                 action = PendingCallLeaveAction.AcceptInviteWorkspace(joinedOrgId),
                             )
-                        } else if (voiceCallTeardownInProgress || voiceCallTeardownUnresolved) {
+                        } else if (voiceCallTeardownInProgress || voiceCallTeardownUnresolved || hasPendingExternalVoiceTeardown()) {
+                            adoptPendingExternalVoiceTeardownOnMain()
                             if (voiceCallTeardownUnresolved && voiceCallTeardownBarrier?.isDone != false) {
                                 spaceReauthNotice = R.string.voice_call_error_unavailable
                                 return@ProductionInviteController
@@ -4440,7 +4447,10 @@ class SessionController internal constructor(
     ) {
         requireMain()
         if (closed || requestingAccountDeletion || phase !is SessionPhase.SignedIn || member !is MemberState.Loaded) return
-        if (voiceCallTeardownUnresolved || voiceCallTeardownInProgress) {
+        adoptPendingExternalVoiceTeardownOnMain()
+        if (pendingSpaceTransitionCallbacks > 0 ||
+            voiceCallTeardownUnresolved || voiceCallTeardownInProgress || !voiceCallTeardownResultApplied
+        ) {
             spaceReauthNotice = R.string.voice_call_error_unavailable
             return
         }
@@ -4605,6 +4615,9 @@ class SessionController internal constructor(
             workerExecutor = workers,
         )
         voiceCallSession = session
+        session.onTeardownStarted = { teardownFuture ->
+            onVoiceSessionTeardownStarted(teardownFuture)
+        }
         VoiceRoomTelecomBridge.pipToggleMuteHandler = { callId -> main.execute { if (!closed) toggleVoiceMuteForCall(callId) } }
         VoiceRoomTelecomBridge.pipLeaveHandler = { callId -> main.execute { if (!closed) leaveVoiceChannelForCall(callId) } }
         voiceCallObserver = session.observe {
@@ -4866,16 +4879,111 @@ class SessionController internal constructor(
         }
     }
 
+    private fun hasPendingExternalVoiceTeardown(): Boolean {
+        val ext = pendingExternalVoiceTeardown ?: return false
+        return !ext.isDone || ext.getNow(false) != true
+    }
+
+    private fun onVoiceSessionTeardownStarted(teardownFuture: CompletableFuture<Boolean>) {
+        if (onMainThread() && registeringManagedVoiceTeardown) return
+        pendingExternalVoiceTeardown = teardownFuture
+        if (onMainThread()) {
+            if (!closed) adoptExternalVoiceTeardownBarrierOnMain(teardownFuture)
+        } else {
+            runCatching {
+                main.execute {
+                    if (!closed) adoptExternalVoiceTeardownBarrierOnMain(teardownFuture)
+                }
+            }
+        }
+    }
+
+    private fun adoptPendingExternalVoiceTeardownOnMain() {
+        val ext = pendingExternalVoiceTeardown ?: return
+        adoptExternalVoiceTeardownBarrierOnMain(ext)
+    }
+
+    private fun adoptExternalVoiceTeardownBarrierOnMain(teardownFuture: CompletableFuture<Boolean>) {
+        if (voiceCallTeardownBarrier === teardownFuture) return
+        val existingBarrier = voiceCallTeardownBarrier
+        if (existingBarrier != null && (!existingBarrier.isDone || !voiceCallTeardownResultApplied)) {
+            if (existingBarrier.isDone && existingBarrier.getNow(false) != true) {
+                voiceCallTeardownUnresolved = true
+                voiceCallTeardownInProgress = true
+                spaceReauthNotice = R.string.voice_call_error_unavailable
+            }
+            return
+        }
+        if (voiceCallTeardownUnresolved) {
+            spaceReauthNotice = R.string.voice_call_error_unavailable
+            return
+        }
+        if (teardownFuture.isDone && teardownFuture.getNow(false) == true) {
+            if (pendingExternalVoiceTeardown === teardownFuture) pendingExternalVoiceTeardown = null
+            return
+        }
+        voiceCallTeardownInProgress = true
+        voiceCallTeardownResultApplied = false
+        voiceCallTeardownBarrier = teardownFuture
+        val timeoutMs = voiceCallTeardownTimeoutMillis
+        if (timeoutMs > 0L) {
+            voiceCallTeardownTimeout?.cancel()
+            voiceCallTeardownTimeout = Timer("voice-teardown-timeout", true).apply {
+                schedule(object : TimerTask() {
+                    override fun run() {
+                        if (!teardownFuture.isDone) {
+                            runCatching {
+                                main.execute {
+                                    if (!closed && voiceCallTeardownBarrier === teardownFuture && !teardownFuture.isDone) {
+                                        voiceCallTeardownUnresolved = true
+                                        spaceReauthNotice = R.string.voice_call_error_unavailable
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }, timeoutMs)
+            }
+        }
+        teardownFuture.whenComplete { succeeded, _ ->
+            runCatching {
+                main.execute {
+                    val ok = succeeded == true
+                    if (pendingExternalVoiceTeardown === teardownFuture && ok) {
+                        pendingExternalVoiceTeardown = null
+                    }
+                    if (voiceCallTeardownBarrier === teardownFuture) {
+                        voiceCallTeardownTimeout?.cancel()
+                        voiceCallTeardownTimeout = null
+                        voiceCallTeardownResultApplied = true
+                        if (ok) {
+                            voiceCallTeardownBarrier = null
+                            voiceCallTeardownInProgress = false
+                            voiceCallTeardownUnresolved = false
+                        } else {
+                            voiceCallTeardownUnresolved = true
+                            voiceCallTeardownInProgress = true
+                        }
+                    }
+                    if (!closed && !ok) {
+                        spaceReauthNotice = R.string.voice_call_error_unavailable
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Shared async teardown barrier used by `LeaveCallGuard` switches, explicit [leaveVoiceChannel],
-     * and PiP [leaveVoiceChannelForCall] so tapping Leave and immediately switching workspaces still
-     * awaits real camera/LiveKit/Telecom teardown completion.
+     * PiP [leaveVoiceChannelForCall], and system-originated hang-ups so every leave path awaits real
+     * camera/LiveKit/Telecom teardown completion and latches failures fail-closed.
      */
     private fun startVoiceCallTeardownBarrier(
         clearSessionContext: Boolean,
         onComplete: ((Boolean) -> Unit)? = null,
         startTeardown: (VoiceCallSession, (Boolean) -> Unit) -> Boolean,
     ) {
+        adoptPendingExternalVoiceTeardownOnMain()
         if (clearSessionContext) {
             activeVoiceGrantContext = null
             runCatching { voiceRoomAccessClient?.close() }
@@ -4978,8 +5086,13 @@ class SessionController internal constructor(
                 }
             }
         }
-        val started = startTeardown(session) { completedCleanly ->
-            barrier.complete(completedCleanly)
+        val started = try {
+            registeringManagedVoiceTeardown = true
+            startTeardown(session) { completedCleanly ->
+                barrier.complete(completedCleanly)
+            }
+        } finally {
+            registeringManagedVoiceTeardown = false
         }
         if (!started && !barrier.isDone) {
             voiceCallTeardownTimeout?.cancel()
@@ -5559,7 +5672,11 @@ class SessionController internal constructor(
                                     if (!replaySignOuts(owner, grantDefinitelyAbsent = true, fence = fence, issuerFilter = issuer)) throw SignOutPendingException()
                                     signOutIntents.beforeExchange(issuer, signOutGrant(owner), fence, perform)
                                 }
-                                main.execute { if (!closed && generation === owner) publishSignOutFinishing(true) }
+                                // Confirm ALL issuers' sign-out intents are empty before clearing hasPendingSignOutReplay!
+                                val intentsStore = signOutIntents
+                                val allSignOutIntentsEmpty = intentsStore == null ||
+                                    runCatching { intentsStore.pending(null).isEmpty() }.getOrDefault(false)
+                                main.execute { if (!closed && generation === owner) publishSignOutFinishing(replayComplete = allSignOutIntentsEmpty) }
                                 outcome
                             } catch (_: SignOutPendingException) {
                                 main.execute { if (!closed && generation === owner) publishSignOutFinishing(false) }
@@ -6691,6 +6808,8 @@ class SessionController internal constructor(
         voiceCallTeardownInProgress = false
         voiceCallTeardownUnresolved = false
         voiceCallTeardownResultApplied = true
+        pendingExternalVoiceTeardown = null
+        registeringManagedVoiceTeardown = false
         directoryHydrationBlocked = false
         directoryHydrated = false
         pendingFailedIssuerOidcCleanups.clear()

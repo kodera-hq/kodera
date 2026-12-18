@@ -883,11 +883,15 @@ class OidcSessionStoreTests {
     }
 
     @Test fun switchIssuerAbortsOnTransientDirectoryReadFencesPostRenameAndRejectsStaleOwnerAfterThirdSignIn() {
-        // (a) R7-02: One-shot transient directory read failure during Phase 3 snapshot aborts BEFORE mutating!
+        // (a) R7-02 + R8-04: One-shot transient directory read failure during Phase 3 snapshot aborts
+        //     with ZERO mutating store operations (including pending-retire wipes!).
         run {
+            val issuerGamma = "$issuerOrigin/realms/gamma-sa"
             val delegate = InMemoryOidcSessionStore()
             var failNextCheckedLoad = false
-            var setActiveCalls = 0
+            var failGammaWipe = false
+            val mutations = mutableListOf<String>()
+            var recordMutations = false
             val store = object : OidcSessionStore by delegate {
                 override fun loadKnownSpacesChecked(): KnownSpaceDirectoryLoad {
                     if (failNextCheckedLoad) {
@@ -896,25 +900,77 @@ class OidcSessionStoreTests {
                     }
                     return delegate.loadKnownSpacesChecked()
                 }
+                override fun save(issuer: String, data: ByteArray) {
+                    if (recordMutations) mutations += "save:$issuer"
+                    delegate.save(issuer, data)
+                }
+                override fun saveAndActivate(issuer: String, data: ByteArray) {
+                    if (recordMutations) mutations += "saveAndActivate:$issuer"
+                    delegate.saveAndActivate(issuer, data)
+                }
+                override fun wipe(issuer: String) {
+                    if (recordMutations) mutations += "wipe:$issuer"
+                    if (failGammaWipe && issuer == issuerGamma) {
+                        throw TokenStoreException("transient gamma wipe", isTransient = true)
+                    }
+                    delegate.wipe(issuer)
+                }
+                override fun wipeAll() {
+                    if (recordMutations) mutations += "wipeAll"
+                    delegate.wipeAll()
+                }
                 override fun setActiveIssuer(issuer: String?) {
-                    setActiveCalls++
+                    if (recordMutations) mutations += "setActiveIssuer:$issuer"
                     delegate.setActiveIssuer(issuer)
+                }
+                override fun restoreActivePointer(activeIssuer: String?, activeOrganisationId: String?) {
+                    if (recordMutations) mutations += "restoreActivePointer:$activeIssuer"
+                    delegate.restoreActivePointer(activeIssuer, activeOrganisationId)
+                }
+                override fun saveKnownSpaces(directory: KnownSpaceDirectory) {
+                    if (recordMutations) mutations += "saveKnownSpaces"
+                    delegate.saveKnownSpaces(directory)
                 }
             }
             val service = KoderaSignInService(config, store, FakeBackend())
             service.signInAccepted(issuerBeta)
+            service.signInAccepted(issuerGamma)
+            failGammaWipe = true
+            assertFalse("Seed gamma into pendingRetireIssuers", service.signOutIssuer(issuerGamma))
+            failGammaWipe = false
             val commOwner = service.signInAccepted(issuerCommunity)
             val orgId = "11111111-1111-4111-8111-111111111111"
             delegate.saveKnownSpaces(delegate.loadKnownSpaces().copy(activeIssuer = issuerCommunity, activeOrganisationId = orgId))
 
-            setActiveCalls = 0
+            // Seed another pendingRetireIssuer without clearing it via signInAccepted:
+            service.signInAccepted(issuerGamma)
+            failGammaWipe = true
+            assertFalse(service.signOutIssuer(issuerGamma))
+            failGammaWipe = false
+            val commOwner2 = checkNotNull(service.switchIssuerAccepted(issuerCommunity))
+            // Re-seed gamma into pendingRetireIssuers while Community is active:
+            service.signInAccepted(issuerGamma)
+            failGammaWipe = true
+            assertFalse(service.signOutIssuer(issuerGamma))
+            failGammaWipe = false
+            // Make sure Community is active without clearing gamma (keep failGammaWipe = true during switch back!):
+            failGammaWipe = true
+            val activeComm = checkNotNull(service.switchIssuerAccepted(issuerCommunity))
+            failGammaWipe = false
+            delegate.saveKnownSpaces(delegate.loadKnownSpaces().copy(activeIssuer = issuerCommunity, activeOrganisationId = orgId))
+
+            mutations.clear()
+            recordMutations = true
             failNextCheckedLoad = true
             var calls = 0
             assertNull(service.switchIssuerAccepted(issuerBeta) { calls++; calls < 4 })
-            assertEquals("setActiveIssuer must NOT be called when directory snapshot failed transiently", 0, setActiveCalls)
+            recordMutations = false
+            assertTrue("ZERO mutating store ops (including wipe) allowed when snapshot fails transiently, saw: $mutations", mutations.isEmpty())
             assertEquals("Persistent activeIssuer stays Community", issuerCommunity, delegate.loadKnownSpaces().activeIssuer)
             assertEquals("Persistent activeOrganisationId stays intact", orgId, delegate.loadKnownSpaces().activeOrganisationId)
-            assertEquals(commOwner, service.captureAcceptedOwner())
+            assertEquals(activeComm, service.captureAcceptedOwner())
+            assertNotNull(commOwner)
+            assertNotNull(commOwner2)
 
             // Post-rename failure in setActiveIssuer (mutated disk then threw) MUST restore previous pointer!
             var failPostRenameSetActive = true
