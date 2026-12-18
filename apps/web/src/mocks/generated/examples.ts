@@ -5563,6 +5563,21 @@ export const EXAMPLES = {
     idempotent: false,
     requiresIfMatch: false,
   },
+  "receiveMatrixPushNotify": {
+    operationId: "receiveMatrixPushNotify",
+    method: "post",
+    path: "/push/gateway/notify",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "rejected": []
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
   "listWorkspaceDocuments": {
     operationId: "listWorkspaceDocuments",
     method: "get",

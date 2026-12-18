@@ -4,6 +4,29 @@ Status: Active
 
 ## Unreleased
 
+- Core API 0.77.0 adds the outbox-backed Sygnal-compatible Matrix Push Gateway
+  (`POST /_matrix/push/v1/notify`, contract operation `receiveMatrixPushNotify`, security scheme
+  `pushGatewayBearer`) and sealed native mobile push subscriptions (`apns`, `fcm`, `unifiedpush`)
+  on `PUT /api/v1/push/subscriptions/{device_id}` while keeping 100% backward compatibility with
+  existing Web Push (`webpush`) subscriptions. The push gateway fails closed (`503`,
+  `Cache-Control: no-store`) when `KODERA_PUSH_GATEWAY_TOKEN` or `KODERA_NOTIFICATION_SEAL_KEY` is
+  unconfigured, verifies the gateway bearer token in constant time (`401` on mismatch), enforces a
+  `64 KiB` streaming body limit (`413` on overflow), strips every plaintext/sender/room-name field
+  (`DEC-3` zero-plaintext invariant), resolves native subscriptions via HKDF-SHA256-separated
+  HMAC-SHA256 `pushkey_digest` (capped at 16 candidates per device with optional `organisation_id`
+  filtering), enforces foreground presence suppression and definitive-vs-transient eligibility,
+  enqueues opaque wakeup metadata into `PushOutbox` for asynchronous delivery by the isolated
+  `dispatch_push` worker running with `DJANGO_SETTINGS_MODULE=config.settings.deploy_push_worker`
+  (keeping `providers.py`, `dispatcher.py`, `deploy_push_worker.py`, and all APNs/FCM credentials
+  out of the API container image per ADR-0003), and returns exact Sygnal `{"rejected": [...]}`
+  payloads. Worker adapters (`Http2ApnsSender` over persistent `httpx[http2]`, `HttpFcmSender`, and
+  SSRF-pinned `HttpUnifiedPushSender`) are wired via `load_provider_registry_from_env()` in
+  `dispatch_push`.
+  **Upgrade step:** apply notifications migrations `0005_native_push_subscriptions` (persistent
+  `DEFAULT` columns for rolling-deploy compatibility) and `0006_native_push_indexes` (concurrent
+  lookup and active-event deduplication indexes) and update `kodera_api` column grants (`transport`,
+  `app_id`, `pushkey_digest` on `notifications_pushsubscription`) before serving this release.
+
 - Core API 0.76.0 adds per-channel `can_invite` on `WorkspaceChannel` and workspace-level caller
   capabilities (`can_invite`, `can_create_channel`, `can_manage_workspace`, omitted while
   `not_initialised`) on `getWorkspace` (`GET /api/v1/organisations/{organisation_id}/workspace`).

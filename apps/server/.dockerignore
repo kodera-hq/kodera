@@ -13,6 +13,7 @@ config/settings/e2e_operator.py
 config/settings/job_queue.py
 config/settings/deploy_operator.py
 config/settings/deploy_worker.py
+config/settings/deploy_push_worker.py
 !core/__init__.py
 !core/health.py
 !core/well_known.py
@@ -373,9 +374,11 @@ config/settings/deploy_worker.py
 !apps/media/api/views.py
 !apps/notifications/__init__.py
 !apps/notifications/apps.py
+!apps/notifications/gateway.py
 !apps/notifications/models.py
 !apps/notifications/push.py
 !apps/notifications/services.py
+!apps/notifications/validation.py
 !apps/notifications/api/__init__.py
 !apps/notifications/api/http.py
 !apps/notifications/api/responses.py

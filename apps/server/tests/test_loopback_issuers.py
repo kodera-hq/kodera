@@ -298,6 +298,7 @@ def assert_permission_assignments(root: Path) -> None:
         "config/settings/persistence.py": ["loopback_profile(os.environ)"],
         "config/settings/deploy.py": ["False"],
         "config/settings/deploy_operator.py": ["False"],
+        "config/settings/deploy_push_worker.py": ["False"],
         "config/settings/deploy_worker.py": ["False"],
     }, "loopback permission assignment differs from the closed profile policy"
 
@@ -312,6 +313,9 @@ def test_deployment_loopback_permission_mutations_refuse(tmp_path: Path) -> None
     (config / "persistence.py").write_text((ROOT / "config/settings/persistence.py").read_text())
     (config / "deploy_operator.py").write_text(
         (ROOT / "config/settings/deploy_operator.py").read_text()
+    )
+    (config / "deploy_push_worker.py").write_text(
+        (ROOT / "config/settings/deploy_push_worker.py").read_text()
     )
     (config / "deploy_worker.py").write_text(
         (ROOT / "config/settings/deploy_worker.py").read_text()
@@ -344,6 +348,7 @@ def test_deployment_loopback_permission_mutations_refuse(tmp_path: Path) -> None
         "config.settings.job_queue",
         "config.settings.deploy",
         "config.settings.deploy_operator",
+        "config.settings.deploy_push_worker",
         "config.settings.deploy_worker",
         "config.settings.workspace_metadata_test",
         "config.settings.test.py",

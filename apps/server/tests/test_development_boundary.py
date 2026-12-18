@@ -92,6 +92,7 @@ def assert_image_boundary(ignore):
         "job_queue.py",
         "deploy_operator.py",
         "deploy_worker.py",
+        "deploy_push_worker.py",
     ):
         assert "config/settings/" + name in ignore[included + 1 :], (
             "the image carries "
@@ -442,9 +443,11 @@ def assert_image_boundary(ignore):
         "!apps/media/api/views.py",
         "!apps/notifications/__init__.py",
         "!apps/notifications/apps.py",
+        "!apps/notifications/gateway.py",
         "!apps/notifications/models.py",
         "!apps/notifications/push.py",
         "!apps/notifications/services.py",
+        "!apps/notifications/validation.py",
         "!apps/notifications/api/__init__.py",
         "!apps/notifications/api/http.py",
         "!apps/notifications/api/responses.py",

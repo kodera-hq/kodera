@@ -60,6 +60,7 @@ from config.workspace_features import (
     media_gateway_socket,
     media_room_verifier_url,
     notification_settings,
+    push_gateway_token,
 )
 from core.sealing import key_from_environment
 
@@ -157,6 +158,7 @@ KODERA_EE_AUDIT_SIGNING_SEED = ee_audit_signing_seed(os.environ)
 KODERA_MEDIA_GATEWAY_SOCKET = media_gateway_socket(os.environ)
 KODERA_MEDIA_ROOM_VERIFIER_URL = media_room_verifier_url(os.environ)
 (KODERA_NOTIFICATION_SEAL_KEY, KODERA_PUSH_VAPID_PUBLIC_KEY) = notification_settings(os.environ)
+KODERA_PUSH_GATEWAY_TOKEN = push_gateway_token(os.environ)
 (
     KODERA_COLLAB_TICKET_KEY,
     KODERA_COLLAB_ENGINE_URL,

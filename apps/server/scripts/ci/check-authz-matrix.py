@@ -136,6 +136,7 @@ ANONYMOUS_OPERATIONS = frozenset(
         "verifyPassportMagicLink",
         "receiveStripeWebhook",
         "receiveCoexistenceEvent",
+        "receiveMatrixPushNotify",
         "getPublicBookingPage",
         "reservePublicBookingSlot",
         "cancelPublicBookingReservation",

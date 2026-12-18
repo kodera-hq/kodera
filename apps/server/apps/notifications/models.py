@@ -37,17 +37,29 @@ class Notification(StoredModel):
         ]
 
 
+PUSH_TRANSPORTS = ("webpush", "apns", "fcm", "unifiedpush")
+
+
 class PushSubscription(StoredModel):
     organisation = models.ForeignKey("orgs.Organisation", on_delete=models.RESTRICT)
     membership = models.ForeignKey("orgs.Membership", on_delete=models.RESTRICT)
     device_id = models.UUIDField()
     platform = models.TextField(default="web")
+    transport = models.TextField(default="webpush", db_default="webpush")
+    app_id = models.TextField(default="", db_default="", blank=True)
     version = models.UUIDField()
     endpoint_digest = models.TextField()
+    pushkey_digest = models.TextField(default="", db_default="", blank=True)
     sealed_subscription = models.BinaryField()
     revoked_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
+        indexes = [
+            models.Index(
+                fields=["pushkey_digest", "app_id"],
+                name="push_sub_pushkey_app_idx",
+            ),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=["organisation", "membership", "device_id"],
@@ -63,6 +75,25 @@ class PushSubscription(StoredModel):
             models.CheckConstraint(
                 condition=models.Q(platform__in=["web", "desktop", "ios", "android"]),
                 name="push_subscription_platform_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(transport__in=list(PUSH_TRANSPORTS)),
+                name="push_subscription_transport_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(app_id__length__lte=128),
+                name="push_subscription_app_id_bound",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(transport="webpush", app_id="", pushkey_digest="")
+                    | (
+                        ~models.Q(transport="webpush")
+                        & ~models.Q(app_id="")
+                        & models.Q(pushkey_digest__regex=r"^[a-f0-9]{64}$")
+                    )
+                ),
+                name="push_subscription_transport_fields_valid",
             ),
         ]
 
@@ -110,6 +141,11 @@ class PushOutbox(StoredModel):
     lease_id = models.UUIDField(null=True, blank=True)
     lease_expires_at = models.DateTimeField(null=True, blank=True)
     attempts = models.IntegerField(default=0)
+    # Strictly DEC-3 allowlisted opaque wakeup metadata (zero plaintext, sender, or room name).
+    event_id = models.TextField(default="", db_default="", blank=True)
+    room_id = models.TextField(default="", db_default="", blank=True)
+    unread_count = models.IntegerField(null=True, blank=True)
+    priority = models.TextField(default="high", db_default="high")
 
     class Meta:
         constraints = [
@@ -135,8 +171,35 @@ class PushOutbox(StoredModel):
                 ),
                 name="push_outbox_lease_valid",
             ),
+            models.CheckConstraint(
+                condition=models.Q(event_id__length__lte=255),
+                name="push_outbox_event_id_bound",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(room_id__length__lte=255),
+                name="push_outbox_room_id_bound",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(unread_count__isnull=True)
+                    | models.Q(unread_count__gte=0, unread_count__lte=1_000_000)
+                ),
+                name="push_outbox_unread_count_bound",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(priority__in=["high", "low"]),
+                name="push_outbox_priority_valid",
+            ),
+            models.UniqueConstraint(
+                fields=["subscription", "subscription_version", "event_id"],
+                condition=models.Q(state__in=["pending", "in_flight"]) & ~models.Q(event_id=""),
+                name="push_outbox_active_event_unique",
+            ),
         ]
-        indexes = [models.Index(fields=["state", "available_at"], name="push_outbox_ready")]
+        indexes = [
+            models.Index(fields=["state", "available_at"], name="push_outbox_ready"),
+            models.Index(fields=["subscription", "event_id"], name="push_outbox_sub_event_idx"),
+        ]
 
 
 class PersonalReminder(StoredModel):

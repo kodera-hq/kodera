@@ -75,6 +75,7 @@ CREDENTIAL_FILE_SELECTORS = frozenset(
         "SSH_ASKPASS",  # the same for SSH (SSH_ is refused already)
         "GNUPGHOME",  # a GnuPG home, private keys included
         "CLOUDSDK_CONFIG",  # the Google Cloud SDK's directory, credentials included
+        "KODERA_FCM_SERVICE_ACCOUNT_FILE",  # push-worker-only FCM service account file path
     }
 )
 # PGSSLROOTCERT is left out: it names whom libpq trusts, not a credential.
@@ -97,6 +98,7 @@ ADMITTED_SECRET_NAMES = frozenset(
         "KODERA_AI_MISTRAL_API_KEY",  # optional EU-sovereign Mistral API key
         "KODERA_CALENDAR_SEAL_KEY",  # optional HKDF master key sealing CalDAV source credentials
         "KODERA_PUSH_VAPID_PUBLIC_KEY",  # public P-256 discovery point
+        "KODERA_PUSH_GATEWAY_TOKEN",  # bearer shared secret authenticating Synapse to the Matrix push gateway
         "KODERA_CONTACT_SEAL_KEY",  # application secrets
         "KODERA_OUTBOX_SEAL_KEY",
         "KODERA_EE_INTERNAL_TOKEN",
@@ -112,6 +114,19 @@ ADMITTED_SECRET_NAMES = frozenset(
         "KODERA_LIVEKIT_API_SECRET",  # optional LiveKit RoomService API secret
         "KODERA_REALM_WORKER_SECRET_DIR",  # a path to per-realm secrets, never a secret
         "GPG_KEY",  # python image: the fingerprint of CPython's release signing key
+    }
+)
+
+# Credential selectors admitted strictly by the isolated `dispatch_push` worker profile
+# (`config.settings.deploy_push_worker`) and NEVER by the customer-facing API profile (`deploy`).
+PUSH_WORKER_SECRET_NAMES = frozenset(
+    {
+        "KODERA_APNS_KEY_FILE",
+        "KODERA_APNS_KEY_ID",
+        "KODERA_APNS_TEAM_ID",
+        "KODERA_APNS_BUNDLE_ID",
+        "KODERA_FCM_PROJECT_ID",
+        "KODERA_FCM_SERVICE_ACCOUNT_FILE",
     }
 )
 

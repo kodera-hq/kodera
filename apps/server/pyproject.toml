@@ -15,6 +15,7 @@ dependencies = [
   "django-environ==0.14.0",
   "PyJWT[crypto]==2.15.1",
   "cryptography==50.0.2",
+  "httpx[http2]==0.28.1",
   "uuid6==2025.0.1",
 ]
 

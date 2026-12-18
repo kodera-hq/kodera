@@ -3651,6 +3651,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/push/gateway/notify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Receive a Sygnal-compatible Matrix Push Gateway wakeup notification
+         * @description Sygnal-compatible Matrix Push Gateway v1 endpoint mounted at `/_matrix/push/v1/notify` (outside the `/api/v1` prefix to satisfy Matrix homeserver HttpPusher routing). Exempt from customer OIDC bearer tokens and authenticated fail-closed in constant time against `KODERA_PUSH_GATEWAY_TOKEN` (`pushGatewayBearer`). Strictly enforces the `DEC-3` zero-plaintext invariant: message bodies, sender names, and channel names are stripped before opaque wakeup metadata (`event_id`, `room_id`, `counts.unread`, `prio`) is enqueued into `PushOutbox` for asynchronous delivery by the isolated `dispatch_push` worker. Returns `{"rejected": [...]}` only for unknown, revoked, or definitively ended/restricted subscriptions; transient organisation unavailability is skipped without rejecting.
+         */
+        post: operations["receiveMatrixPushNotify"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/organisations/{organisation_id}/workspace/documents": {
         parameters: {
             query?: never;
@@ -7078,18 +7098,73 @@ export interface components {
         };
         /**
          * PushSubscriptionRequest
-         * @description Subscription belongs to this authenticated user and device only. Validate the decoded P-256 point and 16-byte auth secret. Endpoint uses the same public-address, pinned transport policy as unfurl; do not permit a push endpoint to become an SSRF proxy. Dead 404/410 subscriptions are pruned.
+         * @description Subscription belongs to this authenticated user and device only. For `webpush`, validate the decoded P-256 point and 16-byte auth secret. For `apns` (`ios`), `fcm` (`android`), and `unifiedpush` (`android`/`desktop`), validate the native token or HTTPS endpoint and `appId`. All HTTPS endpoints use the public-address, pinned transport policy; dead 404/410/Unregistered subscriptions are pruned.
          */
         PushSubscriptionRequest: {
+            /**
+             * @description Push transport kind. Defaults to `webpush` when omitted (requiring `endpoint`, `p256dh`, and `auth`). Native transports (`apns`, `fcm`, `unifiedpush`) seal device tokens or UnifiedPush endpoints under `KODERA_NOTIFICATION_SEAL_KEY` with a keyed blinded `pushkey_digest` for O(1) Matrix Push Gateway lookup.
+             * @enum {string}
+             */
+            transport?: "webpush" | "apns" | "fcm" | "unifiedpush";
             /** Format: uri */
-            endpoint: string;
-            p256dh: string;
-            auth: string;
+            endpoint?: string;
+            p256dh?: string;
+            auth?: string;
+            /** @description Native device registration token (`apns` hex token or `fcm` registration token). Sealed at rest; never stored in cleartext. */
+            token?: string;
+            /** @description Reverse-DNS application identifier matching Matrix `/pushers/set` `app_id` (required for `apns`, `fcm`, and `unifiedpush`; forbidden for `webpush`). */
+            appId?: string;
+            /**
+             * @description Optional Apple Push Notification service environment for `apns` subscriptions (defaults to `production` when omitted).
+             * @enum {string}
+             */
+            apnsEnvironment?: "production" | "sandbox";
             /**
              * @default web
              * @enum {string}
              */
             platform: "web" | "desktop" | "ios" | "android";
+        };
+        /**
+         * MatrixPushNotifyRequest
+         * @description Sygnal-compatible Matrix Push Gateway v1 request envelope. Any plaintext or metadata fields such as `content`, `sender_display_name`, `room_name`, or `room_alias` are discarded before provider dispatch.
+         */
+        MatrixPushNotifyRequest: {
+            notification: {
+                event_id?: string;
+                room_id?: string;
+                type?: string;
+                /**
+                 * @default high
+                 * @enum {string}
+                 */
+                prio: "high" | "low";
+                counts?: {
+                    unread?: number;
+                } & {
+                    [key: string]: unknown;
+                };
+                devices: ({
+                    app_id: string;
+                    pushkey: string;
+                } & {
+                    [key: string]: unknown;
+                })[];
+            } & {
+                [key: string]: unknown;
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * MatrixPushNotifyResponse
+         * @description Sygnal-compatible list of pushkeys permanently rejected by the gateway or upstream push provider.
+         * @example {
+         *       "rejected": []
+         *     }
+         */
+        MatrixPushNotifyResponse: {
+            rejected: string[];
         };
         /**
          * NotificationPresenceRequest
@@ -25298,6 +25373,35 @@ export interface operations {
             409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationError"];
             429: components["responses"]["RateLimited"];
+        };
+    };
+    receiveMatrixPushNotify: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MatrixPushNotifyRequest"];
+            };
+        };
+        responses: {
+            /** @description Notification admitted into PushOutbox; definitively rejected pushkeys are listed in `rejected`. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatrixPushNotifyResponse"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            413: components["responses"]["PayloadTooLarge"];
+            503: components["responses"]["UpstreamUnavailable"];
         };
     };
     listWorkspaceDocuments: {

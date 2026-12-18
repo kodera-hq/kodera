@@ -2,7 +2,7 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.76.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.77.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
@@ -22,6 +22,12 @@ Every `409`, `429` and `503` carries a required `Retry-After`. Its four
 problem types, `account-not-ready`, `access-ended`, `exchange-unavailable` and `header-too-large`,
 are registered in their own table of `apps/server/docs/api/CONVENTIONS.md` §14, not in §6. Neither
 the Core nor the Agent API changes.
+
+## Sygnal-compatible Matrix Push Gateway & Native Push Subscriptions 0.77.0
+
+Adds additive native push transport support to `PushSubscriptionRequest` (`PUT /push/subscriptions/{device_id}`) and declares `receiveMatrixPushNotify` (`POST /push/gateway/notify`, mounted at `/_matrix/push/v1/notify`):
+- `PushSubscriptionRequest` gains optional `transport` (`webpush` default, `apns`, `fcm`, `unifiedpush`), `token`, `appId`, and `apnsEnvironment` (`production` default, `sandbox`) while preserving 100% compatibility with existing Web Push (`endpoint`, `p256dh`, `auth`) callers. Native tokens and UnifiedPush endpoints are sealed at rest under `KODERA_NOTIFICATION_SEAL_KEY` (v3 AAD binding) with a keyed HMAC-SHA256 `pushkey_digest` for O(1) gateway lookup.
+- `receiveMatrixPushNotify` accepts bounded Sygnal-compatible Matrix Push Gateway v1 requests authenticated fail-closed in constant time against `KODERA_PUSH_GATEWAY_TOKEN`, strips all plaintext/sender/room-name fields (`DEC-3` zero-plaintext invariant), enforces live org/membership eligibility and foreground presence suppression, durably revokes permanently rejected tokens (`410`/`Unregistered`/`BadDeviceToken`), and returns `{"rejected": [...]}`.
 
 ## Per-channel `can_invite` and caller capabilities on `getWorkspace` 0.76.0
 

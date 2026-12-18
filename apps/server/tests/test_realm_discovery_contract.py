@@ -121,7 +121,8 @@ DISCOVERY_SCHEMAS = (
 # Rebound at 0.74.0: Tenant exchange discovery fields; realm discovery is unchanged.
 # Rebound at 0.75.0: resolveAbuseReportSenders additive read; realm discovery is unchanged.
 # Rebound at 0.76.0: WorkspaceChannel.can_invite and Workspace caller capabilities; realm discovery is unchanged.
-UNCHANGED_SHA = "32d210804ba52510c53aa6370c7501041ee462458b56a8de4393429dbb7c2cba"
+# Rebound at 0.77.0: Matrix Push Gateway (receiveMatrixPushNotify) and native push subscriptions; realm discovery is unchanged.
+UNCHANGED_SHA = "17f56fdfcbd1a06f38f2cd34ed4b6f500681c5d1eda31e41e14df169d15411f1"
 # Approved schema/key semantics; prose is removed before hashing.
 # Rebound at 0.26.0: discoverRealm declares 403 forbidden, a browser request refused from its
 # headers before any quota charge; the rest of the discovery wire is unchanged.

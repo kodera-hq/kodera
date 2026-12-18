@@ -271,6 +271,7 @@ export const handlers: HttpHandler[] = [
   http.delete(BASE + "/notifications/presence/:device_id", () => answer(EXAMPLES["deleteNotificationPresence"])),
   http.put(BASE + "/push/subscriptions/:device_id", () => answer(EXAMPLES["putPushSubscription"])),
   http.delete(BASE + "/push/subscriptions/:device_id", () => answer(EXAMPLES["deletePushSubscription"])),
+  http.post(BASE + "/push/gateway/notify", () => answer(EXAMPLES["receiveMatrixPushNotify"])),
   http.get(BASE + "/organisations/:organisation_id/workspace/documents", () => answer(EXAMPLES["listWorkspaceDocuments"])),
   http.post(BASE + "/organisations/:organisation_id/workspace/documents", ({ request }) => answerIdempotent(EXAMPLES["createWorkspaceDocument"], request)),
   http.get(BASE + "/organisations/:organisation_id/workspace/documents/:document_id", () => answer(EXAMPLES["getWorkspaceDocument"])),
