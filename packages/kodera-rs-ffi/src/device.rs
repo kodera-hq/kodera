@@ -406,6 +406,24 @@ impl ConfidentialDevice {
                 .to_vec(),
         )
     }
+    pub fn sign_publish_key_backup(&self, backup_epoch: u64, capsule: Vec<u8>) -> Result<Vec<u8>> {
+        if !(1..=MAX_SAFE_INTEGER).contains(&backup_epoch) {
+            return Err(ConfidentialFfiError::InvalidEpoch);
+        }
+        capsule_cap(&capsule)?;
+        let mut guard = self.lock()?;
+        let s = Self::active(&mut guard)?;
+        inspect_kvkb1_capsule_header(&capsule, &s.scope.org_id, &s.scope.account_id, backup_epoch)?;
+        self.release(
+            s.device
+                .sign_relay_request(RelayStatement::PublishKeyBackup {
+                    backup_epoch,
+                    capsule: &capsule,
+                })?
+                .body()
+                .to_vec(),
+        )
+    }
     pub fn cross_signing_bundle(&self, revision: u64) -> Result<FfiVerificationBundle> {
         let mut guard = self.lock()?;
         let s = Self::active(&mut guard)?;
