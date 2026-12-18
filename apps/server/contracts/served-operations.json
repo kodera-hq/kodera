@@ -912,6 +912,11 @@
       "path": "/coexistence/bridges/{bridge_id}/events"
     },
     {
+      "operation_id": "receiveMatrixPushNotify",
+      "method": "POST",
+      "path": "/push/gateway/notify"
+    },
+    {
       "operation_id": "receiveStripeWebhook",
       "method": "POST",
       "path": "/billing/webhooks/stripe"

@@ -62,26 +62,69 @@ is changed by this internal classification port.
 
 ## Matrix Push Gateway (`POST /_matrix/push/v1/notify`) and native push subscriptions
 
-Status: Implemented; live APNs/FCM provider credentials remain operator-provisioned outside the repository.
+Status: Implemented; live APNs/FCM provider credentials remain operator-provisioned on the isolated worker only.
 
 `PUT /api/v1/push/subscriptions/{device_id}` accepts both Web Push (`transport="webpush"`, default)
 and native mobile transports (`apns`, `fcm`, `unifiedpush`). Native tokens and UnifiedPush HTTPS
 endpoints are sealed at rest with `KODERA_NOTIFICATION_SEAL_KEY` under v3 AAD binding
 `(id, organisation_id, membership_id, device_id, version, platform, transport, app_id)` and indexed
-by a keyed HMAC-SHA256 `pushkey_digest` so raw device tokens never appear in cleartext database
-columns. UnifiedPush endpoints enforce the same HTTPS-only public-address pinned transport policy
-as Web Push.
+by an HKDF-SHA256-separated HMAC-SHA256 `pushkey_digest` (`info="kodera.notifications.pushkey_digest.v1"`)
+so raw device tokens never appear in cleartext database columns. UnifiedPush endpoints enforce the
+HTTPS-only pinned public-address transport policy and reject all IP literals (including non-canonical
+octal/hex/short IPv4 forms such as `127.1`, `0177.0.0.1`, `0x7f000001`, and `::ffff:10.0.0.1`).
+
+### Outbox-backed async gateway & ADR-0003 credential isolation
 
 `POST /_matrix/push/v1/notify` implements the Sygnal-compatible Matrix Push Gateway v1 contract:
-- Fails closed (`503`) when `KODERA_PUSH_GATEWAY_TOKEN` or `KODERA_NOTIFICATION_SEAL_KEY` is unset,
-  and authenticates the gateway bearer token in constant time (`hmac.compare_digest`).
+- Fails closed (`503`, `Cache-Control: no-store`) when `KODERA_PUSH_GATEWAY_TOKEN` or
+  `KODERA_NOTIFICATION_SEAL_KEY` is unset, and verifies the gateway bearer token in constant time
+  (`hmac.compare_digest`). Request bodies are stream-bounded to `64 KiB` (`413` on overflow) before
+  JSON parsing.
 - Enforces strict `DEC-3` zero-plaintext relay: `content`, `sender`, `sender_display_name`,
-  `room_name`, `room_alias`, and `tweaks` are discarded before provider dispatch. Wire payloads to
-  APNs, FCM, and UnifiedPush carry only opaque wakeup metadata (`event_id`, `room_id`, `unread`,
-  generic `mutable-content: 1` / `content-available: 1` for APNs, or data-only wakeups for FCM
-  and UnifiedPush).
-- Resolves subscriptions by blinded `(pushkey_digest, app_id)`, verifies live account, membership,
-  organisation, workspace, and restriction eligibility, suppresses delivery during active web/desktop
-  foreground presence leases without rejecting the pusher, durably revokes exact subscription
-  versions upon permanent provider rejection (`410`/`Unregistered`/`BadDeviceToken`), and returns
-  exact Sygnal `{"rejected": [...]}` payloads for unknown, revoked, ineligible, or dead pushkeys.
+  `room_name`, `room_alias`, and `tweaks` are discarded immediately. Only opaque wakeup metadata
+  (`event_id`, `room_id`, `unread_count`, `priority`) is persisted in `PushOutbox` for asynchronous
+  delivery by `dispatch_push`.
+- Resolves native subscriptions by blinded `(pushkey_digest, app_id)` (capped at 16 candidate rows
+  per device, optionally scoped by `devices[].data.organisation_id`), verifies live eligibility,
+  suppresses enqueue during active web/desktop `PresenceLease` without rejecting the pusher, skips
+  transiently unavailable organisations without rejecting, and returns exact Sygnal
+  `{"rejected": [...]}` only for unknown, revoked, or definitively ended/banned/kicked subscriptions.
+  Database errors propagate as `503` so Synapse retries cleanly rather than losing notifications.
+- Emits structured, zero-PII operational logs (`devices`, `enqueued`, `suppressed`, `transient`,
+  `rejected` counts only — never pushkeys, tokens, room names, or user identifiers).
+
+### Isolated worker delivery (`dispatch_push`)
+
+`apps/notifications/providers.py` and `apps/notifications/dispatcher.py` are excluded from the
+customer-facing API container image (`.dockerignore` + `test_development_boundary.py`). Only the
+separately provisioned `dispatch_push` worker loads native provider credentials via
+`providers.load_provider_registry_from_env()`:
+- APNs (optional, all-or-none): `KODERA_APNS_KEY_FILE` (`.p8` P-256 key, bounded `<= 16 KiB`),
+  `KODERA_APNS_KEY_ID`, `KODERA_APNS_TEAM_ID`. Uses a persistent HTTP/2 `httpx.Client` with bounded
+  `16 KiB` streaming response reads, cached ES256 JWTs (invalidated on `403 ExpiredProviderToken`),
+  `apns-push-type: alert` + `aps.alert.loc-key = "push.new_message"` + `mutable-content: 1` when
+  `event_id` is present (triggering `UNNotificationServiceExtension` with zero plaintext), and
+  `apns-push-type: background` + `apns-priority: 5` + `content-available: 1` when `event_id` is absent.
+- FCM HTTP v1 (optional): `KODERA_FCM_SERVICE_ACCOUNT_FILE` (bounded `<= 32 KiB`). Exchanges cached
+  RS256 OAuth2 tokens outside the cache lock, sends strictly data-only messages (no `notification`
+  block), and classifies `dead` only on explicit structured `errorCode == "UNREGISTERED"`.
+- UnifiedPush: always enabled via SSRF-pinned `apps.media.outbound.request(..., pool="push")`.
+- Permanent provider rejections (`dead`) durably revoke exact `(pk, version)` subscriptions and
+  rotate `version` so subsequent Synapse calls immediately observe the revocation and receive the
+  pushkey in `rejected`.
+
+### Synapse deployment topology & reverse-proxy authentication
+
+Matrix Synapse's built-in `HttpPusher` does not attach custom `Authorization` headers natively.
+Deploy Synapse behind a local internal reverse proxy (or egress sidecar) that:
+1. Receives Synapse's `POST /_matrix/push/v1/notify` over loopback / private mesh.
+2. Injects `Authorization: Bearer <KODERA_PUSH_GATEWAY_TOKEN>` before forwarding over TLS to Core.
+3. Configures Synapse `ip_range_whitelist` (or internal gateway hostname allowlist) strictly for the
+   dedicated push-gateway proxy endpoint while keeping `push.include_content: false` enforced.
+
+### `DEC-3` opaque metadata classification
+
+`event_id`, `room_id`, and `unread_count` are opaque routing/deduplication tokens required by Matrix
+`event_id_only` wakeups and never carry message text, sender display names, room titles, or room
+aliases. On-device notification extensions (`IO4`) and Android background handlers resolve generic
+confidential copy locally for encrypted/confidential rooms without touching any vault key.

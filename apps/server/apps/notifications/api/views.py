@@ -1,8 +1,10 @@
 """Authenticated inbox and per-device empty-wakeup subscriptions."""
 
+import logging
 from uuid import UUID
 
 from django.core.exceptions import RequestDataTooBig
+from django.db import DatabaseError
 from django.http import HttpRequest, HttpResponse
 
 from core.api.scopes import Operation, declares
@@ -11,6 +13,8 @@ from services.identity.access_tokens import VerifiedAccessToken
 from .. import gateway, services as service
 from ..services import RefusalError
 from . import http, responses
+
+log = logging.getLogger(__name__)
 
 
 @declares(Operation("GET", "listNotifications", "notification:read"))
@@ -89,6 +93,24 @@ def subscription(request: HttpRequest, device_id: UUID) -> HttpResponse:
     return http.serve(request, {"PUT": put, "DELETE": delete})
 
 
+def _read_bounded_body(request: HttpRequest, *, limit: int) -> bytes:
+    """Read at most `limit + 1` bytes from the request stream before Django buffers large bodies."""
+    content_length = request.META.get("CONTENT_LENGTH", "")
+    if isinstance(content_length, str) and content_length.isdigit():
+        if int(content_length) > limit:
+            raise RefusalError(413, "payload-too-large")
+    environ = getattr(request, "environ", None)
+    if isinstance(environ, dict) and environ.get("wsgi.input_terminated"):
+        raw_body = bytes(environ["wsgi.input"].read(limit + 1))
+    else:
+        raw_body = request.read(limit + 1)
+    if len(raw_body) > limit:
+        raise RefusalError(413, "payload-too-large")
+    return raw_body
+
+
+# Note: This route is authenticated via constant-time gateway bearer secret (NOT customer OIDC).
+# It declares `receiveMatrixPushNotify` for the closed view-scope & served-operations inventory.
 @declares(Operation("POST", "receiveMatrixPushNotify", "push_subscription:update"))
 def matrix_push_notify(request: HttpRequest) -> HttpResponse:
     request_id = responses.request_id(request)
@@ -100,17 +122,20 @@ def matrix_push_notify(request: HttpRequest) -> HttpResponse:
         gateway.verify_gateway_bearer(request.headers.get("Authorization", ""))
         if request.content_type != "application/json":
             raise RefusalError(400, "malformed-request")
-        content_length = request.META.get("CONTENT_LENGTH", "")
-        if isinstance(content_length, str) and content_length.isdigit():
-            if int(content_length) > gateway.MAX_GATEWAY_BODY_BYTES:
-                raise RefusalError(400, "malformed-request")
-        raw_body = bytes(request.body[: gateway.MAX_GATEWAY_BODY_BYTES + 1])
+        raw_body = _read_bounded_body(request, limit=gateway.MAX_GATEWAY_BODY_BYTES)
         result = gateway.notify_gateway(raw_body)
         response = http.json_response(result, status=200)
     except RequestDataTooBig:
-        response = http.problem(RefusalError(400, "malformed-request"), request_id)
+        response = http.problem(RefusalError(413, "payload-too-large"), request_id)
     except RefusalError as failure:
         response = http.problem(failure, request_id)
+    except DatabaseError as exc:
+        log.error(
+            "matrix_push_gateway_db_error request_id=%s exception=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        response = http.problem(RefusalError(503, "service-unavailable"), request_id)
     return responses.finish(response, request_id)
 
 

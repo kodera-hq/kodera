@@ -1,4 +1,12 @@
-"""Sygnal-compatible Matrix Push Gateway (`POST /_matrix/push/v1/notify`) with strict DEC-3 zero-plaintext relay."""
+"""Outbox-backed Sygnal-compatible Matrix Push Gateway (`POST /_matrix/push/v1/notify`).
+
+Strictly enforces DEC-3 zero-plaintext relay and ADR-0003 credential isolation:
+- The API process never holds APNs or FCM credentials and never performs synchronous outbound
+  provider calls inside the HTTP request handler.
+- Every eligible, non-suppressed native subscription is enqueued into `PushOutbox` with strictly
+  allowlisted opaque wakeup metadata (`event_id`, `room_id`, `unread_count`, `priority`) for
+  asynchronous delivery by the isolated `dispatch_push` worker.
+"""
 
 from __future__ import annotations
 
@@ -7,23 +15,23 @@ import json
 import logging
 from dataclasses import dataclass
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID
 
 from django.conf import settings
-from django.db import DatabaseError, IntegrityError, transaction
+from django.db import transaction
 from django.utils import timezone
 
 from apps.media.context import RefusalError
 
-from . import providers
-from .models import PushSubscription
+from . import validation
+from .models import PushOutbox, PushSubscription
 from .services import (
     MOBILE_PUSH_PLATFORMS,
     has_active_foreground_presence,
-    is_subscription_eligible,
     native_subscription_data,
     pushkey_digest,
     seal_key,
+    subscription_gateway_status,
 )
 
 log = logging.getLogger(__name__)
@@ -31,6 +39,7 @@ log = logging.getLogger(__name__)
 MAX_GATEWAY_BODY_BYTES = 65_536
 MAX_AUTH_HEADER_BYTES = 512
 MAX_DEVICES_PER_NOTIFY = 100
+MAX_CANDIDATES_PER_DEVICE = 16
 MAX_EVENT_ID_LENGTH = 255
 MAX_ROOM_ID_LENGTH = 255
 MAX_TYPE_LENGTH = 128
@@ -42,6 +51,7 @@ MAX_UNREAD_COUNT = 1_000_000
 class GatewayDevice:
     app_id: str
     pushkey: str
+    organisation_id: UUID | None = None
 
 
 def _has_control_chars(value: str) -> bool:
@@ -86,12 +96,32 @@ def _optional_opaque_string(container: dict[str, Any], key: str, *, max_length: 
     return value
 
 
+def _optional_device_organisation_id(item: dict[str, Any]) -> UUID | None:
+    data = item.get("data")
+    if not isinstance(data, dict):
+        return None
+    raw_org = data.get("organisation_id")
+    if raw_org is None:
+        return None
+    if not isinstance(raw_org, str):
+        raise RefusalError(400, "malformed-request")
+    try:
+        parsed = UUID(raw_org)
+    except ValueError:
+        raise RefusalError(400, "malformed-request") from None
+    if parsed.int == 0 or str(parsed) != raw_org:
+        raise RefusalError(400, "malformed-request")
+    return parsed
+
+
 def parse_notify_request(
     raw_body: bytes,
-) -> tuple[providers.PushWakeupMetadata, tuple[GatewayDevice, ...]]:
+) -> tuple[validation.PushWakeupMetadata, tuple[GatewayDevice, ...]]:
     """Parse a Matrix Push Gateway v1 request and strip every DEC-3 plaintext/metadata field."""
-    if not 0 < len(raw_body) <= MAX_GATEWAY_BODY_BYTES:
+    if not raw_body:
         raise RefusalError(400, "malformed-request")
+    if len(raw_body) > MAX_GATEWAY_BODY_BYTES:
+        raise RefusalError(413, "payload-too-large")
     try:
         parsed = json.loads(raw_body.decode("utf-8"), object_pairs_hook=_unique_object)
     except (ValueError, UnicodeError, RecursionError):
@@ -103,10 +133,10 @@ def parse_notify_request(
         raise RefusalError(400, "malformed-request")
 
     # Strict DEC-3 allowlist: `content`, `sender`, `sender_display_name`, `room_name`,
-    # `room_alias`, `tweaks`, and any other fields are deliberately ignored and never forwarded.
+    # `room_alias`, `tweaks`, and any other fields are deliberately ignored and never persisted
+    # or forwarded.
     event_id = _optional_opaque_string(notification, "event_id", max_length=MAX_EVENT_ID_LENGTH)
     room_id = _optional_opaque_string(notification, "room_id", max_length=MAX_ROOM_ID_LENGTH)
-    # Validate optional Matrix event type shape if provided, but never forward message content.
     _optional_opaque_string(notification, "type", max_length=MAX_TYPE_LENGTH)
 
     raw_prio = notification.get("prio")
@@ -140,8 +170,8 @@ def parse_notify_request(
         raw_app_id = item.get("app_id")
         raw_pushkey = item.get("pushkey")
         try:
-            app_id = providers.validate_app_id(raw_app_id)
-        except providers.NativeSubscriptionError:
+            app_id = validation.validate_app_id(raw_app_id)
+        except validation.NativeSubscriptionError:
             raise RefusalError(400, "malformed-request") from None
         if (
             not isinstance(raw_pushkey, str)
@@ -149,9 +179,12 @@ def parse_notify_request(
             or _has_control_chars(raw_pushkey)
         ):
             raise RefusalError(400, "malformed-request")
-        devices.append(GatewayDevice(app_id=app_id, pushkey=raw_pushkey))
+        org_filter = _optional_device_organisation_id(item)
+        devices.append(
+            GatewayDevice(app_id=app_id, pushkey=raw_pushkey, organisation_id=org_filter)
+        )
 
-    return providers.PushWakeupMetadata(
+    return validation.PushWakeupMetadata(
         event_id=event_id,
         room_id=room_id,
         unread=unread,
@@ -165,42 +198,53 @@ def _stored_pushkey(transport: str, material: dict[str, str]) -> str:
     return material["endpoint"]
 
 
-def _revoke_dead_subscriptions(matches: list[tuple[PushSubscription, dict[str, str]]]) -> None:
-    """Version-guarded durable revocation so a concurrent replacement cannot be revoked."""
-    now = timezone.now()
-    for row, _ in matches:
-        try:
-            with transaction.atomic():
-                PushSubscription.objects.filter(
-                    pk=row.id,
-                    version=row.version,
-                    revoked_at__isnull=True,
-                ).update(
-                    revoked_at=now,
-                    version=uuid4(),
-                    updated_at=now,
-                )
-        except (IntegrityError, DatabaseError) as exc:
-            # Erasure cutoff race: row is already being purged; still report rejected to Synapse.
-            log.warning(
-                "push gateway revocation skipped exception=%s",
-                type(exc).__name__,
-            )
-
-
-def notify_gateway(
-    raw_body: bytes,
+def _enqueue_outbox_wakeup(
     *,
-    registry: providers.PushProviderRegistry | None = None,
-) -> dict[str, list[str]]:
-    """Process a Matrix Push Gateway v1 notify call and return exact Sygnal `{\"rejected\": [...]}`."""
+    subscription: PushSubscription,
+    wakeup: validation.PushWakeupMetadata,
+) -> bool:
+    """Atomically enqueue an opaque wakeup into PushOutbox (deduplicating active event_id jobs)."""
+    event_id = wakeup.event_id or ""
+    room_id = wakeup.room_id or ""
+    now = timezone.now()
+    with transaction.atomic():
+        if (
+            event_id
+            and PushOutbox.objects.filter(
+                subscription=subscription,
+                subscription_version=subscription.version,
+                event_id=event_id,
+                state__in=("pending", "in_flight"),
+            ).exists()
+        ):
+            return False
+        PushOutbox.objects.create(
+            subscription=subscription,
+            subscription_version=subscription.version,
+            available_at=now,
+            event_id=event_id,
+            room_id=room_id,
+            unread_count=wakeup.unread,
+            priority=wakeup.prio,
+        )
+        return True
+
+
+def notify_gateway(raw_body: bytes) -> dict[str, list[str]]:
+    """Admit a Matrix Push Gateway v1 notify call, enqueue PushOutbox jobs, and return rejected pushkeys.
+
+    Database errors propagate cleanly so the HTTP layer returns 503 and Synapse retries rather than
+    silently dropping notifications or falsely rejecting valid pushers.
+    """
     key = seal_key()
     wakeup, devices = parse_notify_request(raw_body)
-    active_registry = registry or providers.default_registry()
 
     rejected: list[str] = []
     rejected_seen: set[str] = set()
-    processed_pairs: set[tuple[str, str]] = set()
+    processed_keys: set[tuple[str, str, UUID | None]] = set()
+    enqueued_count = 0
+    suppressed_count = 0
+    transient_count = 0
 
     def mark_rejected(pushkey: str) -> None:
         if pushkey not in rejected_seen:
@@ -208,43 +252,54 @@ def notify_gateway(
             rejected.append(pushkey)
 
     for device in devices:
-        pair = (device.app_id, device.pushkey)
-        if pair in processed_pairs:
+        dedup_key = (device.app_id, device.pushkey, device.organisation_id)
+        if dedup_key in processed_keys:
             continue
-        processed_pairs.add(pair)
+        processed_keys.add(dedup_key)
 
         digest = pushkey_digest(key, device.pushkey)
-        candidates = list(
+        qs = (
             PushSubscription.objects.filter(
                 pushkey_digest=digest,
                 app_id=device.app_id,
                 revoked_at__isnull=True,
-            ).exclude(transport="webpush")
+            )
+            .exclude(transport="webpush")
+            .order_by("id")
         )
+        if device.organisation_id is not None:
+            qs = qs.filter(organisation_id=device.organisation_id)
+        candidates = list(qs[:MAX_CANDIDATES_PER_DEVICE])
 
-        eligible_matches: list[tuple[PushSubscription, dict[str, str]]] = []
+        eligible_matches: list[PushSubscription] = []
+        saw_transient = False
         saw_unseal_error = False
         for row in candidates:
-            if not is_subscription_eligible(row):
-                continue
             try:
                 material = native_subscription_data(row)
             except RefusalError:
                 saw_unseal_error = True
                 continue
             stored = _stored_pushkey(row.transport, material)
-            if hmac.compare_digest(stored.encode("utf-8"), device.pushkey.encode("utf-8")):
-                eligible_matches.append((row, material))
+            if not hmac.compare_digest(stored.encode("utf-8"), device.pushkey.encode("utf-8")):
+                continue
+            status = subscription_gateway_status(row)
+            if status == "eligible":
+                eligible_matches.append(row)
+            elif status == "transient":
+                saw_transient = True
 
         if not eligible_matches:
-            if not saw_unseal_error:
+            if saw_transient or saw_unseal_error:
+                transient_count += 1
+            else:
                 mark_rejected(device.pushkey)
             continue
 
         now = timezone.now()
         unsuppressed = [
-            (row, material)
-            for row, material in eligible_matches
+            row
+            for row in eligible_matches
             if not (
                 row.platform in MOBILE_PUSH_PLATFORMS
                 and has_active_foreground_presence(
@@ -255,18 +310,18 @@ def notify_gateway(
             )
         ]
         if not unsuppressed:
-            # Ephemeral desktop/web foreground presence suppresses delivery without rejecting the pusher.
+            suppressed_count += 1
             continue
 
-        primary_row, primary_material = unsuppressed[0]
-        result = active_registry.dispatch(
-            transport=primary_row.transport,
-            material=primary_material,
-            app_id=device.app_id,
-            wakeup=wakeup,
-        )
-        if result.outcome == "dead":
-            _revoke_dead_subscriptions(eligible_matches)
-            mark_rejected(device.pushkey)
+        if _enqueue_outbox_wakeup(subscription=unsuppressed[0], wakeup=wakeup):
+            enqueued_count += 1
 
+    log.info(
+        "matrix_push_gateway_processed devices=%d enqueued=%d suppressed=%d transient=%d rejected=%d",
+        len(devices),
+        enqueued_count,
+        suppressed_count,
+        transient_count,
+        len(rejected),
+    )
     return {"rejected": rejected}

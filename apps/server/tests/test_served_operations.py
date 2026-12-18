@@ -130,6 +130,21 @@ def test_a_route_alias_collapses_into_its_canonical_contract_path() -> None:
     ]
 
 
+def test_a_non_api_v1_route_alias_is_included_at_its_canonical_contract_path() -> None:
+    aliased_patterns = [
+        *patterns(with_made=False),
+        path("_matrix/push/v1/notify", made),
+    ]
+    doc = served.document(
+        aliased_patterns,
+        aliases={("_matrix/push/v1/notify", "makeThing"): "/push/gateway/notify"},
+    )
+    assert json.loads(doc)["operations"] == [
+        {"operation_id": "makeThing", "method": "POST", "path": "/push/gateway/notify"},
+        {"operation_id": "showThing", "method": "GET", "path": "/things/{thing_id}"},
+    ]
+
+
 def test_a_regex_route_is_refused_not_skipped() -> None:
     with pytest.raises(ValueError, match=r"\^api/v1/things\$ is a regex route"):
         served.document([re_path(r"^api/v1/things$", made)])

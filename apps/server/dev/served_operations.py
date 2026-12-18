@@ -131,10 +131,10 @@ def served(
     rows = set()
     for route in found:
         at = contract_path(route.route)
-        if at is None:
-            continue  # the agent API and the health probes are not Core API operations
         for operation in declared(route.callback) or ():
             canonical_at = aliases.get((route.route, operation.operation_id), at)
+            if canonical_at is None:
+                continue  # the agent API, staff API and health probes are not Core API operations
             rows.add((operation.operation_id, operation.method, canonical_at))
     return [
         {"operation_id": operation_id, "method": method, "path": at}

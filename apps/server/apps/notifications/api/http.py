@@ -38,6 +38,7 @@ def problem(failure: RefusalError, request_id: str) -> HttpResponse:
         405: "method-not-allowed",
         409: "conflict",
         412: "precondition-failed",
+        413: "payload-too-large",
         422: "validation-error",
         428: "precondition-required",
         503: "service-unavailable",

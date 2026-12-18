@@ -6,9 +6,11 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from django.apps import apps
 from django.conf import settings
 from django.core import signing
@@ -30,7 +32,7 @@ from apps.orgs.workspace_members import for_workspace
 from core import sealing
 from services.identity.access_tokens import VerifiedAccessToken
 
-from . import providers, push
+from . import push, validation
 from .models import (
     NOTIFICATION_KINDS,
     PUSH_TRANSPORTS,
@@ -62,20 +64,27 @@ def seal_key() -> bytes:
     return value
 
 
+def _hkdf_subkey(key: bytes, *, info: bytes) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=info,
+    ).derive(key)
+
+
 def pushkey_digest(key: bytes, pushkey: str) -> str:
-    """Compute a keyed HMAC-SHA256 blinded lookup digest for a native pushkey."""
-    return hmac.new(
-        key,
-        b"kodera-pushkey-digest:v1:" + pushkey.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
+    """Compute an HKDF-separated HMAC-SHA256 blinded lookup digest for a native pushkey."""
+    subkey = _hkdf_subkey(key, info=b"kodera.notifications.pushkey_digest.v1")
+    return hmac.new(subkey, pushkey.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def native_endpoint_digest(key: bytes, *, transport: str, app_id: str, pushkey: str) -> str:
-    """Compute a keyed HMAC-SHA256 digest for the per-org endpoint uniqueness constraint."""
+    """Compute an HKDF-separated HMAC-SHA256 digest for the per-org endpoint uniqueness constraint."""
+    subkey = _hkdf_subkey(key, info=b"kodera.notifications.native_endpoint_digest.v1")
     return hmac.new(
-        key,
-        f"kodera-push-endpoint:v1:{transport}:{app_id}:".encode() + pushkey.encode("utf-8"),
+        subkey,
+        f"{transport}\x00{app_id}\x00{pushkey}".encode(),
         hashlib.sha256,
     ).hexdigest()
 
@@ -138,16 +147,16 @@ def native_subscription_data(row: PushSubscription) -> dict[str, str]:
         if row.transport == "apns":
             if set(result) != {"token", "apnsEnvironment"}:
                 raise ValueError
-            providers.validate_apns_token(result["token"])
-            providers.validate_apns_environment(result["apnsEnvironment"])
+            validation.validate_apns_token(result["token"])
+            validation.validate_apns_environment(result["apnsEnvironment"])
         elif row.transport == "fcm":
             if set(result) != {"token"}:
                 raise ValueError
-            providers.validate_fcm_token(result["token"])
+            validation.validate_fcm_token(result["token"])
         elif row.transport == "unifiedpush":
             if set(result) != {"endpoint"}:
                 raise ValueError
-            providers.validate_unifiedpush_endpoint(result["endpoint"], resolve=False)
+            validation.validate_unifiedpush_endpoint(result["endpoint"], resolve=False)
         else:
             raise ValueError
         return result
@@ -183,6 +192,45 @@ def is_subscription_eligible(subscription: PushSubscription) -> bool:
         )
         .exists()
     )
+
+
+def subscription_gateway_status(
+    subscription: PushSubscription,
+) -> Literal["eligible", "transient", "rejected"]:
+    """Classify a native subscription for Matrix Push Gateway admission.
+
+    Returns `eligible` for active workspaces, `transient` when the member/identity is active and
+    unrestricted but the organisation/workspace is temporarily unavailable (so Synapse must NOT
+    permanently prune the pusher), and `rejected` when membership/account access is definitively
+    ended, banned, kicked, revoked, or the organisation is deleted.
+    """
+    if is_subscription_eligible(subscription):
+        return "eligible"
+    active_member = (
+        PushSubscription.objects.filter(
+            pk=subscription.id,
+            version=subscription.version,
+            revoked_at__isnull=True,
+            membership__organisation_id=subscription.organisation_id,
+            membership__state="active",
+            membership__accepted_at__isnull=False,
+            membership__deleted_at__isnull=True,
+            membership__user__enabled=True,
+            membership__user__deleted_at__isnull=True,
+            membership__user__identity__organisation_id=subscription.organisation_id,
+            membership__user__identity__enabled=True,
+            membership__user__identity__deleted_at__isnull=True,
+            organisation__deleted_at__isnull=True,
+        )
+        .exclude(
+            membership__workspacememberrestriction__banned=True,
+        )
+        .exclude(
+            membership__workspacememberrestriction__kicked=True,
+        )
+        .exists()
+    )
+    return "transient" if active_member else "rejected"
 
 
 def public_key() -> str:
@@ -243,10 +291,10 @@ def _parse_subscription_input(
         }:
             raise RefusalError(422)
         try:
-            app_id = providers.validate_app_id(body["appId"])
-            token = providers.validate_apns_token(body["token"])
-            apns_env = providers.validate_apns_environment(body.get("apnsEnvironment"))
-        except providers.NativeSubscriptionError:
+            app_id = validation.validate_app_id(body["appId"])
+            token = validation.validate_apns_token(body["token"])
+            apns_env = validation.validate_apns_environment(body.get("apnsEnvironment"))
+        except validation.NativeSubscriptionError:
             raise RefusalError(422) from None
         material = {"token": token, "apnsEnvironment": apns_env}
         return (
@@ -267,9 +315,9 @@ def _parse_subscription_input(
         }:
             raise RefusalError(422)
         try:
-            app_id = providers.validate_app_id(body["appId"])
-            token = providers.validate_fcm_token(body["token"])
-        except providers.NativeSubscriptionError:
+            app_id = validation.validate_app_id(body["appId"])
+            token = validation.validate_fcm_token(body["token"])
+        except validation.NativeSubscriptionError:
             raise RefusalError(422) from None
         material = {"token": token}
         return (
@@ -290,11 +338,11 @@ def _parse_subscription_input(
     }:
         raise RefusalError(422)
     try:
-        app_id = providers.validate_app_id(body["appId"])
-        endpoint = providers.validate_unifiedpush_endpoint(body["endpoint"])
+        app_id = validation.validate_app_id(body["appId"])
+        endpoint = validation.validate_unifiedpush_endpoint(body["endpoint"])
     except outbound.FetchError as failure:
         raise RefusalError(503, "service-unavailable", failure.reason) from None
-    except (providers.NativeSubscriptionError, outbound.BlockedTargetError, ValueError):
+    except (validation.NativeSubscriptionError, outbound.BlockedTargetError, ValueError):
         raise RefusalError(422) from None
     material = {"endpoint": endpoint}
     return (

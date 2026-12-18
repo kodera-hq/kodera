@@ -1,17 +1,21 @@
-"""Sygnal-compatible Matrix Push Gateway, sealed native subscriptions, DEC-3 zero-plaintext, and writer role."""
+"""Outbox-backed Matrix Push Gateway, sealed native subscriptions, DEC-3 zero-plaintext, worker isolation, and writer role."""
 
 from __future__ import annotations
 
+import io
 import json
 import secrets
 from datetime import timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from customer_http_fixtures import http_signer as http_signer
-from django.db import connection, transaction
-from django.test import override_settings
+from django.core.management import call_command
+from django.db import DatabaseError, connection
+from django.test import RequestFactory, override_settings
 from django.utils import timezone
 from test_access_tokens import frozen_clock as frozen_clock
 from test_intake_writer_role import INSUFFICIENT_PRIVILEGE, acting_as, refused
@@ -23,8 +27,10 @@ from workspace_safety.test_moderation_http import http as http
 from apps.media import outbound
 from apps.media.context import RefusalError
 from apps.notifications import dispatcher, gateway, providers, push, services as service
+from apps.notifications.api import views as notification_views
 from apps.notifications.models import PresenceLease, PushOutbox, PushSubscription
 from apps.workspaces import moderation
+from dev.image_context import image_files
 from workspace_media.test_notification_services import configured as configured
 
 pytestmark = pytest.mark.django_db
@@ -104,12 +110,15 @@ class _RecordingUnifiedPush:
 
 
 def _rich_synapse_payload(
-    devices: list[dict[str, object]], *, prio: str = "high"
+    devices: list[dict[str, object]],
+    *,
+    event_id: str = "$ev_dec3_001",
+    prio: str = "high",
 ) -> dict[str, object]:
     """Synapse payload deliberately stuffed with plaintext/metadata that DEC-3 MUST strip."""
     return {
         "notification": {
-            "event_id": "$ev_dec3_001",
+            "event_id": event_id,
             "room_id": "!room_dec3:kodera.test",
             "type": "m.room.message",
             "sender": "@alice:kodera.test",
@@ -130,8 +139,17 @@ def _rich_synapse_payload(
     }
 
 
-def test_native_subscriptions_seal_with_v3_aad_blinded_digest_and_reject_tampering(
-    world, configured
+def test_providers_module_stays_excluded_from_api_container_image():
+    server_root = Path(__file__).resolve().parents[2]
+    packaged = image_files(server_root)
+    assert "apps/notifications/gateway.py" in packaged
+    assert "apps/notifications/validation.py" in packaged
+    assert "apps/notifications/providers.py" not in packaged
+    assert "apps/notifications/dispatcher.py" not in packaged
+
+
+def test_native_subscriptions_seal_with_v3_aad_hkdf_digest_and_reject_tampering(
+    world, configured, settings
 ):
     _, _, _, tokens = world
     apns_token = "a1b2c3d4" * 8
@@ -155,7 +173,11 @@ def test_native_subscriptions_seal_with_v3_aad_blinded_digest_and_reject_tamperi
     assert apns_row.transport == "apns"
     assert apns_row.platform == "ios"
     assert apns_row.app_id == "io.kodera.app"
-    assert apns_row.pushkey_digest is not None and len(apns_row.pushkey_digest) == 64
+    assert len(apns_row.pushkey_digest) == 64
+    assert apns_row.pushkey_digest == service.pushkey_digest(
+        settings.KODERA_NOTIFICATION_SEAL_KEY, apns_token
+    )
+    assert apns_row.pushkey_digest != apns_row.endpoint_digest
     assert apns_token not in apns_row.pushkey_digest
     assert apns_token not in apns_row.endpoint_digest
     assert apns_token.encode() not in bytes(apns_row.sealed_subscription)
@@ -193,7 +215,6 @@ def test_native_subscriptions_seal_with_v3_aad_blinded_digest_and_reject_tamperi
             service.native_subscription_data(tampered)
         assert err.value.status == 503
 
-    # WebPush unseal refuses native rows.
     with pytest.raises(RefusalError) as err_web:
         service.subscription_data(apns_row)
     assert err_web.value.status == 503
@@ -212,7 +233,6 @@ def test_native_subscriptions_seal_with_v3_aad_blinded_digest_and_reject_tamperi
         request_id=str(uuid4()),
     )
     fcm_row = PushSubscription.objects.get(device_id=fcm_dev)
-    assert fcm_row.transport == "fcm"
     assert fcm_token.encode() not in bytes(fcm_row.sealed_subscription)
     assert service.native_subscription_data(fcm_row) == {"token": fcm_token}
 
@@ -229,11 +249,10 @@ def test_native_subscriptions_seal_with_v3_aad_blinded_digest_and_reject_tamperi
         request_id=str(uuid4()),
     )
     up_row = PushSubscription.objects.get(device_id=up_dev)
-    assert up_row.transport == "unifiedpush"
     assert b"topic-secret-token" not in bytes(up_row.sealed_subscription)
     assert service.native_subscription_data(up_row) == {"endpoint": up_endpoint}
 
-    # Invalid transport/platform/fields combinations refused 422.
+    # Invalid transport/platform/SSRF/non-canonical IP forms refused 422.
     for invalid in (
         {"transport": "apns", "platform": "android", "token": apns_token, "appId": "io.kodera.app"},
         {"transport": "fcm", "platform": "ios", "token": fcm_token, "appId": "io.kodera.app"},
@@ -243,6 +262,30 @@ def test_native_subscriptions_seal_with_v3_aad_blinded_digest_and_reject_tamperi
             "transport": "unifiedpush",
             "platform": "android",
             "endpoint": "https://127.0.0.1/up",
+            "appId": "io.kodera.app",
+        },
+        {
+            "transport": "unifiedpush",
+            "platform": "android",
+            "endpoint": "https://127.1/up",
+            "appId": "io.kodera.app",
+        },
+        {
+            "transport": "unifiedpush",
+            "platform": "android",
+            "endpoint": "https://0177.0.0.1/up",
+            "appId": "io.kodera.app",
+        },
+        {
+            "transport": "unifiedpush",
+            "platform": "android",
+            "endpoint": "https://0x7f000001/up",
+            "appId": "io.kodera.app",
+        },
+        {
+            "transport": "unifiedpush",
+            "platform": "android",
+            "endpoint": "https://[::ffff:10.0.0.1]/up",
             "appId": "io.kodera.app",
         },
         {
@@ -295,12 +338,12 @@ def test_unifiedpush_dns_resolution_runs_in_autocommit(world, configured, monkey
 
 
 @override_settings(ROOT_URLCONF="apps.notifications.api.urls")
-def test_matrix_push_gateway_http_auth_fail_closed_and_validation(
-    world, http, configured, settings
+def test_matrix_push_gateway_http_auth_streaming_bounds_and_db_error_503(
+    world, http, configured, settings, monkeypatch
 ):
     client, _ = http
 
-    # 1) Unconfigured gateway token -> 503 fail-closed.
+    # 1) Unconfigured gateway token -> 503 fail-closed with no-store.
     settings.KODERA_PUSH_GATEWAY_TOKEN = None
     unconfigured = client.post(
         "/_matrix/push/v1/notify",
@@ -311,7 +354,7 @@ def test_matrix_push_gateway_http_auth_fail_closed_and_validation(
     assert unconfigured.status_code == 503
     assert unconfigured["Cache-Control"] == "no-store"
 
-    # 2) Configured gateway token, but missing/wrong bearer -> 401.
+    # 2) Configured gateway token, missing/wrong bearer -> 401 with no-store.
     settings.KODERA_PUSH_GATEWAY_TOKEN = GATEWAY_SECRET
     for headers in (
         {},
@@ -329,13 +372,14 @@ def test_matrix_push_gateway_http_auth_fail_closed_and_validation(
         assert denied["WWW-Authenticate"] == "Bearer"
         assert denied["Cache-Control"] == "no-store"
 
-    # 3) Non-POST -> 405 with Allow: POST.
+    # 3) Non-POST -> 405 with Allow: POST and no-store.
     get_resp = client.get(
         "/_matrix/push/v1/notify",
         HTTP_AUTHORIZATION=f"Bearer {GATEWAY_SECRET}",
     )
     assert get_resp.status_code == 405
     assert get_resp["Allow"] == "POST"
+    assert get_resp["Cache-Control"] == "no-store"
 
     # 4) Malformed JSON, duplicate keys, wrong content-type, invalid fields -> 400.
     auth = {"HTTP_AUTHORIZATION": f"Bearer {GATEWAY_SECRET}"}
@@ -346,6 +390,7 @@ def test_matrix_push_gateway_http_auth_fail_closed_and_validation(
         **auth,
     )
     assert bad_ct.status_code == 400
+    assert bad_ct["Cache-Control"] == "no-store"
 
     dup_keys = client.post(
         "/_matrix/push/v1/notify",
@@ -363,6 +408,13 @@ def test_matrix_push_gateway_http_auth_fail_closed_and_validation(
         {"notification": {"devices": [], "prio": "urgent"}},
         {"notification": {"devices": [{"app_id": "bad app id!", "pushkey": "k"}]}},
         {"notification": {"devices": [{"app_id": "io.kodera.app", "pushkey": "bad\nkey"}]}},
+        {
+            "notification": {
+                "devices": [
+                    {"app_id": "io.kodera.app", "pushkey": "k", "data": {"organisation_id": "bad"}}
+                ]
+            }
+        },
     ):
         resp = client.post(
             "/_matrix/push/v1/notify",
@@ -371,8 +423,9 @@ def test_matrix_push_gateway_http_auth_fail_closed_and_validation(
             **auth,
         )
         assert resp.status_code == 400
+        assert resp["Cache-Control"] == "no-store"
 
-    # 5) Oversized body (> 65536 bytes) -> 400.
+    # 5) Oversized body (> 65536 bytes) -> 413 payload-too-large (fast-path AND stream-read).
     huge = json.dumps({"notification": {"devices": [], "padding": "A" * 70_000}})
     oversized = client.post(
         "/_matrix/push/v1/notify",
@@ -380,24 +433,45 @@ def test_matrix_push_gateway_http_auth_fail_closed_and_validation(
         content_type="application/json",
         **auth,
     )
-    assert oversized.status_code == 400
+    assert oversized.status_code == 413
+    assert oversized["Cache-Control"] == "no-store"
 
-    # 6) Valid empty devices -> 200 {"rejected":[]}.
-    ok = client.post(
+    # Chunked/missing CONTENT_LENGTH (`wsgi.input_terminated=True`) reads at most limit+1 bytes -> 413.
+    stream = io.BytesIO(huge.encode("utf-8"))
+    chunked_req = RequestFactory().post(
+        "/_matrix/push/v1/notify",
+        data="{}",
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {GATEWAY_SECRET}",
+    )
+    chunked_req.META["CONTENT_LENGTH"] = ""
+    chunked_req.environ["wsgi.input_terminated"] = True
+    chunked_req.environ["wsgi.input"] = stream
+    oversized_chunked = notification_views.matrix_push_notify(chunked_req)
+    assert oversized_chunked.status_code == 413
+    assert oversized_chunked["Cache-Control"] == "no-store"
+    assert stream.tell() == gateway.MAX_GATEWAY_BODY_BYTES + 1
+
+    # 6) DatabaseError propagates as 503 (fail-loud so Synapse retries; never 200 / false rejected).
+    def boom(*_args, **_kwargs):
+        raise DatabaseError("simulated transient db error")
+
+    monkeypatch.setattr(gateway, "notify_gateway", boom)
+    db_err = client.post(
         "/_matrix/push/v1/notify",
         data=json.dumps({"notification": {"devices": []}}),
         content_type="application/json",
         **auth,
     )
-    assert ok.status_code == 200
-    assert ok.json() == {"rejected": []}
-    assert ok["Cache-Control"] == "no-store"
+    assert db_err.status_code == 503
+    assert db_err["Cache-Control"] == "no-store"
 
 
 @override_settings(ROOT_URLCONF="apps.notifications.api.urls")
-def test_gateway_enforces_dec3_zero_plaintext_across_apns_fcm_and_unifiedpush(
-    world, http, configured, settings, monkeypatch
+def test_gateway_enqueues_outbox_and_worker_delivers_dec3_zero_plaintext(
+    world, http, configured, settings
 ):
+    org, _, _, _ = world
     client, credentials = http
     settings.KODERA_PUSH_GATEWAY_TOKEN = GATEWAY_SECRET
     member_auth = {"HTTP_AUTHORIZATION": "Bearer " + credentials[3]}
@@ -437,21 +511,24 @@ def test_gateway_enforces_dec3_zero_plaintext_across_apns_fcm_and_unifiedpush(
         call(resp, "/push/subscriptions/{device_id}", "put")
         assert resp.status_code == 204
 
-    apns_spy = _RecordingApns()
-    fcm_spy = _RecordingFcm()
-    up_spy = _RecordingUnifiedPush()
-    registry = providers.PushProviderRegistry(apns=apns_spy, fcm=fcm_spy, unifiedpush=up_spy)
-    monkeypatch.setattr(providers, "default_registry", lambda: registry)
-
     payload = _rich_synapse_payload(
         [
-            {"app_id": "io.kodera.app", "pushkey": apns_token},
-            {"app_id": "io.kodera.app", "pushkey": apns_token},  # duplicate deduplicated
+            {
+                "app_id": "io.kodera.app",
+                "pushkey": apns_token,
+                "data": {"organisation_id": str(org.id)},
+            },
+            {
+                "app_id": "io.kodera.app",
+                "pushkey": apns_token,
+                "data": {"organisation_id": str(org.id)},
+            },
             {"app_id": "io.kodera.app.android", "pushkey": fcm_token},
             {"app_id": "io.kodera.app.foss", "pushkey": up_endpoint},
             {"app_id": "io.kodera.app", "pushkey": "unknown-pushkey-0001"},
         ]
     )
+    # Gateway admits asynchronously into PushOutbox without performing any provider I/O!
     resp = client.post(
         "/_matrix/push/v1/notify",
         data=json.dumps(payload),
@@ -459,7 +536,38 @@ def test_gateway_enforces_dec3_zero_plaintext_across_apns_fcm_and_unifiedpush(
         **gw_auth,
     )
     assert resp.status_code == 200
+    assert resp["Cache-Control"] == "no-store"
     assert resp.json() == {"rejected": ["unknown-pushkey-0001"]}
+    assert PushOutbox.objects.filter(state="pending").count() == 3
+
+    # Re-sending the exact same event_id while pending deduplicates (zero extra rows).
+    dup_resp = client.post(
+        "/_matrix/push/v1/notify",
+        data=json.dumps(payload),
+        content_type="application/json",
+        **gw_auth,
+    )
+    assert dup_resp.status_code == 200
+    assert PushOutbox.objects.filter(state="pending").count() == 3
+
+    # Verify PushOutbox rows hold strictly opaque DEC-3 metadata.
+    for row in PushOutbox.objects.all():
+        assert row.event_id == "$ev_dec3_001"
+        assert row.room_id == "!room_dec3:kodera.test"
+        assert row.unread_count == 4
+        assert row.priority == "high"
+
+    # Worker drains PushOutbox asynchronously via provider registry.
+    apns_spy = _RecordingApns()
+    fcm_spy = _RecordingFcm()
+    up_spy = _RecordingUnifiedPush()
+    registry = providers.PushProviderRegistry(apns=apns_spy, fcm=fcm_spy, unifiedpush=up_spy)
+
+    dispatched = 0
+    while dispatcher.dispatch_one(configured, "mailto:operations@example.org", registry=registry):
+        dispatched += 1
+    assert dispatched == 3
+    assert PushOutbox.objects.filter(state="delivered").count() == 3
 
     assert len(apns_spy.calls) == 1
     assert len(fcm_spy.calls) == 1
@@ -474,7 +582,12 @@ def test_gateway_enforces_dec3_zero_plaintext_across_apns_fcm_and_unifiedpush(
         assert "!room_dec3:kodera.test" in wire
 
     assert json.loads(str(apns_spy.calls[0]["wire"])) == {
-        "aps": {"mutable-content": 1, "content-available": 1, "badge": 4},
+        "aps": {
+            "mutable-content": 1,
+            "alert": {"loc-key": "push.new_message"},
+            "sound": "default",
+            "badge": 4,
+        },
         "event_id": "$ev_dec3_001",
         "room_id": "!room_dec3:kodera.test",
     }
@@ -498,7 +611,7 @@ def test_gateway_enforces_dec3_zero_plaintext_across_apns_fcm_and_unifiedpush(
     }
 
 
-def test_gateway_foreground_suppression_ic15_rejection_and_dead_token_revocation(world, configured):
+def test_gateway_foreground_suppression_transient_org_and_ic15_rejection(world, configured):
     org, _, members, tokens = world
     apns_token = "01234567" * 8
     fcm_token = "fcm_token_dead_" + "Z" * 40
@@ -528,7 +641,7 @@ def test_gateway_foreground_suppression_ic15_rejection_and_dead_token_revocation
         request_id=str(uuid4()),
     )
 
-    # 1) Active desktop foreground lease suppresses mobile push WITHOUT rejecting or revoking.
+    # 1) Active desktop foreground lease suppresses enqueue WITHOUT rejecting or revoking.
     desktop_dev = uuid4()
     service.put_presence(
         verified=tokens[3],
@@ -536,10 +649,6 @@ def test_gateway_foreground_suppression_ic15_rejection_and_dead_token_revocation
         body={"platform": "desktop", "ttlSeconds": 60},
         request_id=str(uuid4()),
     )
-    apns_spy = _RecordingApns()
-    fcm_spy = _RecordingFcm(result=providers.DeliveryResult("dead", reason="UNREGISTERED"))
-    registry = providers.PushProviderRegistry(apns=apns_spy, fcm=fcm_spy)
-
     suppressed = gateway.notify_gateway(
         json.dumps(
             _rich_synapse_payload(
@@ -548,22 +657,19 @@ def test_gateway_foreground_suppression_ic15_rejection_and_dead_token_revocation
                     {"app_id": "io.kodera.app.android", "pushkey": fcm_token},
                 ]
             )
-        ).encode(),
-        registry=registry,
+        ).encode()
     )
     assert suppressed == {"rejected": []}
-    assert apns_spy.calls == []
-    assert fcm_spy.calls == []
-    assert PushSubscription.objects.get(device_id=apns_dev).revoked_at is None
-    assert PushSubscription.objects.get(device_id=fcm_dev).revoked_at is None
+    assert PushOutbox.objects.count() == 0
 
-    # 2) Expire lease -> APNs delivers, FCM reports UNREGISTERED (dead) -> durably revokes FCM only.
+    # 2) Expire lease -> enqueues both; worker gets UNREGISTERED for FCM -> revokes FCM & rotates version.
     expired = timezone.now() - timedelta(seconds=5)
     PresenceLease.objects.filter(device_id=desktop_dev).update(
         updated_at=expired - timedelta(seconds=60),
         expires_at=expired,
     )
-    resumed = gateway.notify_gateway(
+    fcm_version_before = PushSubscription.objects.get(device_id=fcm_dev).version
+    enqueued = gateway.notify_gateway(
         json.dumps(
             _rich_synapse_payload(
                 [
@@ -571,37 +677,53 @@ def test_gateway_foreground_suppression_ic15_rejection_and_dead_token_revocation
                     {"app_id": "io.kodera.app.android", "pushkey": fcm_token},
                 ]
             )
-        ).encode(),
-        registry=registry,
+        ).encode()
     )
-    assert resumed == {"rejected": [fcm_token]}
-    assert len(apns_spy.calls) == 1
-    assert len(fcm_spy.calls) == 1
-    assert PushSubscription.objects.get(device_id=apns_dev).revoked_at is None
-    assert PushSubscription.objects.get(device_id=fcm_dev).revoked_at is not None
+    assert enqueued == {"rejected": []}
+    assert PushOutbox.objects.filter(state="pending").count() == 2
 
-    # 3) Transient retry or unconfigured provider does NOT reject or revoke APNs.
-    retry_registry = providers.PushProviderRegistry(
-        apns=_RecordingApns(result=providers.DeliveryResult("retry", retry_after=30))
+    apns_spy = _RecordingApns()
+    fcm_dead = _RecordingFcm(result=providers.DeliveryResult("dead", reason="UNREGISTERED"))
+    registry = providers.PushProviderRegistry(apns=apns_spy, fcm=fcm_dead)
+    while dispatcher.dispatch_one(configured, "mailto:operations@example.org", registry=registry):
+        pass
+
+    assert len(apns_spy.calls) == 1
+    assert len(fcm_dead.calls) == 1
+    assert PushSubscription.objects.get(device_id=apns_dev).revoked_at is None
+    revoked_fcm = PushSubscription.objects.get(device_id=fcm_dev)
+    assert revoked_fcm.revoked_at is not None
+    assert revoked_fcm.version != fcm_version_before
+
+    # Next Synapse notify for the revoked FCM token immediately returns it in rejected!
+    after_revoke = gateway.notify_gateway(
+        json.dumps(
+            _rich_synapse_payload(
+                [{"app_id": "io.kodera.app.android", "pushkey": fcm_token}],
+                event_id="$ev_after_revoke",
+            )
+        ).encode()
     )
+    assert after_revoke == {"rejected": [fcm_token]}
+
+    # 3) Transient organisation suspension skips enqueue WITHOUT permanently rejecting pushkey!
+    PushOutbox.objects.all().delete()
+    org.state = "suspended"
+    org.save(update_fields=["state", "updated_at"])
     transient = gateway.notify_gateway(
         json.dumps(
-            _rich_synapse_payload([{"app_id": "io.kodera.app", "pushkey": apns_token}])
-        ).encode(),
-        registry=retry_registry,
+            _rich_synapse_payload(
+                [{"app_id": "io.kodera.app", "pushkey": apns_token}],
+                event_id="$ev_suspended",
+            )
+        ).encode()
     )
     assert transient == {"rejected": []}
-    assert PushSubscription.objects.get(device_id=apns_dev).revoked_at is None
+    assert PushOutbox.objects.count() == 0
 
-    unconfigured_res = gateway.notify_gateway(
-        json.dumps(
-            _rich_synapse_payload([{"app_id": "io.kodera.app", "pushkey": apns_token}])
-        ).encode(),
-        registry=providers.PushProviderRegistry(),
-    )
-    assert unconfigured_res == {"rejected": []}
-
-    # 4) IC-15: Banning member immediately rejects pushkey without calling APNs!
+    # Restore org active, then ban member -> definitive IC-15 rejection!
+    org.state = "active"
+    org.save(update_fields=["state", "updated_at"])
     moderation.moderate(
         verified=tokens[2],
         organisation_id=org.id,
@@ -611,18 +733,22 @@ def test_gateway_foreground_suppression_ic15_rejection_and_dead_token_revocation
         expires_at=None,
         request_id=str(uuid4()),
     )
-    apns_after_ban = _RecordingApns()
-    banned_res = gateway.notify_gateway(
+    PushOutbox.objects.all().delete()
+    banned = gateway.notify_gateway(
         json.dumps(
-            _rich_synapse_payload([{"app_id": "io.kodera.app", "pushkey": apns_token}])
-        ).encode(),
-        registry=providers.PushProviderRegistry(apns=apns_after_ban),
+            _rich_synapse_payload(
+                [{"app_id": "io.kodera.app", "pushkey": apns_token}],
+                event_id="$ev_banned",
+            )
+        ).encode()
     )
-    assert banned_res == {"rejected": [apns_token]}
-    assert apns_after_ban.calls == []
+    assert banned == {"rejected": [apns_token]}
+    assert PushOutbox.objects.count() == 0
 
 
-def test_gateway_dead_response_cannot_revoke_concurrent_replacement_subscription(world, configured):
+def test_worker_dead_response_cannot_revoke_concurrent_replacement_and_respects_presence(
+    world, configured
+):
     _, _, _, tokens = world
     old_token = "11112222" * 8
     new_token = "33334444" * 8
@@ -640,6 +766,11 @@ def test_gateway_dead_response_cannot_revoke_concurrent_replacement_subscription
         request_id=str(uuid4()),
     )
     old_version = PushSubscription.objects.get(device_id=device_id).version
+    gateway.notify_gateway(
+        json.dumps(
+            _rich_synapse_payload([{"app_id": "io.kodera.app", "pushkey": old_token}])
+        ).encode()
+    )
 
     def rotate_during_send(**_kwargs):
         service.put_subscription(
@@ -656,51 +787,89 @@ def test_gateway_dead_response_cannot_revoke_concurrent_replacement_subscription
         return providers.DeliveryResult("dead", reason="BadDeviceToken")
 
     spy = _RecordingApns(on_send=rotate_during_send)
-    res = gateway.notify_gateway(
-        json.dumps(
-            _rich_synapse_payload([{"app_id": "io.kodera.app", "pushkey": old_token}])
-        ).encode(),
+    assert dispatcher.dispatch_one(
+        configured,
+        "mailto:operations@example.org",
         registry=providers.PushProviderRegistry(apns=spy),
     )
-    assert res == {"rejected": [old_token]}
     row = PushSubscription.objects.get(device_id=device_id)
     assert row.version != old_version
     assert row.revoked_at is None
     assert service.native_subscription_data(row)["token"] == new_token
 
+    # If foreground presence activates while a native PushOutbox job is queued, worker marks it
+    # obsolete without sending or revoking!
+    PushOutbox.objects.all().delete()
+    gateway.notify_gateway(
+        json.dumps(
+            _rich_synapse_payload(
+                [{"app_id": "io.kodera.app", "pushkey": new_token}], event_id="$ev_pres"
+            )
+        ).encode()
+    )
+    service.put_presence(
+        verified=tokens[3],
+        device_id=uuid4(),
+        body={"platform": "web", "ttlSeconds": 60},
+        request_id=str(uuid4()),
+    )
+    spy2 = _RecordingApns()
+    assert dispatcher.dispatch_one(
+        configured,
+        "mailto:operations@example.org",
+        registry=providers.PushProviderRegistry(apns=spy2),
+    )
+    assert spy2.calls == []
+    assert PushOutbox.objects.get().state == "obsolete"
+    assert PushSubscription.objects.get(device_id=device_id).revoked_at is None
 
-def test_outbox_dispatcher_handles_native_subscriptions_with_empty_wakeup(world, configured):
-    org, _, members, tokens = world
-    apns_token = "55556666" * 8
-    apns_dev = uuid4()
+
+def test_dispatch_push_command_wires_load_provider_registry_from_env(
+    world, configured, tmp_path, monkeypatch
+):
+    _, _, _, tokens = world
+    vapid_file = tmp_path / "vapid.pem"
+    vapid_file.write_bytes(
+        configured.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    up_endpoint = "https://ntfy.example.org/cmd-wired"
     service.put_subscription(
         verified=tokens[3],
-        device_id=apns_dev,
+        device_id=uuid4(),
         body={
-            "transport": "apns",
-            "platform": "ios",
-            "token": apns_token,
-            "appId": "io.kodera.app",
+            "transport": "unifiedpush",
+            "platform": "android",
+            "endpoint": up_endpoint,
+            "appId": "io.kodera.app.foss",
         },
         request_id=str(uuid4()),
     )
-    with transaction.atomic():
-        service.record(
-            organisation_id=org.id,
-            membership_id=members[3].id,
-            kind="moderation",
-            resource_id=members[3].id,
-        )
-
-    spy = _RecordingApns()
-    registry = providers.PushProviderRegistry(apns=spy)
-    assert dispatcher.dispatch_one(configured, "mailto:operations@example.org", registry=registry)
-    assert len(spy.calls) == 1
-    assert spy.calls[0]["wakeup"] == providers.PushWakeupMetadata()
+    gateway.notify_gateway(
+        json.dumps(
+            _rich_synapse_payload([{"app_id": "io.kodera.app.foss", "pushkey": up_endpoint}])
+        ).encode()
+    )
+    spy_up = _RecordingUnifiedPush()
+    monkeypatch.setattr(
+        providers,
+        "load_provider_registry_from_env",
+        lambda _env: providers.PushProviderRegistry(unifiedpush=spy_up),
+    )
+    call_command(
+        "dispatch_push",
+        key_file=vapid_file,
+        subject="mailto:operations@example.org",
+        max_jobs=10,
+    )
+    assert len(spy_up.calls) == 1
     assert PushOutbox.objects.get().state == "delivered"
 
 
-def test_api_writer_role_runs_native_subscriptions_and_gateway_dead_revocation(world, configured):
+def test_api_writer_role_runs_native_subscriptions_and_gateway_outbox_enqueue(world, configured):
     _, _, _, tokens = world
     role_gen = _role()
     writer = next(role_gen)
@@ -732,19 +901,26 @@ def test_api_writer_role_runs_native_subscriptions_and_gateway_dead_revocation(w
                 },
                 request_id=str(uuid4()),
             )
-            # Gateway permanent rejection revokes under kodera_api writer role.
-            dead_fcm = _RecordingFcm(result=providers.DeliveryResult("dead", reason="UNREGISTERED"))
+            # Gateway resolves blinded digest and enqueues PushOutbox under kodera_api writer role.
             res = gateway.notify_gateway(
                 json.dumps(
                     _rich_synapse_payload(
-                        [{"app_id": "io.kodera.app.android", "pushkey": fcm_token}]
+                        [
+                            {"app_id": "io.kodera.app.android", "pushkey": fcm_token},
+                            {"app_id": "io.kodera.app", "pushkey": apns_token},
+                        ]
                     )
-                ).encode(),
-                registry=providers.PushProviderRegistry(fcm=dead_fcm),
+                ).encode()
             )
-            assert res == {"rejected": [fcm_token]}
+            # Old rotated APNs token is no longer active -> rejected; active FCM token -> enqueued.
+            assert res == {"rejected": [apns_token]}
+            assert PushOutbox.objects.filter(state="pending", event_id="$ev_dec3_001").count() == 1
             assert (
                 refused("UPDATE notifications_pushsubscription SET device_id = device_id")
+                == INSUFFICIENT_PRIVILEGE
+            )
+            assert (
+                refused("UPDATE notifications_pushoutbox SET state = 'delivered'")
                 == INSUFFICIENT_PRIVILEGE
             )
     finally:

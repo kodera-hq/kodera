@@ -7778,14 +7778,18 @@ paths:
     post:
       operationId: receiveMatrixPushNotify
       summary: Receive a Sygnal-compatible Matrix Push Gateway wakeup notification
-      description: 'Sygnal-compatible Matrix Push Gateway v1 endpoint (mounted at `/_matrix/push/v1/notify`),
-        exempt from OIDC bearer tokens and authenticated fail-closed in constant time against the gateway
-        bearer shared secret. Strictly enforces the zero-plaintext invariant: message bodies, sender names,
-        and channel names are stripped and never logged, stored, or forwarded. Returns `{"rejected": [...]}`
-        for unknown, revoked, ineligible, or permanently provider-rejected pushkeys.'
+      description: 'Sygnal-compatible Matrix Push Gateway v1 endpoint mounted at `/_matrix/push/v1/notify`
+        (outside the `/api/v1` prefix to satisfy Matrix homeserver HttpPusher routing). Exempt from customer
+        OIDC bearer tokens and authenticated fail-closed in constant time against `KODERA_PUSH_GATEWAY_TOKEN`
+        (`pushGatewayBearer`). Strictly enforces the `DEC-3` zero-plaintext invariant: message bodies, sender
+        names, and channel names are stripped before opaque wakeup metadata (`event_id`, `room_id`,
+        `counts.unread`, `prio`) is enqueued into `PushOutbox` for asynchronous delivery by the isolated
+        `dispatch_push` worker. Returns `{"rejected": [...]}` only for unknown, revoked, or definitively
+        ended/restricted subscriptions; transient organisation unavailability is skipped without rejecting.'
       tags:
       - Workspace
-      security: []
+      security:
+      - pushGatewayBearer: []
       x-kodera-scope: push_subscription:update
       x-kodera-authz:
         roles:
@@ -7798,7 +7802,7 @@ paths:
               $ref: '#/components/schemas/MatrixPushNotifyRequest'
       responses:
         '200':
-          description: Notification processed; permanently rejected pushkeys are listed in `rejected`.
+          description: Notification admitted into PushOutbox; definitively rejected pushkeys are listed in `rejected`.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/XRequestId'
@@ -7810,6 +7814,8 @@ paths:
           $ref: '#/components/responses/MalformedRequest'
         '401':
           $ref: '#/components/responses/Unauthenticated'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '503':
           $ref: '#/components/responses/UpstreamUnavailable'
   /organisations/{organisation_id}/workspace/documents:
@@ -15671,6 +15677,11 @@ components:
       scheme: bearer
       bearerFormat: kda_<48 lowercase hex>
       description: Scoped agent secret verified against live sponsor and channel confidentiality.
+    pushGatewayBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque-shared-secret
+      description: Constant-time verified bearer secret (`KODERA_PUSH_GATEWAY_TOKEN`) authenticating Synapse or its internal reverse proxy to `/_matrix/push/v1/notify`.
     keycloakTenant:
       type: openIdConnect
       openIdConnectUrl: https://auth.kodera.io/realms/%7Brealm%7D/.well-known/openid-configuration

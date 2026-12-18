@@ -1,10 +1,11 @@
-"""Unit tests for APNs, FCM, and UnifiedPush provider adapters and DEC-3 zero-plaintext payloads."""
+"""Unit tests for worker-only APNs, FCM, and UnifiedPush provider adapters and DEC-3 payloads."""
 
 from __future__ import annotations
 
 import json
 from types import SimpleNamespace
 
+import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -12,14 +13,6 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from apps.media import outbound
 from apps.notifications import providers
-
-SECRET_STRINGS = (
-    "TOP SECRET BODY",
-    "Alice Secret",
-    "Boardroom Channel",
-    "#boardroom:kodera.test",
-    "@alice:kodera.test",
-)
 
 
 def _apns_key() -> ec.EllipticCurvePrivateKey:
@@ -30,7 +23,7 @@ def _fcm_key() -> rsa.RSAPrivateKey:
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
-def test_apns_sender_mints_cached_es256_jwt_and_strict_dec3_payload():
+def test_apns_sender_alert_vs_background_headers_payload_and_jwt_rotation():
     private = _apns_key()
     now = [1_750_000_000.0]
     calls: list[tuple[str, dict[str, str], bytes]] = []
@@ -47,7 +40,7 @@ def test_apns_sender_mints_cached_es256_jwt_and_strict_dec3_payload():
         clock=lambda: now[0],
     )
     token = "a" * 64
-    wakeup = providers.PushWakeupMetadata(
+    alert_wakeup = providers.PushWakeupMetadata(
         event_id="$ev1",
         room_id="!room1:kodera.test",
         unread=5,
@@ -55,7 +48,7 @@ def test_apns_sender_mints_cached_es256_jwt_and_strict_dec3_payload():
     )
 
     first = sender.send(
-        token=token, app_id="io.kodera.app", environment="production", wakeup=wakeup
+        token=token, app_id="io.kodera.app", environment="production", wakeup=alert_wakeup
     )
     assert first == providers.DeliveryResult("delivered")
     assert len(calls) == 1
@@ -74,30 +67,114 @@ def test_apns_sender_mints_cached_es256_jwt_and_strict_dec3_payload():
 
     payload = json.loads(body.decode("utf-8"))
     assert payload == {
-        "aps": {"mutable-content": 1, "content-available": 1, "badge": 5},
+        "aps": {
+            "mutable-content": 1,
+            "alert": {"loc-key": "push.new_message"},
+            "sound": "default",
+            "badge": 5,
+        },
         "event_id": "$ev1",
         "room_id": "!room1:kodera.test",
     }
-    assert "alert" not in payload["aps"]
 
-    # Within 45-minute cache window: exact same JWT reused; sandbox targets sandbox host.
+    # Background push (no event_id): strictly background + priority 5 + content-available only.
     now[0] += 600
     second = sender.send(
         token=token,
         app_id="io.kodera.app",
         environment="sandbox",
-        wakeup=providers.PushWakeupMetadata(prio="low"),
+        wakeup=providers.PushWakeupMetadata(prio="high"),
     )
     assert second == providers.DeliveryResult("delivered")
     assert calls[1][0] == f"https://api.sandbox.push.apple.com/3/device/{token}"
     assert calls[1][1]["authorization"] == headers["authorization"]
     assert calls[1][1]["apns-push-type"] == "background"
     assert calls[1][1]["apns-priority"] == "5"
+    bg_payload = json.loads(calls[1][2].decode("utf-8"))
+    assert bg_payload == {"aps": {"content-available": 1}}
+    assert "alert" not in bg_payload["aps"]
+    assert "mutable-content" not in bg_payload["aps"]
 
     # Past 45-minute TTL: rotates ES256 provider JWT.
     now[0] += 3600
-    sender.send(token=token, app_id="io.kodera.app", environment="production", wakeup=wakeup)
+    sender.send(token=token, app_id="io.kodera.app", environment="production", wakeup=alert_wakeup)
     assert calls[2][1]["authorization"] != headers["authorization"]
+
+
+def test_apns_invalidates_cached_jwt_on_403_expired_provider_token():
+    private = _apns_key()
+    now = [1_750_000_000.0]
+    seen_auth: list[str] = []
+
+    def transport(
+        _url: str, headers: dict[str, str], _body: bytes
+    ) -> providers.ProviderHttpResponse:
+        seen_auth.append(headers["authorization"])
+        if len(seen_auth) == 1:
+            return providers.ProviderHttpResponse(
+                status=403, body=b'{"reason":"ExpiredProviderToken"}'
+            )
+        return providers.ProviderHttpResponse(status=200)
+
+    sender = providers.Http2ApnsSender(
+        key_id="KEY1234567",
+        team_id="TEAM123456",
+        private_key=private,
+        transport=transport,
+        clock=lambda: now[0],
+    )
+    wakeup = providers.PushWakeupMetadata(event_id="$ev_exp")
+    first = sender.send(
+        token="a" * 64, app_id="io.kodera.app", environment="production", wakeup=wakeup
+    )
+    assert first == providers.DeliveryResult("retry", 1, "ExpiredProviderToken")
+
+    now[0] += 2
+    second = sender.send(
+        token="a" * 64, app_id="io.kodera.app", environment="production", wakeup=wakeup
+    )
+    assert second == providers.DeliveryResult("delivered")
+    assert seen_auth[0] != seen_auth[1]
+
+
+def test_apns_persistent_httpx_client_streams_bounded_response_and_catches_httpx_error():
+    private = _apns_key()
+    oversized_body = b"x" * (providers.MAX_PROVIDER_RESPONSE_BYTES + 4096)
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(200, content=oversized_body)
+        raise httpx.ConnectTimeout("apns connect timed out")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        sender = providers.Http2ApnsSender(
+            key_id="KEY1234567",
+            team_id="TEAM123456",
+            private_key=private,
+            http_client=client,
+        )
+        ok = sender.send(
+            token="e" * 64,
+            app_id="io.kodera.app",
+            environment="production",
+            wakeup=providers.PushWakeupMetadata(event_id="$ev_stream"),
+        )
+        assert ok == providers.DeliveryResult("delivered")
+
+        timed_out = sender.send(
+            token="e" * 64,
+            app_id="io.kodera.app",
+            environment="production",
+            wakeup=providers.PushWakeupMetadata(event_id="$ev_timeout"),
+        )
+        assert timed_out == providers.DeliveryResult("retry", 60, "transport-error")
+        assert call_count == 2
+    finally:
+        client.close()
 
 
 @pytest.mark.parametrize(
@@ -132,16 +209,22 @@ def test_apns_response_classification(status: int, body: bytes, expected_outcome
         assert res.retry_after == 90
 
 
-def test_fcm_sender_exchanges_cached_rs256_oauth_and_sends_data_only_payload():
+def test_fcm_sender_exchanges_cached_rs256_oauth_without_holding_lock():
     private = _fcm_key()
     now = [1_750_000_000.0]
     oauth_calls: list[tuple[str, dict[str, str], bytes]] = []
     fcm_calls: list[tuple[str, dict[str, str], bytes]] = []
+    lock_was_free_during_oauth: list[bool] = []
+    sender_ref: list[providers.HttpFcmSender] = []
 
     def token_transport(
         url: str, headers: dict[str, str], body: bytes
     ) -> providers.ProviderHttpResponse:
         oauth_calls.append((url, headers, body))
+        acquired = sender_ref[0]._lock.acquire(blocking=False)
+        if acquired:
+            sender_ref[0]._lock.release()
+        lock_was_free_during_oauth.append(acquired)
         return providers.ProviderHttpResponse(
             status=200,
             body=json.dumps(
@@ -163,6 +246,7 @@ def test_fcm_sender_exchanges_cached_rs256_oauth_and_sends_data_only_payload():
         token_transport=token_transport,
         clock=lambda: now[0],
     )
+    sender_ref.append(sender)
     fcm_token = "fcm_token_" + "x" * 64
     wakeup = providers.PushWakeupMetadata(
         event_id="$ev2",
@@ -173,10 +257,10 @@ def test_fcm_sender_exchanges_cached_rs256_oauth_and_sends_data_only_payload():
 
     first = sender.send(token=fcm_token, app_id="io.kodera.app.android", wakeup=wakeup)
     assert first == providers.DeliveryResult("delivered")
+    assert lock_was_free_during_oauth == [True]
     assert len(oauth_calls) == 1
     assert oauth_calls[0][0] == providers.FCM_OAUTH_ENDPOINT
 
-    # Verify RS256 OAuth2 assertion claims and signature.
     form_text = oauth_calls[0][2].decode("ascii")
     assertion = form_text.split("assertion=", 1)[1]
     claims = jwt.decode(
@@ -191,7 +275,6 @@ def test_fcm_sender_exchanges_cached_rs256_oauth_and_sends_data_only_payload():
     assert claims["iat"] == 1_750_000_000
     assert claims["exp"] == 1_750_003_600
 
-    assert len(fcm_calls) == 1
     assert (
         fcm_calls[0][0] == "https://fcm.googleapis.com/v1/projects/kodera-mobile-prod/messages:send"
     )
@@ -233,17 +316,22 @@ def test_fcm_sender_exchanges_cached_rs256_oauth_and_sends_data_only_payload():
             b'{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}',
             "dead",
         ),
+        # Bare HTTP 404 or NOT_FOUND without explicit UNREGISTERED must NOT wipe device token!
+        (404, b"<html>Not Found</html>", "refused"),
+        (404, b'{"error":{"status":"NOT_FOUND","message":"Project not found"}}', "refused"),
+        # Brittle 400 message substrings must NOT classify as dead!
         (
             400,
             b'{"error":{"status":"INVALID_ARGUMENT","message":"The registration token is not a valid FCM registration token"}}',
-            "dead",
+            "refused",
         ),
-        (400, b'{"error":{"status":"INVALID_ARGUMENT","message":"Other error"}}', "refused"),
         (429, b'{"error":{"status":"RESOURCE_EXHAUSTED"}}', "retry"),
         (503, b'{"error":{"status":"UNAVAILABLE"}}', "retry"),
     ],
 )
-def test_fcm_response_classification(status: int, body: bytes, expected_outcome: str):
+def test_fcm_response_classification_strict_unregistered_only(
+    status: int, body: bytes, expected_outcome: str
+):
     sender = providers.HttpFcmSender(
         project_id="kodera-test-proj",
         client_email="push@kodera-test-proj.iam.gserviceaccount.com",
@@ -273,13 +361,20 @@ def test_fcm_response_classification(status: int, body: bytes, expected_outcome:
         "https://user:pass@up.example.org/push/abc",
         "https://up.example.org/push/abc#frag",
         "https://127.0.0.1/push/abc",
+        "https://1.1.1.1/push/abc",
         "https://169.254.169.254/latest/meta-data",
         "https://10.0.0.1/push/abc",
         "https://[::ffff:127.0.0.1]/push/abc",
+        "https://[::ffff:10.0.0.1]/push/abc",
         "https://100.64.0.1/push/abc",
+        "https://0x7f000001/push/abc",
+        "https://0177.0.0.1/push/abc",
+        "https://127.1/push/abc",
+        "https://2130706433/push/abc",
+        "https://127.0.0.01/push/abc",
     ],
 )
-def test_unifiedpush_refuses_ssrf_and_non_https_endpoints(endpoint: str):
+def test_unifiedpush_refuses_ssrf_and_all_ip_literal_forms(endpoint: str):
     with pytest.raises((providers.NativeSubscriptionError, outbound.BlockedTargetError)):
         providers.validate_unifiedpush_endpoint(endpoint)
 
@@ -348,7 +443,7 @@ def test_unifiedpush_pinned_outbound_transport_and_zero_plaintext(
         assert result.retry_after == 75
 
 
-def test_file_loaders_build_working_senders(tmp_path):
+def test_load_provider_registry_from_env_wires_apns_fcm_and_unifiedpush(tmp_path):
     apns_pem = _apns_key().private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
@@ -356,21 +451,6 @@ def test_file_loaders_build_working_senders(tmp_path):
     )
     apns_file = tmp_path / "apns.p8"
     apns_file.write_bytes(apns_pem)
-    apns_sender = providers.load_apns_sender_from_file(
-        key_file=apns_file,
-        key_id="ABCD123456",
-        team_id="TEAM987654",
-        transport=lambda _u, _h, _b: providers.ProviderHttpResponse(status=200),
-    )
-    assert (
-        apns_sender.send(
-            token="c" * 64,
-            app_id="io.kodera.app",
-            environment="production",
-            wakeup=providers.PushWakeupMetadata(event_id="$e"),
-        ).outcome
-        == "delivered"
-    )
 
     fcm_pem = (
         _fcm_key()
@@ -392,20 +472,67 @@ def test_file_loaders_build_working_senders(tmp_path):
         ),
         encoding="utf-8",
     )
-    fcm_sender = providers.load_fcm_sender_from_file(
-        service_account_file=fcm_file,
-        transport=lambda url, _h, _b: providers.ProviderHttpResponse(
+
+    # Empty env -> unifiedpush only, zero APNs/FCM senders.
+    minimal = providers.load_provider_registry_from_env({})
+    assert minimal.apns is None and minimal.fcm is None and minimal.unifiedpush is not None
+
+    # Partial APNs env -> refuses startup loudly.
+    with pytest.raises(ValueError, match="APNs configuration requires"):
+        providers.load_provider_registry_from_env({"KODERA_APNS_KEY_ID": "ABCD123456"})
+
+    # Oversized key file -> refuses without reading unbounded bytes.
+    huge_file = tmp_path / "huge.p8"
+    huge_file.write_bytes(b"A" * 20_000)
+    with pytest.raises(ValueError, match="exceeds size bound"):
+        providers.load_apns_sender_from_file(
+            key_file=huge_file, key_id="ABCD123456", team_id="TEAM987654"
+        )
+
+    # Full worker env -> wires APNs + FCM + UnifiedPush cleanly.
+    registry = providers.load_provider_registry_from_env(
+        {
+            "KODERA_APNS_KEY_FILE": str(apns_file),
+            "KODERA_APNS_KEY_ID": "ABCD123456",
+            "KODERA_APNS_TEAM_ID": "TEAM987654",
+            "KODERA_FCM_SERVICE_ACCOUNT_FILE": str(fcm_file),
+        },
+        apns_transport=lambda _u, _h, _b: providers.ProviderHttpResponse(status=200),
+        fcm_transport=lambda url, _h, _b: providers.ProviderHttpResponse(
             status=200,
             body=b'{"access_token":"tok","expires_in":3600}'
             if url == providers.FCM_OAUTH_ENDPOINT
             else b'{"name":"ok"}',
         ),
+        unifiedpush_transport=lambda _u, _h, _b: providers.ProviderHttpResponse(status=201),
     )
-    assert (
-        fcm_sender.send(
-            token="fcm_token_" + "d" * 40,
-            app_id="io.kodera.app.android",
-            wakeup=providers.PushWakeupMetadata(event_id="$e"),
-        ).outcome
-        == "delivered"
-    )
+    try:
+        assert (
+            registry.dispatch(
+                transport="apns",
+                material={"token": "c" * 64, "apnsEnvironment": "production"},
+                app_id="io.kodera.app",
+                wakeup=providers.PushWakeupMetadata(event_id="$e1"),
+            ).outcome
+            == "delivered"
+        )
+        assert (
+            registry.dispatch(
+                transport="fcm",
+                material={"token": "fcm_token_" + "d" * 40},
+                app_id="io.kodera.app.android",
+                wakeup=providers.PushWakeupMetadata(event_id="$e2"),
+            ).outcome
+            == "delivered"
+        )
+        assert (
+            registry.dispatch(
+                transport="unifiedpush",
+                material={"endpoint": "https://ntfy.example.org/topic1"},
+                app_id="io.kodera.app.foss",
+                wakeup=providers.PushWakeupMetadata(event_id="$e3"),
+            ).outcome
+            == "delivered"
+        )
+    finally:
+        registry.close()

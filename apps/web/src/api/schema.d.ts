@@ -3662,7 +3662,7 @@ export interface paths {
         put?: never;
         /**
          * Receive a Sygnal-compatible Matrix Push Gateway wakeup notification
-         * @description Sygnal-compatible Matrix Push Gateway v1 endpoint (mounted at `/_matrix/push/v1/notify`), exempt from OIDC bearer tokens and authenticated fail-closed in constant time against the gateway bearer shared secret. Strictly enforces the zero-plaintext invariant: message bodies, sender names, and channel names are stripped and never logged, stored, or forwarded. Returns `{"rejected": [...]}` for unknown, revoked, ineligible, or permanently provider-rejected pushkeys.
+         * @description Sygnal-compatible Matrix Push Gateway v1 endpoint mounted at `/_matrix/push/v1/notify` (outside the `/api/v1` prefix to satisfy Matrix homeserver HttpPusher routing). Exempt from customer OIDC bearer tokens and authenticated fail-closed in constant time against `KODERA_PUSH_GATEWAY_TOKEN` (`pushGatewayBearer`). Strictly enforces the `DEC-3` zero-plaintext invariant: message bodies, sender names, and channel names are stripped before opaque wakeup metadata (`event_id`, `room_id`, `counts.unread`, `prio`) is enqueued into `PushOutbox` for asynchronous delivery by the isolated `dispatch_push` worker. Returns `{"rejected": [...]}` only for unknown, revoked, or definitively ended/restricted subscriptions; transient organisation unavailability is skipped without rejecting.
          */
         post: operations["receiveMatrixPushNotify"];
         delete?: never;
@@ -25388,7 +25388,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Notification processed; permanently rejected pushkeys are listed in `rejected`. */
+            /** @description Notification admitted into PushOutbox; definitively rejected pushkeys are listed in `rejected`. */
             200: {
                 headers: {
                     "X-Request-Id": components["headers"]["XRequestId"];
@@ -25400,6 +25400,7 @@ export interface operations {
             };
             400: components["responses"]["MalformedRequest"];
             401: components["responses"]["Unauthenticated"];
+            413: components["responses"]["PayloadTooLarge"];
             503: components["responses"]["UpstreamUnavailable"];
         };
     };

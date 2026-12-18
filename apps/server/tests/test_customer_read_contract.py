@@ -1258,7 +1258,7 @@ N4_VERSION = "0.77.0"
 # Rebound at 0.75.0: resolveAbuseReportSenders additive read and schemas added.
 # Rebound at 0.76.0: WorkspaceChannel.can_invite and Workspace caller capabilities added.
 # Rebound at 0.77.0: Matrix Push Gateway (receiveMatrixPushNotify) and native push subscriptions added.
-N4_OLD_CONTRACT = "bef880e681677ca04582d904895eca29a6223b98ddc324f2dc08bb359d9e9566"
+N4_OLD_CONTRACT = "33191f66a603e76b5ab04fafd8fdf22e8e6c41939b4a2dfef05c059928d3f814"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.

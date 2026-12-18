@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -31,6 +32,10 @@ class Claim:
     lease: UUID
     subscription_id: UUID
     version: UUID
+    event_id: str = ""
+    room_id: str = ""
+    unread_count: int | None = None
+    priority: Literal["high", "low"] = "high"
 
 
 @transaction.atomic
@@ -60,7 +65,17 @@ def claim() -> Claim | None:
     row.lease_expires_at = now + timedelta(seconds=30)
     row.attempts += 1
     row.save(update_fields=["state", "lease_id", "lease_expires_at", "attempts", "updated_at"])
-    return Claim(row.id, row.lease_id, row.subscription_id, row.subscription_version)
+    prio: Literal["high", "low"] = "low" if row.priority == "low" else "high"
+    return Claim(
+        row.id,
+        row.lease_id,
+        row.subscription_id,
+        row.subscription_version,
+        row.event_id,
+        row.room_id,
+        row.unread_count,
+        prio,
+    )
 
 
 def eligible(subscription: PushSubscription) -> bool:
@@ -84,7 +99,7 @@ def finish(job: Claim, result: push.Result) -> None:
         row.state = "obsolete"
     elif result.outcome == "dead":
         # A replacement subscription cannot be revoked by this old request's response.
-        current.update(revoked_at=now, updated_at=now)
+        current.update(revoked_at=now, version=uuid4(), updated_at=now)
         row.state = "obsolete"
     elif result.outcome == "delivered":
         row.state = "delivered"
@@ -122,7 +137,12 @@ def dispatch_claim(
                     transport=subscription.transport,
                     material=material,
                     app_id=subscription.app_id,
-                    wakeup=providers.PushWakeupMetadata(),
+                    wakeup=providers.PushWakeupMetadata(
+                        event_id=job.event_id or None,
+                        room_id=job.room_id or None,
+                        unread=job.unread_count,
+                        prio=job.priority,
+                    ),
                 )
                 result = push.Result(native_result.outcome, native_result.retry_after)
             else:

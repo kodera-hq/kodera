@@ -141,6 +141,11 @@ class PushOutbox(StoredModel):
     lease_id = models.UUIDField(null=True, blank=True)
     lease_expires_at = models.DateTimeField(null=True, blank=True)
     attempts = models.IntegerField(default=0)
+    # Strictly DEC-3 allowlisted opaque wakeup metadata (zero plaintext, sender, or room name).
+    event_id = models.TextField(default="", blank=True)
+    room_id = models.TextField(default="", blank=True)
+    unread_count = models.IntegerField(null=True, blank=True)
+    priority = models.TextField(default="high")
 
     class Meta:
         constraints = [
@@ -166,8 +171,30 @@ class PushOutbox(StoredModel):
                 ),
                 name="push_outbox_lease_valid",
             ),
+            models.CheckConstraint(
+                condition=models.Q(event_id__length__lte=255),
+                name="push_outbox_event_id_bound",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(room_id__length__lte=255),
+                name="push_outbox_room_id_bound",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(unread_count__isnull=True)
+                    | models.Q(unread_count__gte=0, unread_count__lte=1_000_000)
+                ),
+                name="push_outbox_unread_count_bound",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(priority__in=["high", "low"]),
+                name="push_outbox_priority_valid",
+            ),
         ]
-        indexes = [models.Index(fields=["state", "available_at"], name="push_outbox_ready")]
+        indexes = [
+            models.Index(fields=["state", "available_at"], name="push_outbox_ready"),
+            models.Index(fields=["subscription", "event_id"], name="push_outbox_sub_event_idx"),
+        ]
 
 
 class PersonalReminder(StoredModel):
