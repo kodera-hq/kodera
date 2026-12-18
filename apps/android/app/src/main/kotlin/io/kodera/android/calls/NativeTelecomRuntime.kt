@@ -498,8 +498,10 @@ class VoiceRoomTelecomBridge internal constructor(
     override fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean): VoiceFgsCameraResult {
         val opGen = videoOpGeneration.incrementAndGet()
         val abandoned = AtomicBoolean(false)
-        return runOnMainAcknowledged(abandoned) {
-            if (abandoned.get() || videoOpGeneration.get() != opGen) {
+        // Downgrades (videoActive == false) are never abandoned on timeout so camera FGS/Telecom
+        // ownership can never remain stuck on after a delayed main-thread dispatch.
+        return runOnMainAcknowledged(abandoned, cancellable = videoActive) {
+            if (videoActive && (abandoned.get() || videoOpGeneration.get() != opGen)) {
                 return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
             }
             val channelName: String
@@ -858,6 +860,7 @@ class VoiceRoomTelecomBridge internal constructor(
 
     private fun runOnMainAcknowledged(
         abandoned: AtomicBoolean,
+        cancellable: Boolean,
         body: () -> VoiceFgsCameraResult,
     ): VoiceFgsCameraResult {
         if (mainDispatcher == null && Looper.myLooper() == Looper.getMainLooper()) {
@@ -867,7 +870,7 @@ class VoiceRoomTelecomBridge internal constructor(
         val latch = CountDownLatch(1)
         onMain {
             try {
-                if (!abandoned.get()) {
+                if (!cancellable || !abandoned.get()) {
                     result.set(body())
                 }
             } finally {
@@ -876,7 +879,9 @@ class VoiceRoomTelecomBridge internal constructor(
         }
         val completed = runCatching { latch.await(fgsAckTimeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
         if (!completed) {
-            abandoned.set(true)
+            if (cancellable) {
+                abandoned.set(true)
+            }
             return VoiceFgsCameraResult.UNAVAILABLE
         }
         return result.get()

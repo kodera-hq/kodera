@@ -173,17 +173,25 @@ class LiveKitMediaEngine(
         }
 
         // Attach event collector & network policy monitor AFTER handle is fully initialized (no lateinit race).
-        handle.eventJob = scope.launch {
+        val eventJob = scope.launch {
             created.events.collect { event ->
                 if (!handle.released.get()) {
                     handleRoomEvent(handle, event, callbacks)
                 }
             }
         }
-        handle.policyMonitor = registerNetworkPolicyMonitor(appContext, connectivity) {
+        handle.eventJob = eventJob
+        if (handle.released.get()) {
+            eventJob.cancel()
+        }
+        val policyMonitor = registerNetworkPolicyMonitor(appContext, connectivity) {
             if (!handle.released.get()) {
                 callbacks.onVideoSubscriptionPolicyChanged()
             }
+        }
+        handle.policyMonitor = policyMonitor
+        if (handle.released.get()) {
+            runCatching { policyMonitor.close() }
         }
 
         return try {
@@ -258,7 +266,12 @@ class LiveKitMediaEngine(
                         typed.retainedLocalCameraTrack = activeTrack
                         if (activeTrack.options.position != targetPosition && hasLensForPosition(targetPosition)) {
                             runCatching { activeTrack.switchCamera(position = targetPosition) }
-                            awaitCameraPosition(typed, activeTrack, targetPosition)
+                            val confirmedPosition = awaitCameraPosition(typed, activeTrack, targetPosition)
+                            if (confirmedPosition != targetPosition) {
+                                stopAndUnpublishLocalCamera(typed)
+                                emitVideoFeeds(typed, typed.callbacks)
+                                return@runBlocking false
+                            }
                         }
                     }
                 }
@@ -343,7 +356,7 @@ class LiveKitMediaEngine(
         handle.policyMonitor = null
         handle.eventJob?.cancel()
         handle.eventJob = null
-        clearBindingsIfOwned(handle.connectionId)
+        clearBindingsIfOwned(handle)
         runCatching {
             runBlocking(Dispatchers.IO) {
                 stopAndUnpublishLocalCamera(handle)
@@ -353,9 +366,10 @@ class LiveKitMediaEngine(
         runCatching { handle.room.release() }
     }
 
-    private fun clearBindingsIfOwned(connectionId: Long) {
+    private fun clearBindingsIfOwned(handle: ConnectionHandle) {
         synchronized(lock) {
-            if (_videoBindings.value.connectionId == connectionId) {
+            handle.trackBindingIds.clear()
+            if (_videoBindings.value.connectionId == handle.connectionId) {
                 _videoBindings.value = VideoBindingSnapshot(
                     connectionId = 0L,
                     generation = bindingGeneration.incrementAndGet(),
@@ -522,7 +536,7 @@ class LiveKitMediaEngine(
             }
 
             is RoomEvent.Disconnected -> {
-                clearBindingsIfOwned(handle.connectionId)
+                clearBindingsIfOwned(handle)
                 callbacks.onDisconnected(mapDisconnectReason(event.reason))
             }
 
@@ -612,7 +626,9 @@ class LiveKitMediaEngine(
                 null
             } else {
                 val resolvedBindings = LinkedHashMap<String, LiveKitVideoBinding>(nextBindings.size)
+                val liveTracks = IdentityHashMap<VideoTrack, Unit>(nextBindings.size)
                 for ((key, rawTrack) in nextBindings) {
+                    liveTracks[rawTrack] = Unit
                     val bindingId = handle.trackBindingIds.getOrPut(rawTrack) {
                         nextTrackBindingId.incrementAndGet()
                     }
@@ -622,6 +638,12 @@ class LiveKitMediaEngine(
                         track = rawTrack,
                         bindingId = bindingId,
                     )
+                }
+                val idIterator = handle.trackBindingIds.entries.iterator()
+                while (idIterator.hasNext()) {
+                    if (!liveTracks.containsKey(idIterator.next().key)) {
+                        idIterator.remove()
+                    }
                 }
                 _videoBindings.value = VideoBindingSnapshot(
                     connectionId = handle.connectionId,

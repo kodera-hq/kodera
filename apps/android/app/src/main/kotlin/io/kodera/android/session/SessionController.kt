@@ -2914,12 +2914,25 @@ class SessionController internal constructor(
         if (isChangingConfigurations) return
         setVoiceVideoSubscriptionsPaused(!isInPictureInPictureMode)
         if (!isInPictureInPictureMode) {
-            val snap = voiceCallSnapshot
-            val callId = snap.callId
-            if (snap.isActive && callId != null && snap.cameraState != io.kodera.android.client.VoiceCameraState.OFF) {
-                setVoiceCameraEnabledForCall(callId, snap.callGeneration, snap.connectionEpoch, false)
-            }
+            // Stop local camera unconditionally when backgrounded outside PiP; never gate OFF
+            // on a potentially stale UI snapshot epoch.
+            voiceCallSession?.setCameraEnabled(false)
         }
+    }
+
+    /**
+     * Handles exiting Picture-in-Picture mode.
+     * On real Android PiP dismissal, `onStop` fires while `isInPictureInPictureMode == true` and
+     * `onPictureInPictureModeChanged(false)` fires afterward in `CREATED` (`!isAtLeastStarted`).
+     * Returns `true` when the user expanded PiP back to the foreground and the call sheet should open.
+     */
+    fun handlePipModeExited(isAtLeastStarted: Boolean): Boolean {
+        requireMain()
+        if (!isAtLeastStarted) {
+            handleActivityStopped(isChangingConfigurations = false, isInPictureInPictureMode = false)
+            return false
+        }
+        return voiceCallSnapshot.isActive
     }
 
     fun flipVoiceCamera() {

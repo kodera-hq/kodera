@@ -520,8 +520,14 @@ class MainActivity : ComponentActivity() {
         inPipMode = isInPictureInPictureMode
         if (isInPictureInPictureMode) {
             session.setVoiceVideoSubscriptionsPaused(false)
-        } else if (wasInPip && session.voiceCallSnapshot.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            expandVoiceSheetRequest++
+        } else if (wasInPip) {
+            val isAtLeastStarted = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (!isAtLeastStarted) {
+                pendingCameraPermissionToken = null
+            }
+            if (session.handlePipModeExited(isAtLeastStarted)) {
+                expandVoiceSheetRequest++
+            }
         }
     }
     override fun onPause() {

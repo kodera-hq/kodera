@@ -824,8 +824,31 @@ class VoiceSessionLifecycleTests {
         assertEquals(VoiceSessionPhase.CONNECTED, controller.voiceCallSnapshot.phase)
         assertFalse(fakeEngine.videoSubscriptionsPaused)
 
-        // Stopping outside Picture-in-Picture (e.g. Home / PiP dismissed) MUST turn local camera OFF
-        // and pause remote video subscriptions so camera never captures invisibly in the background!
+        // Expanding PiP back to foreground (STARTED) preserves camera & requests sheet expansion
+        assertTrue(controller.handlePipModeExited(isAtLeastStarted = true))
+        assertEquals(VoiceCameraState.ON, controller.voiceCallSnapshot.cameraState)
+        assertTrue(fakeEngine.cameraEnabled)
+        assertFalse(fakeEngine.videoSubscriptionsPaused)
+
+        // Real Android PiP dismissal sequence: onStop fires while isInPictureInPictureMode == true,
+        // THEN onPictureInPictureModeChanged(false) fires in CREATED (!isAtLeastStarted).
+        // Must turn local camera OFF and pause remote video subscriptions!
+        controller.handleActivityStopped(isChangingConfigurations = false, isInPictureInPictureMode = true)
+        assertFalse(controller.handlePipModeExited(isAtLeastStarted = false))
+        waitUntil {
+            controller.voiceCallSnapshot.cameraState == VoiceCameraState.OFF &&
+                !fakeEngine.cameraEnabled &&
+                fakeEngine.videoSubscriptionsPaused
+        }
+        assertFalse("Camera must stop when PiP is dismissed", fakeEngine.cameraEnabled)
+        assertTrue("Remote video subscriptions must pause when PiP is dismissed", fakeEngine.videoSubscriptionsPaused)
+        assertEquals(VoiceSessionPhase.CONNECTED, controller.voiceCallSnapshot.phase)
+
+        // Re-enable camera on foreground resume, then stop outside PiP (e.g. pressing Home)
+        controller.setVoiceVideoSubscriptionsPaused(false)
+        controller.setVoiceCameraEnabled(true)
+        waitUntil { controller.voiceCallSnapshot.cameraState == VoiceCameraState.ON && fakeEngine.cameraEnabled }
+
         controller.handleActivityStopped(isChangingConfigurations = false, isInPictureInPictureMode = false)
         waitUntil {
             controller.voiceCallSnapshot.cameraState == VoiceCameraState.OFF &&

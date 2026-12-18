@@ -695,7 +695,27 @@ class TelecomVoiceRoomTests {
         assertEquals(VideoProfile.STATE_AUDIO_ONLY, connection.videoState)
         assertEquals(0, bridge.lastForegroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
 
-        // Now enable normally, then fail downgrade -> must propagate UNAVAILABLE (never blindly GRANTED)
+        // Now enable normally, then verify timed-out downgrade STILL executes its late runner
+        // and clears Telecom videoState and FGS camera ownership!
+        dispatchImmediately = true
+        assertEquals(VoiceFgsCameraResult.GRANTED, bridge.setVoiceRoomVideoActive("timeout-fgs-call", true))
+        assertEquals(VideoProfile.STATE_BIDIRECTIONAL, connection.videoState)
+        assertTrue((bridge.lastForegroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA) != 0)
+
+        dispatchImmediately = false
+        assertEquals(VoiceFgsCameraResult.UNAVAILABLE, bridge.setVoiceRoomVideoActive("timeout-fgs-call", false))
+        while (true) {
+            val next = synchronized(queuedMainTasks) { queuedMainTasks.pollFirst() } ?: break
+            next()
+        }
+        assertEquals("Timed-out downgrade MUST still clear Telecom videoState", VideoProfile.STATE_AUDIO_ONLY, connection.videoState)
+        assertEquals(
+            "Timed-out downgrade MUST still remove CAMERA FGS type",
+            0,
+            bridge.lastForegroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+        )
+
+        // Enable again, then fail downgrade -> must propagate UNAVAILABLE (never blindly GRANTED)
         dispatchImmediately = true
         assertEquals(VoiceFgsCameraResult.GRANTED, bridge.setVoiceRoomVideoActive("timeout-fgs-call", true))
         failDowngrade.set(true)

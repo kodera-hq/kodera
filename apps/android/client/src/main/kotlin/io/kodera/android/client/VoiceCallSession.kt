@@ -563,6 +563,35 @@ class VoiceCallSession private constructor(
      * Turning camera off stops hardware capture immediately.
      */
     fun setCameraEnabled(enabled: Boolean) {
+        setCameraEnabledInternal(
+            enabled = enabled,
+            expectedCallId = null,
+            expectedGeneration = null,
+            expectedEpoch = null,
+        )
+    }
+
+    /** Call-generation and connection-epoch fenced camera toggle for async permission & lifecycle callbacks. */
+    fun setCameraEnabledForCall(
+        callId: String,
+        callGeneration: Long,
+        connectionEpoch: Long,
+        enabled: Boolean,
+    ) {
+        setCameraEnabledInternal(
+            enabled = enabled,
+            expectedCallId = callId,
+            expectedGeneration = callGeneration,
+            expectedEpoch = connectionEpoch,
+        )
+    }
+
+    private fun setCameraEnabledInternal(
+        enabled: Boolean,
+        expectedCallId: String?,
+        expectedGeneration: Long?,
+        expectedEpoch: Long?,
+    ) {
         val gen: Long
         val callId: String?
         val target: VoiceCallTarget?
@@ -570,6 +599,9 @@ class VoiceCallSession private constructor(
         val shouldApplyMedia: Boolean
         synchronized(lock) {
             if (closed || !snapshot.isActive) return
+            if (expectedCallId != null && activeCallId != expectedCallId) return
+            if (expectedGeneration != null && generation != expectedGeneration) return
+            if (expectedEpoch != null && this.connectionEpoch != expectedEpoch) return
             if (enabled && (authoritativeListenOnly || snapshot.isListenOnly || held)) return
             desiredCameraOn = enabled
             if (!enabled) {
@@ -617,26 +649,6 @@ class VoiceCallSession private constructor(
         }
     }
 
-    /** Call-generation and connection-epoch fenced camera toggle for async permission & lifecycle callbacks. */
-    fun setCameraEnabledForCall(
-        callId: String,
-        callGeneration: Long,
-        connectionEpoch: Long,
-        enabled: Boolean,
-    ) {
-        val allowed = synchronized(lock) {
-            !closed &&
-                snapshot.isActive &&
-                activeCallId == callId &&
-                generation == callGeneration &&
-                this.connectionEpoch == connectionEpoch &&
-                (!enabled || (!authoritativeListenOnly && !snapshot.isListenOnly && !held))
-        }
-        if (allowed) {
-            setCameraEnabled(enabled)
-        }
-    }
-
     fun toggleCamera() {
         val turnOn = synchronized(lock) { !desiredCameraOn && snapshot.cameraState == VoiceCameraState.OFF }
         setCameraEnabled(turnOn)
@@ -644,11 +656,11 @@ class VoiceCallSession private constructor(
 
     /** Surfaces a camera permission refusal banner and verifies hardware/FGS shutdown. */
     fun reportCameraPermissionDenied() {
-        val (callId, callGen, epoch) = synchronized(lock) {
-            val id = activeCallId ?: return
-            Triple(id, generation, connectionEpoch)
-        }
-        reportCameraPermissionDeniedForCall(callId, callGen, epoch)
+        reportCameraPermissionDeniedInternal(
+            expectedCallId = null,
+            expectedGeneration = null,
+            expectedEpoch = null,
+        )
     }
 
     /** Call-generation and connection-epoch fenced permission refusal: ignores stale callbacks and verifies OFF state. */
@@ -657,13 +669,31 @@ class VoiceCallSession private constructor(
         callGeneration: Long,
         connectionEpoch: Long,
     ) {
+        reportCameraPermissionDeniedInternal(
+            expectedCallId = callId,
+            expectedGeneration = callGeneration,
+            expectedEpoch = connectionEpoch,
+        )
+    }
+
+    private fun reportCameraPermissionDeniedInternal(
+        expectedCallId: String?,
+        expectedGeneration: Long?,
+        expectedEpoch: Long?,
+    ) {
+        val gen: Long
+        val callId: String
         val target: VoiceCallTarget?
         val handle: Any?
         val needsMediaShutdown: Boolean
         synchronized(lock) {
-            if (closed || !snapshot.isActive || activeCallId != callId ||
-                generation != callGeneration || this.connectionEpoch != connectionEpoch
-            ) return
+            if (closed || !snapshot.isActive) return
+            val currentCallId = activeCallId ?: return
+            if (expectedCallId != null && currentCallId != expectedCallId) return
+            if (expectedGeneration != null && generation != expectedGeneration) return
+            if (expectedEpoch != null && this.connectionEpoch != expectedEpoch) return
+            gen = generation
+            callId = currentCallId
             desiredCameraOn = false
             desiredCameraFacing = VoiceCameraFacing.FRONT
             cameraIntentGeneration += 1
@@ -685,7 +715,7 @@ class VoiceCallSession private constructor(
         if (needsMediaShutdown && handle != null && target != null) {
             enqueueMedia {
                 reconcileMediaState(
-                    gen = callGeneration,
+                    gen = gen,
                     callId = callId,
                     target = target,
                     handle = handle,
@@ -1441,10 +1471,12 @@ class VoiceCallSession private constructor(
                     }.getOrDefault(VoiceFgsCameraResult.UNAVAILABLE)
                     when (fgsResult) {
                         VoiceFgsCameraResult.DENIED -> {
+                            runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
                             cameraActuallyOn = false
                             cameraProblem = VoiceVideoProblem.CAMERA_DENIED
                         }
                         VoiceFgsCameraResult.UNAVAILABLE -> {
+                            runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
                             cameraActuallyOn = false
                             cameraProblem = VoiceVideoProblem.CAMERA_UNAVAILABLE
                         }
