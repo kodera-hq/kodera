@@ -298,13 +298,13 @@ class DriverClient:
         logs_dir.mkdir(parents=True, exist_ok=True)
         self.stderr_path = logs_dir / f"{name}-{uuid4().hex[:6]}.stderr.log"
         self._stderr_handle: IO[str] | None = self.stderr_path.open("w", encoding="utf-8")
-        self.proc = subprocess.Popen(
+        self._stdout_buf = bytearray()
+        self.proc: subprocess.Popen[bytes] = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self._stderr_handle,
-            text=True,
-            bufsize=1,
+            bufsize=0,
             env=minimal_env(env_extra),
         )
 
@@ -317,6 +317,42 @@ class DriverClient:
             return ""
         text = self.stderr_path.read_text(encoding="utf-8", errors="replace")
         return text[-4000:]
+
+    def _read_line_with_timeout(self, *, op: str, timeout_s: float) -> str:
+        assert self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        deadline = time.monotonic() + timeout_s
+        while True:
+            newline_idx = self._stdout_buf.find(b"\n")
+            if newline_idx != -1:
+                raw = bytes(self._stdout_buf[:newline_idx])
+                del self._stdout_buf[: newline_idx + 1]
+                return raw.decode("utf-8")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.force_close()
+                raise TimeoutError(
+                    f"[{self.name}] timed out after {timeout_s:.1f}s waiting for op={op}:\n"
+                    f"{self._stderr_tail()}"
+                )
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                self.force_close()
+                raise TimeoutError(
+                    f"[{self.name}] timed out after {timeout_s:.1f}s waiting for op={op}:\n"
+                    f"{self._stderr_tail()}"
+                )
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if self._stdout_buf:
+                    raw = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    return raw.decode("utf-8")
+                raise RuntimeError(
+                    f"[{self.name}] EOF waiting for op={op} (rc={self.proc.poll()}):\n"
+                    f"{self._stderr_tail()}"
+                )
+            self._stdout_buf.extend(chunk)
 
     def call(
         self,
@@ -331,23 +367,11 @@ class DriverClient:
                 f"{self._stderr_tail()}"
             )
         payload = {"op": op, **kwargs}
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(json.dumps(payload) + "\n")
+        assert self.proc.stdin is not None
+        self.proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
         self.proc.stdin.flush()
 
-        ready, _, _ = select.select([self.proc.stdout], [], [], timeout_s)
-        if not ready:
-            self.force_close()
-            raise TimeoutError(
-                f"[{self.name}] timed out after {timeout_s:.1f}s waiting for op={op}:\n"
-                f"{self._stderr_tail()}"
-            )
-        line = self.proc.stdout.readline()
-        if not line:
-            raise RuntimeError(
-                f"[{self.name}] EOF waiting for op={op} (rc={self.proc.poll()}):\n"
-                f"{self._stderr_tail()}"
-            )
+        line = self._read_line_with_timeout(op=op, timeout_s=timeout_s)
         resp: dict[str, Any] = json.loads(line)
         if not resp.get("ok"):
             raise RuntimeError(f"[{self.name}] op={op} failed: {resp.get('error')}")
@@ -1178,6 +1202,12 @@ def run_all_scenarios(report_json_path: Path | None) -> dict[str, Any]:
                 f"OpenMLS must fail closed with exact EpochMismatch: {carol_probe}",
             )
             require(
+                carol_probe["mlsForgedEpochCryptoRefused"] is True
+                and carol_probe["mlsForgedEpochCryptoError"] == "AuthenticationFailed",
+                f"OpenMLS group.process_message must fail closed on forged epoch=2 metadata "
+                f"with exact AuthenticationFailed: {carol_probe}",
+            )
+            require(
                 carol_probe["coreGetEpoch3Visible"] is False
                 and carol_probe["coreGetStatus"] in (403, 404),
                 f"Core must refuse removed Carol GET with 403/404: {carol_probe}",
@@ -1202,13 +1232,15 @@ def run_all_scenarios(report_json_path: Path | None) -> dict[str, Any]:
                         "carolCoreGetEpoch3Visible": carol_probe["coreGetEpoch3Visible"],
                         "carolCoreSendStatus": carol_probe["coreSendStatus"],
                         "carolMlsDecryptError": carol_probe["mlsDecryptError"],
+                        "carolMlsForgedEpochCryptoError": carol_probe["mlsForgedEpochCryptoError"],
                     },
                 )
             )
             log(
                 f"[S5] PASS: Epoch-2 calibration decrypted; Carol evicted at epoch 3; "
                 f"Core refused GET={carol_probe['coreGetStatus']} POST={carol_probe['coreSendStatus']} "
-                f"& OpenMLS refused with {carol_probe['mlsDecryptError']} ({s5_time:.2f}s)"
+                f"& OpenMLS refused genuine epoch-3 ({carol_probe['mlsDecryptError']}) + "
+                f"forged epoch-2 ({carol_probe['mlsForgedEpochCryptoError']}) ({s5_time:.2f}s)"
             )
 
             # ------------------------------------------------------------------
@@ -1237,7 +1269,7 @@ def run_all_scenarios(report_json_path: Path | None) -> dict[str, Any]:
             )
             alice_fenced = web.call("fence_incarnation")
             require(alice_fenced.get("fenced") is True, "Alice Web incarnation failed to fence")
-            alice_fenced_marker = str(web_vault / "fenced.json")
+            alice_fenced_marker = str(alice_fenced["fencedMarkerPath"])
 
             ios_restore_a = ios.call(
                 "restore_key_backup",
@@ -1254,6 +1286,7 @@ def run_all_scenarios(report_json_path: Path | None) -> dict[str, Any]:
                 vaultId=web_pass_pub["vaultId"],
                 deviceId=web_pass_pub["deviceId"],
                 fencedIncarnationMarkerPath=alice_fenced_marker,
+                expectedFencedDeviceId=web_pass_pub["deviceId"],
                 testNegativeUnfenced=True,
                 testNegativeWrongSecret=True,
             )
@@ -1293,6 +1326,7 @@ def run_all_scenarios(report_json_path: Path | None) -> dict[str, Any]:
                 vaultId=web_pass_pub["vaultId"],
                 deviceId=web_pass_pub["deviceId"],
                 fencedIncarnationMarkerPath=alice_fenced_marker,
+                expectedFencedDeviceId=web_pass_pub["deviceId"],
                 testNegativeUnfenced=True,
                 testNegativeWrongSecret=True,
             )
@@ -1341,7 +1375,7 @@ def run_all_scenarios(report_json_path: Path | None) -> dict[str, Any]:
             )
             alice2_fenced = web_backup2.call("fence_incarnation")
             require(alice2_fenced.get("fenced") is True, "Alice2 Web incarnation failed to fence")
-            alice2_fenced_marker = str(web_vault_2 / "fenced.json")
+            alice2_fenced_marker = str(alice2_fenced["fencedMarkerPath"])
 
             for plat, drv in (("ios", ios), ("android", android)):
                 res_rk = drv.call(
@@ -1359,6 +1393,7 @@ def run_all_scenarios(report_json_path: Path | None) -> dict[str, Any]:
                     vaultId=web_rk_pub["vaultId"],
                     deviceId=web_rk_pub["deviceId"],
                     fencedIncarnationMarkerPath=alice2_fenced_marker,
+                    expectedFencedDeviceId=web_rk_pub["deviceId"],
                 )
                 require(
                     res_rk["restoredPublicKeyHex"] == alice2["publicKeyHex"],
@@ -1411,6 +1446,8 @@ def run_all_scenarios(report_json_path: Path | None) -> dict[str, Any]:
                 expectedNativeGeneration=ios_pass_pub["expectedNativeGeneration"],
                 vaultId=ios_pass_pub["vaultId"],
                 deviceId=ios_pass_pub["deviceId"],
+                fencedIncarnationMarkerPath=bob_fenced_marker,
+                expectedFencedDeviceId=ios_pass_pub["deviceId"],
             )
             require(
                 web_restore_c.get("wasmRestoredDeviceVerified") is True,
@@ -1444,6 +1481,7 @@ def run_all_scenarios(report_json_path: Path | None) -> dict[str, Any]:
                 vaultId=ios_pass_pub["vaultId"],
                 deviceId=ios_pass_pub["deviceId"],
                 fencedIncarnationMarkerPath=bob_fenced_marker,
+                expectedFencedDeviceId=ios_pass_pub["deviceId"],
             )
             require(
                 and_restore_c["restoredPublicKeyHex"] == bob["publicKeyHex"],

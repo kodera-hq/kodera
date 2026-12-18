@@ -914,12 +914,23 @@ final class IosDriverSession {
         device = nil
         let secretURL = vaultDir.appendingPathComponent("host_secret.bin")
         if FileManager.default.fileExists(atPath: secretURL.path) {
-            try Data(repeating: 0, count: 32).write(to: secretURL, options: .atomic)
+            if let handle = FileHandle(forWritingAtPath: secretURL.path) {
+                defer { try? handle.close() }
+                try handle.seek(toOffset: 0)
+                try handle.write(contentsOf: Data(repeating: 0, count: 32))
+                try handle.synchronize()
+            }
             try FileManager.default.removeItem(at: secretURL)
         }
         let markerURL = vaultDir.appendingPathComponent("fenced.json")
         let deviceId = host?.meta.deviceId ?? ""
-        let marker = Data("{\"fenced\":true,\"deviceId\":\"\(deviceId)\"}".utf8)
+        let orgId = host?.meta.orgId ?? ""
+        let markerPayload: [String: Any] = [
+            "fenced": true,
+            "deviceId": deviceId,
+            "organisationId": orgId,
+        ]
+        let marker = try JSONSerialization.data(withJSONObject: markerPayload, options: [])
         try marker.write(to: markerURL, options: .atomic)
         return [
             "fenced": true,
@@ -999,13 +1010,21 @@ final class IosDriverSession {
         )
         let expectedKey = try hexDecode(expectedKeyHex)
         let newHostSecret = randomBytes(32)
-        guard let fencedMarkerPath = req["fencedIncarnationMarkerPath"] as? String else {
-            throw DriverError.message("missing fencedIncarnationMarkerPath")
+        guard let fencedMarkerPath = req["fencedIncarnationMarkerPath"] as? String,
+              let expectedFencedDeviceId = req["expectedFencedDeviceId"] as? String
+        else {
+            throw DriverError.message("missing fencedIncarnationMarkerPath or expectedFencedDeviceId")
         }
-        let priorIncarnationActuallyFenced = FileManager.default.fileExists(atPath: fencedMarkerPath)
-        guard priorIncarnationActuallyFenced else {
-            throw DriverError.message("refusing restore: prior incarnation tombstone missing at \(fencedMarkerPath)")
+        guard FileManager.default.fileExists(atPath: fencedMarkerPath),
+              let markerData = try? Data(contentsOf: URL(fileURLWithPath: fencedMarkerPath)),
+              let markerObj = (try? JSONSerialization.jsonObject(with: markerData)) as? [String: Any],
+              (markerObj["fenced"] as? Bool) == true,
+              (markerObj["deviceId"] as? String) == expectedFencedDeviceId,
+              (markerObj["organisationId"] as? String) == orgId
+        else {
+            throw DriverError.message("refusing restore: prior incarnation tombstone missing or identity mismatch at \(fencedMarkerPath)")
         }
+        let priorIncarnationActuallyFenced = true
 
         var negativeUnfencedError: String? = nil
         if (req["testNegativeUnfenced"] as? Bool) == true {

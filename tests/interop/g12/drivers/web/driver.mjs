@@ -5,7 +5,7 @@
  * Loads the real compiled WebAssembly crypto core (`kodera_rs.js` + `kodera_rs_bg.wasm`),
  * imports real Web app discovery/verification helpers directly from
  * `apps/web/src/features/confidential/confidential-discovery-http.ts` via Node 22
- * `--experimental-strip-types` + `node:module` `registerHooks`, and talks over live HTTP `fetch`
+ * `--experimental-transform-types` + `node:module` `registerHooks`, and talks over live HTTP `fetch`
  * to Core's `/confidential/*` API. Speaks newline-delimited JSON RPC over stdin/stdout.
  */
 
@@ -997,15 +997,34 @@ async function handleFenceIncarnation() {
     devHandle.free()
     devHandle = null
   }
+  let fencedMarkerPath = null
   if (ctx) {
     ctx.seed32.fill(0)
+    if (ctx.sealedDevice) {
+      ctx.sealedDevice.fill(0)
+      ctx.sealedDevice = null
+    }
+    if (ctx.kdv1) {
+      ctx.kdv1.fill(0)
+      ctx.kdv1 = null
+    }
+    if (ctx.masterKey) {
+      ctx.masterKey.fill(0)
+      ctx.masterKey = null
+    }
     ctx.fenced = true
+    fencedMarkerPath = path.join(ctx.vaultDir, 'fenced.json')
     await writeFile(
-      path.join(ctx.vaultDir, 'fenced.json'),
-      JSON.stringify({ fencedAt: new Date().toISOString(), deviceId: ctx.deviceId })
+      fencedMarkerPath,
+      JSON.stringify({
+        fenced: true,
+        fencedAt: new Date().toISOString(),
+        deviceId: ctx.deviceId,
+        organisationId: ctx.organisationId,
+      })
     )
   }
-  return { fenced: true }
+  return { fenced: true, fencedMarkerPath }
 }
 
 /**
@@ -1028,7 +1047,24 @@ async function handleRestoreKeyBackup(req) {
     expectedDeviceKeyHex,
     expectedNativeGeneration,
     deviceId,
+    fencedIncarnationMarkerPath,
+    expectedFencedDeviceId,
   } = req
+
+  if (!fencedIncarnationMarkerPath || !expectedFencedDeviceId) {
+    throw new Error('missing fencedIncarnationMarkerPath or expectedFencedDeviceId')
+  }
+  const markerRaw = await readFile(fencedIncarnationMarkerPath, 'utf8')
+  const marker = JSON.parse(markerRaw)
+  if (
+    marker.fenced !== true ||
+    marker.deviceId !== expectedFencedDeviceId ||
+    marker.organisationId !== organisationId
+  ) {
+    throw new Error(
+      `refusing restore: prior incarnation tombstone identity mismatch at ${fencedIncarnationMarkerPath}`
+    )
+  }
 
   const res = await coreRequest({
     origin,

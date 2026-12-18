@@ -705,17 +705,19 @@ private class AndroidDriverSession {
         val calibrationParsed = JsonParser.parseString(openedCalibration.message.toString(Charsets.UTF_8)).asJsonObject
         val calibrationText = calibrationParsed.get("text").asString
 
-        // 2. Cryptographic MLS forward-secrecy proof: immediately feed Alice's epoch-3 ciphertext
-        //    through the EXACT SAME injection path (zero prior send sealed!) and require the exact
-        //    `ConfidentialFfiException.EpochMismatch` exception (never a generic catch!).
+        // 2a. Plaintext epoch metadata guard: feed Alice's epoch-3 ciphertext with its genuine
+        //     epoch=3 header through the EXACT SAME injection path (zero prior send sealed!)
+        //     and require the exact `ConfidentialFfiException.EpochMismatch` exception.
         val nextSeqEpoch3 = (diskHost.meta.roomCursor + 1L).toULong()
+        val epoch3Ciphertext = b64Dec.decode(epoch3Obj.get("ciphertextB64").asString)
+        val epoch3SenderId = epoch3Obj.get("senderDeviceId").asString
         val injectedEpoch3Env = FfiFeedEnvelope(
             id = epoch3Obj.get("id").asString,
             kind = FfiEnvelopeKind.APPLICATION,
             epoch = epoch3Obj.get("epoch").asLong.toULong(),
             sequence = nextSeqEpoch3,
-            senderDeviceId = epoch3Obj.get("senderDeviceId").asString,
-            ciphertext = b64Dec.decode(epoch3Obj.get("ciphertextB64").asString),
+            senderDeviceId = epoch3SenderId,
+            ciphertext = epoch3Ciphertext,
         )
         diskHost.updateFeed(roster, listOf(injectedEpoch3Env), injectedEpoch3Env.sequence, true)
         var mlsDecryptRefused = false
@@ -726,6 +728,29 @@ private class AndroidDriverSession {
         } catch (ex: ConfidentialFfiException.EpochMismatch) {
             mlsDecryptRefused = true
             mlsDecryptError = ex.javaClass.simpleName
+        }
+
+        // 2b. Cryptographic OpenMLS forward-secrecy proof: inject the EXACT SAME epoch-3
+        //     ciphertext with forged metadata `epoch = 2` so it bypasses the plaintext
+        //     `envelope.epoch != self.epoch()` check and enters OpenMLS `group.process_message(...)`.
+        //     Must fail closed with exact `ConfidentialFfiException.AuthenticationFailed`!
+        val forgedEpoch2Env = FfiFeedEnvelope(
+            id = canonicalUuid(),
+            kind = FfiEnvelopeKind.APPLICATION,
+            epoch = 2uL,
+            sequence = nextSeqEpoch3,
+            senderDeviceId = epoch3SenderId,
+            ciphertext = epoch3Ciphertext,
+        )
+        diskHost.updateFeed(roster, listOf(forgedEpoch2Env), forgedEpoch2Env.sequence, true)
+        var mlsForgedEpochCryptoRefused = false
+        var mlsForgedEpochCryptoError: String? = null
+        try {
+            actor.openApplicationMessage()
+            mlsForgedEpochCryptoRefused = false
+        } catch (ex: ConfidentialFfiException.AuthenticationFailed) {
+            mlsForgedEpochCryptoRefused = true
+            mlsForgedEpochCryptoError = ex.javaClass.simpleName
         }
 
         // 3. Live Core GET envelopes after removal: must refuse strictly with 403/404 and never expose epoch 3.
@@ -777,6 +802,8 @@ private class AndroidDriverSession {
             "coreSendError" to coreSendError,
             "mlsDecryptRefused" to mlsDecryptRefused,
             "mlsDecryptError" to mlsDecryptError,
+            "mlsForgedEpochCryptoRefused" to mlsForgedEpochCryptoRefused,
+            "mlsForgedEpochCryptoError" to mlsForgedEpochCryptoError,
         )
     }
 
@@ -827,9 +854,19 @@ private class AndroidDriverSession {
             val newHostSecret = randomBytes(32)
             val fencedMarkerPath = req.get("fencedIncarnationMarkerPath")?.asString
                 ?: throw IllegalArgumentException("missing fencedIncarnationMarkerPath")
-            val priorIncarnationActuallyFenced = File(fencedMarkerPath).isFile
-            require(priorIncarnationActuallyFenced) {
+            val expectedFencedDeviceId = req.get("expectedFencedDeviceId")?.asString
+                ?: throw IllegalArgumentException("missing expectedFencedDeviceId")
+            val markerFile = File(fencedMarkerPath)
+            require(markerFile.isFile) {
                 "refusing restore: prior incarnation tombstone not found at $fencedMarkerPath"
+            }
+            val markerJson = JsonParser.parseString(markerFile.readText(Charsets.UTF_8)).asJsonObject
+            val priorIncarnationActuallyFenced =
+                markerJson.get("fenced")?.asBoolean == true &&
+                    markerJson.get("deviceId")?.asString == expectedFencedDeviceId &&
+                    markerJson.get("organisationId")?.asString == orgId
+            require(priorIncarnationActuallyFenced) {
+                "refusing restore: prior incarnation tombstone identity mismatch at $fencedMarkerPath"
             }
 
             var negativeUnfencedError: String? = null
