@@ -286,7 +286,8 @@ final class KoderaMediaTests: XCTestCase {
             XCTAssertEqual(events, [.roomMovedUnexpectedly])
         }
 
-        // Transport is ALREADY disconnected while resolveDeviceId is STILL blocked!
+        // Transport AND non-blocking audio suppression ALREADY ran while resolveDeviceId is STILL blocked!
+        XCTAssertEqual(room.suppressAudioCallCount, 1, "Room move must suppress outgoing audio non-blockingly")
         XCTAssertEqual(room.disconnectCallCount, 1, "Room move must disconnect transport immediately independent of blocked camera FIFO")
         XCTAssertFalse(cleanupCompleted, "Cleanup delegate must stay attached until camera stop finishes too")
 
@@ -297,6 +298,20 @@ final class KoderaMediaTests: XCTestCase {
         _ = try? await startTask.value
         XCTAssertEqual(room.publishCallCount, 0)
         XCTAssertTrue(cleanupCompleted)
+
+        // Even if activeHandle was already detached, handleRoomMoved MUST still disconnect & suppress audio!
+        let detachedRoom = FakeCameraDriverRoom()
+        var detachedDiscCont: CheckedContinuation<Void, Never>?
+        detachedRoom.onDisconnect = {
+            detachedDiscCont?.resume()
+            detachedDiscCont = nil
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            detachedDiscCont = cont
+            coordinator.handleRoomMoved(handle: UUID(), room: detachedRoom)
+        }
+        XCTAssertEqual(detachedRoom.suppressAudioCallCount, 1)
+        XCTAssertEqual(detachedRoom.disconnectCallCount, 1)
 
         // Case B: room move while held + unverified track -> emits .cameraShutdownFailed (NOT discarded!)
         // AND resets pausedForHold state cleanly for next connection.
@@ -376,6 +391,80 @@ final class KoderaMediaTests: XCTestCase {
             XCTAssertEqual(failure, .shutdownFailed)
         }
         XCTAssertGreaterThan(trackF.stopCaptureCallCount, 0, "Flip device lookup error must run verified camera shutdown")
+    }
+
+    @MainActor
+    func testRetiredRoomUnexpectedCameraWithNilActiveHandleStillEmitsCameraShutdownFailed() async throws {
+        let room = FakeCameraDriverRoom()
+        let stuckTrack = FakeCameraDriverTrack(facing: .front, stopsCleanly: false)
+        room.activeTrack = stuckTrack
+        room.isCameraEnabled = true
+
+        let coordinator = CameraLifecycleCoordinator(deviceResolver: FakeCameraDeviceResolver())
+        let handle = UUID()
+        coordinator.bindConnection(handle: handle, room: room, listenOnly: false, pausedForHold: false)
+        // Detach active connection so activeHandle == nil (retired room with NO replacement connection).
+        _ = coordinator.detachActiveConnection(expectedHandle: handle)
+
+        var events: [CameraLifecycleCoordinator.Event] = []
+        var failCont: CheckedContinuation<Void, Never>?
+        coordinator.onEvent = { event in
+            events.append(event)
+            if event == .cameraShutdownFailed {
+                failCont?.resume()
+                failCont = nil
+            }
+        }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            failCont = cont
+            coordinator.handleUnexpectedLocalCameraActivity(handle: handle, room: room)
+        }
+        XCTAssertTrue(events.contains(.cameraShutdownFailed), "Unverified stop on retired room with activeHandle == nil must still emit .cameraShutdownFailed")
+    }
+
+    @MainActor
+    func testUnverifiedTrackBlocksRestartOnSameHandleUntilRetryCleanupSucceeds() async throws {
+        let resolver = FakeCameraDeviceResolver()
+        let room = FakeCameraDriverRoom()
+        let coordinator = CameraLifecycleCoordinator(deviceResolver: resolver)
+        let handle = UUID()
+        coordinator.bindConnection(handle: handle, room: room, listenOnly: false, pausedForHold: false)
+
+        let started = try await coordinator.setCameraEnabled(handle: handle, enabled: true, facing: .front)
+        XCTAssertTrue(started)
+        let track = try XCTUnwrap(room.activeTrack)
+        track.stopsCleanly = false
+
+        // Failed stop leaves an unverified track on handle -> restarting on the SAME handle MUST throw .shutdownFailed!
+        let stopped = try await coordinator.setCameraEnabled(handle: handle, enabled: false, facing: .front)
+        XCTAssertFalse(stopped)
+        let publishBefore = room.publishCallCount
+        do {
+            _ = try await coordinator.setCameraEnabled(handle: handle, enabled: true, facing: .front)
+            XCTFail("Unverified failed-stop track must block restart even on the SAME handle")
+        } catch let failure as VoiceCameraFailure {
+            XCTAssertEqual(failure, .shutdownFailed)
+        }
+        XCTAssertEqual(room.publishCallCount, publishBefore)
+
+        // Retry cleanup once hardware stops -> same-handle restart succeeds cleanly!
+        track.stopsCleanly = true
+        let retriedStop = try await coordinator.setCameraEnabled(handle: handle, enabled: false, facing: .front)
+        XCTAssertTrue(retriedStop)
+        let restarted = try await coordinator.setCameraEnabled(handle: handle, enabled: true, facing: .front)
+        XCTAssertTrue(restarted)
+    }
+
+    @MainActor
+    func testSetMicrophoneEnabledWhenDisconnectedNeverLeaksPendingMicIntent() async throws {
+        let engine = LiveKitMediaEngine()
+        XCTAssertFalse(engine.hasPendingMicIntentForTesting)
+        try await engine.setMicrophoneEnabled(false)
+        XCTAssertFalse(engine.hasPendingMicIntentForTesting, "setMicrophoneEnabled while disconnected must never poison hasPendingMicIntent for next call")
+        await engine.disconnect()
+        try await engine.setMicrophoneEnabled(false)
+        XCTAssertFalse(engine.hasPendingMicIntentForTesting)
     }
 
     @MainActor
@@ -582,6 +671,7 @@ private final class FakeCameraDriverRoom: CameraDriverRoom {
     var activeTrack: FakeCameraDriverTrack?
     var publishCallCount = 0
     var unpublishCallCount = 0
+    var suppressAudioCallCount = 0
     var disconnectCallCount = 0
     var unpublishError: (any Error)?
     var clearTrackOnUnpublish = false
@@ -614,6 +704,10 @@ private final class FakeCameraDriverRoom: CameraDriverRoom {
 
     func disableCameraFlag() async throws {
         isCameraEnabled = false
+    }
+
+    func suppressAudioNonBlocking() {
+        suppressAudioCallCount += 1
     }
 
     func disconnectRoom() async {

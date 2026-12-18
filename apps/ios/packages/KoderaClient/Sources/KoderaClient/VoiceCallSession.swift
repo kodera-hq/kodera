@@ -610,6 +610,7 @@ public final class VoiceCallSession: VoiceCallObservable {
     private var elapsedTask: Task<Void, Never>?
     private var intentionalDisconnect = false
     private var isTearingDown = false
+    private var observedCameraShutdownFailureDuringTeardown = false
 
     public init(
         engine: any VoiceMediaEngine,
@@ -1665,19 +1666,13 @@ public final class VoiceCallSession: VoiceCallObservable {
 
         let attemptIndex = reconnectAttempt
         reconnectAttempt += 1
-        if isHeld {
-            phaseBeforeHold = .reconnecting
-            phase = .held
-        } else {
-            phase = .reconnecting
-        }
         errorBanner = nil
         let delayMs = Self.reconnectDelayMilliseconds(attempt: attemptIndex, randomUnit: randomUnit())
 
         cancelReconnect()
         if hadCamera, let previousHandle {
-            // Do NOT clear conservative camera state or schedule reconnect until hardware shutdown is verified;
-            // if stop fails, fail closed immediately rather than reconnecting with an unverified camera!
+            // Do NOT enter `.reconnecting`, clear conservative camera state, or schedule reconnect sleep
+            // until hardware shutdown is positively verified; if stop fails, fail closed immediately!
             reconnectTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let stopped = (try? await self.engine.setCameraEnabled(previousHandle, enabled: false, facing: previousFacing)) ?? false
@@ -1702,6 +1697,13 @@ public final class VoiceCallSession: VoiceCallObservable {
                 self.pinnedFeedKey = nil
                 self.syncCallKitVideoState()
 
+                if self.isHeld {
+                    self.phaseBeforeHold = .reconnecting
+                    self.phase = .held
+                } else {
+                    self.phase = .reconnecting
+                }
+
                 do {
                     try await self.sleepMilliseconds(delayMs)
                 } catch {
@@ -1718,6 +1720,12 @@ public final class VoiceCallSession: VoiceCallObservable {
                 await self.performConnect(target: target, owner: owner, isReconnect: true)
             }
         } else {
+            if isHeld {
+                phaseBeforeHold = .reconnecting
+                phase = .held
+            } else {
+                phase = .reconnecting
+            }
             resetCameraStateForNewConnection(clearFacing: true)
             reconnectTask = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1756,6 +1764,7 @@ public final class VoiceCallSession: VoiceCallObservable {
         let teardownOwner = generation
         intentionalDisconnect = true
         isTearingDown = true
+        observedCameraShutdownFailureDuringTeardown = false
         cancelReconnect()
         cancelPiPGrace()
         stopElapsedClock()
@@ -1775,7 +1784,7 @@ public final class VoiceCallSession: VoiceCallObservable {
         activeEngineHandle = nil
 
         // Launch camera hardware shutdown concurrently so a blocked/suspended camera op NEVER delays
-        // microphone suppression or transport disconnect! Preserve conservative camera state until done.
+        // audio suppression or transport disconnect! Preserve conservative camera state until verified.
         let cameraStopTask: Task<Bool, Never>? = if hadCamera, let handle = handleToDisconnect {
             Task { @MainActor [engine] in
                 (try? await engine.setCameraEnabled(handle, enabled: false, facing: previousFacing)) ?? false
@@ -1784,18 +1793,17 @@ public final class VoiceCallSession: VoiceCallObservable {
             nil
         }
 
-        // Immediately suppress outgoing microphone AND disconnect transport independent of camera queue!
-        if handleToDisconnect != nil {
-            try? await engine.setMicrophoneEnabled(false)
-        }
+        // Disconnect transport IMMEDIATELY without awaiting `setMicrophone(enabled: false)` (which shares
+        // LiveKit's `_publishSerialRunner` with `setCamera` and would block behind a suspended camera op);
+        // `engine.disconnect(handle:)` suppresses outgoing audio non-blockingly on the exact retired room!
         await engine.disconnect(handle: handleToDisconnect)
         if let callUUID {
             systemBridge.setVoiceRoomVideoActive(callId: callUUID, active: false, cameraActive: false)
             systemBridge.reportEnded(callUUID: callUUID, reason: endReason)
         }
 
-        // Now wait for camera hardware stop verification before releasing conservative camera state.
-        _ = await cameraStopTask?.value
+        // Now wait for camera hardware stop verification and preserve any unverified shutdown failure!
+        let cameraStoppedVerified = await cameraStopTask?.value ?? true
 
         if generation == teardownOwner {
             intentionalDisconnect = false
@@ -1805,12 +1813,21 @@ public final class VoiceCallSession: VoiceCallObservable {
         // Handle-bound teardown: if a newer call started while disconnecting, never clobber its state.
         guard generation == teardownOwner else { return false }
 
-        lastAppliedCameraOn = false
-        cameraState = .off
+        let cameraShutdownUnverified = !cameraStoppedVerified || observedCameraShutdownFailureDuringTeardown
+        observedCameraShutdownFailureDuringTeardown = false
+        if cameraShutdownUnverified {
+            // Preserve conservative camera state and surface the failure instead of reporting clean `.off`!
+            lastAppliedCameraOn = true
+            cameraState = .off
+            videoProblem = .cameraUnavailable
+        } else {
+            lastAppliedCameraOn = false
+            cameraState = .off
+            videoProblem = nil
+        }
         cameraFacing = .front
         videoFeeds = []
         pinnedFeedKey = nil
-        videoProblem = nil
         participants = []
         activeSpeakerIds = []
         connectedAt = nil
@@ -1828,8 +1845,17 @@ public final class VoiceCallSession: VoiceCallObservable {
     }
 
     private func handleEngineEvent(_ event: VoiceMediaEngineEvent) {
-        // Reject all late engine events while a terminal teardown is in flight.
-        guard !isTearingDown else { return }
+        // While terminal teardown is in flight, reject all engine transitions EXCEPT hardware
+        // camera shutdown failures — record those so teardown never clears `videoProblem`!
+        if isTearingDown {
+            switch event {
+            case .cameraShutdownFailed, .unexpectedLocalCameraActive:
+                observedCameraShutdownFailureDuringTeardown = true
+            default:
+                break
+            }
+            return
+        }
         switch event {
         case let .connected(list, localMuted):
             guard phase.isActive else { return }
@@ -2011,6 +2037,13 @@ public final class VoiceCallSession: VoiceCallObservable {
                 )
             }
         case .cameraShutdownFailed, .unexpectedLocalCameraActive:
+            guard phase.isActive else {
+                // Late hardware shutdown failure from a retired room after teardown completed:
+                // surface failure cleanly without re-running teardown!
+                lastAppliedCameraOn = true
+                videoProblem = .cameraUnavailable
+                return
+            }
             let owner = generation
             let handle = activeEngineHandle
             Task { @MainActor [weak self] in
@@ -2119,6 +2152,16 @@ public final class VoiceCallSession: VoiceCallObservable {
     }
 
     private func handleSystemAction(_ action: VoiceSystemCallAction) {
+        // Fence CallKit audio/hold/mute callbacks while terminal teardown is in flight so a
+        // CallKit deactivation during room-switch teardown can never run failClosedCameraShutdown
+        // on a detached handle or abort a replacement connection.
+        if isTearingDown {
+            if case let .routeChanged(current, available) = action {
+                audioRoute = current
+                availableRoutes = available
+            }
+            return
+        }
         switch action {
         case let .setMuted(muted):
             Task { @MainActor [weak self] in

@@ -19,6 +19,8 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
     var ops: [Op] = []
     var onOp: (@MainActor (Op) -> Void)?
     var activeHandle: UUID?
+    var hasPendingMicIntent = false
+    var desiredMicEnabled = true
     var cameraOffResult: Bool = true
     var cameraOffError: (any Error)?
     var cameraOnResult: Bool = true
@@ -28,6 +30,8 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
     var onDuringConnect: (@MainActor (CameraTestMediaEngine) -> Void)?
     var suspendCameraOff = false
     var cameraOffContinuation: CheckedContinuation<Bool, Never>?
+    var suspendMicOff = false
+    var micOffContinuation: CheckedContinuation<Void, Never>?
     var suspendFlip = false
     var flipContinuation: CheckedContinuation<VoiceCameraFacing, any Error>?
 
@@ -54,18 +58,35 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
     ) async throws -> UUID {
         let handle = UUID()
         activeHandle = handle
+        let effectiveMuted: Bool
+        if hasPendingMicIntent {
+            effectiveMuted = listenOnly || !desiredMicEnabled
+            hasPendingMicIntent = false
+        } else {
+            effectiveMuted = listenOnly || startMuted
+            desiredMicEnabled = !effectiveMuted
+        }
         ops.append(.connect(handle, startVideoSubscriptionsPaused))
         onOp?(.connect(handle, startVideoSubscriptionsPaused))
         onDuringConnect?(self)
-        let local = VoiceParticipant(id: "@me:community.kodera.example", displayName: "Me", isLocal: true, isMuted: startMuted)
-        onEvent?(.connected(participants: [local], localMuted: startMuted))
+        let local = VoiceParticipant(id: "@me:community.kodera.example", displayName: "Me", isLocal: true, isMuted: effectiveMuted)
+        onEvent?(.connected(participants: [local], localMuted: effectiveMuted))
         return handle
     }
 
     func setMicrophoneEnabled(_ enabled: Bool) async throws {
+        // Mirror LiveKitMediaEngine: never poison hasPendingMicIntent when disconnected!
+        guard activeHandle != nil else { return }
+        desiredMicEnabled = enabled
         let op = Op.mic(enabled)
         ops.append(op)
         onOp?(op)
+        if !enabled && suspendMicOff {
+            suspendMicOff = false
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                micOffContinuation = cont
+            }
+        }
         onEvent?(.localMuteChanged(!enabled))
     }
 
@@ -140,6 +161,12 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
         let cont = cameraOffContinuation
         cameraOffContinuation = nil
         cont?.resume(returning: stopped)
+    }
+
+    func resumeMicOff() {
+        let cont = micOffContinuation
+        micOffContinuation = nil
+        cont?.resume()
     }
 
     func resumeFlip(_ facing: VoiceCameraFacing) {
@@ -795,14 +822,17 @@ final class VoiceCameraSessionTests: XCTestCase {
             return false
         }.count
 
-        // Suspend leave() inside camera shutdown, then inject a late `.disconnected(.connectionLost)`.
+        // Suspend BOTH camera shutdown AND mic disable (simulating LiveKit's shared `_publishSerialRunner`),
+        // then inject a late `.disconnected(.connectionLost)`.
         engine.suspendCameraOff = true
+        engine.suspendMicOff = true
         let leaveTask = Task { await session.leave() }
         await waitUntil { engine.cameraOffContinuation != nil }
 
-        // Even while camera shutdown is suspended, mic suppression AND transport disconnect MUST ALREADY have fired!
-        XCTAssertTrue(engine.ops.contains(.mic(false)), "Teardown must suppress mic immediately independent of suspended camera stop")
-        XCTAssertTrue(engine.ops.contains { if case .disconnect = $0 { return true }; return false }, "Teardown must disconnect transport immediately independent of suspended camera stop")
+        // Even while camera shutdown is suspended (and WITHOUT ever blocking on `setMicrophoneEnabled(false)`),
+        // transport disconnect MUST ALREADY have fired!
+        XCTAssertTrue(engine.ops.contains { if case .disconnect = $0 { return true }; return false }, "Teardown must disconnect transport immediately independent of suspended camera/mic ops")
+        XCTAssertNil(engine.micOffContinuation, "Teardown must not await setMicrophoneEnabled(false) before disconnect")
 
         engine.onEvent?(.disconnected(.connectionLost))
         await Task.yield()
@@ -818,6 +848,62 @@ final class VoiceCameraSessionTests: XCTestCase {
             return false
         }.count
         XCTAssertEqual(connectCountAfterLeave, connectCountBeforeLeave, "Teardown must never schedule a new connect")
+    }
+
+    @MainActor
+    func testTeardownPreservesUnverifiedCameraStopFailureAndVideoProblem() async {
+        // Case A: camera stop returns false during leave() -> videoProblem == .cameraUnavailable preserved!
+        let engineA = CameraTestMediaEngine()
+        let sessionA = makeSession(engine: engineA, bridge: CameraTestSystemBridge())
+        await sessionA.join(roomA)
+        await sessionA.setCameraEnabled(true)
+        engineA.cameraOffResult = false
+        await sessionA.leave()
+
+        XCTAssertEqual(sessionA.phase, .ended)
+        XCTAssertEqual(sessionA.videoProblem, .cameraUnavailable, "Unverified camera stop during teardown must preserve videoProblem")
+
+        // Case B: .cameraShutdownFailed emitted while teardown is suspended -> videoProblem == .cameraUnavailable preserved!
+        let engineB = CameraTestMediaEngine()
+        let sessionB = makeSession(engine: engineB, bridge: CameraTestSystemBridge())
+        await sessionB.join(roomA)
+        await sessionB.setCameraEnabled(true)
+        engineB.suspendCameraOff = true
+        let leaveTask = Task { await sessionB.leave() }
+        await waitUntil { engineB.cameraOffContinuation != nil }
+        engineB.onEvent?(.cameraShutdownFailed)
+        engineB.resumeCameraOff(true)
+        await leaveTask.value
+
+        XCTAssertEqual(sessionB.phase, .ended)
+        XCTAssertEqual(sessionB.videoProblem, .cameraUnavailable, "Camera shutdown failure event observed during teardown must not be dropped")
+    }
+
+    @MainActor
+    func testCallKitAudioSessionDeactivatedDuringRoomSwitchTeardownDoesNotAbortTargetRoom() async {
+        let engine = CameraTestMediaEngine()
+        let bridge = CameraTestSystemBridge()
+        let session = makeSession(engine: engine, bridge: bridge)
+
+        await session.join(roomA)
+        await session.setCameraEnabled(true)
+        XCTAssertEqual(session.cameraState, .on)
+
+        // Suspend roomA teardown inside camera shutdown, then fire CallKit audioSessionDeactivated!
+        engine.suspendCameraOff = true
+        let switchTask = Task { await session.join(roomB) }
+        await waitUntil { engine.cameraOffContinuation != nil }
+
+        bridge.onAction?(.audioSessionDeactivated)
+        await Task.yield()
+
+        engine.resumeCameraOff(true)
+        await switchTask.value
+
+        XCTAssertEqual(session.phase, .connected, "CallKit audio deactivation during room-switch teardown must not abort target room B")
+        XCTAssertEqual(session.target?.channelId, roomB.channelId)
+        XCTAssertNil(session.errorBanner)
+        await session.leave()
     }
 
     @MainActor
@@ -850,8 +936,14 @@ final class VoiceCameraSessionTests: XCTestCase {
             return false
         }.count
 
-        // Simulate hardware stop failing on CONNECTION_LOST reconnect -> must fail closed and NOT reconnect!
-        engine.cameraOffResult = false
+        // Suspend camera shutdown on CONNECTION_LOST reconnect so we can verify intermediate phase != .reconnecting!
+        engine.suspendCameraOff = true
+        engine.onEvent?(.disconnected(.connectionLost))
+        await waitUntil { engine.cameraOffContinuation != nil }
+        XCTAssertNotEqual(session.phase, .reconnecting, "Must NOT enter .reconnecting before camera shutdown is verified")
+        XCTAssertFalse(sleepGate.invoked)
+
+        // Now resolve camera stop as unverified (false) -> must fail closed directly to .ended and NOT reconnect!
         var disconnectCont: CheckedContinuation<Void, Never>?
         engine.onOp = { op in
             if case .disconnect = op {
@@ -861,7 +953,7 @@ final class VoiceCameraSessionTests: XCTestCase {
         }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             disconnectCont = cont
-            engine.onEvent?(.disconnected(.connectionLost))
+            engine.resumeCameraOff(false)
         }
         engine.onOp = nil
         await waitUntil { session.phase == .ended }
@@ -1230,8 +1322,18 @@ final class VoiceCameraSessionTests: XCTestCase {
     }
 
     @MainActor
-    private func waitUntil(_ condition: () -> Bool) async {
+    private func waitUntil(
+        timeoutSeconds: TimeInterval = 2.0,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
         while !condition() {
+            if Date() >= deadline {
+                XCTFail("waitUntil timed out after \(timeoutSeconds)s", file: file, line: line)
+                return
+            }
             await Task.yield()
         }
     }

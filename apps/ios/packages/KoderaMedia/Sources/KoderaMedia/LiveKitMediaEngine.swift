@@ -136,13 +136,14 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             } else {
                 nil
             }
-            // Immediately suppress mic & disconnect retired transport independent of any blocked camera op.
+            // Immediately suppress audio outside `_publishSerialRunner` AND disconnect retired transport
+            // without EVER awaiting `setMicrophone(enabled: false)` before `previousRoom.disconnect()`!
             let stopCameraTask: Task<Bool, Never>? = previousHandle.map { prevHandle in
                 Task { @MainActor [cameraCoordinator] in
                     await cameraCoordinator.stopForTeardown(handle: prevHandle, explicitRoom: previousDriver)
                 }
             }
-            _ = try? await previousRoom.localParticipant.setMicrophone(enabled: false)
+            Self.suppressOutgoingAudioNonBlocking(for: previousRoom)
             await previousRoom.disconnect()
             if let stopCameraTask {
                 let stopped = await stopCameraTask.value
@@ -305,8 +306,13 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         return handle
     }
 
+    internal var hasPendingMicIntentForTesting: Bool { hasPendingMicIntent }
+
     public func setMicrophoneEnabled(_ enabled: Bool) async throws {
         guard !isListenOnly || !enabled else { return }
+        // Only record/apply mic intent when an active connection handle exists; NEVER leak
+        // `hasPendingMicIntent = true` when idle/disconnected (e.g. post-room-move or teardown)!
+        guard activeHandle != nil else { return }
         desiredMicEnabled = enabled
         guard let room else {
             hasPendingMicIntent = true
@@ -396,8 +402,11 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
 
     public func disconnect(handle: UUID?) async {
         if let handle, activeHandle != handle {
-            // Stop ONLY any retained track owned by this stale handle; never disrupt the replacement connection.
-            _ = await cameraCoordinator.stopForTeardown(handle: handle, explicitRoom: nil)
+            // Stop ONLY any retained track owned by this stale handle; surface unverified stop failure!
+            let stopped = await cameraCoordinator.stopForTeardown(handle: handle, explicitRoom: nil)
+            if !stopped {
+                onEvent?(.cameraShutdownFailed)
+            }
             return
         }
 
@@ -409,7 +418,8 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         resetCallStateForTermination(clearingHandle: clearingHandle)
         _ = cameraCoordinator.detachActiveConnection(expectedHandle: clearingHandle)
 
-        // Immediately suppress microphone AND disconnect transport independent of any blocked camera FIFO op!
+        // Immediately suppress outgoing audio outside `_publishSerialRunner` AND disconnect transport
+        // independent of ANY blocked camera or `setMicrophone` operation!
         if let currentRoom {
             if let currentProxy {
                 currentRoom.remove(delegate: currentProxy)
@@ -420,9 +430,14 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                 nil
             }
 
-            let disconnectTask = Task { @MainActor in
-                _ = try? await currentRoom.localParticipant.setMicrophone(enabled: false)
+            Self.suppressOutgoingAudioNonBlocking(for: currentRoom)
+            let disconnectTask = Task { @MainActor [weak self] in
                 await currentRoom.disconnect()
+                #if os(iOS)
+                if let self, !self.isPausedForHold {
+                    try? AudioManager.shared.setEngineAvailability(.default)
+                }
+                #endif
             }
 
             if let clearingHandle {
@@ -460,6 +475,18 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             if !stopped {
                 onEvent?(.cameraShutdownFailed)
             }
+        }
+    }
+
+    @MainActor
+    fileprivate static func suppressOutgoingAudioNonBlocking(for retiredRoom: Room) {
+        #if os(iOS)
+        // Synchronously cuts audio capture outside LiveKit's `_publishSerialRunner`.
+        try? AudioManager.shared.setEngineAvailability(.none)
+        #endif
+        // Fire-and-forget mic unpublish/mute on the retired room ONLY; never awaited before `room.disconnect()`.
+        Task { @MainActor in
+            _ = try? await retiredRoom.localParticipant.setMicrophone(enabled: false)
         }
     }
 
@@ -659,11 +686,13 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                 room.remove(delegate: movedProxy)
             }
             let cleanupProxy = installCleanupDelegate(on: room, handle: eventHandle, driver: driver)
-            Task { @MainActor in
-                _ = try? await room.localParticipant.setMicrophone(enabled: false)
-            }
-            cameraCoordinator.handleRoomMoved(handle: eventHandle, room: driver) {
+            cameraCoordinator.handleRoomMoved(handle: eventHandle, room: driver) { [weak self] in
                 room.remove(delegate: cleanupProxy)
+                #if os(iOS)
+                if let self, !self.isPausedForHold {
+                    try? AudioManager.shared.setEngineAvailability(.default)
+                }
+                #endif
             }
         case .localCameraPublishedOrUnmuted:
             cameraCoordinator.handleUnexpectedLocalCameraActivity(handle: eventHandle, room: driver)
@@ -1084,6 +1113,10 @@ private final class LiveKitRoomCameraDriver: CameraDriverRoom {
 
     func disableCameraFlag() async throws {
         try await room.localParticipant.setCamera(enabled: false)
+    }
+
+    func suppressAudioNonBlocking() {
+        LiveKitMediaEngine.suppressOutgoingAudioNonBlocking(for: room)
     }
 
     func disconnectRoom() async {
