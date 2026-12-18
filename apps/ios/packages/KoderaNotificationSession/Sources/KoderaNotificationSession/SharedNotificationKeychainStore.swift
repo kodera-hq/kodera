@@ -51,6 +51,8 @@ public protocol NotificationSessionStore: Sendable {
     /// and wipes stored tokens & room hints BEFORE the main app signs out `app` and `notifications` devices.
     @discardableResult
     func claimForSignOut(issuer: String?, nonce: String) throws(NotificationKeychainFailure) -> [ClaimedNotificationSession]
+    @discardableResult
+    func claimForSignOut(recordKey: String, nonce: String) throws(NotificationKeychainFailure) -> ClaimedNotificationSession?
     func clear(issuer: String) throws(NotificationKeychainFailure)
     func clear(recordKey: String) throws(NotificationKeychainFailure)
     func clearAll() throws(NotificationKeychainFailure)
@@ -144,12 +146,17 @@ public final class SharedNotificationKeychainStore: NotificationSessionStore, @u
         return query
     }
 
-    /// Write/update attributes enforcing `AfterFirstUnlockThisDeviceOnly` (exposed for `IC-9` tests).
-    public func writeAttributes(data: Data) -> [String: Any] {
-        [
+    /// Write/update attributes enforcing `AfterFirstUnlockThisDeviceOnly` and optional `kSecAttrGeneric`
+    /// CAS state tag (exposed for `IC-9` / `IC-10` verification).
+    public func writeAttributes(data: Data, stateTag: Data? = nil) -> [String: Any] {
+        var attrs: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
+        if let stateTag {
+            attrs[kSecAttrGeneric as String] = stateTag
+        }
+        return attrs
     }
 
     public func loadAll() throws(NotificationKeychainFailure) -> [NotificationSessionRecord] {
@@ -193,7 +200,7 @@ public final class SharedNotificationKeychainStore: NotificationSessionStore, @u
             }
         }
         let data = try toStore.encoded(loopback: loopback)
-        try saveRawUnlocked(data, account: account)
+        try saveRawUnlocked(data, stateTag: toStore.keychainStateTag, account: account)
     }
 
     @discardableResult
@@ -218,8 +225,41 @@ public final class SharedNotificationKeychainStore: NotificationSessionStore, @u
             updated = try updated.withGeneration(current.recordGeneration &+ 1)
         }
         let data = try updated.encoded(loopback: loopback)
-        try saveRawUnlocked(data, account: account)
-        return updated
+        // Kernel-atomic cross-process CAS: `securityd` evaluates `kSecAttrGeneric` atomically in a single
+        // `SecItemUpdate` and NEVER falls back to `SecItemAdd`, so a concurrent main-app claim or delete
+        // returns `errSecItemNotFound` and can never be overwritten or resurrected!
+        var casQuery = queryAttributes(account: account)
+        casQuery[kSecAttrGeneric as String] = NotificationSessionRecord.liveStateTag(
+            deviceId: expectedDeviceId,
+            generation: expectedGeneration
+        )
+        let attrs = writeAttributes(data: data, stateTag: updated.keychainStateTag)
+        let status = SecItemUpdate(casQuery as CFDictionary, attrs as CFDictionary)
+        if status == errSecSuccess {
+            return updated
+        }
+        if status == errSecItemNotFound {
+            return nil
+        }
+        throw .keychain(status)
+    }
+
+    @discardableResult
+    public func claimForSignOut(recordKey: String, nonce: String = UUID().uuidString.lowercased())
+        throws(NotificationKeychainFailure) -> ClaimedNotificationSession?
+    {
+        let account = Self.accountName(forRecordKey: recordKey)
+        Self.gate.lock()
+        defer { Self.gate.unlock() }
+        guard let existing = try loadUnlocked(account: account) else { return nil }
+        let claimed = try existing.withClaimedForSignOut(nonce: nonce)
+        let data = try claimed.encoded(loopback: loopback)
+        try saveRawUnlocked(data, stateTag: claimed.keychainStateTag, account: account)
+        return ClaimedNotificationSession(
+            record: claimed,
+            previousAccessToken: existing.accessToken,
+            previousDeviceId: existing.deviceId
+        )
     }
 
     @discardableResult
@@ -250,7 +290,7 @@ public final class SharedNotificationKeychainStore: NotificationSessionStore, @u
             }
             let claimed = try existing.withClaimedForSignOut(nonce: nonce)
             let data = try claimed.encoded(loopback: loopback)
-            try saveRawUnlocked(data, account: account)
+            try saveRawUnlocked(data, stateTag: claimed.keychainStateTag, account: account)
             claimedRecords.append(
                 ClaimedNotificationSession(
                     record: claimed,
@@ -336,9 +376,9 @@ public final class SharedNotificationKeychainStore: NotificationSessionStore, @u
         return records
     }
 
-    private func saveRawUnlocked(_ data: Data, account: String) throws(NotificationKeychainFailure) {
+    private func saveRawUnlocked(_ data: Data, stateTag: Data, account: String) throws(NotificationKeychainFailure) {
         let query = queryAttributes(account: account)
-        let attrs = writeAttributes(data: data)
+        let attrs = writeAttributes(data: data, stateTag: stateTag)
         var lastStatus: OSStatus = errSecSuccess
         for _ in 0..<Self.maxDuplicateRetries {
             let updated = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
@@ -359,12 +399,15 @@ public final class SharedNotificationKeychainStore: NotificationSessionStore, @u
 }
 
 /// Thread-safe in-memory store for host unit tests and AppTests.
+/// Mirrors `SharedNotificationKeychainStore`'s `kSecAttrGeneric` kernel-atomic CAS predicate.
 public final class InMemoryNotificationSessionStore: NotificationSessionStore, @unchecked Sendable {
     private let lock = NSLock()
     private let loopback: LoopbackPolicy
     private var records: [String: Data] = [:]
+    private var stateTags: [String: Data] = [:]
     private var injectedFailure: NotificationKeychainFailure?
     private var injectedClearFailure: NotificationKeychainFailure?
+    private var beforeCasWriteHook: (@Sendable () -> Void)?
 
     public init(loopback: LoopbackPolicy = .admitForDevelopment) {
         self.loopback = loopback
@@ -376,6 +419,16 @@ public final class InMemoryNotificationSessionStore: NotificationSessionStore, @
 
     public func setInjectedClearFailure(_ failure: NotificationKeychainFailure?) {
         lock.withLock { injectedClearFailure = failure }
+    }
+
+    /// Test-only seam simulating a cross-process claim or delete between NSE read and kernel `SecItemUpdate`.
+    public func setBeforeCompareAndSwapWriteHook(_ hook: (@Sendable () -> Void)?) {
+        lock.withLock { beforeCasWriteHook = hook }
+    }
+
+    public func stateTag(forRecordKey recordKey: String) -> Data? {
+        let key = SharedNotificationKeychainStore.accountName(forRecordKey: recordKey)
+        return lock.withLock { stateTags[key] }
     }
 
     public func loadAll() throws(NotificationKeychainFailure) -> [NotificationSessionRecord] {
@@ -430,6 +483,7 @@ public final class InMemoryNotificationSessionStore: NotificationSessionStore, @
             }
         }
         records[key] = try toStore.encoded(loopback: loopback)
+        stateTags[key] = toStore.keychainStateTag
     }
 
     @discardableResult
@@ -440,23 +494,65 @@ public final class InMemoryNotificationSessionStore: NotificationSessionStore, @
         transform: @Sendable (NotificationSessionRecord) throws(NotificationKeychainFailure) -> NotificationSessionRecord
     ) throws(NotificationKeychainFailure) -> NotificationSessionRecord? {
         let key = SharedNotificationKeychainStore.accountName(forRecordKey: recordKey)
-        lock.lock()
-        defer { lock.unlock() }
-        if let failure = injectedFailure { throw failure }
-        guard let raw = records[key],
-              let current = try? NotificationSessionRecord.decoded(from: raw, loopback: loopback),
-              current.role == .notifications,
-              !current.claimedForSignOut,
-              current.deviceId == expectedDeviceId,
-              current.recordGeneration == expectedGeneration else {
-            return nil
-        }
+        let (current, hook): (NotificationSessionRecord?, (@Sendable () -> Void)?) = try { () throws(NotificationKeychainFailure) in
+            lock.lock()
+            defer { lock.unlock() }
+            if let failure = injectedFailure { throw failure }
+            guard let raw = records[key],
+                  let loaded = try? NotificationSessionRecord.decoded(from: raw, loopback: loopback),
+                  loaded.role == .notifications,
+                  !loaded.claimedForSignOut,
+                  loaded.deviceId == expectedDeviceId,
+                  loaded.recordGeneration == expectedGeneration else {
+                return (nil, nil)
+            }
+            return (loaded, beforeCasWriteHook)
+        }()
+        guard let current else { return nil }
         var updated = try transform(current)
         if updated.recordGeneration <= current.recordGeneration {
             updated = try updated.withGeneration(current.recordGeneration &+ 1)
         }
-        records[key] = try updated.encoded(loopback: loopback)
+        let encoded = try updated.encoded(loopback: loopback)
+        // Simulate cross-process interleaving right before the kernel-atomic `SecItemUpdate`!
+        hook?()
+
+        let expectedTag = NotificationSessionRecord.liveStateTag(
+            deviceId: expectedDeviceId,
+            generation: expectedGeneration
+        )
+        lock.lock()
+        defer { lock.unlock() }
+        if let failure = injectedFailure { throw failure }
+        // Kernel-atomic predicate: MUST match existing item + exact `kSecAttrGeneric` tag, NEVER inserts!
+        guard records[key] != nil, stateTags[key] == expectedTag else {
+            return nil
+        }
+        records[key] = encoded
+        stateTags[key] = updated.keychainStateTag
         return updated
+    }
+
+    @discardableResult
+    public func claimForSignOut(recordKey: String, nonce: String = UUID().uuidString.lowercased())
+        throws(NotificationKeychainFailure) -> ClaimedNotificationSession?
+    {
+        let key = SharedNotificationKeychainStore.accountName(forRecordKey: recordKey)
+        lock.lock()
+        defer { lock.unlock() }
+        if let failure = injectedFailure { throw failure }
+        guard let raw = records[key],
+              let existing = try? NotificationSessionRecord.decoded(from: raw, loopback: loopback) else {
+            return nil
+        }
+        let claimed = try existing.withClaimedForSignOut(nonce: nonce)
+        records[key] = try claimed.encoded(loopback: loopback)
+        stateTags[key] = claimed.keychainStateTag
+        return ClaimedNotificationSession(
+            record: claimed,
+            previousAccessToken: existing.accessToken,
+            previousDeviceId: existing.deviceId
+        )
     }
 
     @discardableResult
@@ -477,6 +573,7 @@ public final class InMemoryNotificationSessionStore: NotificationSessionStore, @
             }
             let claimed = try existing.withClaimedForSignOut(nonce: nonce)
             records[key] = try claimed.encoded(loopback: loopback)
+            stateTags[key] = claimed.keychainStateTag
             out.append(
                 ClaimedNotificationSession(
                     record: claimed,
@@ -497,6 +594,7 @@ public final class InMemoryNotificationSessionStore: NotificationSessionStore, @
                let existing = try? NotificationSessionRecord.decoded(from: raw, loopback: loopback),
                existing.canonicalIssuer == issuer {
                 records.removeValue(forKey: key)
+                stateTags.removeValue(forKey: key)
             }
         }
     }
@@ -507,6 +605,7 @@ public final class InMemoryNotificationSessionStore: NotificationSessionStore, @
         defer { lock.unlock() }
         if let failure = injectedClearFailure ?? injectedFailure { throw failure }
         records.removeValue(forKey: key)
+        stateTags.removeValue(forKey: key)
     }
 
     public func clearAll() throws(NotificationKeychainFailure) {
@@ -514,5 +613,6 @@ public final class InMemoryNotificationSessionStore: NotificationSessionStore, @
         defer { lock.unlock() }
         if let failure = injectedClearFailure ?? injectedFailure { throw failure }
         records.removeAll()
+        stateTags.removeAll()
     }
 }

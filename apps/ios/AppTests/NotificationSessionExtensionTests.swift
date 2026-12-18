@@ -198,4 +198,38 @@ final class NotificationSessionExtensionTests: XCTestCase {
         XCTAssertTrue(postClaim.routingUserInfo.isEmpty)
         XCTAssertFalse(postClaim.performedNetworkLookup)
     }
+
+    func testHostedKernelAtomicCasStateTagPreventsCrossProcessClaimOverwriteAndResurrection() throws {
+        let store = InMemoryNotificationSessionStore(loopback: .refuse)
+        let record = try NotificationSessionRecord(
+            role: .notifications,
+            homeserverOrigin: "https://acme.kodera.io",
+            subject: "sub-hosted-cas",
+            accessToken: "syt_live_1",
+            refreshToken: "syr_live_1",
+            deviceId: "KDRCASHOSTEDAAAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuer,
+            organisationId: orgId,
+            roomHints: [:]
+        )
+        try store.save(record)
+        let liveTag = store.stateTag(forRecordKey: record.recordKey)
+        XCTAssertEqual(liveTag, Data("live|KDRCASHOSTEDAAAAAAAAAAAAAAAAA|1".utf8))
+
+        // Simulate concurrent main-app delete right before SecItemUpdate: CAS MUST return nil and NEVER re-insert.
+        let key = record.recordKey
+        store.setBeforeCompareAndSwapWriteHook { [store, key] in
+            try? store.clear(recordKey: key)
+        }
+        let result = try store.compareAndSwap(
+            recordKey: record.recordKey,
+            expectedDeviceId: "KDRCASHOSTEDAAAAAAAAAAAAAAAAA",
+            expectedGeneration: 1,
+            transform: { current throws(NotificationKeychainFailure) in
+                try current.withRotatedTokens(accessToken: "syt_resurrected", refreshToken: nil)
+            }
+        )
+        XCTAssertNil(result)
+        XCTAssertNil(try store.load(recordKey: record.recordKey))
+    }
 }

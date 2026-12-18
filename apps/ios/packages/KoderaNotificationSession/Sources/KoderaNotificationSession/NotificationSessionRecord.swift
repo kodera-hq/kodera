@@ -107,6 +107,19 @@ public struct NotificationSessionRecord: Equatable, Sendable {
         )
     }
 
+    /// Deterministic `kSecAttrGeneric` tag persisted alongside the Keychain item so cross-process
+    /// NSE `compareAndSwap` executes a single kernel-atomic `SecItemUpdate` predicate in `securityd`.
+    public var keychainStateTag: Data {
+        if claimedForSignOut {
+            return Data("claimed|\(recordGeneration)".utf8)
+        }
+        return Data("live|\(deviceId ?? "")|\(recordGeneration)".utf8)
+    }
+
+    public static func liveStateTag(deviceId: String, generation: UInt64) -> Data {
+        Data("live|\(deviceId)|\(generation)".utf8)
+    }
+
     public static func makeRecordKey(
         canonicalIssuer: String,
         subject: String,

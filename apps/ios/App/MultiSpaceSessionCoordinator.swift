@@ -110,8 +110,10 @@ extension AppSessionModel {
     func loadPendingFailedIssuerCleanups() {
         let oidc = Set(defaults.stringArray(forKey: Self.failedIssuerOidcCleanupsKey) ?? [])
         let vault = Set(defaults.stringArray(forKey: Self.failedIssuerVaultCleanupsKey) ?? [])
+        let notif = Set(defaults.stringArray(forKey: Self.failedIssuerNotificationCleanupsKey) ?? [])
         pendingFailedIssuerOidcCleanups = oidc
         pendingFailedIssuerVaultCleanups = vault
+        pendingFailedIssuerNotificationCleanups = notif
     }
 
     func savePendingFailedIssuerCleanups() {
@@ -124,6 +126,11 @@ extension AppSessionModel {
             defaults.removeObject(forKey: Self.failedIssuerVaultCleanupsKey)
         } else {
             defaults.set(pendingFailedIssuerVaultCleanups.sorted(), forKey: Self.failedIssuerVaultCleanupsKey)
+        }
+        if pendingFailedIssuerNotificationCleanups.isEmpty {
+            defaults.removeObject(forKey: Self.failedIssuerNotificationCleanupsKey)
+        } else {
+            defaults.set(pendingFailedIssuerNotificationCleanups.sorted(), forKey: Self.failedIssuerNotificationCleanupsKey)
         }
     }
 
@@ -725,6 +732,7 @@ extension AppSessionModel {
                 if let canonical = self.canonicalIssuerKey(newSession.issuer) {
                     self.pendingFailedIssuerOidcCleanups.remove(canonical)
                     self.pendingFailedIssuerVaultCleanups.remove(canonical)
+                    self.pendingFailedIssuerNotificationCleanups.remove(canonical)
                     self.savePendingFailedIssuerCleanups()
                     self.knownSpaceDirectoryCache = self.knownSpaceDirectoryCache.updating(
                         activeIssuer: .some(canonical),
@@ -845,6 +853,7 @@ extension AppSessionModel {
             issuer: nil,
             requester: nil,
             isGlobalBoundary: true,
+            initialClaimedSessions: initialClaim.claimed,
             hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
         )
         service.beginGlobalSignOut(retiringOwner: nil)
@@ -903,6 +912,22 @@ extension AppSessionModel {
                 pendingFailedIssuerVaultCleanups.remove(issuer)
             } catch {
                 // Keep tracked until vault cleanup succeeds.
+            }
+        }
+
+        for issuer in pendingFailedIssuerNotificationCleanups.sorted() {
+            if issuer == liveCanonical {
+                pendingFailedIssuerNotificationCleanups.remove(issuer)
+                continue
+            }
+            let cleared = await pushCoordinator.retirePushForBoundary(
+                issuer: issuer,
+                requester: nil,
+                isGlobalBoundary: false,
+                hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
+            )
+            if cleared {
+                pendingFailedIssuerNotificationCleanups.remove(issuer)
             }
         }
 

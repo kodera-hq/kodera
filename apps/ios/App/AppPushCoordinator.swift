@@ -392,14 +392,20 @@ final class AppPushCoordinator {
 
             let deviceId = self.reserveOrLoadDeviceId()
             let previousCore = self.activeCoreRegistration
-            let needsCorePut = previousCore?.issuer != owner.canonicalIssuer
+            let needsCorePut = previousCore?.confirmed != true
+                || previousCore?.issuer != owner.canonicalIssuer
                 || previousCore?.deviceId != deviceId
                 || previousCore?.token != token
 
             if needsCorePut {
-                // Persist provisional Core obligation BEFORE the remote PUT so interrupted/superseded
-                // calls are always captured and revoked by retirement or cold recovery!
-                self.activeCoreRegistration = .init(issuer: owner.canonicalIssuer, deviceId: deviceId, token: token)
+                // Persist provisional (`confirmed: false`) Core obligation BEFORE the remote PUT so
+                // interrupted/failed calls are always retried on reconcile AND captured by retirement!
+                self.activeCoreRegistration = .init(
+                    issuer: owner.canonicalIssuer,
+                    deviceId: deviceId,
+                    token: token,
+                    confirmed: false
+                )
                 self.persistOwnership()
 
                 let coreSucceeded: Bool = await self.cleanupStore.runExclusive {
@@ -413,7 +419,8 @@ final class AppPushCoordinator {
                 }
                 if coreSucceeded {
                     guard self.lifecycleGeneration == expectedGen else {
-                        // Superseded while PUT was in flight: enqueue immediate cleanup so remote subscription never leaks.
+                        // Superseded while PUT was in flight: enqueue cleanup and keep unconfirmed so the
+                        // next reconcile re-registers Core PUT and supersedes the queued cleanup!
                         try? self.cleanupStore.enqueue(PendingPushCleanup(
                             appId: payload.appId,
                             pushkey: token,
@@ -423,12 +430,30 @@ final class AppPushCoordinator {
                             corePending: true,
                             matrixPending: false
                         ))
+                        if self.activeCoreRegistration?.deviceId == deviceId
+                            && self.activeCoreRegistration?.token == token
+                            && self.activeCoreRegistration?.issuer == owner.canonicalIssuer {
+                            self.activeCoreRegistration = .init(
+                                issuer: owner.canonicalIssuer,
+                                deviceId: deviceId,
+                                token: token,
+                                confirmed: false
+                            )
+                            self.persistOwnership()
+                        }
                         return
                     }
-                    self.activeCoreRegistration = .init(issuer: owner.canonicalIssuer, deviceId: deviceId, token: token)
+                    self.activeCoreRegistration = .init(
+                        issuer: owner.canonicalIssuer,
+                        deviceId: deviceId,
+                        token: token,
+                        confirmed: true
+                    )
                     self.persistOwnership()
                     self.cleanupStore.supersedeCoreCleanup(issuer: owner.canonicalIssuer, coreDeviceId: deviceId)
                 } else {
+                    // Keep `confirmed: false` (retaining provisional deviceId for cleanup) so the next
+                    // reconcile ALWAYS retries Core PUT!
                     return
                 }
             }
@@ -648,10 +673,11 @@ final class AppPushCoordinator {
         issuer: String?,
         requester: CoreRequester?,
         isGlobalBoundary: Bool,
+        initialClaimedSessions: [ClaimedNotificationSession] = [],
         hasGrantForIssuer: (@Sendable (String) async -> Bool)? = nil
     ) async -> Bool {
-        let initialClaim = claimSharedNotificationSessionsForSignOut(issuer: isGlobalBoundary ? nil : issuer)
-        var detachedNotifSessions = initialClaim.claimed
+        let preQueueClaim = claimSharedNotificationSessionsForSignOut(issuer: isGlobalBoundary ? nil : issuer)
+        var detachedNotifSessions = initialClaimedSessions + preQueueClaim.claimed
 
         return await awaitSerialized { [weak self] () async -> Bool in
             guard let self else { return false }
@@ -672,6 +698,9 @@ final class AppPushCoordinator {
             let shouldRetireMatrix = matrix != nil
                 && (isGlobalBoundary || issuer == nil || matrix?.canonicalIssuer == issuer)
 
+            var coreCapturedOrConfirmed = !shouldRetireCore
+            var matrixCapturedOrConfirmed = !shouldRetireMatrix
+
             if shouldRetireCore || shouldRetireMatrix {
                 let pushkey = matrix?.pushkey ?? token ?? deviceId ?? "unknown"
                 let cleanup = PendingPushCleanup(
@@ -685,14 +714,85 @@ final class AppPushCoordinator {
                     corePending: shouldRetireCore,
                     matrixPending: shouldRetireMatrix
                 )
-                try? self.cleanupStore.enqueue(cleanup)
+                do {
+                    try self.cleanupStore.enqueue(cleanup)
+                    coreCapturedOrConfirmed = true
+                    matrixCapturedOrConfirmed = true
+                } catch {
+                    // Durable enqueue failed: attempt immediate direct remote delete before deciding whether
+                    // local ownership / recovery markers may be cleared!
+                    if shouldRetireCore, let deviceId {
+                        coreCapturedOrConfirmed = await self.performDirectCoreDelete(
+                            deviceId: deviceId,
+                            entryIssuer: cleanup.issuer,
+                            requester: requester,
+                            activeIssuer: issuer,
+                            hasGrantForIssuer: hasGrantForIssuer
+                        )
+                    }
+                    if shouldRetireMatrix, let matrix {
+                        matrixCapturedOrConfirmed = await MatrixRoomClient.deletePusherStandalone(
+                            homeserverOrigin: matrix.homeserverOrigin,
+                            matrixAccessToken: matrix.accessToken,
+                            pushKey: matrix.pushkey,
+                            appId: matrix.appId,
+                            loopback: self.loopback,
+                            protocolClass: self.matrixProtocolClass
+                        )
+                    }
+                }
             }
 
-            if shouldRetireCore { self.activeCoreRegistration = nil }
-            if shouldRetireMatrix { self.activeMatrixPusher = nil }
+            // Persist durable `.notifications` Matrix logout obligations for every claimed session (P1-02)
+            // so dedicated `.notifications` devices are logged out even if installation sign-out is unavailable.
+            var notifLogoutsCapturedOrConfirmed = true
+            var seenNotifTokens: Set<String> = []
+            for session in detachedNotifSessions {
+                guard let notifToken = session.previousAccessToken,
+                      seenNotifTokens.insert("\(session.record.homeserverOrigin)|\(notifToken)").inserted else {
+                    continue
+                }
+                let logoutCleanup = PendingPushCleanup(
+                    appId: ApnsPushSubscriptionPayload.defaultAppId,
+                    pushkey: session.previousDeviceId ?? session.record.deviceId ?? "notifications",
+                    coreDeviceId: nil,
+                    issuer: session.record.canonicalIssuer,
+                    organisationId: session.record.organisationId,
+                    matrixHomeserverOrigin: session.record.homeserverOrigin,
+                    matrixAccessToken: notifToken,
+                    corePending: false,
+                    matrixPending: false,
+                    matrixLogoutPending: true
+                )
+                do {
+                    try self.cleanupStore.enqueue(logoutCleanup)
+                } catch {
+                    let confirmed = await MatrixRoomClient.logoutConfirmed(
+                        homeserverOrigin: session.record.homeserverOrigin,
+                        matrixAccessToken: notifToken,
+                        loopback: self.loopback,
+                        protocolClass: self.matrixProtocolClass
+                    )
+                    if !confirmed {
+                        notifLogoutsCapturedOrConfirmed = false
+                    }
+                }
+            }
+
+            if shouldRetireCore && coreCapturedOrConfirmed { self.activeCoreRegistration = nil }
+            if shouldRetireMatrix && matrixCapturedOrConfirmed { self.activeMatrixPusher = nil }
+
+            let allObligationsCaptured = coreCapturedOrConfirmed
+                && matrixCapturedOrConfirmed
+                && notifLogoutsCapturedOrConfirmed
+
             if isGlobalBoundary {
-                self.apnsDeviceToken = nil
-                try? self.ownershipStore.wipeAll()
+                if allObligationsCaptured {
+                    self.apnsDeviceToken = nil
+                    try? self.ownershipStore.wipeAll()
+                } else {
+                    self.persistOwnership()
+                }
             } else {
                 self.persistOwnership()
             }
@@ -703,25 +803,13 @@ final class AppPushCoordinator {
                 hasGrantForIssuer: hasGrantForIssuer
             )
 
-            // Best-effort standalone logout of any claimed `.notifications` Matrix devices.
-            let loopback = self.loopback
-            let protocolClass = self.matrixProtocolClass
-            for session in detachedNotifSessions {
-                if let notifToken = session.previousAccessToken {
-                    await MatrixRoomClient.logoutStandalone(
-                        homeserverOrigin: session.record.homeserverOrigin,
-                        matrixAccessToken: notifToken,
-                        loopback: loopback,
-                        protocolClass: protocolClass
-                    )
-                }
-            }
-
-            var sharedCleared = initialClaim.ok && postQueueClaim.ok
+            var sharedCleared = preQueueClaim.ok && postQueueClaim.ok
             do {
                 if isGlobalBoundary || issuer == nil {
                     try self.notificationSessionStore.clearAll()
-                    self.defaults.removeObject(forKey: self.deviceIdDefaultsKey)
+                    if coreCapturedOrConfirmed {
+                        self.defaults.removeObject(forKey: self.deviceIdDefaultsKey)
+                    }
                     self.bridge.clearDeliveredNotificationsAndBadge()
                     let remaining = (try? self.notificationSessionStore.hasAnyRecords()) ?? true
                     sharedCleared = !remaining
@@ -732,22 +820,25 @@ final class AppPushCoordinator {
             } catch {
                 sharedCleared = false
             }
-            return sharedCleared
+            return allObligationsCaptured && sharedCleared
         }
     }
 
     /// Retires ONLY Matrix push ownership and shared notification session for a specific workspace
     /// (same-issuer workspace switch, same-issuer scoped sign-out, or Matrix access loss) WITHOUT
-    /// rotating the issuer's Core APNs `device_id`.
+    /// rotating the issuer's Core APNs `device_id`. Returns `false` if durable enqueue or shared
+    /// Keychain claim/clear fails so callers persist a scoped retry obligation.
+    @discardableResult
     func retireMatrixOwnershipForWorkspace(
         issuer: String?,
         organisationId: String?,
         homeserverOrigin: String?,
         subject: String?
-    ) async {
+    ) async -> Bool {
         lifecycleGeneration &+= 1
-        await awaitSerialized { [weak self] in
-            guard let self else { return }
+        return await awaitSerialized { [weak self] () async -> Bool in
+            guard let self else { return false }
+            var ok = true
             let matrix = self.activeMatrixPusher ?? self.ownershipStore.load().matrixPusher
             let matchesMatrix: Bool = {
                 guard let matrix else { return false }
@@ -769,10 +860,26 @@ final class AppPushCoordinator {
                     corePending: false,
                     matrixPending: true
                 )
-                try? self.cleanupStore.enqueue(cleanup)
-                self.activeMatrixPusher = nil
-                self.persistOwnership()
-                _ = await self.replayPendingCleanupsLocked(requester: nil, activeIssuer: issuer, hasGrantForIssuer: nil)
+                var matrixCapturedOrConfirmed = false
+                do {
+                    try self.cleanupStore.enqueue(cleanup)
+                    matrixCapturedOrConfirmed = true
+                } catch {
+                    matrixCapturedOrConfirmed = await MatrixRoomClient.deletePusherStandalone(
+                        homeserverOrigin: matrix.homeserverOrigin,
+                        matrixAccessToken: matrix.accessToken,
+                        pushKey: matrix.pushkey,
+                        appId: matrix.appId,
+                        loopback: self.loopback,
+                        protocolClass: self.matrixProtocolClass
+                    )
+                }
+                if matrixCapturedOrConfirmed {
+                    self.activeMatrixPusher = nil
+                    self.persistOwnership()
+                } else {
+                    ok = false
+                }
             }
 
             if let issuer, let subject, let homeserverOrigin {
@@ -781,19 +888,76 @@ final class AppPushCoordinator {
                     subject: subject,
                     homeserverOrigin: homeserverOrigin
                 )
-                if let existing = try? self.notificationSessionStore.load(recordKey: key),
-                   let notifToken = existing.accessToken {
-                    let loopback = self.loopback
-                    let protocolClass = self.matrixProtocolClass
-                    await MatrixRoomClient.logoutStandalone(
-                        homeserverOrigin: homeserverOrigin,
-                        matrixAccessToken: notifToken,
-                        loopback: loopback,
-                        protocolClass: protocolClass
-                    )
+                let nonce = UUID().uuidString.lowercased()
+                do {
+                    let claimed = try self.notificationSessionStore.claimForSignOut(recordKey: key, nonce: nonce)
+                    if let notifToken = claimed?.previousAccessToken {
+                        let logoutCleanup = PendingPushCleanup(
+                            appId: ApnsPushSubscriptionPayload.defaultAppId,
+                            pushkey: claimed?.previousDeviceId ?? claimed?.record.deviceId ?? "notifications",
+                            coreDeviceId: nil,
+                            issuer: issuer,
+                            organisationId: organisationId,
+                            matrixHomeserverOrigin: homeserverOrigin,
+                            matrixAccessToken: notifToken,
+                            corePending: false,
+                            matrixPending: false,
+                            matrixLogoutPending: true
+                        )
+                        do {
+                            try self.cleanupStore.enqueue(logoutCleanup)
+                        } catch {
+                            let confirmed = await MatrixRoomClient.logoutConfirmed(
+                                homeserverOrigin: homeserverOrigin,
+                                matrixAccessToken: notifToken,
+                                loopback: self.loopback,
+                                protocolClass: self.matrixProtocolClass
+                            )
+                            if !confirmed { ok = false }
+                        }
+                    }
+                    try self.notificationSessionStore.clear(recordKey: key)
+                } catch {
+                    // Fallback to direct clear if claim failed; propagate failure if clear also fails!
+                    do {
+                        try self.notificationSessionStore.clear(recordKey: key)
+                    } catch {
+                        ok = false
+                    }
                 }
-                try? self.notificationSessionStore.clear(recordKey: key)
             }
+
+            _ = await self.replayPendingCleanupsLocked(requester: nil, activeIssuer: issuer, hasGrantForIssuer: nil)
+            return ok
+        }
+    }
+
+    private func performDirectCoreDelete(
+        deviceId: String,
+        entryIssuer: String?,
+        requester: CoreRequester?,
+        activeIssuer: String?,
+        hasGrantForIssuer: (@Sendable (String) async -> Bool)?
+    ) async -> Bool {
+        if let entryIssuer {
+            if let activeIssuer, entryIssuer != activeIssuer {
+                if let hasGrantForIssuer, await !hasGrantForIssuer(entryIssuer) {
+                    return true
+                }
+                return false
+            }
+            if requester == nil, let hasGrantForIssuer, await !hasGrantForIssuer(entryIssuer) {
+                return true
+            }
+        }
+        guard let requester, !requester.isInvalidated else { return false }
+        do {
+            try await PushWakeupCoordinator(requester: requester).revokeOnSignOut(deviceId: deviceId)
+            return true
+        } catch PushWakeupFailure.forbidden, PushWakeupFailure.signedOut, PushWakeupFailure.signedOutNotWiped {
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -827,8 +991,6 @@ final class AppPushCoordinator {
                 guard let deviceId = entry.coreDeviceId else { return true }
                 if let entryIssuer = entry.issuer {
                     if let activeIssuer, entryIssuer != activeIssuer {
-                        // Non-active issuer: if OIDC grant is confirmed gone, mark Core entry terminal
-                        // so `signOutFinishing` never hangs for 7 days awaiting an unreachable grant!
                         if let hasGrantForIssuer, await !hasGrantForIssuer(entryIssuer) {
                             return true
                         }
@@ -859,8 +1021,29 @@ final class AppPushCoordinator {
                     loopback: loopback,
                     protocolClass: protocolClass
                 )
+            },
+            logoutMatrix: { entry in
+                guard let origin = entry.matrixHomeserverOrigin,
+                      let token = entry.matrixAccessToken else { return true }
+                return await MatrixRoomClient.logoutConfirmed(
+                    homeserverOrigin: origin,
+                    matrixAccessToken: token,
+                    loopback: loopback,
+                    protocolClass: protocolClass
+                )
             }
         )
+    }
+
+    func hasPersistedOrSharedPushState() -> Bool {
+        let persisted = ownershipStore.load()
+        return activeCoreRegistration != nil
+            || activeMatrixPusher != nil
+            || persisted.coreRegistration != nil
+            || persisted.matrixPusher != nil
+            || existingDeviceId() != nil
+            || cleanupStore.hasPending()
+            || hasSurvivingSharedNotificationRecords()
     }
 
     /// Reinstall / first-launch wipe: clears shared NSE Keychain, cleanup store, ownership store,
@@ -1166,8 +1349,6 @@ extension AppSessionModel {
             return
         }
 
-        pendingPushTap = nil
-
         // 1. Match an active text channel in the authenticated workspace snapshot.
         let allChannels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
         let candidateChannelId = target.channelId ?? observedChannelRoomIds[target.roomId]?.channelId
@@ -1177,12 +1358,14 @@ extension AppSessionModel {
                    && $0.kind == .text
                    && $0.lifecycle == .active
            }) {
+            pendingPushTap = nil
             router.openChannel(channel, organisationId: snapshot.organisationId, highlightEventId: target.eventId)
             return
         }
 
         // 2. Match a verified direct message from the authenticated DM directory (NEVER fabricate a DM titled with raw roomId!).
         if let dm = directMessagesController.summaries.first(where: { $0.roomId == target.roomId }) {
+            pendingPushTap = nil
             router.openDirectMessage(
                 roomId: dm.roomId,
                 title: dm.name,
@@ -1191,5 +1374,19 @@ extension AppSessionModel {
             )
             return
         }
+
+        // 3. Cold-start DM tap retention (P1-07): if a composite-bound tap targets this active space
+        //    and the authenticated DM directory has not completed its first load yet, retain `pendingPushTap`
+        //    and trigger a DM refresh; `onDirectRoomsChanged` re-invokes `consumePendingPushTap()` once loaded!
+        if !directMessagesController.hasLoadedOnce,
+           target.canonicalIssuer != nil,
+           target.organisationId != nil {
+            if !directMessagesController.isRefreshing {
+                refreshDirectMessages()
+            }
+            return
+        }
+
+        pendingPushTap = nil
     }
 }

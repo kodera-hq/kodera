@@ -386,4 +386,209 @@ final class PushNotificationLifecycleTests: XCTestCase {
 
         XCTAssertNil(PushTapTarget.parse(userInfo: [Dec3ApnsPayloadParser.routingRoomIdKey: "not-a-room"], loopback: .refuse))
     }
+
+    func testCorePutFailureRetriesAndSupersededSuccessReRegistersAndSupersedesCleanup() async throws {
+        let issuer = "https://auth.kodera.io/realms/acme-corp"
+        let subject = "user-sub-core-retry"
+        let orgId = "11111111-1111-4111-8111-111111111111"
+        let coreOrigin = "https://api.kodera.io"
+        let token = String(repeating: "cc", count: 32)
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var corePutAttempts = 0
+            var failFirst = true
+            var onPutStart: (@Sendable () -> Void)?
+            func nextAttempt() -> (Int, Bool, (@Sendable () -> Void)?) {
+                lock.withLock {
+                    corePutAttempts += 1
+                    return (corePutAttempts, failFirst, onPutStart)
+                }
+            }
+        }
+        let counter = CounterBox()
+
+        PushAppMockURLProtocol.handler = { [counter] req in
+            let url = req.url!
+            if req.httpMethod == "PUT", url.path.hasPrefix("/api/v1/push/subscriptions/") {
+                let (attempt, failFirst, hook) = counter.nextAttempt()
+                hook?()
+                if attempt == 1 && failFirst {
+                    return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let requester = try CoreRequester(
+            coreApiOrigin: coreOrigin,
+            loopback: .refuse,
+            tokens: StaticAccessTokenProvider(token: "oidc-access"),
+            protocolClass: PushAppMockURLProtocol.self,
+            timeout: 15
+        )
+        let cleanupStore = PushCleanupStore(storage: InMemoryPushCleanupStorage(), loopback: .refuse)
+        let ownershipStore = PushOwnershipStore(storage: InMemoryPushCleanupStorage())
+        let coordinator = AppPushCoordinator(
+            defaults: defaults,
+            deviceIdDefaultsKey: "test.push.device_id",
+            notificationSessionStore: InMemoryNotificationSessionStore(loopback: .refuse),
+            cleanupStore: cleanupStore,
+            ownershipStore: ownershipStore,
+            bridge: RecordingPushBridge(),
+            apnsEnvironment: .production,
+            loopback: .refuse,
+            matrixProtocolClass: PushAppMockURLProtocol.self
+        )
+        let owner = PushOwnerContext(
+            canonicalIssuer: issuer,
+            subject: subject,
+            organisationId: orgId,
+            coreApiOrigin: coreOrigin,
+            requester: requester,
+            matrixSession: nil,
+            roomHints: [:],
+            exchangeNotificationSession: nil
+        )
+
+        // (a) Core PUT fails with 503 -> persisted provisional registration MUST stay `confirmed == false`!
+        coordinator.didReceiveApnsToken(token) { owner }
+        await coordinator.awaitPendingQueue()
+        XCTAssertEqual(counter.corePutAttempts, 1)
+        XCTAssertEqual(coordinator.activeCoreRegistration?.confirmed, false)
+
+        // Next reconcile MUST retry Core PUT and flip `confirmed == true`!
+        coordinator.scheduleReconcile { owner }
+        await coordinator.awaitPendingQueue()
+        XCTAssertEqual(counter.corePutAttempts, 2)
+        XCTAssertEqual(coordinator.activeCoreRegistration?.confirmed, true)
+
+        // (b) Supersession during PUT: rotate token2, claim/bump generation while PUT is in flight ->
+        // enqueues Core cleanup and leaves `confirmed == false`, then next reconcile re-registers & supersedes cleanup!
+        final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            func tryFire() -> Bool {
+                lock.withLock {
+                    if fired { return false }
+                    fired = true
+                    return true
+                }
+            }
+        }
+        let token2 = String(repeating: "dd", count: 32)
+        let onceFlag = OnceFlag()
+        counter.onPutStart = { [coordinator, onceFlag] in
+            if onceFlag.tryFire() {
+                Task { @MainActor [coordinator] in
+                    _ = coordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+        coordinator.didReceiveApnsToken(token2) { owner }
+        await coordinator.awaitPendingQueue()
+        XCTAssertEqual(counter.corePutAttempts, 3)
+        XCTAssertTrue(cleanupStore.hasPending())
+        XCTAssertEqual(coordinator.activeCoreRegistration?.confirmed, false)
+
+        counter.onPutStart = nil
+        coordinator.scheduleReconcile { owner }
+        await coordinator.awaitPendingQueue()
+        XCTAssertEqual(counter.corePutAttempts, 4)
+        XCTAssertEqual(coordinator.activeCoreRegistration?.confirmed, true)
+        XCTAssertFalse(cleanupStore.hasPending())
+    }
+
+    func testInitialClaimPreservesNotifLogoutDurablyAndPropagatesCleanupEnqueueFailures() async throws {
+        let issuer = "https://auth.kodera.io/realms/acme-corp"
+        let subject = "user-sub-logout"
+        let orgId = "11111111-1111-4111-8111-111111111111"
+        let hsOrigin = "https://acme.kodera.io"
+
+        let notifStore = InMemoryNotificationSessionStore(loopback: .refuse)
+        let record = try NotificationSessionRecord(
+            role: .notifications,
+            homeserverOrigin: hsOrigin,
+            subject: subject,
+            accessToken: "syt_notif_to_logout",
+            refreshToken: "syr_notif_refresh",
+            deviceId: "KDRNOTIFLOGOUTAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuer,
+            organisationId: orgId,
+            roomHints: [:]
+        )
+        try notifStore.save(record)
+
+        // First fail `/logout` transiently (503) so durable `matrixLogoutPending` entry persists in `PushCleanupStore`.
+        PushAppMockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path == "/_matrix/client/v3/logout" {
+                return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let cleanupStorage = InMemoryPushCleanupStorage()
+        let cleanupStore = PushCleanupStore(storage: cleanupStorage, loopback: .refuse)
+        let coordinator = AppPushCoordinator(
+            defaults: defaults,
+            deviceIdDefaultsKey: "test.push.device_id",
+            notificationSessionStore: notifStore,
+            cleanupStore: cleanupStore,
+            ownershipStore: PushOwnershipStore(storage: InMemoryPushCleanupStorage()),
+            bridge: RecordingPushBridge(),
+            apnsEnvironment: .production,
+            loopback: .refuse,
+            matrixProtocolClass: PushAppMockURLProtocol.self
+        )
+
+        // Initial synchronous claim (like signOutAllMultiIssuer) extracts `.notifications` credentials BEFORE retire!
+        let initialClaim = coordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
+        XCTAssertEqual(initialClaim.claimed.count, 1)
+        XCTAssertEqual(initialClaim.claimed[0].previousAccessToken, "syt_notif_to_logout")
+
+        let retired = await coordinator.retirePushForBoundary(
+            issuer: issuer,
+            requester: nil,
+            isGlobalBoundary: true,
+            initialClaimedSessions: initialClaim.claimed
+        )
+        XCTAssertTrue(retired)
+        // Durable logout obligation survived the 503 outage in `cleanupStore`!
+        let pending = cleanupStore.pending()
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertTrue(pending[0].matrixLogoutPending)
+        XCTAssertEqual(pending[0].matrixAccessToken, "syt_notif_to_logout")
+
+        // Now `/logout` recovers (200) -> replay discharges the durable `.notifications` logout!
+        PushAppMockURLProtocol.handler = { req in
+            let url = req.url!
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+        let replayed = await coordinator.replayPendingCleanupsNow(requester: nil, activeIssuer: nil)
+        XCTAssertTrue(replayed)
+        XCTAssertFalse(cleanupStore.hasPending())
+
+        // P1-04: Enqueue failure + unavailable remote delete MUST return `false` and preserve device ID!
+        let deviceId = coordinator.reserveOrLoadDeviceId()
+        cleanupStorage.setInjectedFailure(.keychain(errSecInteractionNotAllowed))
+        let failedRetire = await coordinator.retirePushForBoundary(issuer: issuer, requester: nil, isGlobalBoundary: true)
+        XCTAssertFalse(failedRetire)
+        XCTAssertEqual(coordinator.existingDeviceId(), deviceId)
+        cleanupStorage.setInjectedFailure(nil)
+
+        // P1-06: Scoped workspace notification clear failure MUST propagate `false`!
+        try notifStore.save(record, allowReplacingClaimed: true)
+        notifStore.setInjectedClearFailure(.keychain(errSecInteractionNotAllowed))
+        let scopedOk = await coordinator.retireMatrixOwnershipForWorkspace(
+            issuer: issuer,
+            organisationId: orgId,
+            homeserverOrigin: hsOrigin,
+            subject: subject
+        )
+        XCTAssertFalse(scopedOk)
+        notifStore.setInjectedClearFailure(nil)
+    }
 }

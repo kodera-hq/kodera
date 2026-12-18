@@ -16,6 +16,7 @@ public struct PendingPushCleanup: Equatable, Sendable {
     public let matrixAccessToken: String?
     public let corePending: Bool
     public let matrixPending: Bool
+    public let matrixLogoutPending: Bool
     public let createdAtMs: Int64
 
     public init(
@@ -29,6 +30,7 @@ public struct PendingPushCleanup: Equatable, Sendable {
         matrixAccessToken: String? = nil,
         corePending: Bool? = nil,
         matrixPending: Bool? = nil,
+        matrixLogoutPending: Bool = false,
         createdAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
         self.id = id ?? Self.deterministicId(
@@ -36,7 +38,8 @@ public struct PendingPushCleanup: Equatable, Sendable {
             pushkey: pushkey,
             coreDeviceId: coreDeviceId,
             issuer: issuer,
-            matrixHomeserverOrigin: matrixHomeserverOrigin
+            matrixHomeserverOrigin: matrixHomeserverOrigin,
+            isLogout: matrixLogoutPending
         )
         self.appId = appId
         self.pushkey = pushkey
@@ -46,11 +49,12 @@ public struct PendingPushCleanup: Equatable, Sendable {
         self.matrixHomeserverOrigin = matrixHomeserverOrigin
         self.matrixAccessToken = matrixAccessToken
         self.corePending = corePending ?? (coreDeviceId != nil)
-        self.matrixPending = matrixPending ?? (matrixHomeserverOrigin != nil && matrixAccessToken != nil)
+        self.matrixPending = matrixPending ?? (!matrixLogoutPending && matrixHomeserverOrigin != nil && matrixAccessToken != nil)
+        self.matrixLogoutPending = matrixLogoutPending
         self.createdAtMs = createdAtMs
     }
 
-    public var isComplete: Bool { !corePending && !matrixPending }
+    public var isComplete: Bool { !corePending && !matrixPending && !matrixLogoutPending }
 
     public func isExpired(nowMs: Int64, ttlMs: Int64 = PushCleanupStore.maxPendingAgeMs) -> Bool {
         createdAtMs <= 0 || (nowMs > createdAtMs && (nowMs - createdAtMs) >= ttlMs)
@@ -68,6 +72,7 @@ public struct PendingPushCleanup: Equatable, Sendable {
             matrixAccessToken: matrixAccessToken,
             corePending: false,
             matrixPending: matrixPending,
+            matrixLogoutPending: matrixLogoutPending,
             createdAtMs: createdAtMs
         )
     }
@@ -81,9 +86,27 @@ public struct PendingPushCleanup: Equatable, Sendable {
             issuer: issuer,
             organisationId: organisationId,
             matrixHomeserverOrigin: matrixHomeserverOrigin,
-            matrixAccessToken: nil,
+            matrixAccessToken: matrixLogoutPending ? matrixAccessToken : nil,
             corePending: corePending,
             matrixPending: false,
+            matrixLogoutPending: matrixLogoutPending,
+            createdAtMs: createdAtMs
+        )
+    }
+
+    public func markMatrixLogoutDone() -> PendingPushCleanup {
+        PendingPushCleanup(
+            id: id,
+            appId: appId,
+            pushkey: pushkey,
+            coreDeviceId: coreDeviceId,
+            issuer: issuer,
+            organisationId: organisationId,
+            matrixHomeserverOrigin: matrixHomeserverOrigin,
+            matrixAccessToken: matrixPending ? matrixAccessToken : nil,
+            corePending: corePending,
+            matrixPending: matrixPending,
+            matrixLogoutPending: false,
             createdAtMs: createdAtMs
         )
     }
@@ -93,7 +116,8 @@ public struct PendingPushCleanup: Equatable, Sendable {
         pushkey: String,
         coreDeviceId: String?,
         issuer: String?,
-        matrixHomeserverOrigin: String?
+        matrixHomeserverOrigin: String?,
+        isLogout: Bool = false
     ) -> String {
         let joined = [
             appId,
@@ -101,6 +125,7 @@ public struct PendingPushCleanup: Equatable, Sendable {
             coreDeviceId ?? "",
             issuer ?? "",
             matrixHomeserverOrigin ?? "",
+            isLogout ? "logout" : "push",
         ].joined(separator: "\u{0000}")
         let digest = SHA256.hash(data: Data(joined.utf8))
         return digest.map { byte in
@@ -428,24 +453,27 @@ public final class PushCleanupStore: @unchecked Sendable {
     /// `403`/`404`/`410`/`401 M_UNKNOWN_TOKEN`/retired issuer grant), or `false` on transient outage.
     public func replay(
         deleteCore: @escaping @Sendable (PendingPushCleanup) async -> Bool,
-        deleteMatrix: @escaping @Sendable (PendingPushCleanup) async -> Bool
+        deleteMatrix: @escaping @Sendable (PendingPushCleanup) async -> Bool,
+        logoutMatrix: (@Sendable (PendingPushCleanup) async -> Bool)? = nil
     ) async -> Bool {
         await serializer.runExclusive { [self] in
-            await self.replayLocked(deleteCore: deleteCore, deleteMatrix: deleteMatrix)
+            await self.replayLocked(deleteCore: deleteCore, deleteMatrix: deleteMatrix, logoutMatrix: logoutMatrix)
         }
     }
 
     /// Internal replay invoked when the caller already holds `runExclusive`.
     public func replayWhileExclusive(
         deleteCore: @Sendable (PendingPushCleanup) async -> Bool,
-        deleteMatrix: @Sendable (PendingPushCleanup) async -> Bool
+        deleteMatrix: @Sendable (PendingPushCleanup) async -> Bool,
+        logoutMatrix: (@Sendable (PendingPushCleanup) async -> Bool)? = nil
     ) async -> Bool {
-        await replayLocked(deleteCore: deleteCore, deleteMatrix: deleteMatrix)
+        await replayLocked(deleteCore: deleteCore, deleteMatrix: deleteMatrix, logoutMatrix: logoutMatrix)
     }
 
     private func replayLocked(
         deleteCore: @Sendable (PendingPushCleanup) async -> Bool,
-        deleteMatrix: @Sendable (PendingPushCleanup) async -> Bool
+        deleteMatrix: @Sendable (PendingPushCleanup) async -> Bool,
+        logoutMatrix: (@Sendable (PendingPushCleanup) async -> Bool)?
     ) async -> Bool {
         let accounts: [String] = Self.gate.withLock {
             (try? storage.listAccounts()) ?? []
@@ -472,7 +500,7 @@ public final class PushCleanupStore: @unchecked Sendable {
             if initial.corePending {
                 coreCleared = await deleteCore(initial)
                 if coreCleared {
-                    mergeAndPersist(id: initial.id, clearCore: true, clearMatrix: false)
+                    mergeAndPersist(id: initial.id, clearCore: true, clearMatrix: false, clearMatrixLogout: false)
                 } else {
                     allCleared = false
                 }
@@ -489,10 +517,29 @@ public final class PushCleanupStore: @unchecked Sendable {
             }
             guard let matrixCandidate = beforeMatrix else { continue }
 
+            var matrixCleared = !matrixCandidate.matrixPending
             if matrixCandidate.matrixPending {
-                let matrixCleared = await deleteMatrix(matrixCandidate)
+                matrixCleared = await deleteMatrix(matrixCandidate)
                 if matrixCleared {
-                    mergeAndPersist(id: matrixCandidate.id, clearCore: coreCleared, clearMatrix: true)
+                    mergeAndPersist(id: matrixCandidate.id, clearCore: coreCleared, clearMatrix: true, clearMatrixLogout: false)
+                } else {
+                    allCleared = false
+                }
+            }
+
+            let beforeLogout: PendingPushCleanup? = Self.gate.withLock {
+                guard let data = try? storage.load(account: account),
+                      let loaded = try? decode(data) else { return nil }
+                if loaded.isExpired(nowMs: clockMs()) || loaded.isComplete {
+                    try? storage.remove(account: account)
+                    return nil
+                }
+                return loaded
+            }
+            if let logoutCandidate = beforeLogout, logoutCandidate.matrixLogoutPending {
+                let logoutOk = await (logoutMatrix?(logoutCandidate) ?? false)
+                if logoutOk {
+                    mergeAndPersist(id: logoutCandidate.id, clearCore: coreCleared, clearMatrix: matrixCleared, clearMatrixLogout: true)
                 } else {
                     allCleared = false
                 }
@@ -502,7 +549,7 @@ public final class PushCleanupStore: @unchecked Sendable {
         return allCleared && !hasPending()
     }
 
-    private func mergeAndPersist(id: String, clearCore: Bool, clearMatrix: Bool) {
+    private func mergeAndPersist(id: String, clearCore: Bool, clearMatrix: Bool, clearMatrixLogout: Bool) {
         Self.gate.lock()
         defer { Self.gate.unlock() }
         guard let data = try? storage.load(account: id),
@@ -512,6 +559,9 @@ public final class PushCleanupStore: @unchecked Sendable {
         }
         if clearMatrix && current.matrixPending {
             current = current.markMatrixDone()
+        }
+        if clearMatrixLogout && current.matrixLogoutPending {
+            current = current.markMatrixLogoutDone()
         }
         _ = writeOrRemoveUnlocked(current)
     }
@@ -546,6 +596,7 @@ public final class PushCleanupStore: @unchecked Sendable {
             "pushkey": record.pushkey,
             "corePending": record.corePending,
             "matrixPending": record.matrixPending,
+            "matrixLogoutPending": record.matrixLogoutPending,
             "createdAtMs": record.createdAtMs,
         ]
         if let v = record.coreDeviceId { dict["coreDeviceId"] = v }
@@ -582,6 +633,7 @@ public final class PushCleanupStore: @unchecked Sendable {
             matrixAccessToken: dict["matrixAccessToken"] as? String,
             corePending: corePending,
             matrixPending: matrixPending,
+            matrixLogoutPending: (dict["matrixLogoutPending"] as? Bool) ?? false,
             createdAtMs: createdAtNum.int64Value
         )
         try validate(record)
@@ -596,10 +648,12 @@ public struct PersistedPushOwnership: Equatable, Sendable {
         public let issuer: String
         public let deviceId: String
         public let token: String
-        public init(issuer: String, deviceId: String, token: String) {
+        public let confirmed: Bool
+        public init(issuer: String, deviceId: String, token: String, confirmed: Bool = false) {
             self.issuer = issuer
             self.deviceId = deviceId
             self.token = token
+            self.confirmed = confirmed
         }
     }
 
@@ -670,7 +724,12 @@ public final class PushOwnershipStore: @unchecked Sendable {
            let issuer = c["issuer"] as? String,
            let deviceId = c["deviceId"] as? String,
            let cToken = c["token"] as? String {
-            core = .init(issuer: issuer, deviceId: deviceId, token: cToken)
+            core = .init(
+                issuer: issuer,
+                deviceId: deviceId,
+                token: cToken,
+                confirmed: (c["confirmed"] as? Bool) ?? false
+            )
         }
         var matrix: PersistedPushOwnership.MatrixPusher?
         if let m = dict["matrix"] as? [String: Any],
@@ -700,7 +759,12 @@ public final class PushOwnershipStore: @unchecked Sendable {
             dict["apnsDeviceToken"] = token
         }
         if let c = ownership.coreRegistration {
-            dict["core"] = ["issuer": c.issuer, "deviceId": c.deviceId, "token": c.token]
+            dict["core"] = [
+                "issuer": c.issuer,
+                "deviceId": c.deviceId,
+                "token": c.token,
+                "confirmed": c.confirmed,
+            ]
         }
         if let m = ownership.matrixPusher {
             dict["matrix"] = [

@@ -349,4 +349,57 @@ final class KoderaNotificationSessionTests: XCTestCase {
         XCTAssertEqual(stateFailure, .encrypted)
         MockNSEURLProtocol.handler = nil
     }
+
+    func testKernelAtomicCasRefusesOverwriteWhenClaimedOrDeletedBetweenReadAndWrite() async throws {
+        let store = InMemoryNotificationSessionStore(loopback: .refuse)
+        let record = try NotificationSessionRecord(
+            role: .notifications,
+            homeserverOrigin: "https://acme.kodera.io",
+            subject: "user-sub-1",
+            accessToken: "syt_expired_token",
+            refreshToken: "syr_valid_refresh",
+            deviceId: "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            canonicalIssuer: issuerA,
+            organisationId: orgA,
+            roomHints: [roomA: NotificationRoomHint(canonicalIssuer: issuerA, organisationId: orgA, channelId: chanA, isConfidential: false, isDirect: false)]
+        )
+        try store.save(record)
+
+        // Case A: Main app claims the record across processes between NSE read and SecItemUpdate.
+        let issuerToClaim = issuerA
+        store.setBeforeCompareAndSwapWriteHook { [store, issuerToClaim] in
+            _ = try? store.claimForSignOut(issuer: issuerToClaim, nonce: "cross-proc-claim")
+        }
+        let classifier = StubEventClassifier(
+            outcomes: [.unauthorized(softLogout: true), .ordinary],
+            refreshOutcome: .refreshed(accessToken: "syt_rotated_token", refreshToken: "syr_rotated_refresh")
+        )
+        let handler = NotificationServiceHandler(store: store, classifier: classifier, loopback: .refuse)
+        let resClaimed = await handler.process(userInfo: makeAlertPayload())
+        XCTAssertEqual(resClaimed.bodyKey, NotificationRenderCopy.genericMessageKey)
+        XCTAssertTrue(resClaimed.routingUserInfo.isEmpty)
+        let afterClaim = try store.load(recordKey: record.recordKey)
+        XCTAssertEqual(afterClaim?.claimedForSignOut, true)
+        XCTAssertNil(afterClaim?.accessToken)
+
+        // Case B: Main app deletes the record across processes between NSE read and SecItemUpdate (must NEVER resurrect!).
+        store.setBeforeCompareAndSwapWriteHook(nil)
+        try store.save(record, allowReplacingClaimed: true)
+        let saved = try XCTUnwrap(try store.load(recordKey: record.recordKey))
+        let keyToDelete = saved.recordKey
+        store.setBeforeCompareAndSwapWriteHook { [store, keyToDelete] in
+            try? store.clear(recordKey: keyToDelete)
+        }
+        let swapped = try store.compareAndSwap(
+            recordKey: saved.recordKey,
+            expectedDeviceId: "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            expectedGeneration: saved.recordGeneration,
+            transform: { current throws(NotificationKeychainFailure) in
+                try current.withRotatedTokens(accessToken: "syt_ghost", refreshToken: "syr_ghost")
+            }
+        )
+        XCTAssertNil(swapped)
+        XCTAssertNil(try store.load(recordKey: saved.recordKey))
+        XCTAssertEqual(try store.hasAnyRecords(), false)
+    }
 }
