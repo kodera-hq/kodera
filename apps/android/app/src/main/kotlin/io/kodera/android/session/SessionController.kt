@@ -563,6 +563,15 @@ class SessionController internal constructor(
     )
 
     private val pushLifecycleLock = Any()
+    /**
+     * Per-owner worker-only execution lock serializing Core/Matrix push network calls & departing
+     * space teardown for the same [AcceptedOwner] without blocking detached sign-outs of other owners.
+     */
+    private val pushExecutionLocks = java.util.WeakHashMap<AcceptedOwner, Any>()
+    private val fallbackPushExecutionLock = Any()
+    private fun pushExecutionLockFor(owner: AcceptedOwner?): Any =
+        if (owner == null) fallbackPushExecutionLock
+        else synchronized(pushExecutionLocks) { pushExecutionLocks.getOrPut(owner) { Any() } }
     /** Single-lane serialized executor for all push registration, rotation, reconciliation, and teardown work. */
     private val pushQueue = SerialExecutor(workers)
     /** Monotonic generation counter invalidating stale push registrations across rotations and space transitions. */
@@ -1450,9 +1459,38 @@ class SessionController internal constructor(
         stranded = false
         pendingSpaceTransitionCallbacks++
         spaceTransitionQueue.execute {
+            var toreDownDepartingPush = false
             val outcome = if (closed || globalSignOutGeneration.get() != signOutGen || fullSignOutRunning) {
                 Result.failure(SignInException(SignInFailure.CANCELLED))
             } else {
+                val departingOwner = owner.captureAcceptedOwner()
+                val departingCanonical = departingOwner?.session?.issuer?.let(::canonicalIssuerOf)
+                val targetCanonical = canonicalIssuerOf(issuer)
+                if (departingOwner != null && !departingOwner.isRetired &&
+                    (targetCanonical == null || departingCanonical != targetCanonical)
+                ) {
+                    pushGeneration.incrementAndGet()
+                    val departingPusher = synchronized(pushLifecycleLock) {
+                        activeMatrixPusher.also { activeMatrixPusher = null }
+                    }
+                    val departingDeviceId = synchronized(vaultStateLock) {
+                        registeredPushDeviceId ?: readPersistedPushDeviceIdLocked()
+                    }
+                    if (departingPusher != null || departingDeviceId != null) {
+                        toreDownDepartingPush = true
+                        executePushTeardownOnWorker(
+                            captured = CapturedPushTeardown(
+                                issuer = departingOwner.session.issuer,
+                                pusher = departingPusher,
+                                coreDeviceId = departingDeviceId,
+                            ),
+                            owner = departingOwner,
+                            deleteCore = departingDeviceId != null,
+                            unregisterTransport = false,
+                            wipeStateStore = false,
+                        )
+                    }
+                }
                 try {
                     Result.success(owner.signInAccepted(issuer, prompt, ticket, expectedServiceRetirementGen))
                 } catch (error: SignInException) {
@@ -1474,6 +1512,10 @@ class SessionController internal constructor(
                         }
                         if (spaceTransitionSeq.get() != seq || spaceSwitchTicket !== transitionTicket) {
                             reconcileControllerWithServiceOwnerOnMain()
+                            if (toreDownDepartingPush) {
+                                pushReconcileNeeded.set(true)
+                                reconcilePushIfPermitted(lastNotificationsPermitted)
+                            }
                             return@onSuccess
                         }
                         pendingSpaceReauth = null
@@ -1482,7 +1524,7 @@ class SessionController internal constructor(
                         preferredOrganisationSlug = organisationSlug
                         preferredOrganisationExplicit = organisationId != null || organisationSlug != null
                         snapshotActiveSpaceUnreadLocked()
-                        teardownActiveSpaceBeforeEnter()
+                        teardownActiveSpaceBeforeEnter(deleteCorePush = false)
                         val canonical = canonicalIssuerOf(accepted.session.issuer)
                         if (canonical != null) {
                             // Fresh reauthentication supersedes any earlier pending cleanup retry for this issuer
@@ -1501,9 +1543,15 @@ class SessionController internal constructor(
                             persistActiveSpacePointer(canonical, organisationId, originEpoch)
                         }
                         if (enter(accepted, refreshFirst = false)) {
+                            pushReconcileNeeded.set(true)
+                            reconcilePushIfPermitted(lastNotificationsPermitted)
                             onSuccess?.invoke()
                         } else {
                             reconcileControllerWithServiceOwnerOnMain()
+                            if (toreDownDepartingPush) {
+                                pushReconcileNeeded.set(true)
+                                reconcilePushIfPermitted(lastNotificationsPermitted)
+                            }
                         }
                     }.onFailure { error ->
                         if (globalSignOutGeneration.get() != signOutGen || phase !is SessionPhase.SignedIn) {
@@ -1516,6 +1564,10 @@ class SessionController internal constructor(
                             noticeFor(failure)
                         }
                         reconcileControllerWithServiceOwnerOnMain()
+                        if (toreDownDepartingPush) {
+                            pushReconcileNeeded.set(true)
+                            reconcilePushIfPermitted(lastNotificationsPermitted)
+                        }
                     }
                 }
                 if (cancellingSignIn) pendingSignInCompletion = completion else completion()
@@ -3348,16 +3400,29 @@ class SessionController internal constructor(
                     owner = owner,
                     deleteCore = effectivePushTeardown.coreDeviceId != null,
                 )
-                var pushClean = pushEnqueued
+                // If durable enqueue failed (e.g. Keystore/storage outage), attempt direct remote revocation
+                // while owner is STILL live; if neither succeeded, preserve push-device-id.txt and recovery marker!
+                val directCleanupConfirmed = if (!pushEnqueued) {
+                    directRemotePushDeleteOnWorker(
+                        captured = effectivePushTeardown,
+                        owner = owner,
+                        deleteCore = effectivePushTeardown.coreDeviceId != null,
+                    )
+                } else false
+                val pushSafeToClearId = pushEnqueued || directCleanupConfirmed
+                var pushClean = pushSafeToClearId
+                var pushStateWipedOk = true
                 val revokeDevice = {
-                    val replayOk = replayCapturedPushTeardownOnWorker(
+                    val outcome = replayCapturedPushTeardownWithStatusOnWorker(
                         captured = effectivePushTeardown,
                         owner = owner,
                         deleteCore = effectivePushTeardown.coreDeviceId != null,
                         unregisterTransport = true,
                         wipeStateStore = true,
+                        directFallbackAlreadyDone = !pushEnqueued && directCleanupConfirmed,
                     )
-                    pushClean = pushEnqueued && replayOk
+                    pushStateWipedOk = outcome.stateWiped
+                    pushClean = pushSafeToClearId && outcome.allClean
                     Unit
                 }
                 if (signOutIntents == null) revokeDevice()
@@ -3376,7 +3441,7 @@ class SessionController internal constructor(
                         markVaultUnwipedLocked(legacyOrganisations, issuerAtSignOut)
                     }
                     val wipe = {
-                        wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence, retirement = retirement,
+                        wipeVaultBlocking(clearPushDeviceId = pushSafeToClearId, retiringFence = retiringFence, retirement = retirement,
                             retiringEpoch = retiringEpoch)
                     }
                     wiped = wipe()
@@ -3394,8 +3459,14 @@ class SessionController internal constructor(
                             if (grantForgotten) {
                                 val markerHeldForGrant = grantRemovalPending
                                 grantRemovalPending = false
-                                if (markerHeldForGrant && wiped && !globalWipeFailed && pendingMarkerRetirements.isEmpty())
+                                if (markerHeldForGrant && wiped && pushSafeToClearId && pushStateWipedOk &&
+                                    !globalWipeFailed && pendingMarkerRetirements.isEmpty()
+                                ) {
                                     clearVaultUnwipedMarkerLocked()
+                                }
+                            }
+                            if (!pushSafeToClearId || !pushStateWipedOk) {
+                                markVaultUnwipedLocked(legacyOrganisations, if (multiIssuer) null else issuerAtSignOut)
                             }
                         }
                     }
@@ -3408,7 +3479,9 @@ class SessionController internal constructor(
                     if (multiIssuer) {
                         allMultiGrantsWiped = service?.signOutAllStrict() == true
                         synchronized(vaultStateLock) {
-                            if (grantForgotten && allMultiGrantsWiped && wiped && !globalWipeFailed && pendingMarkerRetirements.isEmpty()) {
+                            if (grantForgotten && allMultiGrantsWiped && wiped && pushSafeToClearId && pushStateWipedOk &&
+                                !globalWipeFailed && pendingMarkerRetirements.isEmpty()
+                            ) {
                                 grantRemovalPending = false
                                 clearVaultUnwipedMarkerLocked()
                             } else {
@@ -3416,12 +3489,21 @@ class SessionController internal constructor(
                                 markVaultUnwipedLocked(legacyOrganisations, null)
                             }
                         }
+                    } else if (!pushSafeToClearId || !pushStateWipedOk) {
+                        synchronized(vaultStateLock) {
+                            markVaultUnwipedLocked(legacyOrganisations, issuerAtSignOut)
+                        }
                     }
-                    val complete = replayed && allMultiGrantsWiped &&
+                    val complete = replayed && allMultiGrantsWiped && pushStateWipedOk &&
                         (pushCleanupStore == null || (pushClean && !pushCleanupStore.hasPendingOrUnresolved()))
                     main.execute {
                         fullSignOutRunning = false
-                        if (!closed) publishSignOutFinishing(complete)
+                        if (!closed) {
+                            if (!pushSafeToClearId || !pushStateWipedOk) {
+                                notice = R.string.session_not_wiped
+                            }
+                            publishSignOutFinishing(complete)
+                        }
                     }
                 } else {
                     val sessionFromVault = legacyLogout
@@ -3430,9 +3512,14 @@ class SessionController internal constructor(
                         MatrixRoomClient.logoutStandalone(sessionFromVault.homeserverOrigin, sessionFromVault.accessToken,
                             DevelopmentBuild.loopback, matrixHttpStub)
                     }
-                    if (!pushClean) {
+                    if (!pushClean || !pushStateWipedOk) {
                         main.execute {
-                            if (!closed) publishSignOutFinishing(replayComplete = false)
+                            if (!closed) {
+                                if (!pushSafeToClearId || !pushStateWipedOk) {
+                                    notice = R.string.session_not_wiped
+                                }
+                                publishSignOutFinishing(replayComplete = false)
+                            }
                         }
                     }
                 }
@@ -5984,20 +6071,22 @@ class SessionController internal constructor(
         val owner = generation ?: run { onComplete?.invoke(false); return }
         val clients = core ?: run { onComplete?.invoke(false); return }
         val coreOrigin = deployment.coreApiOrigin ?: run { onComplete?.invoke(false); return }
-        val orgId = activeMemberOrganisation?.id ?: targetOrganisation
         val fenceSnapshot = activeSessionFence
-        val matrixSessionSnapshot = activeMatrixSession
-        val inMemoryRegistration = activePushRegistration
         val transport = pushTransport
         val stateStore = pushStateStore
+        // Capture generation BEFORE entering pushQueue so a queued reconciliation never supersedes
+        // a newer registerNativePushEndpoint or boundary teardown scheduled while it was waiting.
+        val observedGen = pushGeneration.get()
         pushQueue.execute {
-            if (closed || fenceSnapshot.isInvalidated || owner.isRetired || generation !== owner) {
+            if (closed || fenceSnapshot.isInvalidated || owner.isRetired || generation !== owner ||
+                pushGeneration.get() != observedGen
+            ) {
                 main.execute { onComplete?.invoke(false) }
                 return@execute
             }
-            if (pushCleanupStore?.hasPendingOrUnresolved() == true) {
-                replayPendingPushCleanups(owner)
-            }
+            val orgId = activeMemberOrganisation?.id ?: targetOrganisation
+            val matrixSessionSnapshot = activeMatrixSession
+            val inMemoryRegistration = activePushRegistration
             val loadedState = if (stateStore != null) {
                 try {
                     stateStore.loadStrict()
@@ -6018,6 +6107,10 @@ class SessionController internal constructor(
             }
 
             if (loadedState?.pendingUnregister == true) {
+                if (!pushGeneration.compareAndSet(observedGen, observedGen + 1)) {
+                    main.execute { onComplete?.invoke(false) }
+                    return@execute
+                }
                 val deviceId = synchronized(vaultStateLock) {
                     registeredPushDeviceId ?: readPersistedPushDeviceIdLocked()
                 }
@@ -6075,7 +6168,11 @@ class SessionController internal constructor(
             }
 
             if (pendingReg != null) {
-                val gen = pushGeneration.incrementAndGet()
+                val gen = observedGen + 1
+                if (!pushGeneration.compareAndSet(observedGen, gen)) {
+                    main.execute { onComplete?.invoke(false) }
+                    return@execute
+                }
                 val ok = executeNativePushRegistrationOnQueue(
                     gen = gen,
                     owner = owner,
@@ -6087,11 +6184,17 @@ class SessionController internal constructor(
                     registration = pendingReg,
                     clearPendingFields = true,
                 )
+                if (pushCleanupStore?.hasPendingOrUnresolved() == true) {
+                    synchronized(pushExecutionLockFor(owner)) { replayPendingPushCleanups(owner) }
+                }
                 main.execute { onComplete?.invoke(ok) }
                 return@execute
             }
 
             if (!notificationsPermitted && !pushReconcileNeeded.get()) {
+                if (pushCleanupStore?.hasPendingOrUnresolved() == true) {
+                    synchronized(pushExecutionLockFor(owner)) { replayPendingPushCleanups(owner) }
+                }
                 main.execute { onComplete?.invoke(true) }
                 return@execute
             }
@@ -6101,6 +6204,9 @@ class SessionController internal constructor(
             }
 
             if (existingReg == null) {
+                if (pushCleanupStore?.hasPendingOrUnresolved() == true) {
+                    synchronized(pushExecutionLockFor(owner)) { replayPendingPushCleanups(owner) }
+                }
                 if (notificationsPermitted) {
                     runCatching { transport?.register() }
                 }
@@ -6128,7 +6234,11 @@ class SessionController internal constructor(
                     currentPusher.appId != existingReg.appId)
 
             if (needsCoreSync || needsMatrixSync || pushReconcileNeeded.get()) {
-                val gen = pushGeneration.incrementAndGet()
+                val gen = observedGen + 1
+                if (!pushGeneration.compareAndSet(observedGen, gen)) {
+                    main.execute { onComplete?.invoke(false) }
+                    return@execute
+                }
                 val ok = executeNativePushRegistrationOnQueue(
                     gen = gen,
                     owner = owner,
@@ -6140,10 +6250,17 @@ class SessionController internal constructor(
                     registration = existingReg,
                     clearPendingFields = false,
                 )
+                // Replay any remaining unrelated cleanups AFTER re-registration superseded matching Core DELETE.
+                if (pushCleanupStore?.hasPendingOrUnresolved() == true) {
+                    synchronized(pushExecutionLockFor(owner)) { replayPendingPushCleanups(owner) }
+                }
                 main.execute { onComplete?.invoke(ok) }
             } else {
                 // Keep unscoped base pusher provisioned on telecomCoordinator for subsequent Matrix sessions.
                 provisionUnscopedBasePusher(coreOrigin, existingReg)
+                if (pushCleanupStore?.hasPendingOrUnresolved() == true) {
+                    synchronized(pushExecutionLockFor(owner)) { replayPendingPushCleanups(owner) }
+                }
                 main.execute { onComplete?.invoke(true) }
             }
         }
@@ -6221,11 +6338,12 @@ class SessionController internal constructor(
         registration: PushEndpointRegistration,
         clearPendingFields: Boolean,
         precomputedUnscopedPusher: MatrixPusherRegistration? = null,
-    ): Boolean {
+    ): Boolean = synchronized(pushExecutionLockFor(owner)) {
         if (closed || pushGeneration.get() != gen || fenceSnapshot.isInvalidated || owner.isRetired || generation !== owner) {
-            return false
+            return@synchronized false
         }
-        val unscopedPusher = precomputedUnscopedPusher ?: provisionUnscopedBasePusher(coreOrigin, registration) ?: return false
+        val unscopedPusher = precomputedUnscopedPusher ?: provisionUnscopedBasePusher(coreOrigin, registration)
+            ?: return@synchronized false
         val previousPusher = synchronized(pushLifecycleLock) {
             activePushRegistration = registration
             val prev = activeMatrixPusher
@@ -6245,14 +6363,14 @@ class SessionController internal constructor(
                 ?: java.util.UUID.randomUUID().toString()
         }
         if (!persistPushDeviceId(deviceId, owner, fenceSnapshot)) {
-            return false
+            return@synchronized false
         }
         val coreOk = runCatching {
             registerNativePush(clients.pushWakeup, deviceId, registration.toCorePayload())
         }.isSuccess
         if (!coreOk) {
             pushReconcileNeeded.set(true)
-            return false
+            return@synchronized false
         }
         val stillOwnerAfterPut = !closed && !fenceSnapshot.isInvalidated && !owner.isRetired && generation === owner
         if (!stillOwnerAfterPut) {
@@ -6266,12 +6384,15 @@ class SessionController internal constructor(
                 owner = owner,
                 deleteCore = true,
             )
-            return false
+            return@synchronized false
         }
         if (pushGeneration.get() != gen) {
             // A newer registration on the same live session superseded us; it will overwrite Core using the same deviceId.
-            return false
+            return@synchronized false
         }
+        // Core PUT succeeded for active (issuer, deviceId): supersede any deferred Core DELETE cleanup for this
+        // same (issuer, deviceId) (e.g. from a rolled-back dedicated-issuer switch) so delayed replay cannot revoke it!
+        runCatching { pushCleanupStore?.supersedeCoreCleanup(owner.session.issuer, deviceId) }
         var matrixOk = true
         if (matrixSessionSnapshot != null) {
             val scopedPusher = if (orgId != null && TrustPolicy.canonicalNonNilUUID(orgId)) {
@@ -6312,7 +6433,7 @@ class SessionController internal constructor(
                         owner = owner,
                         deleteCore = ownerInvalidated,
                     )
-                    return false
+                    return@synchronized false
                 }
             } else {
                 matrixOk = false
@@ -6324,6 +6445,11 @@ class SessionController internal constructor(
         runCatching {
             pushStateStore?.getOrCreateTapHmacKey()
             pushStateStore?.update { prev ->
+                // Clear pendingTransport/pendingEndpoint ONLY when they still match the registration that just
+                // succeeded, so a newer rotation arriving mid-flight is NEVER erased!
+                val matchesPending = clearPendingFields &&
+                    prev.pendingTransport == registration.transport.wireValue &&
+                    prev.pendingEndpoint == registration.pushkey
                 prev.copy(
                     activeTransport = registration.transport.wireValue,
                     activePushkey = registration.pushkey,
@@ -6331,14 +6457,14 @@ class SessionController internal constructor(
                     activeOrganisationId = orgId,
                     activeIssuer = owner.session.issuer,
                     activeHomeserverOrigin = matrixSessionSnapshot?.homeserverOrigin ?: prev.activeHomeserverOrigin,
-                    pendingTransport = if (clearPendingFields) null else prev.pendingTransport,
-                    pendingEndpoint = if (clearPendingFields) null else prev.pendingEndpoint,
-                    pendingUnregister = if (clearPendingFields) false else prev.pendingUnregister,
+                    pendingTransport = if (matchesPending) null else prev.pendingTransport,
+                    pendingEndpoint = if (matchesPending) null else prev.pendingEndpoint,
+                    pendingUnregister = if (matchesPending) false else prev.pendingUnregister,
                     signedInActive = true,
                 )
             }
         }
-        return matrixOk
+        matrixOk
     }
 
     /**
@@ -6719,35 +6845,54 @@ class SessionController internal constructor(
         }
     }
 
-    private fun replayCapturedPushTeardownOnWorker(
+    private data class PushTeardownOutcome(
+        val replayOk: Boolean,
+        val stateWiped: Boolean,
+    ) {
+        val allClean: Boolean get() = replayOk && stateWiped
+    }
+
+    private fun directRemotePushDeleteOnWorker(
+        captured: CapturedPushTeardown,
+        owner: AcceptedOwner?,
+        deleteCore: Boolean,
+    ): Boolean = synchronized(pushExecutionLockFor(owner)) {
+        var ok = true
+        captured.pusher?.let { pusher ->
+            ok = runCatching {
+                invokeDeleteMatrixPusher(pusher.homeserverOrigin, pusher.accessToken, pusher.pushkey, pusher.appId)
+            }.getOrDefault(false) && ok
+        }
+        val rawDeviceId = captured.coreDeviceId
+        if (deleteCore && rawDeviceId != null) {
+            ok = if (owner != null) deleteCorePushWithOwner(owner, rawDeviceId) && ok else false
+        }
+        ok
+    }
+
+    private fun replayCapturedPushTeardownWithStatusOnWorker(
         captured: CapturedPushTeardown,
         owner: AcceptedOwner?,
         deleteCore: Boolean,
         unregisterTransport: Boolean,
         wipeStateStore: Boolean,
-    ): Boolean {
+        directFallbackAlreadyDone: Boolean = false,
+    ): PushTeardownOutcome = synchronized(pushExecutionLockFor(owner)) {
         val store = pushCleanupStore
-        val replayOk = if (store != null) {
-            replayPendingPushCleanups(owner)
-        } else {
-            var ok = true
-            captured.pusher?.let { pusher ->
-                ok = runCatching {
-                    invokeDeleteMatrixPusher(pusher.homeserverOrigin, pusher.accessToken, pusher.pushkey, pusher.appId)
-                }.getOrDefault(false) && ok
-            }
-            val rawDeviceId = captured.coreDeviceId
-            if (deleteCore && rawDeviceId != null && owner != null) {
-                ok = deleteCorePushWithOwner(owner, rawDeviceId) && ok
-            }
-            ok
+        val replayOk = when {
+            directFallbackAlreadyDone -> if (store != null) replayPendingPushCleanups(owner) else true
+            store != null -> replayPendingPushCleanups(owner)
+            else -> directRemotePushDeleteOnWorker(captured, owner, deleteCore)
         }
         if (unregisterTransport) {
             runCatching { pushTransport?.unregister() }
         }
+        var stateWiped = true
         if (wipeStateStore) {
-            val wiped = runCatching { pushStateStore?.wipe() }.isSuccess
+            // Strictly honor PushStateStore.wipe()'s Boolean return value (never mask false as success!).
+            val wiped = runCatching { pushStateStore?.wipe() ?: true }.getOrDefault(false)
             if (!wiped) {
+                stateWiped = false
                 runCatching {
                     pushStateStore?.update { prev ->
                         prev.copy(
@@ -6762,8 +6907,22 @@ class SessionController internal constructor(
                 }
             }
         }
-        return replayOk
+        PushTeardownOutcome(replayOk = replayOk, stateWiped = stateWiped)
     }
+
+    private fun replayCapturedPushTeardownOnWorker(
+        captured: CapturedPushTeardown,
+        owner: AcceptedOwner?,
+        deleteCore: Boolean,
+        unregisterTransport: Boolean,
+        wipeStateStore: Boolean,
+    ): Boolean = replayCapturedPushTeardownWithStatusOnWorker(
+        captured = captured,
+        owner = owner,
+        deleteCore = deleteCore,
+        unregisterTransport = unregisterTransport,
+        wipeStateStore = wipeStateStore,
+    ).allClean
 
     private fun executePushTeardownOnWorker(
         captured: CapturedPushTeardown,
@@ -6771,16 +6930,20 @@ class SessionController internal constructor(
         deleteCore: Boolean,
         unregisterTransport: Boolean,
         wipeStateStore: Boolean,
-    ): Boolean {
+    ): Boolean = synchronized(pushExecutionLockFor(owner)) {
         val enqueued = enqueuePushCleanupDurable(captured, owner, deleteCore)
-        val replayed = replayCapturedPushTeardownOnWorker(
+        val directConfirmed = if (!enqueued) {
+            directRemotePushDeleteOnWorker(captured, owner, deleteCore)
+        } else false
+        val outcome = replayCapturedPushTeardownWithStatusOnWorker(
             captured = captured,
             owner = owner,
             deleteCore = deleteCore,
             unregisterTransport = unregisterTransport,
             wipeStateStore = wipeStateStore,
+            directFallbackAlreadyDone = !enqueued && directConfirmed,
         )
-        return enqueued && replayed
+        (enqueued || directConfirmed) && outcome.allClean
     }
 
     private fun enqueueAndReplayMatrixPusherCleanup(pusher: ActiveMatrixPusherRecord): Boolean =
@@ -7138,41 +7301,55 @@ class SessionController internal constructor(
                 if (!conversationFence.isInvalidated && !owner.isRetired && generation === owner) {
                     if (recordActiveSession && activeMemberOrganisation?.id == organisationId) {
                         activeMatrixSession = established
-                        telecomCoordinator.matrixPusher?.let { basePusher ->
-                            if (TrustPolicy.canonicalNonNilUUID(organisationId)) {
-                                // Always derive a fresh org-scoped pusher from the unscoped base pusher.
-                                val scopedPusher = basePusher.withOrganisationId(organisationId)
-                                val setOk = runCatching {
-                                    invokeSetMatrixPusher(established, scopedPusher, conversationFence)
-                                }.isSuccess
-                                if (setOk) {
-                                    val record = ActiveMatrixPusherRecord(
-                                        issuer = owner.session.issuer,
-                                        organisationId = organisationId,
-                                        homeserverOrigin = established.homeserverOrigin,
-                                        accessToken = established.accessToken,
-                                        pushkey = scopedPusher.pushkey,
-                                        appId = scopedPusher.appId,
-                                    )
-                                    if (!conversationFence.isInvalidated && !owner.isRetired &&
-                                        generation === owner && activeMemberOrganisation?.id == organisationId
+                        if (TrustPolicy.canonicalNonNilUUID(organisationId) && telecomCoordinator.matrixPusher != null) {
+                            // Serialize Matrix setPusher + activeMatrixPusher publication through pushQueue + pushExecutionLock
+                            // so concurrent endpoint rotations or space teardowns can never interleave or clobber state.
+                            pushQueue.execute {
+                                synchronized(pushExecutionLockFor(owner)) {
+                                    if (closed || conversationFence.isInvalidated || owner.isRetired ||
+                                        generation !== owner || activeMemberOrganisation?.id != organisationId
                                     ) {
-                                        synchronized(pushLifecycleLock) { activeMatrixPusher = record }
-                                        pushReconcileNeeded.set(false)
-                                    } else {
-                                        enqueuePushCleanupDurable(
-                                            captured = CapturedPushTeardown(
-                                                issuer = owner.session.issuer,
-                                                pusher = record,
-                                                coreDeviceId = null,
-                                            ),
-                                            owner = owner,
-                                            deleteCore = false,
-                                        )
+                                        return@synchronized
                                     }
-                                } else {
-                                    // Non-fatal to Matrix session adoption: schedule reconciliation retry.
-                                    pushReconcileNeeded.set(true)
+                                    val observedGen = pushGeneration.get()
+                                    val basePusher = telecomCoordinator.matrixPusher ?: return@synchronized
+                                    val scopedPusher = basePusher.withOrganisationId(organisationId)
+                                    val setOk = runCatching {
+                                        invokeSetMatrixPusher(established, scopedPusher, conversationFence)
+                                    }.isSuccess
+                                    if (setOk) {
+                                        val record = ActiveMatrixPusherRecord(
+                                            issuer = owner.session.issuer,
+                                            organisationId = organisationId,
+                                            homeserverOrigin = established.homeserverOrigin,
+                                            accessToken = established.accessToken,
+                                            pushkey = scopedPusher.pushkey,
+                                            appId = scopedPusher.appId,
+                                        )
+                                        val stillCurrent = !closed &&
+                                            !conversationFence.isInvalidated &&
+                                            !owner.isRetired &&
+                                            generation === owner &&
+                                            activeMemberOrganisation?.id == organisationId &&
+                                            pushGeneration.get() == observedGen
+                                        if (stillCurrent) {
+                                            synchronized(pushLifecycleLock) { activeMatrixPusher = record }
+                                            pushReconcileNeeded.set(false)
+                                        } else {
+                                            enqueuePushCleanupDurable(
+                                                captured = CapturedPushTeardown(
+                                                    issuer = owner.session.issuer,
+                                                    pusher = record,
+                                                    coreDeviceId = null,
+                                                ),
+                                                owner = owner,
+                                                deleteCore = false,
+                                            )
+                                        }
+                                    } else {
+                                        // Non-fatal to Matrix session adoption: schedule reconciliation retry.
+                                        pushReconcileNeeded.set(true)
+                                    }
                                 }
                             }
                         }
@@ -8311,6 +8488,14 @@ class SessionController internal constructor(
         val recoveredPushDeviceId = synchronized(vaultStateLock) {
             registeredPushDeviceId ?: readPersistedPushDeviceIdLocked()
         }
+        val hasPushInfra = pushCleanupStore != null || pushStateStore != null || pushTransport != null
+        val recoveredCapturedPush = CapturedPushTeardown(
+            issuer = accepted?.session?.issuer,
+            pusher = null,
+            coreDeviceId = recoveredPushDeviceId,
+        )
+        var pushEnqueuedForRecovery = true
+        var directCoreDeletedForRecovery = false
         val isGlobalRecovery: Boolean
         val preserveActiveSession = synchronized(vaultStateLock) {
             val scopes = try { readRecoveryMarkerLocked().scopes } catch (_: TokenStoreException) { return SignOutRecovery(false) }
@@ -8322,22 +8507,22 @@ class SessionController internal constructor(
             if (accepted != null && grantRetired) pendingSignOutOwners[accepted] = false
             // Persist any orphaned push device ID into the durable cleanup store BEFORE wiping push-device-id.txt!
             if (!preserve && recoveredPushDeviceId != null) {
-                enqueuePushCleanupDurable(
-                    captured = CapturedPushTeardown(
-                        issuer = accepted?.session?.issuer,
-                        pusher = null,
-                        coreDeviceId = recoveredPushDeviceId,
-                    ),
+                pushEnqueuedForRecovery = enqueuePushCleanupDurable(
+                    captured = recoveredCapturedPush,
                     owner = accepted,
                     deleteCore = true,
                 )
+                if (!pushEnqueuedForRecovery && accepted != null) {
+                    directCoreDeletedForRecovery = deleteCorePushWithOwner(accepted, recoveredPushDeviceId)
+                }
             }
+            val safeToClearPushDeviceId = !preserve && (pushEnqueuedForRecovery || directCoreDeletedForRecovery)
             // A captured retirement already carries the issuer and local identifier cleanup.
             val retry = retryVaultSignOut
             if (retry != null && !preserve) {
                 if (!retry()) return SignOutRecovery(false)
                 retryVaultSignOut = null
-            } else if (!wipeVaultBlocking(clearPushDeviceId = !preserve)) {
+            } else if (!wipeVaultBlocking(clearPushDeviceId = safeToClearPushDeviceId)) {
                 return SignOutRecovery(false)
             }
             preserve
@@ -8349,24 +8534,27 @@ class SessionController internal constructor(
         }
         // Replay Core/Matrix push cleanups BEFORE finishRecoveredSignOut / signOutAllStrict retires the owner,
         // and clean up local push state, cooldown, transport, and notifications on global/full recovery.
-        val hasPushInfra = pushCleanupStore != null || pushStateStore != null || pushTransport != null
-        val pushClean = if (hasPushInfra) {
-            replayCapturedPushTeardownOnWorker(
-                captured = CapturedPushTeardown(
-                    issuer = accepted?.session?.issuer,
-                    pusher = null,
-                    coreDeviceId = recoveredPushDeviceId,
-                ),
+        val pushOutcome = if (hasPushInfra) {
+            replayCapturedPushTeardownWithStatusOnWorker(
+                captured = recoveredCapturedPush,
                 owner = accepted,
                 deleteCore = recoveredPushDeviceId != null,
                 unregisterTransport = true,
                 wipeStateStore = true,
+                directFallbackAlreadyDone = !pushEnqueuedForRecovery && directCoreDeletedForRecovery,
             )
-        } else true
+        } else PushTeardownOutcome(replayOk = true, stateWiped = true)
+        val pushObligationPreserved = pushEnqueuedForRecovery || directCoreDeletedForRecovery || recoveredPushDeviceId == null
+        val pushClean = pushObligationPreserved && pushOutcome.allClean
         runCatching { notificationPermissionPolicy?.clearOnSignOut() }
         runCatching { pushNotificationDisplayer?.cancelAll() }
         roomToChannelHints.clear()
         foregroundConversationTracker.clear()
+        // If durable enqueue failed without confirmed deletion or push-state wipe failed, preserve the
+        // recovery marker and return incomplete so recovery retries rather than silently dropping it!
+        if (hasPushInfra && (!pushObligationPreserved || !pushOutcome.stateWiped)) {
+            return SignOutRecovery(localComplete = false, complete = false)
+        }
         // Keep a readable grant available across another restart until device revocations finish.
         if (accepted != null && !replaySignOuts(accepted, grantDefinitelyAbsent = true, fence = fence,
                 issuerFilter = accepted.session.issuer))

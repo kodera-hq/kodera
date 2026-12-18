@@ -1,10 +1,12 @@
 package io.kodera.android.push
 
+import android.app.BroadcastOptions
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
 import io.kodera.android.client.Dec3PushWakeupParser
 import io.kodera.android.client.Dec3WakeupPayload
 import io.kodera.android.client.NativePushSubscriptionPayload
@@ -164,9 +166,10 @@ class UnifiedPushTransport(
     private val context: Context,
     private val stateStore: PushStateStore,
     private val appId: String = NativePushValidation.DEFAULT_APP_ID,
-    private val broadcastSender: (Intent) -> Unit = { context.sendBroadcast(it) },
+    private val broadcastSender: ((Intent) -> Unit)? = null,
     private val distributorResolver: () -> List<UnifiedPushDistributorInfo> = { discoverDistributors(context) },
     private val random: SecureRandom = SecureRandom(),
+    private val registerBroadcastSender: ((Intent, Bundle?) -> Unit)? = null,
 ) : AndroidPushTransport {
     override val kind: NativePushTransport = NativePushTransport.UNIFIED_PUSH
     @Volatile private var listener: AndroidPushTransportListener? = null
@@ -241,10 +244,51 @@ class UnifiedPushTransport(
             putExtra(EXTRA_PENDING_INTENT, appIdentity)
             putStringArrayListExtra(EXTRA_FEATURES, arrayListOf(FEATURE_BYTES_MESSAGE))
         }
+        val shareIdentityOptions: Bundle? = if (Build.VERSION.SDK_INT >= 34) {
+            BroadcastOptions.makeBasic()
+                .setShareIdentityEnabled(true)
+                .toBundle()
+        } else null
         return runCatching {
-            broadcastSender(registerIntent)
+            sendRegisterBroadcast(registerIntent, shareIdentityOptions)
             true
         }.getOrDefault(false)
+    }
+
+    private fun sendRegisterBroadcast(intent: Intent, options: Bundle?) {
+        val explicitRegisterSender = registerBroadcastSender
+        if (explicitRegisterSender != null) {
+            explicitRegisterSender(intent, options)
+            return
+        }
+        val customSender = broadcastSender
+        if (customSender != null) {
+            customSender(intent)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 34 && options != null) {
+            context.sendBroadcast(intent, null, options)
+        } else {
+            context.sendBroadcast(intent)
+        }
+    }
+
+    private fun sendBroadcastInternal(intent: Intent) {
+        val customSender = broadcastSender
+        if (customSender != null) {
+            customSender(intent)
+        } else {
+            context.sendBroadcast(intent)
+        }
+    }
+
+    private fun sendMessageAck(distributorPackage: String, instanceToken: String, messageId: String) {
+        val ackIntent = Intent(ACTION_DISTRIBUTOR_MESSAGE_ACK).apply {
+            setPackage(distributorPackage)
+            putExtra(EXTRA_TOKEN, instanceToken)
+            putExtra(EXTRA_MESSAGE_ID, messageId)
+        }
+        runCatching { sendBroadcastInternal(ackIntent) }
     }
 
     override fun unregister() {
@@ -275,7 +319,7 @@ class UnifiedPushTransport(
                     setPackage(distributor)
                     putExtra(EXTRA_TOKEN, token)
                 }
-                runCatching { broadcastSender(unregisterIntent) }
+                runCatching { sendBroadcastInternal(unregisterIntent) }
             }
         }
     }
@@ -316,20 +360,30 @@ class UnifiedPushTransport(
                     ?.let(NativePushValidation::validateMatrixPushkey)
                     ?: return false
                 val validAppId = NativePushValidation.validateMatrixAppId(appId) ?: return false
+                // Acknowledge NEW_ENDPOINT when distributor attaches id/messageIdentifier so endpoints are not pruned.
+                extractMessageId(intent)?.let { msgId ->
+                    sendMessageAck(verifiedDistributor.packageName, expectedToken, msgId)
+                }
+                // Always persist pendingTransport/pendingEndpoint BEFORE invoking the listener so a transient
+                // Core/Matrix failure or process death never loses a live endpoint rotation.
+                runCatching {
+                    stateStore.update { prev ->
+                        prev.copy(
+                            pendingTransport = NativePushTransport.UNIFIED_PUSH.wireValue,
+                            pendingEndpoint = canonical,
+                            pendingUnregister = false,
+                            activeAppId = validAppId,
+                        )
+                    }
+                }
                 listener?.onEndpointRegistered(PushEndpointRegistration.UnifiedPush(canonical, validAppId))
                 true
             }
             ACTION_MESSAGE -> {
                 val bytes = extractMessageBytes(intent) ?: return false
                 val wakeup = Dec3PushWakeupParser.parseUnifiedPushBytes(bytes) ?: return false
-                val msgId = extractMessageId(intent)
-                if (msgId != null) {
-                    val ackIntent = Intent(ACTION_DISTRIBUTOR_MESSAGE_ACK).apply {
-                        setPackage(verifiedDistributor.packageName)
-                        putExtra(EXTRA_TOKEN, expectedToken)
-                        putExtra(EXTRA_MESSAGE_ID, msgId)
-                    }
-                    runCatching { broadcastSender(ackIntent) }
+                extractMessageId(intent)?.let { msgId ->
+                    sendMessageAck(verifiedDistributor.packageName, expectedToken, msgId)
                 }
                 listener?.onWakeupReceived(wakeup)
                 true

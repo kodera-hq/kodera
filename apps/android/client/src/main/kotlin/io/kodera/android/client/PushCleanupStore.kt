@@ -175,6 +175,41 @@ class PushCleanupStore(
     }
 
     /**
+     * Supersedes any pending Core `DELETE` cleanup obligation for `(issuer, coreDeviceId)` once a
+     * fresh/restored Core subscription is confirmed active for that exact device ID (e.g. after a
+     * dedicated-issuer space switch fails and rolls back). Preserves any independent Matrix leg.
+     */
+    fun supersedeCoreCleanup(issuer: String?, coreDeviceId: String): Int = synchronized(GATE) {
+        if (!TrustPolicy.canonicalNonNilUUID(coreDeviceId)) return@synchronized 0
+        val files = try {
+            entries()
+        } catch (_: Exception) {
+            return@synchronized 0
+        }
+        var superseded = 0
+        for (file in files) {
+            val loaded = try {
+                if (file.exists()) read(file) else null
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val issuerMatches = issuer == null || loaded.issuer == null || loaded.issuer == issuer
+            if (loaded.corePending && loaded.coreDeviceId == coreDeviceId && issuerMatches) {
+                val updated = loaded.markCoreDone()
+                runCatching {
+                    if (updated.isComplete) {
+                        if (file.exists()) remove(file)
+                    } else {
+                        write(file, updated)
+                    }
+                    superseded++
+                }
+            }
+        }
+        superseded
+    }
+
+    /**
      * Replays all pending cleanups using [deleteCore] and [deleteMatrix].
      * Each handler returns `true` when the remote side confirmed deletion (or terminal
      * `403`/`404`/`410`/`401 M_UNKNOWN_TOKEN`), or `false` when a transient outage requires retry.
@@ -203,9 +238,23 @@ class PushCleanupStore(
                 val loaded = try {
                     synchronized(GATE) { if (file.exists()) read(file) else null }
                 } catch (_: AEADBadTagException) {
-                    sawUnresolved = true
+                    // Permanent authentication-tag / framing corruption while Keystore is healthy:
+                    // purge the unreadable file so signOutFinishing cannot wedge indefinitely.
+                    runCatching { synchronized(GATE) { if (file.exists()) remove(file) } }
+                        .onFailure { sawUnresolved = true }
+                    continue
+                } catch (_: IllegalArgumentException) {
+                    // Permanent malformed JSON / invalid schema after successful AEAD decryption: purge.
+                    runCatching { synchronized(GATE) { if (file.exists()) remove(file) } }
+                        .onFailure { sawUnresolved = true }
+                    continue
+                } catch (_: com.google.gson.JsonParseException) {
+                    // Permanent JSON syntax corruption after successful AEAD decryption: purge.
+                    runCatching { synchronized(GATE) { if (file.exists()) remove(file) } }
+                        .onFailure { sawUnresolved = true }
                     continue
                 } catch (_: Exception) {
+                    // Transient Keystore/IO failure: preserve file intact for retry.
                     sawUnresolved = true
                     continue
                 } ?: continue
@@ -270,9 +319,11 @@ class PushCleanupStore(
     }
 
     private fun read(file: File): PendingPushCleanup {
+        // Resolve the Keystore key FIRST so a transient Keystore outage throws IOException rather
+        // than being misclassified as permanent ciphertext length/tag corruption.
+        val key = keys.existing() ?: throw IOException("push cleanup key unavailable")
         val bytes = file.readBytes()
         if (bytes.size !in 29..65536) throw AEADBadTagException("invalid sealed push cleanup length")
-        val key = keys.existing() ?: throw IOException("push cleanup key unavailable")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, 12))
         cipher.updateAAD(aad(file.name))

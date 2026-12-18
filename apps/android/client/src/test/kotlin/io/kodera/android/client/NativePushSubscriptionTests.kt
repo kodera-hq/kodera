@@ -500,19 +500,24 @@ class NativePushSubscriptionTests {
             brokenDir.deleteRecursively()
         }
 
-        // 3. Corrupt/unreadable .sealed file is reported as unresolved (NOT silently dropped)
+        // 3. Transient Keystore outage preserves sealed file as unresolved; permanent AEAD corruption is purged so replay never wedges!
         val dir = Files.createTempDirectory("kodera-push-cleanup-ttl").toFile()
         try {
             var nowMs = 1_700_000_000_000L
-            val keys = SoftwareKeys()
-            val store = PushCleanupStore(dir, keys, LoopbackPolicy.REFUSE, clockMs = { nowMs })
-            val corruptFile = File(dir, "corrupt99.sealed").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
-            assertTrue("Unreadable .sealed file must be flagged unresolved", store.hasPendingOrUnresolved())
-            assertFalse("replay() must fail closed when unreadable .sealed files exist", store.replay({ true }, { true }))
-            corruptFile.delete()
-            assertFalse(store.hasPendingOrUnresolved())
-
-            // 4. Abandoned cleanup records past bounded 7-day TTL are purged so old Matrix tokens cannot linger forever
+            val realKeys = SoftwareKeys()
+            var transientOutage = false
+            val flakyKeys = object : SessionKeys {
+                override fun existing(): SecretKey? {
+                    if (transientOutage) throw IllegalStateException("keystore transient outage")
+                    return realKeys.existing()
+                }
+                override fun getOrCreate(): SecretKey {
+                    if (transientOutage) throw IllegalStateException("keystore transient outage")
+                    return realKeys.getOrCreate()
+                }
+                override fun destroy() = realKeys.destroy()
+            }
+            val store = PushCleanupStore(dir, flakyKeys, LoopbackPolicy.REFUSE, clockMs = { nowMs })
             val ttlRecord = PendingPushCleanup(
                 id = decoded.id,
                 appId = decoded.appId,
@@ -527,7 +532,24 @@ class NativePushSubscriptionTests {
                 createdAtMs = nowMs,
             )
             store.enqueue(ttlRecord)
+            val sealedFile = File(dir, "${decoded.id}.sealed")
+            assertTrue(sealedFile.isFile)
+
+            // 3a. Transient Keystore outage leaves file on disk and reports unresolved
+            transientOutage = true
+            assertTrue("Transiently unreadable .sealed file must be flagged unresolved", store.hasPendingOrUnresolved())
+            assertFalse("replay() must fail closed on transient Keystore outage", store.replay({ true }, { true }))
+            assertTrue("Transient outage must preserve sealed file", sealedFile.isFile)
+            transientOutage = false
+
+            // 3b. Permanent AEAD/framing corruption while Keystore is healthy is purged during replay (no infinite signOutFinishing wedge)
+            val corruptFile = File(dir, "corrupt99.sealed").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
             assertTrue(store.hasPendingOrUnresolved())
+            assertFalse(store.replay(deleteCore = { false }, deleteMatrix = { false }))
+            assertFalse("Permanently corrupted file must be purged on replay", corruptFile.exists())
+            assertTrue("Valid pending record remains intact", sealedFile.isFile)
+
+            // 4. Abandoned cleanup records past bounded 7-day TTL are purged so old Matrix tokens cannot linger forever
             nowMs += PushCleanupStore.MAX_PENDING_AGE_MS - 1_000L
             assertFalse(store.replay(deleteCore = { false }, deleteMatrix = { false }))
             assertEquals(1, store.pending().size)
@@ -541,6 +563,52 @@ class NativePushSubscriptionTests {
             assertEquals(0, replayCalls)
             assertFalse(store.hasPendingOrUnresolved())
             assertTrue(store.pending().isEmpty())
+
+            // 5. supersedeCoreCleanup clears matching Core leg (and preserves independent Matrix leg & other issuers)
+            val otherDeviceId = "01935800-0000-7000-8000-000000000099"
+            val coreOnly = PendingPushCleanup(
+                id = PendingPushCleanup.deterministicId(NativePushValidation.DEFAULT_APP_ID, validFcmToken, deviceId, "https://id.kodera.test/realms/acme", null),
+                appId = NativePushValidation.DEFAULT_APP_ID,
+                pushkey = validFcmToken,
+                coreDeviceId = deviceId,
+                issuer = "https://id.kodera.test/realms/acme",
+                corePending = true,
+                matrixPending = false,
+                createdAtMs = nowMs,
+            )
+            val bothLegs = PendingPushCleanup(
+                id = PendingPushCleanup.deterministicId(NativePushValidation.DEFAULT_APP_ID, validUpEndpoint, deviceId, "https://id.kodera.test/realms/acme", "https://acme.matrix.kodera.test"),
+                appId = NativePushValidation.DEFAULT_APP_ID,
+                pushkey = validUpEndpoint,
+                coreDeviceId = deviceId,
+                issuer = "https://id.kodera.test/realms/acme",
+                matrixHomeserverOrigin = "https://acme.matrix.kodera.test",
+                matrixAccessToken = "mtx_leg_tok",
+                corePending = true,
+                matrixPending = true,
+                createdAtMs = nowMs,
+            )
+            val otherIssuer = PendingPushCleanup(
+                id = PendingPushCleanup.deterministicId(NativePushValidation.DEFAULT_APP_ID, validFcmToken, otherDeviceId, "https://id.kodera.test/realms/other", null),
+                appId = NativePushValidation.DEFAULT_APP_ID,
+                pushkey = validFcmToken,
+                coreDeviceId = otherDeviceId,
+                issuer = "https://id.kodera.test/realms/other",
+                corePending = true,
+                matrixPending = false,
+                createdAtMs = nowMs,
+            )
+            store.enqueue(coreOnly)
+            store.enqueue(bothLegs)
+            store.enqueue(otherIssuer)
+            assertEquals(2, store.supersedeCoreCleanup("https://id.kodera.test/realms/acme", deviceId))
+            val remaining = store.pending()
+            assertEquals(2, remaining.size)
+            val remainingBoth = remaining.single { it.id == bothLegs.id }
+            assertFalse("Core leg must be superseded", remainingBoth.corePending)
+            assertTrue("Independent Matrix leg must be preserved", remainingBoth.matrixPending)
+            val remainingOther = remaining.single { it.id == otherIssuer.id }
+            assertTrue("Unrelated issuer/device cleanup must be untouched", remainingOther.corePending)
         } finally {
             dir.deleteRecursively()
         }

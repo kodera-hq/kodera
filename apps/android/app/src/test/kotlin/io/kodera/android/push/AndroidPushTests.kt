@@ -1570,6 +1570,395 @@ class AndroidPushTests {
         }
     }
 
+    @Test
+    fun unifiedPushNewEndpointSendsMessageAckPersistsPendingBeforeListenerAndRegisterSetsShareIdentityOnApi34() {
+        val root = Files.createTempDirectory("kodera-up-r3-ack").toFile()
+        try {
+            val stateStore = PushStateStore(SessionStorage.pushStateFile(root), SoftwareKeys())
+            val sentBroadcasts = CopyOnWriteArrayList<Intent>()
+            val registerOptions = CopyOnWriteArrayList<android.os.Bundle?>()
+            var pendingAtListenerTime: String? = null
+
+            val transport = UnifiedPushTransport(
+                context = context,
+                stateStore = stateStore,
+                broadcastSender = { sentBroadcasts += it },
+                distributorResolver = { listOf(UnifiedPushDistributorInfo("io.heckel.ntfy", ntfyCertSha256)) },
+                registerBroadcastSender = { intent, options ->
+                    sentBroadcasts += intent
+                    registerOptions += options
+                },
+            )
+            transport.start(object : AndroidPushTransportListener {
+                override fun onEndpointRegistered(registration: PushEndpointRegistration) {
+                    // Pending endpoint MUST already be persisted durably BEFORE the listener runs!
+                    pendingAtListenerTime = stateStore.loadStrict().pendingEndpoint
+                }
+                override fun onEndpointUnregistered(reason: String?) = Unit
+                override fun onWakeupReceived(wakeup: Dec3WakeupPayload) = Unit
+            })
+
+            // 1. REGISTER on API 34 attaches BroadcastOptions with shareIdentityEnabled = true!
+            assertTrue(transport.register())
+            assertEquals(1, registerOptions.size)
+            val opts = registerOptions[0]
+            assertNotNull("API 34+ REGISTER must supply BroadcastOptions bundle", opts)
+            assertFalse("BroadcastOptions bundle must be non-empty", opts!!.isEmpty)
+            val boundToken = checkNotNull(stateStore.loadStrict().unifiedPushInstanceToken)
+
+            // 2. Live NEW_ENDPOINT with messageIdentifier sends MESSAGE_ACK AND persists pendingEndpoint BEFORE listener!
+            val newEndpointIntent = Intent(UnifiedPushTransport.ACTION_NEW_ENDPOINT).apply {
+                putExtra(UnifiedPushTransport.EXTRA_TOKEN, boundToken)
+                putExtra(UnifiedPushTransport.EXTRA_ENDPOINT, validUpEndpoint)
+                putExtra(UnifiedPushTransport.EXTRA_MESSAGE_IDENTIFIER, "ep-ack-99")
+            }
+            assertTrue(transport.handleBroadcast(newEndpointIntent))
+            assertEquals("Pending endpoint persisted BEFORE listener invocation", validUpEndpoint, pendingAtListenerTime)
+            val ack = sentBroadcasts.last()
+            assertEquals(UnifiedPushTransport.ACTION_DISTRIBUTOR_MESSAGE_ACK, ack.action)
+            assertEquals("io.heckel.ntfy", ack.`package`)
+            assertEquals(boundToken, ack.getStringExtra(UnifiedPushTransport.EXTRA_TOKEN))
+            assertEquals("ep-ack-99", ack.getStringExtra(UnifiedPushTransport.EXTRA_MESSAGE_ID))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun reconcilePushIfPermittedDoesNotSupersedeConcurrentNewerEndpointAndDoesNotEraseNewerPendingRotation() {
+        val root = Files.createTempDirectory("kodera-push-r3-reconcile").toFile()
+        val orgCommunity = MemberOrganisation(orgCommunityId, "community", "Community", "community", "member", "active")
+        val stateStore = PushStateStore(SessionStorage.pushStateFile(root), SoftwareKeys())
+        val store = InMemoryOidcSessionStore()
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, FakeBackend())
+        val manualWorkers = ArrayDeque<Runnable>()
+        val controlledWorkers = Executor { task -> manualWorkers.addLast(task) }
+        val immediateMain = Executor { it.run() }
+        val corePuts = CopyOnWriteArrayList<String>()
+        var rotatePendingMidFlight = false
+
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediateMain,
+            onMainThread = { true },
+            workers = controlledWorkers,
+            fetchMember = {
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
+            },
+            fetchWorkspace = { _, orgId ->
+                WorkspaceOutcome.Loaded(
+                    WorkspaceSnapshot(
+                        organisationId = orgId,
+                        state = WorkspaceState.INITIALISED,
+                        setup = WorkspaceSetup(WorkspaceSetupState.READY, null),
+                        canInitialise = false,
+                        id = "77777777-7777-4777-8777-777777777777",
+                        categories = emptyList(),
+                        uncategorisedChannels = emptyList(),
+                    )
+                )
+            },
+            sessionStateDir = SessionStorage.sessionDirectory(root),
+            pushStateStore = stateStore,
+            registerNativePush = { _, _, payload ->
+                corePuts += payload.canonicalPushkey
+                if (rotatePendingMidFlight) {
+                    rotatePendingMidFlight = false
+                    // Simulate a newer NEW_ENDPOINT arriving while endpoint A's PUT is in flight!
+                    stateStore.update { prev ->
+                        prev.copy(
+                            pendingTransport = NativePushTransport.UNIFIED_PUSH.wireValue,
+                            pendingEndpoint = validUpEndpoint2,
+                            pendingUnregister = false,
+                        )
+                    }
+                }
+            },
+        )
+        fun drainAll() {
+            while (manualWorkers.isNotEmpty()) {
+                manualWorkers.removeFirst().run()
+            }
+        }
+        try {
+            controller.onForeground()
+            controller.start()
+            drainAll()
+            controller.signIn(issuerCommunity, orgCommunityId, "community")
+            drainAll()
+
+            // Seed persisted pending endpoint A, queue reconcilePushIfPermitted, THEN BEFORE draining
+            // queue a newer registerNativePushEndpoint(B): reconcile MUST NOT supersede B!
+            stateStore.update { prev ->
+                prev.copy(
+                    pendingTransport = NativePushTransport.UNIFIED_PUSH.wireValue,
+                    pendingEndpoint = validUpEndpoint,
+                )
+            }
+            var reconcileResult: Boolean? = null
+            var registerBResult: Boolean? = null
+            controller.reconcilePushIfPermitted(notificationsPermitted = true) { reconcileResult = it }
+            controller.registerNativePushEndpoint(PushEndpointRegistration.UnifiedPush(validUpEndpoint2)) { registerBResult = it }
+            drainAll()
+
+            assertEquals("Queued reconcile must yield to newer registerNativePushEndpoint", false, reconcileResult)
+            assertEquals(true, registerBResult)
+            assertEquals("Only newer endpoint B should be PUT on Core", listOf(validUpEndpoint2), corePuts.toList())
+
+            // Now prove that when endpoint A succeeds while newer endpoint B arrived mid-flight in PushStateStore,
+            // A's completion MUST NOT erase B's pendingEndpoint!
+            corePuts.clear()
+            stateStore.update { prev ->
+                prev.copy(
+                    pendingTransport = NativePushTransport.UNIFIED_PUSH.wireValue,
+                    pendingEndpoint = validUpEndpoint,
+                )
+            }
+            rotatePendingMidFlight = true
+            controller.registerNativePushEndpoint(PushEndpointRegistration.UnifiedPush(validUpEndpoint))
+            drainAll()
+            assertEquals(
+                "Completion of endpoint A must preserve newer mid-flight pendingEndpoint B",
+                validUpEndpoint2,
+                stateStore.loadStrict().pendingEndpoint,
+            )
+        } finally {
+            controller.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rollbackReRegistrationSupersedesDeferredCoreDeleteAndSignInAdditionalSpaceDeletesBeforeRetirement() {
+        val root = Files.createTempDirectory("kodera-push-r3-rollback-signin").toFile()
+        val orgCommunity = MemberOrganisation(orgCommunityId, "community", "Community", "community", "member", "active")
+        val orgBeta = MemberOrganisation(orgBetaId, "beta-corp", "Beta Corp", "beta-sa", "member", "active")
+        val stateStore = PushStateStore(SessionStorage.pushStateFile(root), SoftwareKeys())
+        val cleanupStore = PushCleanupStore(SessionStorage.pushCleanupDirectory(root), SoftwareKeys(), LoopbackPolicy.REFUSE)
+        val store = InMemoryOidcSessionStore()
+        val failAuthorize = AtomicBoolean(false)
+        val backend = object : AuthorizationBackend {
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant {
+                if (failAuthorize.get()) throw io.kodera.android.client.SignInException(io.kodera.android.client.SignInFailure.CANCELLED)
+                return StoredGrant(issuer.issuer, "grant-${issuer.realm}", subject = "sub-${issuer.realm}")
+            }
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) = FreshToken("tok-${grant.state}", grant)
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+            override fun authenticatedSubject(grant: StoredGrant): String = "sub-${grant.state}"
+        }
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, backend)
+        val immediate = Executor { it.run() }
+
+        val corePuts = CopyOnWriteArrayList<Pair<String?, String>>()
+        val coreDeleteLiveChecks = CopyOnWriteArrayList<Pair<String?, Boolean>>()
+        val coreDeleteShouldFail = AtomicBoolean(false)
+
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediate,
+            onMainThread = { true },
+            workers = immediate,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", orgs))
+            },
+            fetchWorkspace = { _, orgId ->
+                WorkspaceOutcome.Loaded(
+                    WorkspaceSnapshot(
+                        organisationId = orgId,
+                        state = WorkspaceState.INITIALISED,
+                        setup = WorkspaceSetup(WorkspaceSetupState.READY, null),
+                        canInitialise = false,
+                        id = "77777777-7777-4777-8777-777777777777",
+                        categories = emptyList(),
+                        uncategorisedChannels = emptyList(),
+                    )
+                )
+            },
+            sessionStateDir = SessionStorage.sessionDirectory(root),
+            pushStateStore = stateStore,
+            pushCleanupStore = cleanupStore,
+            registerNativePush = { _, devId, _ ->
+                corePuts += service.captureAcceptedOwner()?.session?.issuer to devId
+            },
+            revokePush = { coordinator, _ ->
+                if (coreDeleteShouldFail.get()) throw RuntimeException("offline")
+                val reqField = coordinator.javaClass.getDeclaredField("requester")
+                reqField.isAccessible = true
+                val requester = reqField.get(coordinator) as CoreRequester
+                val tokensField = requester.javaClass.getDeclaredField("tokens")
+                tokensField.isAccessible = true
+                val tokenProvider = tokensField.get(requester) as io.kodera.android.client.AccessTokenProvider
+                val live = runCatching { tokenProvider.accessToken(forceRefresh = false) }.isSuccess
+                coreDeleteLiveChecks += service.captureAcceptedOwner()?.session?.issuer to live
+            },
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            controller.signIn(issuerCommunity, orgCommunityId, "community")
+            controller.registerNativePushEndpoint(PushEndpointRegistration.UnifiedPush(validUpEndpoint))
+            assertEquals(1, corePuts.size)
+
+            // 1. signInAdditionalSpace to Beta (succeeds): Core DELETE for Community MUST run BEFORE owner retirement!
+            controller.signInAdditionalSpace(issuerBeta, orgBetaId, "beta-corp")
+            assertEquals("signInAdditionalSpace must delete departing issuer Core push with live owner", 1, coreDeleteLiveChecks.size)
+            assertEquals(issuerCommunity to true, coreDeleteLiveChecks[0])
+            assertTrue("Destination Beta push provisioned after signInAdditionalSpace", corePuts.any { it.first == issuerBeta })
+
+            // 2. Dedicated-issuer switch to expired Community while Core DELETE fails transiently ->
+            //    Rollback re-reconciles Beta -> supersedes deferred Core DELETE so retrySignOuts() NEVER deletes Beta!
+            store.wipe(issuerCommunity)
+            val communitySpace = controller.knownSpaces.first { it.organisationId == orgCommunityId }
+            coreDeleteShouldFail.set(true)
+            controller.requestSwitchSpace(communitySpace)
+            assertNotNull(controller.pendingSpaceReauth)
+            assertTrue(
+                "Deferred Core DELETE for Beta must be superseded on rollback re-registration",
+                cleanupStore.pending().none { it.issuer == issuerBeta && it.corePending },
+            )
+            // Network returns and retrySignOuts() runs: ZERO Core DELETEs should fire for restored Beta!
+            coreDeleteShouldFail.set(false)
+            val deletesBeforeRetry = coreDeleteLiveChecks.size
+            controller.retrySignOuts()
+            assertEquals("Superseding prevents delayed replay from revoking restored Beta push", deletesBeforeRetry, coreDeleteLiveChecks.size)
+
+            // 3. Cancelled interactive signInAdditionalSpace back to Community restores Beta's push!
+            failAuthorize.set(true)
+            val putsBeforeCancelledSignIn = corePuts.size
+            controller.signInAdditionalSpace(issuerCommunity, orgCommunityId, "community")
+            assertTrue("Cancelled signInAdditionalSpace must restore previous space push", corePuts.size > putsBeforeCancelledSignIn && corePuts.last().first == issuerBeta)
+        } finally {
+            controller.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun signOutAndColdRecoveryPreserveRecoveryObligationWhenEnqueueOrStateWipeFails() {
+        val root = Files.createTempDirectory("kodera-push-r3-fail-closed").toFile()
+        val orgCommunity = MemberOrganisation(orgCommunityId, "community", "Community", "community", "member", "active")
+        val realKeys = SoftwareKeys()
+        var cleanupKeysBroken = false
+        val flakyCleanupKeys = object : SessionKeys {
+            override fun existing(): SecretKey? {
+                if (cleanupKeysBroken) throw IllegalStateException("keystore down")
+                return realKeys.existing()
+            }
+            override fun getOrCreate(): SecretKey {
+                if (cleanupKeysBroken) throw IllegalStateException("keystore down")
+                return realKeys.getOrCreate()
+            }
+            override fun destroy() = realKeys.destroy()
+        }
+        val stateStore = PushStateStore(SessionStorage.pushStateFile(root), SoftwareKeys())
+        val cleanupStore = PushCleanupStore(SessionStorage.pushCleanupDirectory(root), flakyCleanupKeys, LoopbackPolicy.REFUSE)
+        val store = InMemoryOidcSessionStore()
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, FakeBackend())
+        val immediate = Executor { it.run() }
+
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediate,
+            onMainThread = { true },
+            workers = immediate,
+            fetchMember = {
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
+            },
+            fetchWorkspace = { _, orgId ->
+                WorkspaceOutcome.Loaded(
+                    WorkspaceSnapshot(
+                        organisationId = orgId,
+                        state = WorkspaceState.INITIALISED,
+                        setup = WorkspaceSetup(WorkspaceSetupState.READY, null),
+                        canInitialise = false,
+                        id = "77777777-7777-4777-8777-777777777777",
+                        categories = emptyList(),
+                        uncategorisedChannels = emptyList(),
+                    )
+                )
+            },
+            sessionStateDir = SessionStorage.sessionDirectory(root),
+            pushStateStore = stateStore,
+            pushCleanupStore = cleanupStore,
+            registerNativePush = { _, _, _ -> },
+            revokePush = { _, _ -> throw RuntimeException("offline") },
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            controller.signIn(issuerCommunity, orgCommunityId, "community")
+            controller.registerNativePushEndpoint(PushEndpointRegistration.UnifiedPush(validUpEndpoint))
+
+            // 1. Both enqueue (Keystore down) AND direct Core DELETE (offline) fail during signOut():
+            //    MUST preserve push-device-id.txt, unwiped recovery marker, notice, and signOutFinishing!
+            cleanupKeysBroken = true
+            controller.signOut()
+            assertEquals(SessionPhase.SignedOut, controller.phase)
+            assertTrue(
+                "push-device-id.txt must be preserved when enqueue & direct delete both fail",
+                SessionStorage.pushDeviceIdFile(SessionStorage.sessionDirectory(root)).isFile,
+            )
+            assertTrue(
+                "Recovery marker must remain on disk when cleanup obligation was not persisted",
+                SessionStorage.unwipedMarkerFile(SessionStorage.sessionDirectory(root)).isFile,
+            )
+            assertEquals(R.string.session_not_wiped, controller.notice)
+            assertTrue(controller.signOutFinishing)
+            controller.close()
+
+            // 2. Cold recovery when PushStateStore.wipe() returns false (simulate non-empty directory at push-state.bin path):
+            //    MUST propagate wipe() == false and preserve the unwiped recovery marker!
+            cleanupKeysBroken = false
+            val pushStatePath = SessionStorage.pushStateFile(root)
+            pushStatePath.delete()
+            pushStatePath.mkdirs()
+            File(pushStatePath, "blocker").writeText("cannot-delete-dir")
+            assertFalse("Sanity: wipe() returns false for non-empty directory", stateStore.wipe())
+
+            val coldController = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = KoderaSignInService(config, store, FakeBackend()),
+                main = immediate,
+                onMainThread = { true },
+                workers = immediate,
+                sessionStateDir = SessionStorage.sessionDirectory(root),
+                pushStateStore = stateStore,
+                pushCleanupStore = cleanupStore,
+                revokePush = { _, _ -> },
+            )
+            try {
+                coldController.start()
+                assertEquals(SessionPhase.SignedOut, coldController.phase)
+                assertTrue(
+                    "Recovery marker must stay intact when PushStateStore.wipe() returns false",
+                    SessionStorage.unwipedMarkerFile(SessionStorage.sessionDirectory(root)).isFile,
+                )
+                assertEquals(R.string.session_not_wiped, coldController.notice)
+            } finally {
+                coldController.close()
+                pushStatePath.deleteRecursively()
+            }
+        } finally {
+            controller.close()
+            root.deleteRecursively()
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long = 5_000L, condition: () -> Boolean) {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (!condition()) {
