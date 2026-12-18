@@ -88,7 +88,7 @@ public struct KnownSpace: Equatable, Hashable, Identifiable, Sendable {
         try? OidcIssuerKey.canonicalize(issuer, loopback: loopback)
     }
 
-    public func spaceKey(loopback: LoopbackPolicy = .admitForDevelopment) -> String? {
+    public func spaceKey(loopback: LoopbackPolicy = .refuse) -> String? {
         guard let canonical = canonicalIssuer(loopback: loopback) else { return nil }
         return Self.makeSpaceKey(canonicalIssuer: canonical, organisationId: organisationId)
     }
@@ -130,19 +130,23 @@ public struct KnownSpaceDirectory: Equatable, Sendable {
     public let signedOutSpaceKeys: Set<String>
     /// Independent issuer inventory preserved even if spaces are trimmed or transiently empty.
     public let knownIssuers: Set<String>
+    /// Durable set of canonical issuers whose local OIDC wipe failed and must stay ineligible until wiped.
+    public let pendingRetireIssuers: Set<String>
 
     public init(
         activeIssuer: String? = nil,
         activeOrganisationId: String? = nil,
         spaces: [KnownSpace] = [],
         signedOutSpaceKeys: Set<String> = [],
-        knownIssuers: Set<String> = []
+        knownIssuers: Set<String> = [],
+        pendingRetireIssuers: Set<String> = []
     ) {
         self.activeIssuer = activeIssuer
         self.activeOrganisationId = activeOrganisationId
         self.spaces = spaces
         self.signedOutSpaceKeys = signedOutSpaceKeys
         self.knownIssuers = knownIssuers
+        self.pendingRetireIssuers = pendingRetireIssuers
     }
 
     public func updating(
@@ -150,14 +154,16 @@ public struct KnownSpaceDirectory: Equatable, Sendable {
         activeOrganisationId: String?? = nil,
         spaces: [KnownSpace]? = nil,
         signedOutSpaceKeys: Set<String>? = nil,
-        knownIssuers: Set<String>? = nil
+        knownIssuers: Set<String>? = nil,
+        pendingRetireIssuers: Set<String>? = nil
     ) -> KnownSpaceDirectory {
         KnownSpaceDirectory(
             activeIssuer: activeIssuer ?? self.activeIssuer,
             activeOrganisationId: activeOrganisationId ?? self.activeOrganisationId,
             spaces: spaces ?? self.spaces,
             signedOutSpaceKeys: signedOutSpaceKeys ?? self.signedOutSpaceKeys,
-            knownIssuers: knownIssuers ?? self.knownIssuers
+            knownIssuers: knownIssuers ?? self.knownIssuers,
+            pendingRetireIssuers: pendingRetireIssuers ?? self.pendingRetireIssuers
         )
     }
 }
@@ -252,27 +258,26 @@ public enum OidcIssuerKey {
 
         let portSegment: String
         if scheme == "https" {
-            do {
-                try IssuerAdmission.validateOrigin("https://\(host)", loopback: loopback)
-            } catch {
-                throw .invalidIssuer
-            }
             if let explicitPort, explicitPort != 443 {
                 portSegment = ":\(explicitPort)"
             } else {
                 portSegment = ""
             }
-        } else {
-            guard loopback == .admitForDevelopment else { throw .invalidIssuer }
-            let effectivePort = explicitPort ?? 80
+            // Validate the full normalized origin (including any non-443 port) against IssuerAdmission
+            // so OidcIssuerKey never accepts an origin that IssuerAdmission would reject.
             do {
-                try IssuerAdmission.validateOrigin("http://\(host):\(effectivePort)", loopback: loopback)
+                try IssuerAdmission.validateOrigin("https://\(host)\(portSegment)", loopback: loopback)
             } catch {
                 throw .invalidIssuer
             }
-            // Always retain explicit port for development loopback origins so canonicalized
-            // issuers match IssuerAdmission (`http://host:PORT`).
-            portSegment = ":\(effectivePort)"
+        } else {
+            guard loopback == .admitForDevelopment, let explicitPort else { throw .invalidIssuer }
+            do {
+                try IssuerAdmission.validateOrigin("http://\(host):\(explicitPort)", loopback: loopback)
+            } catch {
+                throw .invalidIssuer
+            }
+            portSegment = ":\(explicitPort)"
         }
 
         guard rawPath.hasPrefix("/"), !rawPath.contains("//") else {
@@ -360,27 +365,53 @@ public protocol MultiIssuerTokenStore: Sendable {
     /// while preserving an independent complete `knownIssuers` inventory.
     func saveKnownSpaces(_ directory: KnownSpaceDirectory) throws(MultiIssuerStoreFailure)
 
+    /// Persists non-authoritative space metadata while preserving the store-owned `activeIssuer`
+    /// and `pendingRetireIssuers` (single-writer invariant for `activeIssuer`).
+    func updateKnownSpacesMetadata(
+        spaces: [KnownSpace],
+        signedOutSpaceKeys: Set<String>,
+        knownIssuers: Set<String>,
+        activeOrganisationId: String?,
+        forIssuer issuer: String?
+    ) throws(MultiIssuerStoreFailure)
+
+    /// Durably records the set of canonical issuers whose local wipe failed so relaunches keep them fenced.
+    func setPendingRetireIssuers(_ issuers: Set<String>) throws(MultiIssuerStoreFailure)
+
     /// Returns the set of canonical issuers currently known to have stored grants.
     func storedIssuers() -> Set<String>
 }
 
 // MARK: - Strict JSON Codecs (Envelope + KnownSpaceDirectory)
 
+struct OidcEnvelope: Codable, Equatable, Sendable {
+    let version: Int
+    let issuer: String
+    let state: Data
+}
+
 enum OidcEnvelopeCodec {
-    static func extractIssuer(_ data: Data) -> String? {
+    static func decode(_ data: Data) throws(MultiIssuerStoreFailure) -> OidcEnvelope {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(object.keys) == ["version", "issuer", "state"],
               let version = object["version"] as? Int, version == 1,
-              let issuer = object["issuer"] as? String else {
-            return nil
+              let issuer = object["issuer"] as? String, !issuer.isEmpty,
+              let envelope = try? JSONDecoder().decode(OidcEnvelope.self, from: data),
+              envelope.version == 1, envelope.issuer == issuer else {
+            throw .invalidEnvelope
         }
-        return issuer
+        return envelope
+    }
+
+    static func extractIssuer(_ data: Data) -> String? {
+        try? decode(data).issuer
     }
 }
 
 enum KnownSpaceDirectoryCodec {
     private static let allowedRootKeys: Set<String> = [
-        "version", "activeIssuer", "activeOrganisationId", "spaces", "signedOutSpaceKeys", "knownIssuers",
+        "version", "activeIssuer", "activeOrganisationId", "spaces", "signedOutSpaceKeys",
+        "knownIssuers", "pendingRetireIssuers",
     ]
     private static let allowedSpaceKeys: Set<String> = [
         "organisationId", "slug", "name", "issuer", "realm",
@@ -410,6 +441,13 @@ enum KnownSpaceDirectoryCodec {
         }
         let boundedIssuers = Array(canonicalIssuers.sorted().prefix(KnownSpaceDirectory.maxKnownIssuers))
         let boundedSignedOut = Array(directory.signedOutSpaceKeys.sorted().prefix(KnownSpaceDirectory.maxSignedOutSpaceKeys))
+        var canonicalPendingRetire = Set<String>()
+        for raw in directory.pendingRetireIssuers {
+            if let canonical = try? OidcIssuerKey.canonicalize(raw, loopback: loopback) {
+                canonicalPendingRetire.insert(canonical)
+            }
+        }
+        let boundedPendingRetire = Array(canonicalPendingRetire.sorted().prefix(KnownSpaceDirectory.maxKnownIssuers))
 
         var root: [String: Any] = [
             "version": 1,
@@ -428,6 +466,7 @@ enum KnownSpaceDirectoryCodec {
             },
             "signedOutSpaceKeys": boundedSignedOut,
             "knownIssuers": boundedIssuers,
+            "pendingRetireIssuers": boundedPendingRetire,
         ]
         if let activeIssuer {
             root["activeIssuer"] = activeIssuer
@@ -520,12 +559,23 @@ enum KnownSpaceDirectoryCodec {
         }
         let boundedIssuers = Set(knownIssuers.sorted().prefix(KnownSpaceDirectory.maxKnownIssuers))
 
+        var pendingRetire = Set<String>()
+        if let rawPending = root["pendingRetireIssuers"] as? [Any] {
+            for item in rawPending where pendingRetire.count < KnownSpaceDirectory.maxKnownIssuers {
+                if let raw = item as? String,
+                   let canonical = try? OidcIssuerKey.canonicalize(raw, loopback: loopback) {
+                    pendingRetire.insert(canonical)
+                }
+            }
+        }
+
         return KnownSpaceDirectory(
             activeIssuer: activeIssuer,
             activeOrganisationId: activeOrganisationId,
             spaces: orderedSpaces,
             signedOutSpaceKeys: signedOutKeys,
-            knownIssuers: boundedIssuers
+            knownIssuers: boundedIssuers,
+            pendingRetireIssuers: pendingRetire
         )
     }
 }
@@ -611,17 +661,23 @@ public final class KeychainMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
                 throw failure
             }
             guard let legacyBytes else { return }
-            guard let rawIssuer = OidcEnvelopeCodec.extractIssuer(legacyBytes) else {
-                throw .invalidEnvelope
+            let canonical: String
+            do throws(MultiIssuerStoreFailure) {
+                let decoded = try OidcEnvelopeCodec.decode(legacyBytes)
+                canonical = try OidcIssuerKey.canonicalize(decoded.issuer, loopback: loopback)
+            } catch {
+                // Permanently corrupt/uncanonicalizable legacy item: wipe ONLY the corrupt legacy copy
+                // so launch does not loop forever on every start.
+                try? legacyStore.wipe()
+                return
             }
-            let canonical = try OidcIssuerKey.canonicalize(rawIssuer, loopback: loopback)
             let targetStore = item(issuerAccountKey(canonical))
 
             let targetAlreadyValid: Bool
             do throws(TokenStoreFailure) {
                 if let existingBytes = try targetStore.load(),
-                   let existingIssuer = OidcEnvelopeCodec.extractIssuer(existingBytes),
-                   (try? OidcIssuerKey.canonicalize(existingIssuer, loopback: loopback)) == canonical {
+                   let existingEnvelope = try? OidcEnvelopeCodec.decode(existingBytes),
+                   (try? OidcIssuerKey.canonicalize(existingEnvelope.issuer, loopback: loopback)) == canonical {
                     targetAlreadyValid = true
                 } else {
                     targetAlreadyValid = false
@@ -633,10 +689,14 @@ public final class KeychainMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
             }
 
             if !targetAlreadyValid {
-                // Write replacement and read back to verify BEFORE retiring legacy!
+                // Write replacement and read back + decode typed envelope (verifying `state: Data`)
+                // BEFORE retiring legacy!
                 do throws(TokenStoreFailure) {
                     try targetStore.save(legacyBytes)
-                    guard let verified = try targetStore.load(), verified == legacyBytes else {
+                    guard let verified = try targetStore.load(),
+                          verified == legacyBytes,
+                          let verifiedEnvelope = try? OidcEnvelopeCodec.decode(verified),
+                          (try? OidcIssuerKey.canonicalize(verifiedEnvelope.issuer, loopback: loopback)) == canonical else {
                         throw .keychain(errSecVerifyFailed)
                     }
                 } catch {
@@ -696,11 +756,9 @@ public final class KeychainMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
             } catch {
                 throw MultiIssuerStoreFailure.fromKeychain(error)
             }
-            if case let .loaded(currentDir) = loadKnownSpacesCheckedLocked(),
-               !currentDir.knownIssuers.contains(canonical) {
-                try? saveDirectoryLocked(currentDir.updating(knownIssuers: currentDir.knownIssuers.union([canonical])))
-            } else if case .absent = loadKnownSpacesCheckedLocked() {
-                try? saveDirectoryLocked(KnownSpaceDirectory(knownIssuers: [canonical]))
+            let currentDir = try loadDirectoryOrEmptyPropagatingTransientLocked()
+            if !currentDir.knownIssuers.contains(canonical) {
+                try saveDirectoryLocked(currentDir.updating(knownIssuers: currentDir.knownIssuers.union([canonical])))
             }
         }
     }
@@ -922,7 +980,55 @@ public final class KeychainMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
             for stored in currentStored {
                 mergedIssuers.insert(stored)
             }
-            try saveDirectoryLocked(directory.updating(knownIssuers: mergedIssuers))
+            let existingPending = (try? loadDirectoryOrEmptyPropagatingTransientLocked().pendingRetireIssuers) ?? []
+            try saveDirectoryLocked(directory.updating(
+                knownIssuers: mergedIssuers,
+                pendingRetireIssuers: directory.pendingRetireIssuers.union(existingPending)
+            ))
+        }
+    }
+
+    public func updateKnownSpacesMetadata(
+        spaces: [KnownSpace],
+        signedOutSpaceKeys: Set<String>,
+        knownIssuers: Set<String>,
+        activeOrganisationId: String?,
+        forIssuer issuer: String?
+    ) throws(MultiIssuerStoreFailure) {
+        try lock.withTypedLock { () throws(MultiIssuerStoreFailure) in
+            let currentDir = try loadDirectoryOrEmptyPropagatingTransientLocked()
+            let currentStored = storedIssuersLocked()
+            var mergedIssuers = knownIssuers
+            for stored in currentStored { mergedIssuers.insert(stored) }
+            let canonicalForIssuer = issuer.flatMap { try? OidcIssuerKey.canonicalize($0, loopback: loopback) }
+            let nextActiveOrg: String?
+            if let canonicalForIssuer, currentDir.activeIssuer == canonicalForIssuer {
+                nextActiveOrg = activeOrganisationId
+            } else {
+                nextActiveOrg = currentDir.activeOrganisationId
+            }
+            // Single-writer invariant: ALWAYS preserve stored `activeIssuer` and `pendingRetireIssuers`.
+            let nextDir = currentDir.updating(
+                activeOrganisationId: .some(nextActiveOrg),
+                spaces: spaces,
+                signedOutSpaceKeys: signedOutSpaceKeys,
+                knownIssuers: mergedIssuers
+            )
+            try saveDirectoryLocked(nextDir)
+        }
+    }
+
+    public func setPendingRetireIssuers(_ issuers: Set<String>) throws(MultiIssuerStoreFailure) {
+        try lock.withTypedLock { () throws(MultiIssuerStoreFailure) in
+            let currentDir = try loadDirectoryOrEmptyPropagatingTransientLocked()
+            var canonicalSet = Set<String>()
+            for raw in issuers {
+                if let canonical = try? OidcIssuerKey.canonicalize(raw, loopback: loopback) {
+                    canonicalSet.insert(canonical)
+                }
+            }
+            guard currentDir.pendingRetireIssuers != canonicalSet else { return }
+            try saveDirectoryLocked(currentDir.updating(pendingRetireIssuers: canonicalSet))
         }
     }
 
@@ -1037,12 +1143,16 @@ public final class InMemoryMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
                 throw failure
             }
             guard let bytes else { return }
-            guard let rawIssuer = OidcEnvelopeCodec.extractIssuer(bytes) else {
-                throw .invalidEnvelope
+            let canonical: String
+            do throws(MultiIssuerStoreFailure) {
+                let decoded = try OidcEnvelopeCodec.decode(bytes)
+                canonical = try OidcIssuerKey.canonicalize(decoded.issuer, loopback: loopback)
+            } catch {
+                try? legacyStore.wipe()
+                return
             }
-            let canonical = try OidcIssuerKey.canonicalize(rawIssuer, loopback: loopback)
             let existing = grants[canonical]
-            if existing == nil || existing.flatMap(OidcEnvelopeCodec.extractIssuer).flatMap({
+            if existing == nil || existing.flatMap({ try? OidcEnvelopeCodec.decode($0).issuer }).flatMap({
                 try? OidcIssuerKey.canonicalize($0, loopback: loopback)
             }) != canonical {
                 grants[canonical] = bytes
@@ -1194,7 +1304,52 @@ public final class InMemoryMultiIssuerTokenStore: MultiIssuerTokenStore, @unchec
             let decoded = try KnownSpaceDirectoryCodec.decode(encoded, loopback: loopback)
             var mergedIssuers = decoded.knownIssuers
             for key in grants.keys { mergedIssuers.insert(key) }
-            self.directory = decoded.updating(knownIssuers: Set(mergedIssuers.sorted().prefix(KnownSpaceDirectory.maxKnownIssuers)))
+            let mergedPending = decoded.pendingRetireIssuers.union(self.directory.pendingRetireIssuers)
+            self.directory = decoded.updating(
+                knownIssuers: Set(mergedIssuers.sorted().prefix(KnownSpaceDirectory.maxKnownIssuers)),
+                pendingRetireIssuers: mergedPending
+            )
+        }
+    }
+
+    public func updateKnownSpacesMetadata(
+        spaces: [KnownSpace],
+        signedOutSpaceKeys: Set<String>,
+        knownIssuers: Set<String>,
+        activeOrganisationId: String?,
+        forIssuer issuer: String?
+    ) throws(MultiIssuerStoreFailure) {
+        try lock.withTypedLock { () throws(MultiIssuerStoreFailure) in
+            let currentDir = self.directory
+            var mergedIssuers = knownIssuers
+            for key in grants.keys { mergedIssuers.insert(key) }
+            let canonicalForIssuer = issuer.flatMap { try? OidcIssuerKey.canonicalize($0, loopback: loopback) }
+            let nextActiveOrg: String?
+            if let canonicalForIssuer, currentDir.activeIssuer == canonicalForIssuer {
+                nextActiveOrg = activeOrganisationId
+            } else {
+                nextActiveOrg = currentDir.activeOrganisationId
+            }
+            let candidate = currentDir.updating(
+                activeOrganisationId: .some(nextActiveOrg),
+                spaces: spaces,
+                signedOutSpaceKeys: signedOutSpaceKeys,
+                knownIssuers: mergedIssuers
+            )
+            let encoded = try KnownSpaceDirectoryCodec.encode(candidate, loopback: loopback)
+            self.directory = try KnownSpaceDirectoryCodec.decode(encoded, loopback: loopback)
+        }
+    }
+
+    public func setPendingRetireIssuers(_ issuers: Set<String>) throws(MultiIssuerStoreFailure) {
+        try lock.withTypedLock { () throws(MultiIssuerStoreFailure) in
+            var canonicalSet = Set<String>()
+            for raw in issuers {
+                if let canonical = try? OidcIssuerKey.canonicalize(raw, loopback: loopback) {
+                    canonicalSet.insert(canonical)
+                }
+            }
+            self.directory = self.directory.updating(pendingRetireIssuers: canonicalSet)
         }
     }
 
@@ -1244,7 +1399,13 @@ public final class KnownSpaceDirectoryPersistenceQueue: @unchecked Sendable {
                 }
                 guard shouldWrite else { return false }
                 do {
-                    try store.saveKnownSpaces(directory)
+                    try store.updateKnownSpacesMetadata(
+                        spaces: directory.spaces,
+                        signedOutSpaceKeys: directory.signedOutSpaceKeys,
+                        knownIssuers: directory.knownIssuers,
+                        activeOrganisationId: directory.activeOrganisationId,
+                        forIssuer: directory.activeIssuer
+                    )
                     return true
                 } catch {
                     return false
@@ -1272,4 +1433,3 @@ public final class KnownSpaceDirectoryPersistenceQueue: @unchecked Sendable {
         await pending?.value
     }
 }
-

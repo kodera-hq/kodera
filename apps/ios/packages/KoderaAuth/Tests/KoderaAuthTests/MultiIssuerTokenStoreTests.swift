@@ -297,7 +297,8 @@ final class MultiIssuerTokenStoreTests: XCTestCase {
         _ = await t1.value
         let ok2 = await t2.value
         XCTAssertTrue(ok2)
-        XCTAssertEqual(store.loadKnownSpaces().activeIssuer, Self.acmeIssuer)
+        XCTAssertEqual(store.loadKnownSpaces().knownIssuers, [Self.communityIssuer, Self.acmeIssuer])
+        XCTAssertNil(store.loadKnownSpaces().activeIssuer, "Metadata queue must never invent/overwrite store-owned activeIssuer")
 
         // Raise sign-out deletion barrier and confirm stale pre-barrier enqueue is rejected
         queue.raiseSignOutDeletionBarrier()
@@ -432,7 +433,7 @@ final class MultiIssuerTokenStoreTests: XCTestCase {
             // Allow pre-checks (1..4), reject final post-setActiveIssuer check!
             counter.next() < 5
         }
-        XCTAssertEqual(rejected, .reauthRequired)
+        XCTAssertEqual(rejected, .superseded)
         XCTAssertEqual(multi.activeIssuer(), Self.acmeIssuer)
         XCTAssertEqual(multi.loadKnownSpaces().activeOrganisationId, "org-acme")
     }
@@ -469,5 +470,134 @@ final class MultiIssuerTokenStoreTests: XCTestCase {
         XCTAssertTrue(multi.hasStoredGrant(issuer: Self.acmeIssuer))
         let hasGrantAfterReauth = await service.hasStoredGrant(issuer: Self.acmeIssuer)
         XCTAssertTrue(hasGrantAfterReauth)
+    }
+
+    func testLegacyMigrationValidatesEnvelopeStateAndWipesCorruptLegacy() throws {
+        // 1. Permanently corrupt legacy item (invalid base64 state) is wiped cleanly without looping
+        let corruptLegacy = InMemoryTokenStore()
+        try corruptLegacy.save(Data(#"{"version":1,"issuer":"https://auth.kodera.test/realms/community","state":"!!!not-base64!!!"}"#.utf8))
+        let harness1 = ScriptedKeychainHarness()
+        let multi1 = harness1.makeMultiStore(legacy: corruptLegacy)
+        try multi1.migrateLegacyIfNeeded()
+        XCTAssertNil(try corruptLegacy.load(), "Corrupt legacy item must be wiped instead of looping forever")
+        XCTAssertFalse(multi1.hasAnyStoredGrant())
+
+        // 2. Valid legacy envelope decodes typed `state: Data` before wiping legacy
+        let validLegacy = InMemoryTokenStore()
+        try validLegacy.save(try envelopeData(issuer: Self.communityIssuer, state: "migrated-ok"))
+        let harness2 = ScriptedKeychainHarness()
+        let multi2 = harness2.makeMultiStore(legacy: validLegacy)
+        try multi2.migrateLegacyIfNeeded()
+        XCTAssertNil(try validLegacy.load())
+        let loaded = try XCTUnwrap(try multi2.load(issuer: Self.communityIssuer))
+        let decoded = try OidcEnvelopeCodec.decode(loaded)
+        XCTAssertEqual(decoded.state, Data("migrated-ok".utf8))
+    }
+
+    func testOidcIssuerKeyAlignsWithIssuerAdmissionOriginGrammar() {
+        // Non-443 HTTPS port is rejected (matching IssuerAdmission.validateOrigin)
+        XCTAssertThrowsError(try OidcIssuerKey.canonicalize("https://auth.kodera.test:8443/realms/community"))
+        // Missing explicit port on HTTP loopback is rejected even in dev mode
+        XCTAssertThrowsError(try OidcIssuerKey.canonicalize("http://localhost/realms/dev-team", loopback: .admitForDevelopment))
+        // KnownSpace.spaceKey() defaults to .refuse matching canonicalIssuer()
+        let devSpace = KnownSpace(
+            organisationId: "org-dev",
+            slug: "dev-team",
+            name: "Dev Team",
+            issuer: "http://localhost:8080/realms/dev-team",
+            realm: "dev-team"
+        )
+        XCTAssertNil(devSpace.spaceKey())
+        XCTAssertNotNil(devSpace.spaceKey(loopback: .admitForDevelopment))
+    }
+
+    func testDurablePendingRetireIssuersSurvivesRelaunchAndExcludesIssuer() async throws {
+        let harness = ScriptedKeychainHarness()
+        let multi = harness.makeMultiStore()
+        let backend = MultiIssuerFakeBackend()
+        let service1 = KoderaSignInService(configuration: try configuration(), issuerStore: multi, backend: backend)
+
+        _ = try await service1.signIn(issuer: Self.communityIssuer)
+        _ = try await service1.signIn(issuer: Self.acmeIssuer)
+
+        let acmeAccount = KeychainMultiIssuerTokenStore.issuerAccountPrefix + (try OidcIssuerKey.accountName(Self.acmeIssuer))
+        harness.store(for: acmeAccount).failWipe = errSecIO
+        let firstWipe = await service1.signOutIssuer(Self.acmeIssuer)
+        XCTAssertFalse(firstWipe)
+        XCTAssertTrue(multi.loadKnownSpaces().pendingRetireIssuers.contains(Self.acmeIssuer))
+
+        // Simulate cold relaunch with a brand-new KoderaSignInService over the same Keychain store
+        let service2 = KoderaSignInService(configuration: try configuration(), issuerStore: multi, backend: backend)
+        let storedBefore = await service2.storedIssuers()
+        XCTAssertFalse(storedBefore.contains(Self.acmeIssuer))
+        XCTAssertTrue(storedBefore.contains(Self.communityIssuer))
+        let hasAcme = await service2.hasStoredGrant(issuer: Self.acmeIssuer)
+        XCTAssertFalse(hasAcme)
+        // While active issuer was cleared and acme wipe is still pending, restore() stays closed (never resurrects acme!)
+        let restoredWhilePending = await service2.restore()
+        XCTAssertNil(restoredWhilePending)
+
+        // Storage recovers -> retryPendingRetireIssuer wipes acme cleanly on the relaunched service,
+        // and subsequent restore() cleanly restores the healthy sibling community issuer.
+        harness.store(for: acmeAccount).failWipe = nil
+        let retried = await service2.retryPendingRetireIssuer(Self.acmeIssuer)
+        XCTAssertTrue(retried)
+        XCTAssertFalse(multi.hasStoredGrant(issuer: Self.acmeIssuer))
+        XCTAssertFalse(multi.loadKnownSpaces().pendingRetireIssuers.contains(Self.acmeIssuer))
+        let restoredAfterWipe = await service2.restore()
+        XCTAssertEqual(restoredAfterWipe?.issuer, Self.communityIssuer)
+    }
+
+    func testOwnerBoundAccessTokenProviderBlocksStaleRequesterAfterIssuerSwitch() async throws {
+        let store = InMemoryMultiIssuerTokenStore()
+        let backend = MultiIssuerFakeBackend()
+        let service = KoderaSignInService(configuration: try configuration(), issuerStore: store, backend: backend)
+
+        _ = try await service.signIn(issuer: Self.communityIssuer)
+        let ownerA = try XCTUnwrap(service.currentOwnerGenerationSnapshot())
+        let boundA = OwnerBoundAccessTokenProvider(service: service, owner: ownerA)
+        let tokA = try await boundA.accessToken(forceRefresh: false)
+        XCTAssertEqual(tokA.session, ownerA)
+
+        // Switch to issuer B -> stale ownerA requester MUST fail closed and NEVER end issuer B
+        _ = try await service.signIn(issuer: Self.acmeIssuer)
+        do throws(AccessTokenFailure) {
+            _ = try await boundA.accessToken(forceRefresh: false)
+            XCTFail("Stale owner-bound requester must never receive another issuer's token")
+        } catch {
+            XCTAssertEqual(error, .signedOut)
+        }
+        try await boundA.endSessionLocally(servedBy: ownerA)
+        XCTAssertTrue(store.hasStoredGrant(issuer: Self.acmeIssuer))
+        let liveB = try await service.accessToken(forceRefresh: false)
+        XCTAssertNotEqual(liveB.session, ownerA)
+    }
+
+    func testSameIssuerSignInEmitsReplacedAndMetadataPreservesActiveIssuer() async throws {
+        final class EndedCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [SessionEnded] = []
+            func append(_ e: SessionEnded) { lock.withLock { events.append(e) } }
+        }
+        let store = InMemoryMultiIssuerTokenStore()
+        let backend = MultiIssuerFakeBackend()
+        let service = KoderaSignInService(configuration: try configuration(), issuerStore: store, backend: backend)
+        let collector = EndedCollector()
+        await service.addSessionEndedListener { collector.append($0) }
+
+        _ = try await service.signIn(issuer: Self.communityIssuer)
+        _ = try await service.signIn(issuer: Self.communityIssuer)
+        XCTAssertTrue(collector.events.contains(where: { $0.cause == .replaced }))
+
+        // Single-writer check: updateKnownSpacesMetadata must NEVER overwrite store-owned activeIssuer
+        _ = try await service.signIn(issuer: Self.acmeIssuer)
+        try store.updateKnownSpacesMetadata(
+            spaces: [],
+            signedOutSpaceKeys: [],
+            knownIssuers: [Self.communityIssuer],
+            activeOrganisationId: "org-community",
+            forIssuer: Self.communityIssuer
+        )
+        XCTAssertEqual(store.activeIssuer(), Self.acmeIssuer)
     }
 }

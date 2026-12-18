@@ -150,22 +150,37 @@ final class iPadSplitViewTests: XCTestCase {
         XCTAssertEqual(session.router.channelsPath, [.channel(channelRef)])
         XCTAssertEqual(session.router.activeDetailRoute, .channel(channelRef))
 
-        // Mount SignedInView in `.compact` then transition to `.regular` (and back):
-        // the shared AppRouter retains the exact active conversation route!
-        let compactHost = UIHostingController(
-            rootView: SignedInView(session: session)
-                .environment(\.horizontalSizeClass, .compact)
-        )
-        compactHost.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
-        compactHost.view.layoutIfNeeded()
-        XCTAssertEqual(session.router.activeDetailRoute, .channel(channelRef))
+        // P2-03: Mount ONE live SignedInView hierarchy inside a UIWindow and transition
+        // compact -> regular -> compact via trait overrides: the shared AppRouter MUST preserve
+        // the exact active conversation route across live size-class transitions!
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let container = UIViewController()
+        let liveHost = UIHostingController(rootView: SignedInView(session: session))
+        container.addChild(liveHost)
+        container.view.addSubview(liveHost.view)
+        liveHost.view.frame = container.view.bounds
+        liveHost.didMove(toParent: container)
+        window.rootViewController = container
+        window.makeKeyAndVisible()
 
-        let regularHost = UIHostingController(
-            rootView: SignedInView(session: session)
-                .environment(\.horizontalSizeClass, .regular)
-        )
-        regularHost.view.frame = CGRect(x: 0, y: 0, width: 1194, height: 834)
-        regularHost.view.layoutIfNeeded()
+        // 1. Compact
+        container.setOverrideTraitCollection(UITraitCollection(horizontalSizeClass: .compact), forChild: liveHost)
+        liveHost.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        liveHost.view.layoutIfNeeded()
+        XCTAssertEqual(session.router.activeDetailRoute, .channel(channelRef))
+        XCTAssertEqual(session.router.channelsPath, [.channel(channelRef)])
+
+        // 2. Regular (iPad 3-pane split view)
+        container.setOverrideTraitCollection(UITraitCollection(horizontalSizeClass: .regular), forChild: liveHost)
+        liveHost.view.frame = CGRect(x: 0, y: 0, width: 1194, height: 834)
+        liveHost.view.layoutIfNeeded()
+        XCTAssertEqual(session.router.activeDetailRoute, .channel(channelRef))
+        XCTAssertEqual(session.router.channelsPath, [.channel(channelRef)])
+
+        // 3. Back to Compact
+        container.setOverrideTraitCollection(UITraitCollection(horizontalSizeClass: .compact), forChild: liveHost)
+        liveHost.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        liveHost.view.layoutIfNeeded()
         XCTAssertEqual(session.router.activeDetailRoute, .channel(channelRef))
         XCTAssertEqual(session.router.channelsPath, [.channel(channelRef)])
 
@@ -175,6 +190,7 @@ final class iPadSplitViewTests: XCTestCase {
         XCTAssertEqual(session.router.tab, .messages)
         XCTAssertEqual(session.router.activeDetailRoute, .directMessage(dmRef))
 
+        window.isHidden = true
         await session.stopForTeardown()
     }
 

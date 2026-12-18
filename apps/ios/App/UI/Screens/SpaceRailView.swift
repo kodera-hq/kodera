@@ -45,7 +45,7 @@ struct SpaceRailView: View {
             VStack(spacing: KoderaTokens.Space.s2) {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: KoderaTokens.Space.s2) {
-                        ForEach(orderedSpaces, id: \.organisationId) { space in
+                        ForEach(orderedSpaces, id: \.id) { space in
                             let key = space.spaceKey(loopback: AppConfiguration.loopback)
                             let isActive = key != nil && key == activeSpaceKey
                             SpaceRailTileButton(
@@ -251,7 +251,7 @@ struct SpaceSwitcherSheet: View {
             onDismiss: { dismiss() }
         ) {
             KListGroup {
-                ForEach(Array(orderedSpaces.enumerated()), id: \.element.organisationId) { index, space in
+                ForEach(Array(orderedSpaces.enumerated()), id: \.element.id) { index, space in
                     if index > 0 { KListDivider() }
                     let isActive = space.spaceKey(loopback: AppConfiguration.loopback) == activeSpaceKey
                     let statusValue: String? = {
@@ -303,16 +303,25 @@ struct LeaveCallGuardSheet: View {
         kodera.resolvedPalette(for: colorScheme)
     }
 
+    private var bodyCopy: String {
+        switch pending {
+        case .addSpace:
+            NSLocalizedString("space.leave_call_add_body", comment: "")
+        case .switchSpace, .incomingInvite:
+            String.localizedStringWithFormat(
+                NSLocalizedString("space.leave_call_body", comment: ""),
+                pending.targetDisplayName
+            )
+        }
+    }
+
     var body: some View {
         KSheetContainer(
             title: NSLocalizedString("space.leave_call_title", comment: ""),
             onDismiss: onCancel
         ) {
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s4) {
-                Text(verbatim: String.localizedStringWithFormat(
-                    NSLocalizedString("space.leave_call_body", comment: ""),
-                    pending.targetDisplayName
-                ))
+                Text(verbatim: bodyCopy)
                 .koderaTextStyle(.body)
                 .foregroundStyle(palette.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -380,7 +389,7 @@ struct SpaceReauthSheet: View {
                         action: onSignIn
                     )
                     KButton(
-                        Text("space.leave_call_cancel"),
+                        Text("space.reauth_cancel"),
                         variant: .secondary,
                         fullWidth: true,
                         action: onCancel
@@ -469,7 +478,7 @@ struct AddSpaceSheet: View {
                                 .foregroundStyle(palette.ink)
                             if session.isAddingSpace {
                                 KButton(
-                                    Text("space.leave_call_cancel"),
+                                    Text("space.reauth_cancel"),
                                     variant: .secondary,
                                     fullWidth: true,
                                     action: session.cancelAdditionalSignIn

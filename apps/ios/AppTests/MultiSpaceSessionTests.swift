@@ -444,6 +444,10 @@ final class MultiSpaceSessionTests: XCTestCase {
         let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
 
         let now = Date(timeIntervalSince1970: 1_700_000_000)
+        // P1-10: Use a real valid 29-byte KDR Base32 exchanged device ID and assert validity!
+        let validExchangedDeviceId = "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        XCTAssertTrue(MatrixSessionExchangeEndpoint.isExchangedDevice(validExchangedDeviceId))
+
         // Seed a fresh (< 20h) exchanged Matrix session in the vault for an inactive org
         let account = try VaultAccount(serverName: "studio.kodera.test", userId: "@sub-community:studio.kodera.test")
         let inactiveBinding = SessionVaultBinding(
@@ -456,7 +460,7 @@ final class MultiSpaceSessionTests: XCTestCase {
             homeserverOrigin: "https://studio.kodera.test",
             serverName: "studio.kodera.test",
             userId: "@sub-community:studio.kodera.test",
-            deviceId: "KDR_EXCH_DEV1",
+            deviceId: validExchangedDeviceId,
             accessToken: "mx-tok",
             refreshToken: nil
         )
@@ -469,9 +473,17 @@ final class MultiSpaceSessionTests: XCTestCase {
             issuedAt: now.addingTimeInterval(-3600) // Only 1h old — well outside 20h renewal window!
         )
 
+        final class SyncCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var syncPaths: [String] = []
+            func record(_ path: String) { lock.withLock { syncPaths.append(path) } }
+        }
+        let syncCounter = SyncCounter()
+
         ScriptedURLProtocol.handler = { request in
             let url = try XCTUnwrap(request.url)
             if url.path.contains("/tenant") { counter.record(url.path) }
+            if url.path.contains("/sync") { syncCounter.record(url.path) }
             let me = """
             {
               "id": "11111111-2222-4333-8444-555555555555",
@@ -486,6 +498,15 @@ final class MultiSpaceSessionTests: XCTestCase {
             return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, body)
         }
         defer { ScriptedURLProtocol.handler = nil }
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var current: Date
+            init(_ date: Date) { self.current = date }
+            func get() -> Date { lock.withLock { current } }
+            func set(_ date: Date) { lock.withLock { current = date } }
+        }
+        let clock = ClockBox(now)
 
         let model = AppSessionModel(
             configuration: appConfig,
@@ -503,6 +524,7 @@ final class MultiSpaceSessionTests: XCTestCase {
                 )
             },
             sessionVault: vault,
+            matrixProtocolClass: ScriptedURLProtocol.self,
             fetchWorkspace: { orgId in
                 .loaded(WorkspaceSnapshot(
                     organisationId: orgId,
@@ -517,7 +539,7 @@ final class MultiSpaceSessionTests: XCTestCase {
             matrixSessionExchange: MatrixSessionExchangeWiring(
                 isEnabled: true,
                 interactiveFallbackAvailable: false,
-                wallClock: { now }
+                wallClock: { clock.get() }
             ),
             issuerStore: store
         )
@@ -537,6 +559,291 @@ final class MultiSpaceSessionTests: XCTestCase {
             inactiveTenantRequests.isEmpty,
             "F7 violation: inactive space outside 20h window triggered tenant resolution: \(inactiveTenantRequests)"
         )
+        XCTAssertTrue(
+            syncCounter.syncPaths.isEmpty,
+            "F7 violation: inactive space outside 20h window triggered /sync: \(syncCounter.syncPaths)"
+        )
+
+        // Positive 20h boundary control: once past 20h (21h elapsed), refreshStoredWorkspaces DOES resolve tenant!
+        clock.set(now.addingTimeInterval(20 * 3600))
+        _ = await model.refreshStoredWorkspaces(fence: SessionFence(), includeSelected: false)
+        let dueTenantRequests = counter.tenantPaths.filter { $0.contains(Self.secondCommunityOrgId) }
+        XCTAssertFalse(dueTenantRequests.isEmpty, "Positive control: once past 20h renewal window, tenant resolution must run")
+
+        await model.stopForTeardown()
+    }
+
+    func testScopedSignOutWithEmptySiblingCandidatesPreservesUnrelatedIssuersAndAllowsSignIn() async throws {
+        // P0-01 + P1-02: Signing out of a dedicated-issuer space with empty siblingCandidates MUST NOT
+        // fall through to global signOut(), MUST preserve unrelated issuers, and MUST retire `channels`
+        // cleanly so `canSignIn` is true immediately after landing signed out.
+        let (model, service, issuerStore, _, cleanup) = try makeHarness()
+        defer { cleanup() }
+
+        _ = try await service.signIn(issuer: Self.acmeIssuer)
+        _ = try await service.signIn(issuer: Self.communityIssuer)
+        // Clear knownSpaces so siblingCandidates is empty when signing out of community
+        try issuerStore.updateKnownSpacesMetadata(
+            spaces: [],
+            signedOutSpaceKeys: [],
+            knownIssuers: [Self.communityIssuer, Self.acmeIssuer],
+            activeOrganisationId: Self.communityOrgId,
+            forIssuer: Self.communityIssuer
+        )
+
+        model.setForeground(true)
+        await model.start()
+        try await waitUntil { model.presentationWorkspace != nil }
+
+        // Force only active org in knownSpaces (simulating single-org issuer with empty siblingCandidates)
+        model.knownSpaces = model.knownSpaces.filter { $0.issuer == Self.communityIssuer }
+        // Tombstone secondCommunityOrgId so `others` is empty on community issuer
+        if let secondKey = model.makeSpaceKey(issuer: Self.communityIssuer, organisationId: Self.secondCommunityOrgId) {
+            model.signedOutSpaceKeys.insert(secondKey)
+        }
+
+        model.signOutWorkspace()
+        try await waitUntil { model.phase == .signedOut && !model.signingOut }
+
+        XCTAssertFalse(issuerStore.hasStoredGrant(issuer: Self.communityIssuer))
+        XCTAssertTrue(
+            issuerStore.hasStoredGrant(issuer: Self.acmeIssuer),
+            "P0-01 violation: scoped signOutWorkspace wiped unrelated sibling issuer!"
+        )
+        XCTAssertNil(model.core)
+        XCTAssertNil(model.vaultIssuer)
+        XCTAssertTrue(model.canSignIn, "P1-02 violation: channels loader stayed blocked after scoped sign-out!")
+
+        await model.stopForTeardown()
+    }
+
+    func testSignInAdditionalSpaceRunsLeaveCallGuardBeforeAuthorizing() async throws {
+        // Opus P1-1: Verified call teardown MUST run BEFORE `service.signIn(...)`. If teardown fails,
+        // `backend.authorize` must NEVER be invoked!
+        final class AuthCallCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func increment() { lock.withLock { count += 1 } }
+        }
+        let authCounter = AuthCallCounter()
+        let backend = ScriptedAuthBackend()
+        let engine = StubVoiceMediaEngine()
+        let (model, service, _, _, cleanup) = try makeHarness(voiceEngine: engine, backend: backend)
+        defer { cleanup() }
+
+        _ = try await service.signIn(issuer: Self.communityIssuer)
+        model.setForeground(true)
+        await model.start()
+        try await waitUntil { model.presentationWorkspace != nil }
+
+        let activeOrg = try XCTUnwrap(model.presentationWorkspace?.organisationId)
+        let voiceChannel = try XCTUnwrap(model.presentationWorkspace?.uncategorisedChannels.first(where: { $0.kind == .audio }))
+        model.enterVoiceChannel(voiceChannel, organisationId: activeOrg)
+        try await waitUntil { model.voiceCallSession.phase == .connected }
+
+        await backend.setAuthorizeGate { issuer, _ async throws(BackendFailure) -> StoredGrant in
+            authCounter.increment()
+            return StoredGrant(issuer: issuer.issuer, archive: Data("should-not-run".utf8), subject: "sub")
+        }
+
+        engine.failCameraShutdown = true
+        model.signInAdditionalSpace(issuer: Self.acmeIssuer, organisationId: Self.acmeOrgId, organisationSlug: "acme-sa")
+        try await waitUntil { !model.isAddingSpace }
+
+        XCTAssertEqual(authCounter.count, 0, "Opus P1-1 violation: service.signIn ran despite failed voice teardown!")
+        XCTAssertTrue(model.voiceCallTeardownUnresolved)
+        XCTAssertEqual(model.addSpaceNoticeKey, "voice.error_unavailable")
+        if case let .signedIn(session) = model.phase {
+            XCTAssertEqual(session.issuer, Self.communityIssuer)
+        } else {
+            XCTFail("Active session must be preserved when additional sign-in aborts on teardown failure")
+        }
+
+        await model.stopForTeardown()
+    }
+
+    func testCallKitEndTransactionFailureLatchesAndClearsOnVerifiedStop() async throws {
+        // Codex P1-08 + Opus P2 #9: CallKit end-transaction failure must latch `voiceCallTeardownUnresolved`,
+        // block space switch & `enterVoiceChannel()`, and clear ONLY upon a subsequent verified clean stop!
+        @MainActor
+        final class ScriptedCallBridge: VoiceCallSystemBridge {
+            var onAction: (@MainActor (VoiceSystemCallAction) -> Void)?
+            var currentRoute: VoiceAudioRoute = .speaker
+            var availableRoutes: [VoiceAudioRoute] = [.speaker, .earpiece]
+            var failEndTransaction = false
+            func startOutgoingCall(callUUID: UUID, channelId: String, channelName: String) async throws {}
+            func reportConnecting(callUUID: UUID) {}
+            func reportConnected(callUUID: UUID) {}
+            func reportMuted(callUUID: UUID, muted: Bool) {}
+            func reportHeld(callUUID: UUID, held: Bool) {}
+            func reportEnded(callUUID: UUID, reason: VoiceSystemEndReason) {}
+            func reportEndedVerified(callUUID: UUID, reason: VoiceSystemEndReason) async -> Bool {
+                !failEndTransaction
+            }
+            func applyPreferredRoute(_ route: VoiceAudioRoute) {}
+            func applyDefaultVoiceRoute() {}
+        }
+
+        let bridge = ScriptedCallBridge()
+        let suiteName = "CallKitTeardown-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+
+        let signInConfig = try SignInConfiguration(
+            clientID: "kodera-ios",
+            admittedIssuerOrigins: ["https://auth.kodera.test"],
+            loopback: .refuse
+        )
+        let store = InMemoryMultiIssuerTokenStore()
+        let service = KoderaSignInService(configuration: signInConfig, issuerStore: store, backend: ScriptedAuthBackend())
+        _ = try await service.signIn(issuer: Self.acmeIssuer)
+        _ = try await service.signIn(issuer: Self.communityIssuer)
+
+        ScriptedURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let me = """
+            {
+              "id": "11111111-2222-4333-8444-555555555555",
+              "email": "ada@kodera.test",
+              "display_name": "Ada",
+              "organisations": [
+                { "organisation": { "id": "\(Self.communityOrgId)", "slug": "community", "name": "Community", "realm": "community" }, "role": "member", "state": "active" }
+              ]
+            }
+            """
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(me.utf8))
+        }
+        defer { ScriptedURLProtocol.handler = nil }
+
+        let voiceChannel = WorkspaceChannel(
+            id: "22222222-2222-4222-8222-222222222222",
+            kind: .audio,
+            name: "voice",
+            templateKey: nil,
+            topic: "",
+            lifecycle: .active,
+            roomState: .ready,
+            isConfidential: false
+        )
+        let model = AppSessionModel(
+            configuration: AppConfiguration(
+                discoveryConfiguration: nil,
+                signIn: signInConfig,
+                coreApiOrigin: "https://core.kodera.test",
+                developmentIssuer: nil,
+                consoleOrigin: nil
+            ),
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokens in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: tokens,
+                    protocolClass: ScriptedURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            fetchWorkspace: { orgId in
+                .loaded(WorkspaceSnapshot(
+                    organisationId: orgId,
+                    state: .initialised,
+                    setup: WorkspaceSetup(state: .ready, reason: nil),
+                    canInitialise: false,
+                    id: "ws-\(orgId)",
+                    categories: [],
+                    uncategorisedChannels: [voiceChannel]
+                ))
+            },
+            voiceMediaEngine: StubVoiceMediaEngine(),
+            voiceCallSystemBridge: bridge,
+            voiceGrantProvider: { _ async throws(RoomAccessProblem) -> RoomGrant in
+                RoomGrant(url: URL(string: "wss://livekit.kodera.test/")!, token: "jwt", listenOnly: false)
+            },
+            issuerStore: store
+        )
+
+        model.setForeground(true)
+        await model.start()
+        try await waitUntil { model.presentationWorkspace != nil }
+
+        model.enterVoiceChannel(voiceChannel, organisationId: Self.communityOrgId)
+        try await waitUntil { model.voiceCallSession.phase == .connected }
+
+        bridge.failEndTransaction = true
+        let acmeSpace = KnownSpace(
+            organisationId: Self.acmeOrgId,
+            slug: "acme-sa",
+            name: "Acme SA",
+            issuer: Self.acmeIssuer,
+            realm: "acme-sa"
+        )
+        model.switchToSpace(acmeSpace)
+        model.confirmLeaveCallAndContinue()
+        try await waitUntil { model.voiceCallTeardownUnresolved }
+
+        XCTAssertTrue(model.voiceCallTeardownUnresolved)
+        if case let .signedIn(session) = model.phase {
+            XCTAssertEqual(session.issuer, Self.communityIssuer)
+        } else {
+            XCTFail("Must not switch issuer when CallKit end transaction failed")
+        }
+
+        // Recover CallKit bridge and run verified stop -> latch clears cleanly!
+        bridge.failEndTransaction = false
+        let recovered = await model.awaitVerifiedVoiceCallTeardown()
+        XCTAssertTrue(recovered)
+        XCTAssertFalse(model.voiceCallTeardownUnresolved)
+
+        await model.stopForTeardown()
+    }
+
+    func testRecoverGlobalRetirementResetsInMemoryVaultUnwiped() async throws {
+        // Codex P1-07: Cold recovery of GlobalRetirementMarker must clear in-memory `vaultUnwiped`
+        // alongside persisted defaults so `signOutFinishing` is false afterward.
+        let suiteName = "GlobalRetireRecovery-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+        defaults.set(true, forKey: AppSessionModel.vaultUnwipedDefaultsKey)
+        let marker = GlobalRetirementMarker(issuers: [Self.communityIssuer], orgIssuers: [:])
+        defaults.set(try JSONEncoder().encode(marker), forKey: AppSessionModel.globalRetirementMarkerKey)
+
+        let signInConfig = try SignInConfiguration(
+            clientID: "kodera-ios",
+            admittedIssuerOrigins: ["https://auth.kodera.test"],
+            loopback: .refuse
+        )
+        let store = InMemoryMultiIssuerTokenStore()
+        let service = KoderaSignInService(configuration: signInConfig, issuerStore: store, backend: ScriptedAuthBackend())
+        _ = try await service.signIn(issuer: Self.communityIssuer)
+
+        let model = AppSessionModel(
+            configuration: AppConfiguration(
+                discoveryConfiguration: nil,
+                signIn: signInConfig,
+                coreApiOrigin: "https://core.kodera.test",
+                developmentIssuer: nil,
+                consoleOrigin: nil
+            ),
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokens in
+                try CoreRequester(coreApiOrigin: origin, loopback: policy, tokens: tokens)
+            },
+            issuerStore: store
+        )
+
+        await model.start()
+        XCTAssertEqual(model.phase, .signedOut)
+        XCTAssertFalse(model.signOutFinishing, "Codex P1-07: recoverGlobalRetirement must clear in-memory vaultUnwiped")
+        XCTAssertFalse(defaults.bool(forKey: AppSessionModel.vaultUnwipedDefaultsKey))
+        XCTAssertFalse(store.hasAnyStoredGrant())
 
         await model.stopForTeardown()
     }

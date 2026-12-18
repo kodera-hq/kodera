@@ -429,6 +429,10 @@ public protocol VoiceMediaEngine: AnyObject {
     /// When `handle` is non-nil, tears down ONLY if that handle is still the active connection.
     func disconnect(handle: UUID?) async
 
+    /// Cleanly disconnects from the media server, stops local audio/mic capture, and returns `true`
+    /// only when transport + audio teardown positively verified cleanly.
+    func disconnectVerified(handle: UUID?) async -> Bool
+
     /// Awaits any in-flight engine-owned retiring camera shutdowns (for example, a connection detached
     /// before `connect(...)` returned a handle to the session) and returns `true` ONLY when all pending
     /// engine camera shutdowns positively verified stopped and no unverified hardware tracks remain.
@@ -456,6 +460,11 @@ public extension VoiceMediaEngine {
 
     func disconnect() async {
         await disconnect(handle: nil)
+    }
+
+    func disconnectVerified(handle: UUID?) async -> Bool {
+        await disconnect(handle: handle)
+        return true
     }
 
     @discardableResult
@@ -507,6 +516,7 @@ public protocol VoiceCallSystemBridge: AnyObject {
     func reportMuted(callUUID: UUID, muted: Bool)
     func reportHeld(callUUID: UUID, held: Bool)
     func reportEnded(callUUID: UUID, reason: VoiceSystemEndReason)
+    func reportEndedVerified(callUUID: UUID, reason: VoiceSystemEndReason) async -> Bool
     func applyPreferredRoute(_ route: VoiceAudioRoute)
     func applyDefaultVoiceRoute()
     func setVoiceRoomVideoActive(callId: UUID, active: Bool, cameraActive: Bool)
@@ -514,6 +524,11 @@ public protocol VoiceCallSystemBridge: AnyObject {
 
 public extension VoiceCallSystemBridge {
     func setVoiceRoomVideoActive(callId: UUID, active: Bool, cameraActive: Bool) {}
+
+    func reportEndedVerified(callUUID: UUID, reason: VoiceSystemEndReason) async -> Bool {
+        reportEnded(callUUID: callUUID, reason: reason)
+        return true
+    }
 
     func setVoiceRoomVideoActive(callId: UUID, active: Bool) {
         setVoiceRoomVideoActive(callId: callId, active: active, cameraActive: active)
@@ -634,8 +649,13 @@ public final class VoiceCallSession: VoiceCallObservable {
     private var hasUnresolvedCameraShutdown: Bool {
         !unresolvedCameraShutdownHandles.isEmpty || hasUnscopedUnresolvedCameraShutdown
     }
-    /// True when any prior camera/media teardown failed to positively verify hardware shutdown.
-    public var hasUnresolvedTeardownFailure: Bool { hasUnresolvedCameraShutdown }
+    /// Set when media disconnect, audio/mic stop, or CallKit end-transaction failed verification;
+    /// cleared only by a subsequent verified clean teardown.
+    private var hasUnresolvedNonCameraTeardownFailure = false
+    /// True when any prior camera, audio/mic, media disconnect, or CallKit teardown failed verification.
+    public var hasUnresolvedTeardownFailure: Bool {
+        hasUnresolvedCameraShutdown || hasUnresolvedNonCameraTeardownFailure
+    }
     /// Called synchronously when any call teardown begins (explicit leave, CallKit end, account
     /// boundary, or confidential cut-off), handing the caller a task that resolves to `true` only
     /// once mic+camera+LiveKit+CallKit teardown is positively verified.
@@ -830,7 +850,7 @@ public final class VoiceCallSession: VoiceCallObservable {
     public func leaveVerified() async -> Bool {
         preferredMuted = false
         let outcome = await teardownCall(endReason: .localEnded, preserveMutedChoice: false, finalPhase: .ended, error: nil)
-        return outcome.cameraStopVerified && !hasUnresolvedCameraShutdown
+        return outcome.allVerified && !hasUnresolvedTeardownFailure
     }
 
     /// Cleanly disconnects when the member signs out, switches workspace/organisation, or session ends.
@@ -848,7 +868,7 @@ public final class VoiceCallSession: VoiceCallObservable {
             target = nil
             errorBanner = nil
         }
-        return outcome.cameraStopVerified && !hasUnresolvedCameraShutdown
+        return outcome.allVerified && !hasUnresolvedTeardownFailure
     }
 
     /// If the active voice channel is observed to be confidential or quarantined, terminate fail-closed.
@@ -1867,6 +1887,7 @@ public final class VoiceCallSession: VoiceCallObservable {
     private struct TeardownOutcome {
         let owned: Bool
         let cameraStopVerified: Bool
+        let allVerified: Bool
     }
 
     @discardableResult
@@ -1925,6 +1946,7 @@ public final class VoiceCallSession: VoiceCallObservable {
         pendingCameraShutdownId &+= 1
         let awaitedStopId = pendingCameraShutdownId
         let stopTaskForThisTeardown: Task<Bool, Never>
+        let mediaDisconnectVerified: Bool
         if let handle = handleToDisconnect {
             let task = Task<Bool, Never> { @MainActor [engine] in
                 let priorOk = await priorStopTask?.value ?? true
@@ -1936,26 +1958,29 @@ public final class VoiceCallSession: VoiceCallObservable {
             stopTaskForThisTeardown = task
             // Disconnect transport IMMEDIATELY without awaiting `setMicrophone(enabled: false)` (which shares
             // LiveKit's `_publishSerialRunner` with `setCamera` and would block behind a suspended camera op);
-            // `engine.disconnect(handle:)` suppresses outgoing audio non-blockingly on the exact retired room!
-            await engine.disconnect(handle: handle)
+            // `engine.disconnectVerified(handle:)` suppresses outgoing audio and verifies transport/audio stop!
+            mediaDisconnectVerified = await engine.disconnectVerified(handle: handle)
         } else {
-            let disconnectTask = Task { @MainActor [engine] in
-                await engine.disconnect(handle: nil)
+            let disconnectTask = Task<Bool, Never> { @MainActor [engine] in
+                await engine.disconnectVerified(handle: nil)
             }
             let task = Task<Bool, Never> { @MainActor [engine] in
                 let priorOk = await priorStopTask?.value ?? true
-                await disconnectTask.value
+                _ = await disconnectTask.value
                 let pendingOk = await engine.awaitPendingCameraShutdowns()
                 return priorOk && pendingOk
             }
             pendingCameraShutdownTask = task
             stopTaskForThisTeardown = task
-            await disconnectTask.value
+            mediaDisconnectVerified = await disconnectTask.value
         }
 
+        let callKitEndVerified: Bool
         if let callUUID {
             systemBridge.setVoiceRoomVideoActive(callId: callUUID, active: false, cameraActive: false)
-            systemBridge.reportEnded(callUUID: callUUID, reason: endReason)
+            callKitEndVerified = await systemBridge.reportEndedVerified(callUUID: callUUID, reason: endReason)
+        } else {
+            callKitEndVerified = true
         }
 
         // Now wait for camera hardware stop verification and preserve any unverified shutdown failure!
@@ -1972,6 +1997,7 @@ public final class VoiceCallSession: VoiceCallObservable {
             // clear this handle's unresolved flag so subsequent join/retry can recover cleanly!
             unresolvedCameraShutdownHandles.remove(verifiedHandle)
         }
+        hasUnresolvedNonCameraTeardownFailure = !(mediaDisconnectVerified && callKitEndVerified)
 
         if generation == teardownOwner {
             intentionalDisconnect = false
@@ -1979,16 +2005,19 @@ public final class VoiceCallSession: VoiceCallObservable {
         }
 
         // Handle-bound teardown: if a newer call started while disconnecting, never clobber its state.
+        let cameraClean = cameraStoppedVerified && !failureObservedDuringTeardown && !hasUnresolvedCameraShutdown
+        let allClean = cameraClean && mediaDisconnectVerified && callKitEndVerified
         guard generation == teardownOwner else {
-            verifiedForBarrier = cameraStoppedVerified && !failureObservedDuringTeardown && !hasUnresolvedCameraShutdown
+            verifiedForBarrier = allClean
             return TeardownOutcome(
                 owned: false,
-                cameraStopVerified: verifiedForBarrier
+                cameraStopVerified: cameraClean,
+                allVerified: allClean
             )
         }
 
-        let cameraShutdownUnverified = !cameraStoppedVerified || failureObservedDuringTeardown || hasUnresolvedCameraShutdown
-        verifiedForBarrier = !cameraShutdownUnverified
+        let cameraShutdownUnverified = !cameraClean
+        verifiedForBarrier = allClean
         if cameraShutdownUnverified {
             // Preserve conservative camera state and surface the failure instead of reporting clean `.off`!
             lastAppliedCameraOn = true
@@ -2015,7 +2044,7 @@ public final class VoiceCallSession: VoiceCallObservable {
         }
         errorBanner = error
         phase = finalPhase
-        return TeardownOutcome(owned: true, cameraStopVerified: !cameraShutdownUnverified)
+        return TeardownOutcome(owned: true, cameraStopVerified: !cameraShutdownUnverified, allVerified: allClean)
     }
 
     private func handleEngineEvent(_ event: VoiceMediaEngineEvent) {

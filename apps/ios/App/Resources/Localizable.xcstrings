@@ -11603,6 +11603,23 @@
         }
       }
     },
+    "space.leave_call_add_body": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joining another workspace will disconnect your current call."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rejoindre un autre espace mettra fin à votre appel en cours."
+          }
+        }
+      }
+    },
     "space.leave_call_body": {
       "extractionState": "manual",
       "localizations": {
@@ -11718,6 +11735,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "Reconnectez-vous pour ouvrir cet espace. Vos autres espaces restent connectés."
+          }
+        }
+      }
+    },
+    "space.reauth_cancel": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Annuler"
           }
         }
       }

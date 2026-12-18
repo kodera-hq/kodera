@@ -82,6 +82,7 @@ public enum IssuerSwitchOutcome: Equatable, Sendable {
     case switched(Session, subject: String?)
     case reauthRequired
     case transientStorageFailure
+    case superseded
 }
 
 /// What the app asks of sign-in. The AppAuth implementation sits behind it, so the interface and the
@@ -132,9 +133,37 @@ public protocol SignInService: AccessTokenProvider {
     /// refreshes, and issuer switches fail closed before publishing a replacement owner.
     func beginGlobalSignOut(retiringOwner: UInt64?)
     func currentGlobalRetirementGeneration() -> UInt64
+    func currentOwnerGenerationSnapshot() -> UInt64?
+    func accessToken(forceRefresh: Bool, owner: UInt64) async throws(AccessTokenFailure) -> AccessToken
+    func seedPendingRetireIssuers(_ issuers: Set<String>) async
     func hasStoredGrant(issuer: String) async -> Bool
     func storedIssuers() async -> Set<String>
     func storedSubject(forIssuer issuer: String) async -> String?
+}
+
+/// Binds a `CoreRequester` to the exact owner generation that entered the workspace so a queued
+/// old-space requester can never receive a replacement issuer's token or end a fresh issuer's grant.
+public struct OwnerBoundAccessTokenProvider: AccessTokenProvider, Sendable {
+    private let service: any SignInService
+    public let owner: UInt64
+
+    public init(service: any SignInService, owner: UInt64) {
+        self.service = service
+        self.owner = owner
+    }
+
+    public func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken {
+        try await service.accessToken(forceRefresh: forceRefresh, owner: owner)
+    }
+
+    public func signOut() async throws(SessionNotWiped) {
+        try await service.signOut()
+    }
+
+    public func endSessionLocally(servedBy session: UInt64) async throws(SessionNotWiped) {
+        guard session == owner else { return }
+        try await service.endSessionLocally(servedBy: owner)
+    }
 }
 
 /// Why the sign-in service ended a session. The names match Android's `SessionEndCause`.
@@ -227,6 +256,14 @@ extension SignInService {
     public func beginGlobalSignOut(retiringOwner: UInt64?) {}
 
     public func currentGlobalRetirementGeneration() -> UInt64 { 0 }
+
+    public func currentOwnerGenerationSnapshot() -> UInt64? { nil }
+
+    public func accessToken(forceRefresh: Bool, owner: UInt64) async throws(AccessTokenFailure) -> AccessToken {
+        try await accessToken(forceRefresh: forceRefresh)
+    }
+
+    public func seedPendingRetireIssuers(_ issuers: Set<String>) async {}
 
     public func hasStoredGrant(issuer: String) async -> Bool { false }
 

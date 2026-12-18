@@ -3,6 +3,51 @@ import KoderaAuth
 import KoderaClient
 import KoderaDomain
 
+/// Lock-protected gate shared between `AppSessionModel` and `KoderaSignInService.switchIssuer(to:shouldCommit:)`
+/// so global sign-out / account deletion or a newer space transition synchronously vetoes stale commits.
+final class SwitchCommitGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var globalRetirementActive = false
+    private var activeTransitionId: UInt64 = 0
+
+    func beginGlobalRetirement() {
+        lock.withLock {
+            globalRetirementActive = true
+            activeTransitionId &+= 1
+        }
+    }
+
+    func endGlobalRetirement() {
+        lock.withLock {
+            globalRetirementActive = false
+        }
+    }
+
+    @discardableResult
+    func beginTransition() -> UInt64 {
+        lock.withLock {
+            activeTransitionId &+= 1
+            return activeTransitionId
+        }
+    }
+
+    func invalidateTransitions() {
+        lock.withLock {
+            activeTransitionId &+= 1
+        }
+    }
+
+    func shouldCommit(transitionId: UInt64) -> Bool {
+        lock.withLock {
+            !globalRetirementActive && activeTransitionId == transitionId
+        }
+    }
+
+    var isGlobalRetirementActive: Bool {
+        lock.withLock { globalRetirementActive }
+    }
+}
+
 /// Pending workspace transition intercepted by `LeaveCallGuard` while a voice/video call is active.
 enum PendingSpaceSwitch: Equatable, Identifiable {
     case switchSpace(KnownSpace)
@@ -115,7 +160,9 @@ extension AppSessionModel {
         profile: MemberProfile,
         activeOrganisation: MemberOrganisation?
     ) {
+        guard !signingOut, !requestingAccountDeletion, !switchCommitGate.isGlobalRetirementActive else { return }
         guard let canonical = canonicalIssuerKey(session.issuer) else { return }
+        let expectedBarrier = knownSpaceDirectoryQueue?.currentBarrierGeneration()
         // Preserve spaces belonging to sibling issuers, refresh spaces on the active issuer.
         var merged = knownSpaces.filter { $0.canonicalIssuer(loopback: AppConfiguration.loopback) != canonical }
         var knownIssuers = knownSpaceDirectoryCache.knownIssuers
@@ -160,11 +207,17 @@ extension AppSessionModel {
             signedOutSpaceKeys: signedOutSpaceKeys,
             knownIssuers: knownIssuers
         )
-        persistCurrentKnownSpaceDirectory()
+        persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier)
     }
 
-    func persistCurrentKnownSpaceDirectory() {
+    func persistCurrentKnownSpaceDirectory(
+        expectedBarrier: UInt64? = nil,
+        allowDuringScopedSignOut: Bool = false
+    ) {
         guard let queue = knownSpaceDirectoryQueue else { return }
+        guard !requestingAccountDeletion, !switchCommitGate.isGlobalRetirementActive else { return }
+        if !allowDuringScopedSignOut, signingOut { return }
+        let barrier = expectedBarrier ?? queue.currentBarrierGeneration()
         let snapshot = KnownSpaceDirectory(
             activeIssuer: knownSpaceDirectoryCache.activeIssuer,
             activeOrganisationId: knownSpaceDirectoryCache.activeOrganisationId,
@@ -173,7 +226,7 @@ extension AppSessionModel {
             knownIssuers: knownSpaceDirectoryCache.knownIssuers
         )
         knownSpaceDirectoryCache = snapshot
-        queue.enqueue(snapshot)
+        queue.enqueue(snapshot, expectedBarrier: barrier)
     }
 
     // MARK: - Voice Call Teardown Barrier & LeaveCallGuard
@@ -188,6 +241,8 @@ extension AppSessionModel {
             if let self {
                 if !allOk || self.voiceCallSession.hasUnresolvedTeardownFailure {
                     self.voiceCallTeardownUnresolved = true
+                } else if currentOk && !self.voiceCallSession.hasUnresolvedTeardownFailure {
+                    self.voiceCallTeardownUnresolved = false
                 }
             }
             return allOk
@@ -204,18 +259,15 @@ extension AppSessionModel {
     }
 
     /// Awaits verified mic + camera + LiveKit + CallKit teardown. Latches `voiceCallTeardownUnresolved`
-    /// fail-closed if any teardown step failed or remains unverified.
+    /// fail-closed if any teardown step failed or remains unverified, and clears the latch ONLY upon
+    /// a subsequent verified clean stop.
     func awaitVerifiedVoiceCallTeardown() async -> Bool {
-        if voiceCallTeardownUnresolved || voiceCallSession.hasUnresolvedTeardownFailure {
-            voiceCallTeardownUnresolved = true
-            return false
-        }
         voiceCallTask?.cancel()
         voiceCallTask = nil
         isPresentingVoiceCallSheet = false
 
         var verified = true
-        if voiceCallSession.isActive || voiceCallSession.target != nil {
+        if voiceCallSession.isActive || voiceCallSession.target != nil || voiceCallTeardownUnresolved || voiceCallSession.hasUnresolvedTeardownFailure {
             let boundaryOk = await voiceCallSession.disconnectForAccountBoundaryVerified()
             verified = verified && boundaryOk
         }
@@ -227,6 +279,7 @@ extension AppSessionModel {
             voiceCallTeardownUnresolved = true
             return false
         }
+        voiceCallTeardownUnresolved = false
         return true
     }
 
@@ -234,7 +287,7 @@ extension AppSessionModel {
 
     /// Switches to `space`. Intercepted by `LeaveCallGuard` if a voice/video call is active.
     func switchToSpace(_ space: KnownSpace) {
-        guard !signingOut, !requestingAccountDeletion else { return }
+        guard !signingOut, !requestingAccountDeletion, !switchCommitGate.isGlobalRetirementActive else { return }
         let targetKey = space.spaceKey(loopback: AppConfiguration.loopback)
         if targetKey != nil, targetKey == activeSpaceKey, !space.needsReauth {
             return
@@ -243,7 +296,8 @@ extension AppSessionModel {
             pendingLeaveCallSwitch = .switchSpace(space)
             return
         }
-        Task { @MainActor [weak self] in
+        activeSpaceSwitchTask?.cancel()
+        activeSpaceSwitchTask = Task { @MainActor [weak self] in
             await self?.performSpaceSwitch(space)
         }
     }
@@ -251,7 +305,7 @@ extension AppSessionModel {
     /// Opens the "Join / Add workspace" sheet while preserving the active workspace.
     /// Intercepted by `LeaveCallGuard` if a voice/video call is active.
     func requestAddSpace() {
-        guard case .signedIn = phase, !signingOut, !requestingAccountDeletion else { return }
+        guard case .signedIn = phase, !signingOut, !requestingAccountDeletion, !switchCommitGate.isGlobalRetirementActive else { return }
         if voiceCallSession.isActive {
             pendingLeaveCallSwitch = .addSpace
             return
@@ -265,7 +319,8 @@ extension AppSessionModel {
     func confirmLeaveCallAndContinue() {
         guard let pending = pendingLeaveCallSwitch else { return }
         pendingLeaveCallSwitch = nil
-        Task { @MainActor [weak self] in
+        activeSpaceSwitchTask?.cancel()
+        activeSpaceSwitchTask = Task { @MainActor [weak self] in
             guard let self else { return }
             self.pendingSpaceTransitions += 1
             defer { self.pendingSpaceTransitions -= 1 }
@@ -275,6 +330,7 @@ extension AppSessionModel {
                 self.workspaceSignOutNotice = "voice.error_unavailable"
                 return
             }
+            guard !self.signingOut, !self.requestingAccountDeletion, !self.switchCommitGate.isGlobalRetirementActive else { return }
             switch pending {
             case let .switchSpace(space):
                 await self.performSpaceSwitch(space)
@@ -291,24 +347,64 @@ extension AppSessionModel {
         pendingLeaveCallSwitch = nil
     }
 
+    private func canCommitSpaceTransition(
+        initiatingSession: Session,
+        initiatingFence: SessionFence,
+        transitionId: UInt64,
+        expectedGlobalGen: UInt64
+    ) -> Bool {
+        guard !Task.isCancelled,
+              !signingOut,
+              !requestingAccountDeletion,
+              !initiatingFence.isInvalidated,
+              case let .signedIn(current) = phase,
+              current == initiatingSession,
+              switchCommitGate.shouldCommit(transitionId: transitionId),
+              (service?.currentGlobalRetirementGeneration() ?? 0) == expectedGlobalGen else {
+            return false
+        }
+        return true
+    }
+
     func performSpaceSwitch(_ space: KnownSpace) async {
-        guard case let .signedIn(currentSession) = phase,
-              !signingOut, !requestingAccountDeletion,
+        guard case let .signedIn(initiatingSession) = phase,
+              !signingOut, !requestingAccountDeletion, !switchCommitGate.isGlobalRetirementActive,
               let targetCanonical = space.canonicalIssuer(loopback: AppConfiguration.loopback),
-              let currentCanonical = canonicalIssuerKey(currentSession.issuer) else { return }
+              let currentCanonical = canonicalIssuerKey(initiatingSession.issuer) else { return }
+
+        // Capture owner fence, monotonic transition ID, directory barrier, and global retirement
+        // generation BEFORE the first suspension so superseded or retiring transitions never commit.
+        let initiatingFence = currentSignInFence
+        let transitionId = switchCommitGate.beginTransition()
+        let expectedGlobalGen = service?.currentGlobalRetirementGeneration() ?? 0
+        let expectedBarrier = knownSpaceDirectoryQueue?.currentBarrierGeneration()
 
         pendingSpaceTransitions += 1
         defer { pendingSpaceTransitions -= 1 }
 
-        // Explicit user switch clears any prior local sign-out tombstone for this workspace.
-        clearWorkspaceTombstone(organisationId: space.organisationId, issuer: targetCanonical)
         if let subject = await service?.storedSubject(forIssuer: targetCanonical) {
+            guard canCommitSpaceTransition(
+                initiatingSession: initiatingSession,
+                initiatingFence: initiatingFence,
+                transitionId: transitionId,
+                expectedGlobalGen: expectedGlobalGen
+            ) else { return }
             try? sessionVault.reopenWorkspace(
                 issuer: targetCanonical,
                 subject: subject,
                 organisationId: space.organisationId
             )
         }
+
+        guard canCommitSpaceTransition(
+            initiatingSession: initiatingSession,
+            initiatingFence: initiatingFence,
+            transitionId: transitionId,
+            expectedGlobalGen: expectedGlobalGen
+        ) else { return }
+
+        // Explicit user switch clears any prior local sign-out tombstone for this workspace.
+        clearWorkspaceTombstone(organisationId: space.organisationId, issuer: targetCanonical)
 
         // Same-issuer workspace switch: clear all workspace-bound state synchronously, then switch org.
         if targetCanonical == currentCanonical {
@@ -318,7 +414,7 @@ extension AppSessionModel {
                 activeIssuer: .some(targetCanonical),
                 activeOrganisationId: .some(space.organisationId)
             )
-            persistCurrentKnownSpaceDirectory()
+            persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier)
             applyOrganisationSelection(id: space.organisationId, slug: space.slug)
             return
         }
@@ -330,7 +426,17 @@ extension AppSessionModel {
         }
 
         let targetSpaceKey = KnownSpace.makeSpaceKey(canonicalIssuer: targetCanonical, organisationId: space.organisationId)
-        let outcome = await service.switchIssuer(to: targetCanonical) { true }
+        let commitGate = switchCommitGate
+        let outcome = await service.switchIssuer(to: targetCanonical) {
+            commitGate.shouldCommit(transitionId: transitionId)
+        }
+        guard canCommitSpaceTransition(
+            initiatingSession: initiatingSession,
+            initiatingFence: initiatingFence,
+            transitionId: transitionId,
+            expectedGlobalGen: expectedGlobalGen
+        ) else { return }
+
         switch outcome {
         case let .switched(newSession, resolvedSubject):
             // Synchronously invalidate all child fences & clear ALL issuer-bound in-memory state
@@ -348,7 +454,7 @@ extension AppSessionModel {
                 spaces: knownSpaces,
                 knownIssuers: knownSpaceDirectoryCache.knownIssuers.union([targetCanonical])
             )
-            persistCurrentKnownSpaceDirectory()
+            persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier)
             setPendingOrganisationSelection(id: space.organisationId, slug: space.slug)
             enterSession(newSession, subject: resolvedSubject)
         case .reauthRequired:
@@ -357,10 +463,13 @@ extension AppSessionModel {
                 return item.with(needsReauth: true)
             }
             knownSpaces = orderKnownSpaces(updatedSpaces, loopback: AppConfiguration.loopback)
-            persistCurrentKnownSpaceDirectory()
+            persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier)
             pendingReauthSpace = space.with(needsReauth: true)
         case .transientStorageFailure:
             workspaceSignOutNotice = "signin.storage"
+        case .superseded:
+            // Race-superseded switch: do NOT mark valid spaces `needsReauth` or show re-auth sheet.
+            break
         }
     }
 
@@ -376,7 +485,7 @@ extension AppSessionModel {
         prompt: AuthPrompt? = nil
     ) {
         guard case .signedIn = phase,
-              !signingOut, !requestingAccountDeletion, !isAddingSpace,
+              !signingOut, !requestingAccountDeletion, !switchCommitGate.isGlobalRetirementActive, !isAddingSpace,
               let service else { return }
 
         addSpaceNoticeKey = nil
@@ -384,6 +493,10 @@ extension AppSessionModel {
         additionalSignInAttempt = attempt
         isCancellingAdditionalSignIn = false
         isAddingSpace = true
+        activeSpaceSwitchTask?.cancel()
+        let transitionId = switchCommitGate.beginTransition()
+        let expectedGlobalGen = service.currentGlobalRetirementGeneration()
+        let expectedBarrier = knownSpaceDirectoryQueue?.currentBarrierGeneration()
 
         additionalSignInTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -394,7 +507,28 @@ extension AppSessionModel {
                 self.isCancellingAdditionalSignIn = false
             }
 
-            let expectedGlobalGen = service.currentGlobalRetirementGeneration()
+            // Opus P1-1: Run LeaveCallGuard verified teardown BEFORE calling `service.signIn(...)`!
+            if self.voiceCallSession.isActive || self.voiceCallSession.target != nil || self.voiceCallTeardownUnresolved {
+                let verified = await self.awaitVerifiedVoiceCallTeardown()
+                guard verified else {
+                    if self.additionalSignInAttempt === attempt {
+                        self.additionalSignInAttempt = nil
+                    }
+                    self.addSpaceNoticeKey = "voice.error_unavailable"
+                    self.workspaceSignOutNotice = "voice.error_unavailable"
+                    return
+                }
+            }
+
+            guard !self.signingOut, !self.requestingAccountDeletion,
+                  self.switchCommitGate.shouldCommit(transitionId: transitionId),
+                  service.currentGlobalRetirementGeneration() == expectedGlobalGen else {
+                if self.additionalSignInAttempt === attempt {
+                    self.additionalSignInAttempt = nil
+                }
+                return
+            }
+
             let result: Result<Session, SignInFailure>
             do throws(SignInFailure) {
                 let session = try await service.signIn(
@@ -422,17 +556,18 @@ extension AppSessionModel {
 
             switch result {
             case let .success(newSession):
-                let currentGlobalGen = service.currentGlobalRetirementGeneration()
-                guard currentGlobalGen == expectedGlobalGen else { return }
-                let subject = await service.authenticatedSubject()
+                guard !self.signingOut, !self.requestingAccountDeletion,
+                      !self.switchCommitGate.isGlobalRetirementActive,
+                      service.currentGlobalRetirementGeneration() == expectedGlobalGen else { return }
+                // Synchronously clear all previous issuer-bound state & invalidate old CoreRequester
+                // BEFORE any further `await` (e.g. `authenticatedSubject()`).
+                self.clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
+                self.core = nil
 
-                if self.voiceCallSession.isActive {
-                    let verified = await self.awaitVerifiedVoiceCallTeardown()
-                    guard verified else {
-                        self.workspaceSignOutNotice = "voice.error_unavailable"
-                        return
-                    }
-                }
+                let subject = await service.authenticatedSubject()
+                guard !self.signingOut, !self.requestingAccountDeletion,
+                      !self.switchCommitGate.isGlobalRetirementActive,
+                      service.currentGlobalRetirementGeneration() == expectedGlobalGen else { return }
 
                 if let orgId = organisationId {
                     self.clearWorkspaceTombstone(organisationId: orgId, issuer: newSession.issuer)
@@ -458,9 +593,8 @@ extension AppSessionModel {
                         return item.with(needsReauth: false)
                     }
                     self.knownSpaces = orderKnownSpaces(updatedSpaces, loopback: AppConfiguration.loopback)
-                    self.persistCurrentKnownSpaceDirectory()
+                    self.persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier)
                 }
-                self.clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
                 self.isPresentingAddSpaceSheet = false
                 self.pendingReauthSpace = nil
                 self.addSpaceNoticeKey = nil
@@ -555,6 +689,7 @@ extension AppSessionModel {
     /// Returns `true` ONLY when every issuer grant, every vault slot (KDV2 + KDV1), and the
     /// confidential trust store are confirmed wiped.
     func recoverGlobalRetirement(marker: GlobalRetirementMarker, service: any SignInService) async -> Bool {
+        switchCommitGate.beginGlobalRetirement()
         service.beginGlobalSignOut(retiringOwner: nil)
         knownSpaceDirectoryQueue?.raiseSignOutDeletionBarrier()
         await knownSpaceDirectoryQueue?.drainBarrier()
@@ -573,16 +708,7 @@ extension AppSessionModel {
         let remainingVaults = (try? sessionVault.hasAnyStoredSessions()) ?? true
         let remainingGrants = issuerStore?.hasAnyStoredGrant() ?? false
         if oidcWiped && vaultOk && !remainingVaults && !remainingGrants {
-            clearGlobalRetirementMarker()
-            pendingFailedIssuerOidcCleanups.removeAll()
-            pendingFailedIssuerVaultCleanups.removeAll()
-            savePendingFailedIssuerCleanups()
-            knownSpaces = []
-            activeSpaceKey = nil
-            signedOutSpaceKeys = []
-            knownSpaceDirectoryCache = KnownSpaceDirectory()
-            defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
-            defaults.set(true, forKey: FirstLaunch.markerKey)
+            finalizeGlobalRetirementSuccess()
             return true
         }
         return false

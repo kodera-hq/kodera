@@ -60,6 +60,9 @@ final class AppSessionModel: ObservableObject {
     var additionalSignInAttempt: SignInAttempt?
     var isCancellingAdditionalSignIn = false
     var additionalSignInCancelTask: Task<Void, Never>?
+    let switchCommitGate = SwitchCommitGate()
+    var activeSpaceSwitchTask: Task<Void, Never>?
+    var currentSignInFence: SessionFence { signInFence }
     var knownSpaceDirectoryCache = KnownSpaceDirectory()
     var signedOutSpaceKeys: Set<String> = []
     var pendingSpaceTransitions: Int = 0
@@ -620,6 +623,8 @@ final class AppSessionModel: ObservableObject {
     /// Cancels and drains all session, workspace, channel and foreground maintenance tasks for test teardown.
     func stopForTeardown() async {
         let resolutionTasks = Array(reportSenderResolution.tasks.values)
+        activeSpaceSwitchTask?.cancel()
+        activeSpaceSwitchTask = nil
         additionalSignInTask?.cancel()
         additionalSignInTask = nil
         additionalSignInCancelTask?.cancel()
@@ -774,6 +779,9 @@ final class AppSessionModel: ObservableObject {
                 }
                 return
             }
+        }
+        if !pendingFailedIssuerOidcCleanups.isEmpty {
+            await service.seedPendingRetireIssuers(pendingFailedIssuerOidcCleanups)
         }
         let result: Result<Session?, SessionNotWiped>
         do throws(SessionNotWiped) { result = .success(try await service.resume()) }
@@ -1009,8 +1017,20 @@ final class AppSessionModel: ObservableObject {
     }
 
     /// The session ended but its Keychain copy is still there: say so, and make the next launch wipe it
-    /// before anything is restored.
-    private func sessionNotWiped() {
+    /// before anything is restored. In multi-issuer mode, scope vault-wipe failures to the failed issuer
+    /// instead of calling `FirstLaunch.requireWipe` (which would wipe unrelated sibling issuers).
+    private func sessionNotWiped(scopedToIssuer: String? = nil) {
+        if service?.supportsMultiIssuer == true {
+            let scoped = scopedToIssuer.flatMap { canonicalIssuerKey($0) }
+                ?? ((!switchCommitGate.isGlobalRetirementActive && issuerStore?.hasAnyStoredGrant() == true)
+                    ? canonicalIssuerKey(vaultIssuer) : nil)
+            if let scoped {
+                pendingFailedIssuerVaultCleanups.insert(scoped)
+                savePendingFailedIssuerCleanups()
+                noticeKey = "session.not_wiped"
+                return
+            }
+        }
         FirstLaunch.requireWipe(defaults: defaults)
         noticeKey = "session.not_wiped"
     }
@@ -1482,7 +1502,15 @@ final class AppSessionModel: ObservableObject {
         guard !requestingAccountDeletion, !signingOut, !channels.isAuthenticating,
               case .signedIn = phase, let _ = service, let core else { return .failure(.unavailable) }
         requestingAccountDeletion = true
-        defer { requestingAccountDeletion = false }
+        switchCommitGate.beginGlobalRetirement()
+        activeSpaceSwitchTask?.cancel()
+        activeSpaceSwitchTask = nil
+        defer {
+            requestingAccountDeletion = false
+            if !signingOut && loadGlobalRetirementMarker() == nil {
+                switchCommitGate.endGlobalRetirement()
+            }
+        }
         let requester = core.requester
         let result = await CoreSafetyClient(requester: requester).requestAccountDeletion(
             reason: reason, idempotencyKey: idempotencyKey)
@@ -1928,11 +1956,17 @@ final class AppSessionModel: ObservableObject {
         isAddingSpace = false
         additionalSignInTask?.cancel()
         additionalSignInTask = nil
+        activeSpaceSwitchTask?.cancel()
+        activeSpaceSwitchTask = nil
 
-        // Lock-free global retirement barrier + directory deletion barrier BEFORE any async work.
-        service.beginGlobalSignOut(retiringOwner: nil)
+        // Capture explicit retiring issuer & owner generation BEFORE `channels.beginSignOut()` clears `core`,
+        // then raise the lock-free global retirement barrier + directory deletion barrier synchronously.
+        let retiringIssuer = session.issuer
+        let retiringOwner = service.currentOwnerGenerationSnapshot()
+        switchCommitGate.beginGlobalRetirement()
+        service.beginGlobalSignOut(retiringOwner: retiringOwner)
         knownSpaceDirectoryQueue?.raiseSignOutDeletionBarrier()
-        persistGlobalRetirementMarker(activeIssuer: session.issuer)
+        persistGlobalRetirementMarker(activeIssuer: retiringIssuer)
 
         resetProximity()
         disconnectVoiceCallForAccountBoundary()
@@ -1944,6 +1978,14 @@ final class AppSessionModel: ObservableObject {
         signOutReplayFence?.invalidate()
         let fence = SessionFence()
         signOutReplayFence = fence
+
+        // Build owner-bound retirement requester BEFORE `channels.beginSignOut()` clears `core`.
+        let requester = configuration.coreApiOrigin.flatMap {
+            try? requesterFactory($0, AppConfiguration.loopback, service)
+        }
+        if let retiringOwner, let requester {
+            requester.bindTokens(OwnerBoundAccessTokenProvider(service: service, owner: retiringOwner))
+        }
 
         // Wipe ALL issuers' vault slots + confidential trust store.
         defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
@@ -1970,9 +2012,9 @@ final class AppSessionModel: ObservableObject {
             defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
         }
 
-        let requester = configuration.coreApiOrigin.flatMap {
-            try? requesterFactory($0, AppConfiguration.loopback, service)
-        }
+        vaultIssuer = nil
+        vaultSubject = nil
+        core = nil
         let context = channels.beginSignOut()
         knownSpaces = []
         activeSpaceKey = nil
@@ -1983,7 +2025,16 @@ final class AppSessionModel: ObservableObject {
         signOutTask = Task {
             await departure?.value
             await knownSpaceDirectoryQueue?.drainBarrier()
-            await replayRetirement(issuer: nil, requester: requester, fence: fence, detached: nil, liveService: service)
+            // Complete grant-dependent Matrix retirement replay for the retiring issuer BEFORE
+            // `signOutAllStrict()` wipes all OIDC grants.
+            await replayRetirement(
+                issuer: retiringIssuer,
+                requester: requester,
+                fence: fence,
+                detached: nil,
+                liveService: service,
+                allowUnwiped: true
+            )
             await revokePushWakeup(pushDeviceId, requester: requester)
             requester?.invalidate()
             let oidcWiped = await service.signOutAllStrict()
@@ -1991,16 +2042,31 @@ final class AppSessionModel: ObservableObject {
             let remainingGrants = issuerStore?.hasAnyStoredGrant() ?? false
             let allWiped = vaultWiped && oidcWiped && !remainingVaults && !remainingGrants
             if allWiped {
-                clearGlobalRetirementMarker()
-                pendingFailedIssuerOidcCleanups.removeAll()
-                pendingFailedIssuerVaultCleanups.removeAll()
-                savePendingFailedIssuerCleanups()
-                defaults.removeObject(forKey: Self.explicitRetirementKey)
+                finalizeGlobalRetirementSuccess()
             }
             signingOut = false
             updateSignOutFinishing()
             if let context { channels.completeSignOut(context, notWiped: !allWiped) }
         }
+    }
+
+    /// Centralized completion reset for global sign-out and cold recovery (Codex P1-07).
+    func finalizeGlobalRetirementSuccess() {
+        clearGlobalRetirementMarker()
+        pendingFailedIssuerOidcCleanups.removeAll()
+        pendingFailedIssuerVaultCleanups.removeAll()
+        savePendingFailedIssuerCleanups()
+        knownSpaces = []
+        activeSpaceKey = nil
+        signedOutSpaceKeys = []
+        knownSpaceDirectoryCache = KnownSpaceDirectory()
+        vaultUnwiped = false
+        defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+        defaults.removeObject(forKey: Self.wipeIssuerKey)
+        defaults.removeObject(forKey: Self.explicitRetirementKey)
+        defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+        switchCommitGate.endGlobalRetirement()
     }
 
     private func updateSignOutFinishing() {
@@ -2120,10 +2186,13 @@ final class AppSessionModel: ObservableObject {
             workspaceSignOutNotice = "session.workspace_sign_out_retry"
             return
         }
+        let activeRealm = core?.session.realm
         let others: [MemberOrganisation]
         do {
             others = try profile.organisations.filter {
                 guard $0.id != organisation.id else { return false }
+                // Restrict shared-realm siblings strictly to memberships matching the active session's realm.
+                if let activeRealm, $0.realm != activeRealm { return false }
                 guard !isWorkspaceTombstoned($0.id, issuer: issuer) else { return false }
                 return try !sessionVault.workspaceIsRetired(issuer: issuer, subject: subject, organisationId: $0.id)
             }
@@ -2133,7 +2202,8 @@ final class AppSessionModel: ObservableObject {
             return
         }
         if others.isEmpty {
-            // Check if healthy sibling spaces on OTHER issuers exist in multi-issuer mode.
+            // In multi-issuer mode, ALWAYS execute issuer-scoped retirement (`signOutIssuer`) even when
+            // `siblingCandidates` is empty so unrelated issuers' Keychain grants & vaults are NEVER wiped!
             if let service, service.supportsMultiIssuer, let canonical = canonicalIssuerKey(issuer) {
                 let siblingCandidates = knownSpaces.filter { candidate in
                     guard let candidateIssuer = candidate.canonicalIssuer(loopback: AppConfiguration.loopback) else { return false }
@@ -2143,15 +2213,13 @@ final class AppSessionModel: ObservableObject {
                         && !pendingFailedIssuerVaultCleanups.contains(candidateIssuer)
                         && !isWorkspaceTombstoned(candidate.organisationId, issuer: candidateIssuer)
                 }
-                if !siblingCandidates.isEmpty {
-                    signOutDedicatedIssuerWorkspace(
-                        issuer: canonical,
-                        organisation: organisation,
-                        siblingCandidates: siblingCandidates,
-                        service: service
-                    )
-                    return
-                }
+                signOutDedicatedIssuerWorkspace(
+                    issuer: canonical,
+                    organisation: organisation,
+                    siblingCandidates: siblingCandidates,
+                    service: service
+                )
+                return
             }
             signOut()
             return
@@ -2243,14 +2311,22 @@ final class AppSessionModel: ObservableObject {
     ) {
         signingOut = true
         workspaceSignOutNotice = nil
+        pendingLeaveCallSwitch = nil
+        activeSpaceSwitchTask?.cancel()
+        activeSpaceSwitchTask = nil
+        let transitionId = switchCommitGate.beginTransition()
+        let expectedGlobalGen = service.currentGlobalRetirementGeneration()
+        let expectedBarrier = knownSpaceDirectoryQueue?.currentBarrierGeneration()
         pendingSpaceTransitions += 1
-        let retiringFence = rotateSessionFence()
-        rotateSignInFence()
-        resetProximity()
+
+        // Synchronously invalidate all fences, clear issuer-bound state, clear owner (`core`,
+        // `vaultIssuer`, `vaultSubject`), and retire `channels` via `beginSignOut()` BEFORE any await!
+        clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
         disconnectVoiceCallForAccountBoundary()
-        closeChannel()
-        coreChannelRoomRegistry.clear()
-        resetParityControllers(clearPendingIncoming: true)
+        let retiringFence = activeSessionFence
+        vaultIssuer = nil
+        vaultSubject = nil
+        core = nil
 
         var vaultOk = true
         do {
@@ -2263,13 +2339,18 @@ final class AppSessionModel: ObservableObject {
             pendingFailedIssuerVaultCleanups.insert(canonicalIssuer)
         }
 
-        // Remove all spaces belonging to the retired issuer from the local directory.
+        // Remove ONLY the retired issuer's spaces from the local directory; preserve all siblings.
         knownSpaces.removeAll { $0.canonicalIssuer(loopback: AppConfiguration.loopback) == canonicalIssuer }
+        activeSpaceKey = nil
         knownSpaceDirectoryCache = knownSpaceDirectoryCache.updating(
+            activeIssuer: .some(nil),
+            activeOrganisationId: .some(nil),
             spaces: knownSpaces,
             knownIssuers: knownSpaceDirectoryCache.knownIssuers.subtracting([canonicalIssuer])
         )
-        persistCurrentKnownSpaceDirectory()
+        persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier, allowDuringScopedSignOut: true)
+
+        let signOutContext = channels.beginSignOut()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2288,13 +2369,31 @@ final class AppSessionModel: ObservableObject {
             }
             self.savePendingFailedIssuerCleanups()
 
+            guard !self.requestingAccountDeletion,
+                  !self.switchCommitGate.isGlobalRetirementActive,
+                  service.currentGlobalRetirementGeneration() == expectedGlobalGen else {
+                if let signOutContext { self.channels.completeSignOut(signOutContext, notWiped: false) }
+                return
+            }
+
             // Iterate all distinct sibling issuer candidates and activate the first healthy sibling.
             var seenIssuers = Set<String>()
+            var hadTransientSiblingFailure = false
+            let commitGate = self.switchCommitGate
             for candidate in siblingCandidates {
                 guard let candidateIssuer = candidate.canonicalIssuer(loopback: AppConfiguration.loopback),
                       seenIssuers.insert(candidateIssuer).inserted else { continue }
-                let outcome = await service.switchIssuer(to: candidateIssuer) { true }
-                if case let .switched(siblingSession, resolvedSubject) = outcome {
+                let outcome = await service.switchIssuer(to: candidateIssuer) {
+                    commitGate.shouldCommit(transitionId: transitionId)
+                }
+                guard !self.requestingAccountDeletion,
+                      !self.switchCommitGate.isGlobalRetirementActive,
+                      service.currentGlobalRetirementGeneration() == expectedGlobalGen else {
+                    if let signOutContext { self.channels.completeSignOut(signOutContext, notWiped: false) }
+                    return
+                }
+                switch outcome {
+                case let .switched(siblingSession, resolvedSubject):
                     self.clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: true, preservingPendingDeepLink: false)
                     self.activeSpaceKey = KnownSpace.makeSpaceKey(
                         canonicalIssuer: candidateIssuer,
@@ -2304,19 +2403,35 @@ final class AppSessionModel: ObservableObject {
                         activeIssuer: .some(candidateIssuer),
                         activeOrganisationId: .some(candidate.organisationId)
                     )
-                    self.persistCurrentKnownSpaceDirectory()
+                    self.persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier, allowDuringScopedSignOut: true)
                     self.pendingOrganisationSelection = (candidate.organisationId, candidate.slug)
                     self.enter(siblingSession, subject: resolvedSubject)
                     if !oidcOk || !vaultOk {
                         self.workspaceSignOutNotice = "session.sign_out_finishing"
                     }
                     return
+                case .transientStorageFailure:
+                    hadTransientSiblingFailure = true
+                case .reauthRequired, .superseded:
+                    break
                 }
             }
 
-            // No sibling could be activated: land cleanly signed out.
+            // No sibling could be activated: complete `channels` sign-out cleanly without calling
+            // `FirstLaunch.requireWipe` (so sibling issuers remain intact), and surface a retryable
+            // notice when a sibling switch failed transiently.
+            if let signOutContext {
+                self.channels.completeSignOut(signOutContext, notWiped: false)
+            }
             self.phase = .signedOut
-            self.noticeKey = (oidcOk && vaultOk) ? nil : "session.not_wiped"
+            if hadTransientSiblingFailure {
+                self.noticeKey = "signin.storage"
+                self.workspaceSignOutNotice = "signin.storage"
+            } else if !oidcOk || !vaultOk {
+                self.noticeKey = "session.not_wiped"
+            } else {
+                self.noticeKey = nil
+            }
         }
     }
 
@@ -3557,7 +3672,7 @@ final class AppSessionModel: ObservableObject {
                 defaults.set(true, forKey: Self.trustStoreUnwipedDefaultsKey)
                 vaultUnwiped = true
                 defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
-                sessionNotWiped()
+                sessionNotWiped(scopedToIssuer: targetIssuer)
                 retiringFence?.invalidate()
                 return false
             }
@@ -3594,7 +3709,7 @@ final class AppSessionModel: ObservableObject {
             if let targetIssuer { defaults.set(targetIssuer, forKey: Self.wipeIssuerKey) }
             vaultUnwiped = true
             defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
-            sessionNotWiped()
+            sessionNotWiped(scopedToIssuer: targetIssuer)
             return false
         }
     }
@@ -4392,9 +4507,14 @@ final class AppSessionModel: ObservableObject {
     }
 
     /// One requester per accepted session, reused by both readers. No latest-only MemberLoader filter upstream.
+    /// Bound to the exact owner generation in multi-issuer mode so a queued old-space requester can
+    /// never receive another issuer's token or end a fresh issuer's grant.
     private func coreClients(for session: Session) -> CoreClients? {
         guard let service, let origin = configuration.coreApiOrigin,
               let requester = try? requesterFactory(origin, AppConfiguration.loopback, service) else { return nil }
+        if let owner = service.currentOwnerGenerationSnapshot() {
+            requester.bindTokens(OwnerBoundAccessTokenProvider(service: service, owner: owner))
+        }
         return CoreClients(session: session, requester: requester, me: CoreMeClient(requester: requester),
                            workspace: CoreWorkspaceClient(requester: requester),
                            pushWakeup: PushWakeupCoordinator(requester: requester))

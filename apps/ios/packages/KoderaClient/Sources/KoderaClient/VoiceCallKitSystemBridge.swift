@@ -233,6 +233,50 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         }
     }
 
+    public func reportEndedVerified(callUUID: UUID, reason: VoiceSystemEndReason) async -> Bool {
+        if activeCallUUID == callUUID {
+            lastReportedMuted = nil
+            lastReportedHeld = nil
+            lastReportedHasVideo = nil
+            isCameraAudioModeActive = false
+            appliedAudioSessionMode = .voiceChat
+            userSelectedRoute = nil
+            if reason != .localEnded {
+                activeCallUUID = nil
+                pendingSelfActionUUIDs.removeAll()
+            }
+        }
+        switch reason {
+        case .localEnded:
+            endingCallUUIDs.insert(callUUID)
+            let endAction = CXEndCallAction(call: callUUID)
+            let transactionError: (any Error)? = await withCheckedContinuation { continuation in
+                requestTransaction(CXTransaction(action: endAction)) { error in
+                    continuation.resume(returning: error)
+                }
+            }
+            if transactionError != nil {
+                endingCallUUIDs.remove(callUUID)
+                if activeCallUUID == callUUID {
+                    activeCallUUID = nil
+                    pendingSelfActionUUIDs.removeAll()
+                }
+                provider.reportCall(with: callUUID, endedAt: Date(), reason: .remoteEnded)
+                return false
+            }
+            provider.reportCall(with: callUUID, endedAt: Date(), reason: .remoteEnded)
+            return true
+        case .remoteEnded:
+            endingCallUUIDs.remove(callUUID)
+            provider.reportCall(with: callUUID, endedAt: Date(), reason: .remoteEnded)
+            return true
+        case .failed:
+            endingCallUUIDs.remove(callUUID)
+            provider.reportCall(with: callUUID, endedAt: Date(), reason: .failed)
+            return true
+        }
+    }
+
     public func setVoiceRoomVideoActive(callId: UUID, active: Bool, cameraActive: Bool) {
         guard activeCallUUID == callId else { return }
         if lastReportedHasVideo != active {

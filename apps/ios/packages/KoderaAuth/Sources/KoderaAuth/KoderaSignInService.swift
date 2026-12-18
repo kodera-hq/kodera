@@ -19,9 +19,13 @@ private final class GlobalRetirementGate: @unchecked Sendable {
     }
 
     @discardableResult
-    func beginGlobalSignOut(retiringOwner: UInt64?) -> UInt64 {
+    func beginGlobalSignOut(retiringOwner: UInt64?, preserveExistingOwner: Bool = false) -> UInt64 {
         lock.withLock {
-            _retiringOwner = retiringOwner
+            if let retiringOwner {
+                _retiringOwner = retiringOwner
+            } else if !preserveExistingOwner {
+                _retiringOwner = nil
+            }
             _generation &+= 1
             return _generation
         }
@@ -29,6 +33,21 @@ private final class GlobalRetirementGate: @unchecked Sendable {
 
     func clearRetiringOwner() {
         lock.withLock { _retiringOwner = nil }
+    }
+}
+
+/// Lock-protected mirror of the active owner generation so callers can synchronously capture
+/// `retiringOwner` or bind a `CoreRequester` without awaiting an actor hop.
+private final class OwnerGenerationMirror: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: UInt64 = 0
+
+    var value: UInt64 {
+        lock.withLock { _value }
+    }
+
+    func set(_ newValue: UInt64) {
+        lock.withLock { _value = newValue }
     }
 }
 
@@ -43,12 +62,6 @@ private final class GlobalRetirementGate: @unchecked Sendable {
 /// for another issuer, an unwritable Keychain, a refused refresh, Core's second 401) drops its tokens
 /// on this device only and never calls the revocation endpoint.
 public actor KoderaSignInService: SignInService {
-    private struct Envelope: Codable {
-        let version: Int
-        let issuer: String
-        let state: Data
-    }
-
     private struct Waiter {
         let id: UInt64
         let continuation: CheckedContinuation<Bool, Never>
@@ -71,12 +84,15 @@ public actor KoderaSignInService: SignInService {
     }
 
     private let retirementGate = GlobalRetirementGate()
+    private let generationMirror = OwnerGenerationMirror()
     private var retiringGrants: [UInt64: RetiringGrant] = [:]
     private var grant: StoredGrant?
     private var admitted: AdmittedIssuer?
     private var cachedSubject: String?
     /// Bumped on every sign-in, issuer switch, and sign-out, so a refresh that finishes afterwards cannot resurrect state.
-    private var generation: UInt64 = 0
+    private var generation: UInt64 = 0 {
+        didSet { generationMirror.set(generation) }
+    }
     private var signingIn = false
     /// A wipe failed in this process: the stored copy belongs to an ended session and is never restored.
     private var unwiped = false
@@ -156,7 +172,28 @@ public actor KoderaSignInService: SignInService {
         _ = retirementGate.beginGlobalSignOut(retiringOwner: retiringOwner)
     }
 
+    public nonisolated func currentOwnerGenerationSnapshot() -> UInt64? {
+        generationMirror.value
+    }
+
     public func currentGeneration() -> UInt64 { generation }
+
+    public func seedPendingRetireIssuers(_ issuers: Set<String>) async {
+        guard let multi = issuerStore else { return }
+        hydratePendingRetireIssuers(from: multi)
+        var changed = false
+        for raw in issuers {
+            if let canonical = canonicalIssuerOrNull(raw),
+               !(canonicalIssuerOrNull(admitted?.issuer) == canonical && grant != nil) {
+                if pendingRetireIssuers.insert(canonical).inserted {
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            persistPendingRetireIssuersBestEffort(in: multi)
+        }
+    }
 
     public func pendingRetireIssuersSnapshot() -> Set<String> { pendingRetireIssuers }
 
@@ -172,11 +209,14 @@ public actor KoderaSignInService: SignInService {
         sessionEndedListeners.append(listener)
     }
 
-    public func authenticatedSubject() -> String? {
+    public func authenticatedSubject() async -> String? {
         if let cachedSubject { return cachedSubject }
         guard let grant else { return nil }
-        let resolved = backend.authenticatedSubject(for: grant)
-        cachedSubject = resolved
+        let startedGen = generation
+        let resolved = await resolveSubjectOffActor(grant)
+        if generation == startedGen, self.grant == grant {
+            cachedSubject = resolved
+        }
         return resolved
     }
 
@@ -235,6 +275,17 @@ public actor KoderaSignInService: SignInService {
         }
 
         if let multi = issuerStore {
+            if unwiped {
+                do {
+                    try multi.wipeAll()
+                    unwiped = false
+                    pendingRetireIssuers.removeAll()
+                    pendingPointerReconcile = nil
+                } catch {
+                    throw .sessionNotWiped
+                }
+            }
+            hydratePendingRetireIssuers(from: multi)
             let admittedCanonical = canonicalIssuerOrNull(admitted.issuer)
             for owner in retiringGrants.keys.sorted() {
                 if let retiring = retiringGrants[owner],
@@ -350,6 +401,7 @@ public actor KoderaSignInService: SignInService {
             } catch {
                 if error.isRollbackUnconfirmed, let admittedCanonical {
                     pendingRetireIssuers.insert(admittedCanonical)
+                    persistPendingRetireIssuersBestEffort(in: multi)
                 }
                 // Do not disturb any already-held sibling issuer on storage error.
                 throw .storage
@@ -360,12 +412,21 @@ public actor KoderaSignInService: SignInService {
                 rollbackRacedMultiWrite(issuer: admitted.issuer, canonical: admittedCanonical, in: multi)
                 throw .cancelled
             }
+            let replacedActiveSameIssuer = (self.grant != nil || self.admitted != nil)
+                && canonicalIssuerOrNull(self.admitted?.issuer) == admittedCanonical
+            let replacedSessionGen = generation
             generation &+= 1
             running?.stored = true
             self.grant = grant
             self.admitted = admitted
             self.cachedSubject = resolvedSubject
             self.pendingPointerReconcile = nil
+            if let admittedCanonical, pendingRetireIssuers.remove(admittedCanonical) != nil {
+                persistPendingRetireIssuersBestEffort(in: multi)
+            }
+            if replacedActiveSameIssuer {
+                sessionEnded(SessionEnded(session: replacedSessionGen, cause: .replaced))
+            }
             // Do NOT clear unrelated `pendingRetireIssuers` when activating a sibling!
             return Session(issuer: admitted.issuer, realm: admitted.realm)
         }
@@ -395,10 +456,28 @@ public actor KoderaSignInService: SignInService {
     private func rollbackRacedMultiWrite(issuer: String, canonical: String?, in multi: any MultiIssuerTokenStore) {
         do {
             try multi.wipe(issuer: issuer)
-            if let canonical { pendingRetireIssuers.remove(canonical) }
+            if let canonical, pendingRetireIssuers.remove(canonical) != nil {
+                persistPendingRetireIssuersBestEffort(in: multi)
+            }
         } catch {
-            if let canonical { pendingRetireIssuers.insert(canonical) }
+            if let canonical {
+                pendingRetireIssuers.insert(canonical)
+                persistPendingRetireIssuersBestEffort(in: multi)
+            }
         }
+    }
+
+    private func hydratePendingRetireIssuers(from multi: any MultiIssuerTokenStore) {
+        if case let .loaded(dir) = multi.loadKnownSpacesChecked() {
+            let liveCanonical = (grant != nil) ? canonicalIssuerOrNull(admitted?.issuer) : nil
+            for pending in dir.pendingRetireIssuers where pending != liveCanonical {
+                pendingRetireIssuers.insert(pending)
+            }
+        }
+    }
+
+    private func persistPendingRetireIssuersBestEffort(in multi: any MultiIssuerTokenStore) {
+        try? multi.setPendingRetireIssuers(pendingRetireIssuers)
     }
 
     /// Multi-issuer overtake: only finishes an in-flight sign-out waiting for a refresh on the SAME issuer.
@@ -425,7 +504,7 @@ public actor KoderaSignInService: SignInService {
     private func currentSingleGrant() -> (StoredGrant, AdmittedIssuer)? {
         if let grant, let admitted { return (grant, admitted) }
         guard let store, let data = try? store.load(),
-              let envelope = try? JSONDecoder().decode(Envelope.self, from: data), envelope.version == 1,
+              let envelope = try? OidcEnvelopeCodec.decode(data),
               let admitted = try? configuration.admit(envelope.issuer) else { return nil }
         return (StoredGrant(issuer: envelope.issuer, archive: envelope.state), admitted)
     }
@@ -436,14 +515,25 @@ public actor KoderaSignInService: SignInService {
     }
 
     private func retryPendingRetireIssuers(_ multi: any MultiIssuerTokenStore) {
+        hydratePendingRetireIssuers(from: multi)
         guard !pendingRetireIssuers.isEmpty else { return }
+        var changed = false
         for pendingIssuer in pendingRetireIssuers.sorted() {
+            if canonicalIssuerOrNull(admitted?.issuer) == pendingIssuer, grant != nil {
+                pendingRetireIssuers.remove(pendingIssuer)
+                changed = true
+                continue
+            }
             do {
                 try multi.wipe(issuer: pendingIssuer)
                 pendingRetireIssuers.remove(pendingIssuer)
+                changed = true
             } catch {
                 // Keep in pendingRetireIssuers until wipe succeeds.
             }
+        }
+        if changed {
+            persistPendingRetireIssuersBestEffort(in: multi)
         }
     }
 
@@ -472,15 +562,17 @@ public actor KoderaSignInService: SignInService {
         let data: Data?
         do { data = try store.load() } catch { return nil }
         guard let data else { return nil }
-        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: data), envelope.version == 1,
+        guard let envelope = try? OidcEnvelopeCodec.decode(data),
               let admitted = try? configuration.admit(envelope.issuer) else {
             wipeLocal(.unusableStoredCopy, endingStoredCopy: true)
             return nil
         }
         let restoredGrant = StoredGrant(issuer: envelope.issuer, archive: envelope.state)
+        let startedGeneration = generation
         let startedGlobalRetirement = retirementGate.generation
         let resolvedSubject = await resolveSubjectOffActor(restoredGrant)
         guard !unwiped, self.grant == nil, self.admitted == nil,
+              generation == startedGeneration,
               retirementGate.generation == startedGlobalRetirement else {
             return self.admitted.map { Session(issuer: $0.issuer, realm: $0.realm) }
         }
@@ -491,6 +583,9 @@ public actor KoderaSignInService: SignInService {
     }
 
     private func restoreMultiIssuer(_ multi: any MultiIssuerTokenStore) async -> Session? {
+        // Check already-admitted in-memory session BEFORE `unwiped` so an active session is never
+        // wiped by a stale `restore()` call.
+        if let admitted, grant != nil { return Session(issuer: admitted.issuer, realm: admitted.realm) }
         if unwiped {
             do {
                 try multi.wipeAll()
@@ -502,10 +597,11 @@ public actor KoderaSignInService: SignInService {
             }
             return nil
         }
+        hydratePendingRetireIssuers(from: multi)
         let hadPendingBeforeRetry = !pendingRetireIssuers.isEmpty
         retryPendingRetireIssuers(multi)
         _ = retryPendingPointerReconcile(multi)
-        if let admitted { return Session(issuer: admitted.issuer, realm: admitted.realm) }
+        if let admitted, grant != nil { return Session(issuer: admitted.issuer, realm: admitted.realm) }
 
         do throws(MultiIssuerStoreFailure) {
             try multi.migrateLegacyIfNeeded()
@@ -552,7 +648,7 @@ public actor KoderaSignInService: SignInService {
             return nil
         }
         guard let data else { return nil }
-        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: data), envelope.version == 1,
+        guard let envelope = try? OidcEnvelopeCodec.decode(data),
               let canonicalCandidate = canonicalIssuerOrNull(candidateIssuer),
               let canonicalEnvelope = canonicalIssuerOrNull(envelope.issuer),
               canonicalCandidate == canonicalEnvelope,
@@ -562,9 +658,11 @@ public actor KoderaSignInService: SignInService {
         }
 
         let restoredGrant = StoredGrant(issuer: envelope.issuer, archive: envelope.state)
+        let startedGeneration = generation
         let startedGlobalRetirement = retirementGate.generation
         let resolvedSubject = await resolveSubjectOffActor(restoredGrant)
         guard !unwiped, self.grant == nil, self.admitted == nil,
+              generation == startedGeneration,
               !pendingRetireIssuers.contains(canonicalCandidate),
               retirementGate.generation == startedGlobalRetirement else {
             return self.admitted.map { Session(issuer: $0.issuer, realm: $0.realm) }
@@ -605,8 +703,9 @@ public actor KoderaSignInService: SignInService {
         // Phase 1 (strictly read-only): Validate state, load candidate grant, and capture
         // (originalGeneration, originalCanonical) BEFORE leaving the actor for subject resolution.
         if signingIn || retirementGate.generation != startedGlobalRetirement || !shouldCommit() {
-            return .reauthRequired
+            return .superseded
         }
+        hydratePendingRetireIssuers(from: multi)
         if pendingRetireIssuers.contains(targetCanonical) {
             // Check directory snapshot health before mutating anything.
             if case .transientFailure = multi.loadKnownSpacesChecked() {
@@ -628,8 +727,7 @@ public actor KoderaSignInService: SignInService {
             return .reauthRequired
         }
         guard let phase1Data,
-              let phase1Envelope = try? JSONDecoder().decode(Envelope.self, from: phase1Data),
-              phase1Envelope.version == 1,
+              let phase1Envelope = try? OidcEnvelopeCodec.decode(phase1Data),
               canonicalIssuerOrNull(phase1Envelope.issuer) == targetCanonical,
               (try? configuration.admit(phase1Envelope.issuer)) != nil else {
             if phase1Data != nil { try? multi.wipe(issuer: targetCanonical) }
@@ -645,15 +743,16 @@ public actor KoderaSignInService: SignInService {
         // Phase 3: Serialize commit with any in-flight refresh on the previous issuer and revalidate
         // (originalGeneration, originalCanonical), candidate grant, retirement generation,
         // `shouldCommit()`, and directory snapshot BEFORE any mutating store op!
-        guard await acquire(within: nil) else { return .reauthRequired }
+        guard await acquire(within: nil) else { return .superseded }
         defer { release() }
 
         if signingIn || retirementGate.generation != startedGlobalRetirement || !shouldCommit() {
-            return .reauthRequired
+            return .superseded
         }
         if generation != originalGeneration || canonicalIssuerOrNull(admitted?.issuer) != originalCanonical {
-            return .reauthRequired
+            return .superseded
         }
+        hydratePendingRetireIssuers(from: multi)
         if pendingRetireIssuers.contains(targetCanonical) {
             return .reauthRequired
         }
@@ -669,17 +768,16 @@ public actor KoderaSignInService: SignInService {
             return .reauthRequired
         }
         guard let phase3Data,
-              let phase3Envelope = try? JSONDecoder().decode(Envelope.self, from: phase3Data),
-              phase3Envelope.version == 1,
+              let phase3Envelope = try? OidcEnvelopeCodec.decode(phase3Data),
               canonicalIssuerOrNull(phase3Envelope.issuer) == targetCanonical,
               let restoredAdmitted = try? configuration.admit(phase3Envelope.issuer) else {
             if phase3Data != nil { try? multi.wipe(issuer: targetCanonical) }
             return .reauthRequired
         }
         let restoredGrant = StoredGrant(issuer: phase3Envelope.issuer, archive: phase3Envelope.state)
-        guard restoredGrant == candidateGrant else { return .reauthRequired }
+        guard restoredGrant == candidateGrant else { return .superseded }
         guard retirementGate.generation == startedGlobalRetirement && shouldCommit() else {
-            return .reauthRequired
+            return .superseded
         }
 
         // Snapshot complete previous active pointer (activeIssuer + activeOrganisationId) BEFORE ANY
@@ -695,10 +793,11 @@ public actor KoderaSignInService: SignInService {
         }
 
         retryPendingRetireIssuers(multi)
-        if pendingRetireIssuers.contains(targetCanonical)
-            || retirementGate.generation != startedGlobalRetirement
-            || !shouldCommit() {
+        if pendingRetireIssuers.contains(targetCanonical) {
             return .reauthRequired
+        }
+        if retirementGate.generation != startedGlobalRetirement || !shouldCommit() {
+            return .superseded
         }
 
         let rollbackTarget: (issuer: String?, organisationId: String?) = pendingPointerReconcile
@@ -734,14 +833,14 @@ public actor KoderaSignInService: SignInService {
             restorePreviousActivePointer()
             // Preserve exempted `retiringOwner` unretired so its sign-out worker can finish revocations!
             if let exempted = retirementGate.retiringOwner, exempted == originalGeneration {
-                return .reauthRequired
+                return .superseded
             }
             if retirementGate.generation != startedGlobalRetirement {
                 grant = nil
                 admitted = nil
                 cachedSubject = nil
             }
-            return .reauthRequired
+            return .superseded
         }
 
         generation &+= 1
@@ -753,6 +852,7 @@ public actor KoderaSignInService: SignInService {
 
     public func hasStoredGrant(issuer: String) async -> Bool {
         if let multi = issuerStore {
+            hydratePendingRetireIssuers(from: multi)
             guard let canonical = canonicalIssuerOrNull(issuer) else { return false }
             if pendingRetireIssuers.contains(canonical) { return false }
             return multi.hasStoredGrant(issuer: canonical)
@@ -763,6 +863,7 @@ public actor KoderaSignInService: SignInService {
 
     public func storedIssuers() async -> Set<String> {
         if let multi = issuerStore {
+            hydratePendingRetireIssuers(from: multi)
             return multi.storedIssuers().subtracting(pendingRetireIssuers)
         }
         return admitted.map { [$0.issuer] } ?? []
@@ -774,13 +875,16 @@ public actor KoderaSignInService: SignInService {
         if canonicalIssuerOrNull(admitted?.issuer) == targetCanonical, let grant {
             if let cachedSubject { return cachedSubject }
             targetGrant = grant
-        } else if let multi = issuerStore,
-                  !pendingRetireIssuers.contains(targetCanonical),
-                  let data = try? multi.load(issuer: targetCanonical),
-                  let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
-                  envelope.version == 1,
-                  canonicalIssuerOrNull(envelope.issuer) == targetCanonical {
-            targetGrant = StoredGrant(issuer: envelope.issuer, archive: envelope.state)
+        } else if let multi = issuerStore {
+            hydratePendingRetireIssuers(from: multi)
+            if !pendingRetireIssuers.contains(targetCanonical),
+               let data = try? multi.load(issuer: targetCanonical),
+               let envelope = try? OidcEnvelopeCodec.decode(data),
+               canonicalIssuerOrNull(envelope.issuer) == targetCanonical {
+                targetGrant = StoredGrant(issuer: envelope.issuer, archive: envelope.state)
+            } else {
+                targetGrant = nil
+            }
         } else {
             targetGrant = nil
         }
@@ -808,25 +912,29 @@ public actor KoderaSignInService: SignInService {
             do {
                 try multi.wipe(issuer: targetCanonical)
                 pendingRetireIssuers.remove(targetCanonical)
+                persistPendingRetireIssuersBestEffort(in: multi)
             } catch {
                 wiped = false
                 pendingRetireIssuers.insert(targetCanonical)
+                persistPendingRetireIssuersBestEffort(in: multi)
             }
             if hadSession { sessionEnded(ended) }
             if let (g, iss) = previous { revoking = revoke(g, iss) }
         } else {
             let loaded = try? multi.load(issuer: targetCanonical)
-            let envelope = loaded.flatMap { try? JSONDecoder().decode(Envelope.self, from: $0) }
-            let envAdmitted = envelope.flatMap { $0.version == 1 ? (try? configuration.admit($0.issuer)) : nil }
+            let envelope = loaded.flatMap { try? OidcEnvelopeCodec.decode($0) }
+            let envAdmitted = envelope.flatMap { try? configuration.admit($0.issuer) }
             let previous = envelope.flatMap { env in
                 envAdmitted.map { (StoredGrant(issuer: env.issuer, archive: env.state), $0) }
             }
             do {
                 try multi.wipe(issuer: targetCanonical)
                 pendingRetireIssuers.remove(targetCanonical)
+                persistPendingRetireIssuersBestEffort(in: multi)
             } catch {
                 wiped = false
                 pendingRetireIssuers.insert(targetCanonical)
+                persistPendingRetireIssuersBestEffort(in: multi)
             }
             if let (g, iss) = previous { revoking = revoke(g, iss) }
         }
@@ -836,23 +944,26 @@ public actor KoderaSignInService: SignInService {
         return wiped
     }
 
-    /// Retries wiping `issuer` ONLY if it is still queued in `pendingRetireIssuers`.
-    /// Never deletes a freshly reauthenticated session!
+    /// Retries wiping `issuer` ONLY if it is still queued in `pendingRetireIssuers` (in-memory or durable).
+    /// Never deletes a freshly reauthenticated live session!
     public func retryPendingRetireIssuer(_ issuer: String) async -> Bool {
         guard let multi = issuerStore,
               let targetCanonical = canonicalIssuerOrNull(issuer) else { return true }
         _ = await acquire(within: nil, cancellable: false)
         defer { release() }
+        hydratePendingRetireIssuers(from: multi)
         guard pendingRetireIssuers.contains(targetCanonical) else {
             return true
         }
         if canonicalIssuerOrNull(admitted?.issuer) == targetCanonical, grant != nil {
             pendingRetireIssuers.remove(targetCanonical)
+            persistPendingRetireIssuersBestEffort(in: multi)
             return true
         }
         do {
             try multi.wipe(issuer: targetCanonical)
             pendingRetireIssuers.remove(targetCanonical)
+            persistPendingRetireIssuersBestEffort(in: multi)
             return true
         } catch {
             return false
@@ -869,7 +980,8 @@ public actor KoderaSignInService: SignInService {
                 return false
             }
         }
-        _ = retirementGate.beginGlobalSignOut(retiringOwner: nil)
+        // Preserve any existing `retiringOwner` exemption set by the caller before bumping generation.
+        _ = retirementGate.beginGlobalSignOut(retiringOwner: nil, preserveExistingOwner: true)
         await cancelRunningAuthorization()
 
         let target = generation
@@ -884,8 +996,7 @@ public actor KoderaSignInService: SignInService {
         let allStored = multi.storedIssuers()
         for stored in allStored.sorted() where stored != activeCanonical {
             guard let data = try? multi.load(issuer: stored),
-                  let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
-                  envelope.version == 1,
+                  let envelope = try? OidcEnvelopeCodec.decode(data),
                   let envAdmitted = try? configuration.admit(envelope.issuer) else { continue }
             toRevoke.append((StoredGrant(issuer: envelope.issuer, archive: envelope.state), envAdmitted))
         }
@@ -904,6 +1015,7 @@ public actor KoderaSignInService: SignInService {
         grant = nil
         admitted = nil
         cachedSubject = nil
+        retirementGate.clearRetiringOwner()
 
         if wipeAllOk {
             unwiped = false
@@ -913,6 +1025,7 @@ public actor KoderaSignInService: SignInService {
             unwiped = true
             if let activeCanonical { pendingRetireIssuers.insert(activeCanonical) }
             pendingRetireIssuers.formUnion(allStored)
+            persistPendingRetireIssuersBestEffort(in: multi)
             pendingSignOuts[target]?.wipeFailed = true
         }
 
@@ -934,6 +1047,11 @@ public actor KoderaSignInService: SignInService {
 
     public func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken {
         let (fresh, session) = try await refreshed(forceRefresh: forceRefresh)
+        return AccessToken(value: fresh.accessToken, session: session)
+    }
+
+    public func accessToken(forceRefresh: Bool, owner: UInt64) async throws(AccessTokenFailure) -> AccessToken {
+        let (fresh, session) = try await refreshed(forceRefresh: forceRefresh, owner: owner)
         return AccessToken(value: fresh.accessToken, session: session)
     }
 
@@ -969,8 +1087,7 @@ public actor KoderaSignInService: SignInService {
                     held = (grant, admitted)
                 } else if let targetCanonical,
                           let data = try multi.load(issuer: targetCanonical),
-                          let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
-                          envelope.version == 1,
+                          let envelope = try? OidcEnvelopeCodec.decode(data),
                           canonicalIssuerOrNull(envelope.issuer) == targetCanonical,
                           let envAdmitted = try? configuration.admit(envelope.issuer) {
                     held = (StoredGrant(issuer: envelope.issuer, archive: envelope.state), envAdmitted)
@@ -984,8 +1101,7 @@ public actor KoderaSignInService: SignInService {
         } else if let multi = issuerStore {
             guard let targetCanonical = canonicalIssuerOrNull(issuer),
                   let data = try multi.load(issuer: targetCanonical),
-                  let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
-                  envelope.version == 1,
+                  let envelope = try? OidcEnvelopeCodec.decode(data),
                   canonicalIssuerOrNull(envelope.issuer) == targetCanonical else {
                 return nil
             }
@@ -995,7 +1111,7 @@ public actor KoderaSignInService: SignInService {
                 held = nil
             }
         } else if let store, let data = try store.load(),
-                  let envelope = try? JSONDecoder().decode(Envelope.self, from: data), envelope.version == 1 {
+                  let envelope = try? OidcEnvelopeCodec.decode(data) {
             guard envelope.issuer == issuer else { return nil }
             if let admitted = try? configuration.admit(envelope.issuer) {
                 held = (StoredGrant(issuer: issuer, archive: envelope.state), admitted)
@@ -1015,10 +1131,15 @@ public actor KoderaSignInService: SignInService {
             } else {
                 do {
                     try multi.wipe(issuer: issuer)
-                    if let targetCanonical { pendingRetireIssuers.remove(targetCanonical) }
+                    if let targetCanonical, pendingRetireIssuers.remove(targetCanonical) != nil {
+                        persistPendingRetireIssuersBestEffort(in: multi)
+                    }
                     wiped = true
                 } catch {
-                    if let targetCanonical { pendingRetireIssuers.insert(targetCanonical) }
+                    if let targetCanonical {
+                        pendingRetireIssuers.insert(targetCanonical)
+                        persistPendingRetireIssuersBestEffort(in: multi)
+                    }
                     wiped = false
                 }
             }
@@ -1039,7 +1160,9 @@ public actor KoderaSignInService: SignInService {
                 throw SessionNotWiped()
             }
             try multi.wipe(issuer: issuer)
-            if let targetCanonical { pendingRetireIssuers.remove(targetCanonical) }
+            if let targetCanonical, pendingRetireIssuers.remove(targetCanonical) != nil {
+                persistPendingRetireIssuersBestEffort(in: multi)
+            }
             if pendingRetireIssuers.isEmpty { unwiped = false }
             return
         }
@@ -1208,7 +1331,7 @@ public actor KoderaSignInService: SignInService {
     }
 
     private func encodeEnvelope(_ grant: StoredGrant) throws -> Data {
-        try JSONEncoder().encode(Envelope(version: 1, issuer: grant.issuer, state: grant.archive))
+        try JSONEncoder().encode(OidcEnvelope(version: 1, issuer: grant.issuer, state: grant.archive))
     }
 
     private func persistSingle(_ grant: StoredGrant) throws {
@@ -1243,9 +1366,11 @@ public actor KoderaSignInService: SignInService {
                 do {
                     try multi.wipe(issuer: endingCanonical)
                     pendingRetireIssuers.remove(endingCanonical)
+                    persistPendingRetireIssuersBestEffort(in: multi)
                     wiped = true
                 } catch {
                     pendingRetireIssuers.insert(endingCanonical)
+                    persistPendingRetireIssuersBestEffort(in: multi)
                     pendingSignOuts[ended.session]?.wipeFailed = true
                     wiped = false
                 }
