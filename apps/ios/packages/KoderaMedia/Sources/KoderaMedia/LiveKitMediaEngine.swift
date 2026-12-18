@@ -182,7 +182,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                     previousRoom.remove(delegate: cleanupProxy)
                 }
                 if !stopped {
-                    onEvent?(.cameraShutdownFailed)
+                    onEvent?(.cameraShutdownFailed(handle: priorHandle))
                 }
             } else if let cleanupProxy {
                 previousRoom.remove(delegate: cleanupProxy)
@@ -190,7 +190,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         } else if let stopCameraTask {
             let stopped = await stopCameraTask.value
             if !stopped {
-                onEvent?(.cameraShutdownFailed)
+                onEvent?(.cameraShutdownFailed(handle: priorHandle))
             }
         }
 
@@ -473,7 +473,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             // Stop ONLY any retained track owned by this stale handle; surface unverified stop failure!
             let stopped = await cameraCoordinator.stopForTeardown(handle: handle, explicitRoom: nil)
             if !stopped {
-                onEvent?(.cameraShutdownFailed)
+                onEvent?(.cameraShutdownFailed(handle: handle))
             }
             return
         }
@@ -522,7 +522,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                         currentRoom.remove(delegate: cleanupProxy)
                     }
                     if !stopped {
-                        self?.onEvent?(.cameraShutdownFailed)
+                        self?.onEvent?(.cameraShutdownFailed(handle: clearingHandle))
                     }
                 }
             } else {
@@ -537,7 +537,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         } else if let stopCameraTask {
             let stopped = await stopCameraTask.value
             if !stopped {
-                onEvent?(.cameraShutdownFailed)
+                onEvent?(.cameraShutdownFailed(handle: clearingHandle))
             }
         }
     }
@@ -669,10 +669,10 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         case let .feedsNeedRefresh(handle):
             guard activeHandle == handle, let room else { return }
             emitVideoFeedsSnapshot(for: room, expectedHandle: handle)
-        case .cameraShutdownFailed:
-            onEvent?(.cameraShutdownFailed)
-        case .unexpectedLocalCameraActive:
-            onEvent?(.unexpectedLocalCameraActive)
+        case let .cameraShutdownFailed(handle):
+            onEvent?(.cameraShutdownFailed(handle: handle))
+        case let .unexpectedLocalCameraActive(handle):
+            onEvent?(.unexpectedLocalCameraActive(handle: handle))
         case .roomMovedUnexpectedly:
             onEvent?(.roomMovedUnexpectedly)
         }

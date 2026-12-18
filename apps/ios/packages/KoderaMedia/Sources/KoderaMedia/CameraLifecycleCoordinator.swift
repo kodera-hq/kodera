@@ -53,8 +53,8 @@ internal protocol CameraDeviceResolver: AnyObject {
 internal final class CameraLifecycleCoordinator {
     enum Event: Equatable, Sendable {
         case feedsNeedRefresh(UUID)
-        case cameraShutdownFailed
-        case unexpectedLocalCameraActive
+        case cameraShutdownFailed(handle: UUID)
+        case unexpectedLocalCameraActive(handle: UUID)
         case roomMovedUnexpectedly
     }
 
@@ -241,7 +241,7 @@ internal final class CameraLifecycleCoordinator {
                 return await self.stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room)
             }
             if !stopped, self.activeHandle == handle {
-                self.onEvent?(.cameraShutdownFailed)
+                self.onEvent?(.cameraShutdownFailed(handle: handle))
             }
         }
     }
@@ -260,7 +260,7 @@ internal final class CameraLifecycleCoordinator {
         }
         if !stopped {
             if activeHandle == handle {
-                onEvent?(.cameraShutdownFailed)
+                onEvent?(.cameraShutdownFailed(handle: handle))
             }
             return false
         }
@@ -307,7 +307,7 @@ internal final class CameraLifecycleCoordinator {
             await disconnectTask.value
             onCleanupComplete?()
             if !stopped {
-                self?.onEvent?(.cameraShutdownFailed)
+                self?.onEvent?(.cameraShutdownFailed(handle: handle))
             }
         }
     }
@@ -332,11 +332,11 @@ internal final class CameraLifecycleCoordinator {
             }
             if !stopped {
                 if self.activeHandle == handle {
-                    self.onEvent?(.unexpectedLocalCameraActive)
+                    self.onEvent?(.unexpectedLocalCameraActive(handle: handle))
                 } else {
                     // ALWAYS surface unverified hardware stop failure, even when activeHandle == nil
                     // during retired-room cleanup with no replacement connection!
-                    self.onEvent?(.cameraShutdownFailed)
+                    self.onEvent?(.cameraShutdownFailed(handle: handle))
                 }
             }
         }
@@ -348,7 +348,7 @@ internal final class CameraLifecycleCoordinator {
         Task { @MainActor [weak self] in
             let stopped = await stopTask.value
             if !stopped {
-                self?.onEvent?(.cameraShutdownFailed)
+                self?.onEvent?(.cameraShutdownFailed(handle: handle))
             }
         }
     }
@@ -645,8 +645,8 @@ internal final class CameraLifecycleCoordinator {
         if let preUnpublishRoomTrack = targetRoom?.currentCameraTrack {
             distinctTracks[preUnpublishRoomTrack.trackIdentifier] = preUnpublishRoomTrack
         }
-        if !distinctTracks.isEmpty {
-            retainedTracksByHandle[expectedHandle] = distinctTracks
+        for (trackId, track) in distinctTracks {
+            retainedTracksByHandle[expectedHandle, default: [:]][trackId] = track
         }
 
         var unpublishSignalingError = false
@@ -692,13 +692,22 @@ internal final class CameraLifecycleCoordinator {
             }
         }
 
-        // Preserve ONLY unverified tracks for retry cleanup & start-blocking; drop individually verified tracks.
-        if unverifiedTracks.isEmpty {
+        // Remove ONLY the exact physical tracks individually verified stopped in this pass so any
+        // distinct physical track retained concurrently (e.g. by `beginRetiringStop` while
+        // `unpublishCameraPublication()` was suspended) is NEVER wiped out!
+        for trackId in distinctTracks.keys where unverifiedTracks[trackId] == nil {
+            retainedTracksByHandle[expectedHandle]?.removeValue(forKey: trackId)
+            unverifiedTracksByHandle[expectedHandle]?.removeValue(forKey: trackId)
+        }
+        for (trackId, track) in unverifiedTracks {
+            retainedTracksByHandle[expectedHandle, default: [:]][trackId] = track
+            unverifiedTracksByHandle[expectedHandle, default: [:]][trackId] = track
+        }
+        if retainedTracksByHandle[expectedHandle]?.isEmpty == true {
             retainedTracksByHandle.removeValue(forKey: expectedHandle)
+        }
+        if unverifiedTracksByHandle[expectedHandle]?.isEmpty == true {
             unverifiedTracksByHandle.removeValue(forKey: expectedHandle)
-        } else {
-            retainedTracksByHandle[expectedHandle] = unverifiedTracks
-            unverifiedTracksByHandle[expectedHandle] = unverifiedTracks
         }
 
         // Decide stop verification on positive hardware evidence across EVERY distinct physical track!

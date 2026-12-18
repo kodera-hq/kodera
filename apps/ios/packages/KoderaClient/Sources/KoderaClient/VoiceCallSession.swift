@@ -370,8 +370,8 @@ public enum VoiceMediaEngineEvent: Equatable, Sendable {
     case localMuteChanged(Bool)
     case microphoneCaptureFailed
     case audioControlFailed
-    case cameraShutdownFailed
-    case unexpectedLocalCameraActive
+    case cameraShutdownFailed(handle: UUID?)
+    case unexpectedLocalCameraActive(handle: UUID?)
     case roomMovedUnexpectedly
     case publishPermissionChanged(canPublish: Bool)
     case videoFeedsChanged([VoiceVideoFeed])
@@ -610,7 +610,9 @@ public final class VoiceCallSession: VoiceCallObservable {
     private var elapsedTask: Task<Void, Never>?
     private var intentionalDisconnect = false
     private var isTearingDown = false
-    private var observedCameraShutdownFailureDuringTeardown = false
+    /// Monotonic sequence incremented on EVERY recorded camera shutdown failure so overlapping
+    /// teardowns can never reset/mask an observed failure or mistakenly clear an unverified handle!
+    private var cameraShutdownFailureSeq: UInt64 = 0
     /// Retained across overlapping teardown ownership transfers so a superseding call (`A -> B -> C`)
     /// awaits A's real camera stop instead of defaulting to verified `true` when `activeEngineHandle == nil`.
     private var pendingCameraShutdownTask: Task<Bool, Never>?
@@ -628,6 +630,7 @@ public final class VoiceCallSession: VoiceCallObservable {
     internal private(set) var coalescedCameraOffCount = 0
 
     private func recordUnresolvedCameraShutdown(for handle: UUID?) {
+        cameraShutdownFailureSeq &+= 1
         if let handle {
             unresolvedCameraShutdownHandles.insert(handle)
         } else {
@@ -1412,9 +1415,10 @@ public final class VoiceCallSession: VoiceCallObservable {
 
     private func failClosedCameraShutdown(handle: UUID?, owner: UInt64) async {
         // Never leave camera hardware capturing while UI reports `.off`: record handle-scoped
-        // unresolved state, disconnect & release handle. If the subsequent teardown positively
-        // verifies hardware stop for this handle, recovery clears it; otherwise join/retry fail closed.
-        recordUnresolvedCameraShutdown(for: handle ?? activeEngineHandle)
+        // unresolved state (never attributing a nil/retired handle to a replacement handle!),
+        // disconnect & release handle. If the subsequent teardown positively verifies hardware
+        // stop for this exact handle, recovery clears it; otherwise join/retry fail closed.
+        recordUnresolvedCameraShutdown(for: handle)
         if generation == owner {
             let completed = await teardownCall(
                 endReason: .failed,
@@ -1852,7 +1856,9 @@ public final class VoiceCallSession: VoiceCallObservable {
         let teardownOwner = generation
         intentionalDisconnect = true
         isTearingDown = true
-        observedCameraShutdownFailureDuringTeardown = false
+        // Snapshot the monotonic failure sequence BEFORE awaiting disconnect/stop so overlapping
+        // teardowns can never reset or miss a concurrent `.cameraShutdownFailed` event!
+        let failureSeqBeforeTeardown = cameraShutdownFailureSeq
         cancelReconnect()
         cancelPiPGrace()
         stopElapsedClock()
@@ -1905,10 +1911,10 @@ public final class VoiceCallSession: VoiceCallObservable {
             pendingCameraShutdownTask = nil
         }
 
-        let observedFailure = observedCameraShutdownFailureDuringTeardown
-        if !cameraStoppedVerified || observedFailure {
+        let failureObservedDuringTeardown = (cameraShutdownFailureSeq != failureSeqBeforeTeardown)
+        if !cameraStoppedVerified {
             recordUnresolvedCameraShutdown(for: handleToDisconnect)
-        } else if let verifiedHandle = handleToDisconnect {
+        } else if !failureObservedDuringTeardown, let verifiedHandle = handleToDisconnect {
             // Positively verified hardware stop for this handle with no concurrent failure event:
             // clear this handle's unresolved flag so subsequent join/retry can recover cleanly!
             unresolvedCameraShutdownHandles.remove(verifiedHandle)
@@ -1921,11 +1927,13 @@ public final class VoiceCallSession: VoiceCallObservable {
 
         // Handle-bound teardown: if a newer call started while disconnecting, never clobber its state.
         guard generation == teardownOwner else {
-            return TeardownOutcome(owned: false, cameraStopVerified: cameraStoppedVerified && !hasUnresolvedCameraShutdown)
+            return TeardownOutcome(
+                owned: false,
+                cameraStopVerified: cameraStoppedVerified && !failureObservedDuringTeardown && !hasUnresolvedCameraShutdown
+            )
         }
 
-        let cameraShutdownUnverified = !cameraStoppedVerified || observedFailure || hasUnresolvedCameraShutdown
-        observedCameraShutdownFailureDuringTeardown = false
+        let cameraShutdownUnverified = !cameraStoppedVerified || failureObservedDuringTeardown || hasUnresolvedCameraShutdown
         if cameraShutdownUnverified {
             // Preserve conservative camera state and surface the failure instead of reporting clean `.off`!
             lastAppliedCameraOn = true
@@ -1957,11 +1965,12 @@ public final class VoiceCallSession: VoiceCallObservable {
 
     private func handleEngineEvent(_ event: VoiceMediaEngineEvent) {
         // While terminal teardown is in flight, reject all engine transitions EXCEPT hardware
-        // camera shutdown failures — record those so teardown never clears `videoProblem`!
+        // camera shutdown failures — record them directly into handle-scoped unresolved state
+        // (and advance `cameraShutdownFailureSeq`) so overlapping teardowns never mask them!
         if isTearingDown {
             switch event {
-            case .cameraShutdownFailed, .unexpectedLocalCameraActive:
-                observedCameraShutdownFailureDuringTeardown = true
+            case let .cameraShutdownFailed(eventHandle), let .unexpectedLocalCameraActive(eventHandle):
+                recordUnresolvedCameraShutdown(for: eventHandle)
             default:
                 break
             }
@@ -2147,8 +2156,10 @@ public final class VoiceCallSession: VoiceCallObservable {
                     error: .microphoneDenied
                 )
             }
-        case .cameraShutdownFailed, .unexpectedLocalCameraActive:
-            recordUnresolvedCameraShutdown(for: activeEngineHandle)
+        case let .cameraShutdownFailed(eventHandle), let .unexpectedLocalCameraActive(eventHandle):
+            // Strictly attribute the failure to the event's originating handle (or unscoped when nil),
+            // NEVER attributing a retired handle A's failure to the currently active handle B!
+            recordUnresolvedCameraShutdown(for: eventHandle)
             guard phase.isActive else {
                 // Late hardware shutdown failure from a retired room after teardown completed:
                 // surface failure cleanly without re-running teardown!
@@ -2157,10 +2168,9 @@ public final class VoiceCallSession: VoiceCallObservable {
                 return
             }
             let owner = generation
-            let handle = activeEngineHandle
             Task { @MainActor [weak self] in
                 guard let self, self.generation == owner else { return }
-                await self.failClosedCameraShutdown(handle: handle, owner: owner)
+                await self.failClosedCameraShutdown(handle: eventHandle, owner: owner)
             }
         case .roomMovedUnexpectedly:
             // Server-directed room move is a hard authorization boundary: fail closed immediately.

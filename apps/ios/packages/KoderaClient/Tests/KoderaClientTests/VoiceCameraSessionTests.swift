@@ -436,7 +436,7 @@ final class VoiceCameraSessionTests: XCTestCase {
         }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             disconnectCont = cont
-            engine.onEvent?(.unexpectedLocalCameraActive)
+            engine.onEvent?(.unexpectedLocalCameraActive(handle: engine.activeHandle))
         }
         engine.onOp = nil
         await waitUntil { session.phase == .ended }
@@ -522,7 +522,7 @@ final class VoiceCameraSessionTests: XCTestCase {
         }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             failDisconnectCont = cont
-            engine.onEvent?(.cameraShutdownFailed)
+            engine.onEvent?(.cameraShutdownFailed(handle: engine.activeHandle))
         }
         engine.onOp = nil
         await waitUntil { session.phase == .ended }
@@ -1045,6 +1045,83 @@ final class VoiceCameraSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testLateCameraShutdownFailedFromRetiredHandleAWhileBActiveRemainsUnresolvedAfterBTeardown() async throws {
+        let engine = CameraTestMediaEngine()
+        let session = makeSession(engine: engine, bridge: CameraTestSystemBridge())
+
+        await session.join(roomA)
+        let handleA = try XCTUnwrap(engine.activeHandle)
+
+        // Switch cleanly to room B so activeEngineHandle == handleB != handleA.
+        await session.join(roomB)
+        let handleB = try XCTUnwrap(engine.activeHandle)
+        XCTAssertNotEqual(handleA, handleB)
+
+        // Room B's own camera stop succeeds cleanly (`true`), yet late `.cameraShutdownFailed(handle: handleA)`
+        // arrives from retired handle A -> failure MUST be attributed to handleA (NOT handleB!),
+        // so teardown of handleB cannot clear handleA and subsequent retry() / join() MUST fail closed!
+        engine.cameraOffResult = true
+        let connectsBefore = engine.ops.filter { if case .connect = $0 { return true }; return false }.count
+        engine.onEvent?(.cameraShutdownFailed(handle: handleA))
+        await waitUntil { session.phase == .ended }
+
+        XCTAssertEqual(session.phase, .ended)
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+
+        await session.retry()
+        XCTAssertEqual(session.phase, .ended, "Retired handle A failure must stay unresolved after B teardown")
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+
+        await session.join(roomA)
+        XCTAssertEqual(session.phase, .ended, "Subsequent join must fail closed while retired handle A remains unresolved")
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+
+        let connectsAfter = engine.ops.filter { if case .connect = $0 { return true }; return false }.count
+        XCTAssertEqual(connectsAfter, connectsBefore)
+    }
+
+    @MainActor
+    func testOverlappingRoomSwitchABCWithShutdownFailedEventDuringTeardownFailsClosedEvenIfStopReturnsTrue() async throws {
+        let engine = CameraTestMediaEngine()
+        let session = makeSession(engine: engine, bridge: CameraTestSystemBridge())
+        let roomC = VoiceCallTarget(
+            organisationId: "org-1",
+            channelId: "!voice-c:community.kodera.example",
+            channelName: "Stage",
+            isConfidential: false
+        )
+
+        await session.join(roomA)
+        let handleA = try XCTUnwrap(engine.activeHandle)
+        await session.setCameraEnabled(true)
+        XCTAssertEqual(session.cameraState, .on)
+
+        // Suspend A -> B switch inside A's camera shutdown.
+        engine.suspendCameraOff = true
+        let switchToB = Task { await session.join(roomB) }
+        await waitUntil { engine.cameraOffContinuation != nil }
+
+        // Fire `.cameraShutdownFailed(handle: handleA)` during suspended teardown, then overlap switch to C!
+        engine.onEvent?(.cameraShutdownFailed(handle: handleA))
+        let switchToC = Task { await session.join(roomC) }
+        await waitUntil { engine.ops.contains(.disconnect(nil)) }
+
+        let connectsBeforeResume = engine.ops.filter { if case .connect = $0 { return true }; return false }.count
+        XCTAssertEqual(connectsBeforeResume, 1, "Neither B nor C may connect while A's shutdown is pending")
+
+        // Even when the shared camera stop resumes with `true`, C MUST still observe handleA's failure
+        // and fail closed without connecting!
+        engine.resumeCameraOff(true)
+        await switchToB.value
+        await switchToC.value
+
+        XCTAssertEqual(session.phase, .ended, "Overlapping switch to C must fail closed when .cameraShutdownFailed arrived during A teardown")
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+        let connectsAfterResume = engine.ops.filter { if case .connect = $0 { return true }; return false }.count
+        XCTAssertEqual(connectsAfterResume, 1, "C must never connect after cameraShutdownFailed during A teardown")
+    }
+
+    @MainActor
     func testDelayedMicrophoneCompletionFromRoomANeverClobbersRoomB() async {
         let engine = CameraTestMediaEngine()
         let session = makeSession(engine: engine, bridge: CameraTestSystemBridge())
@@ -1137,11 +1214,12 @@ final class VoiceCameraSessionTests: XCTestCase {
         let engineB = CameraTestMediaEngine()
         let sessionB = makeSession(engine: engineB, bridge: CameraTestSystemBridge())
         await sessionB.join(roomA)
+        let handleB = engineB.activeHandle
         await sessionB.setCameraEnabled(true)
         engineB.suspendCameraOff = true
         let leaveTask = Task { await sessionB.leave() }
         await waitUntil { engineB.cameraOffContinuation != nil }
-        engineB.onEvent?(.cameraShutdownFailed)
+        engineB.onEvent?(.cameraShutdownFailed(handle: handleB))
         engineB.resumeCameraOff(true)
         await leaveTask.value
 

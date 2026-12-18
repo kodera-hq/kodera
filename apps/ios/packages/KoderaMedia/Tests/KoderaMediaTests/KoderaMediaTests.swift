@@ -220,9 +220,9 @@ final class KoderaMediaTests: XCTestCase {
         }
         XCTAssertEqual(roomClean.unpublishCallCount, 1)
         XCTAssertTrue(rogueClean.isCapturerStopped, "Unexpected-activity handler itself must stop hardware")
-        XCTAssertFalse(eventsClean.contains(.unexpectedLocalCameraActive))
+        XCTAssertFalse(eventsClean.contains(.unexpectedLocalCameraActive(handle: handleClean)))
 
-        // Case B: hardware refuses to stop -> emits .unexpectedLocalCameraActive fail-closed event!
+        // Case B: hardware refuses to stop -> emits .unexpectedLocalCameraActive(handle:) fail-closed event!
         let roomStuck = FakeCameraDriverRoom()
         let rogueStuck = FakeCameraDriverTrack(facing: .front, stopsCleanly: false)
         roomStuck.activeTrack = rogueStuck
@@ -231,21 +231,21 @@ final class KoderaMediaTests: XCTestCase {
         let coordinatorStuck = CameraLifecycleCoordinator(deviceResolver: FakeCameraDeviceResolver())
         var eventsStuck: [CameraLifecycleCoordinator.Event] = []
         var failClosedContinuation: CheckedContinuation<Void, Never>?
+        let handleStuck = UUID()
         coordinatorStuck.onEvent = { event in
             eventsStuck.append(event)
-            if event == .unexpectedLocalCameraActive {
+            if event == .unexpectedLocalCameraActive(handle: handleStuck) {
                 failClosedContinuation?.resume()
                 failClosedContinuation = nil
             }
         }
-        let handleStuck = UUID()
         coordinatorStuck.bindConnection(handle: handleStuck, room: roomStuck, listenOnly: false, pausedForHold: false)
 
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             failClosedContinuation = cont
             coordinatorStuck.handleUnexpectedLocalCameraActivity(handle: handleStuck, room: roomStuck)
         }
-        XCTAssertTrue(eventsStuck.contains(.unexpectedLocalCameraActive))
+        XCTAssertTrue(eventsStuck.contains(.unexpectedLocalCameraActive(handle: handleStuck)))
         XCTAssertGreaterThan(rogueStuck.stopCaptureCallCount, 0)
     }
 
@@ -323,14 +323,14 @@ final class KoderaMediaTests: XCTestCase {
         let coordinatorB = CameraLifecycleCoordinator(deviceResolver: FakeCameraDeviceResolver())
         var eventsB: [CameraLifecycleCoordinator.Event] = []
         var failCont: CheckedContinuation<Void, Never>?
+        let handleB = UUID()
         coordinatorB.onEvent = { event in
             eventsB.append(event)
-            if event == .cameraShutdownFailed {
+            if event == .cameraShutdownFailed(handle: handleB) {
                 failCont?.resume()
                 failCont = nil
             }
         }
-        let handleB = UUID()
         coordinatorB.bindConnection(handle: handleB, room: roomB, listenOnly: false, pausedForHold: true)
 
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -338,7 +338,7 @@ final class KoderaMediaTests: XCTestCase {
             coordinatorB.handleRoomMoved(handle: handleB, room: roomB)
         }
         XCTAssertTrue(eventsB.contains(.roomMovedUnexpectedly))
-        XCTAssertTrue(eventsB.contains(.cameraShutdownFailed), "Unverified camera stop on room move must emit .cameraShutdownFailed")
+        XCTAssertTrue(eventsB.contains(.cameraShutdownFailed(handle: handleB)), "Unverified camera stop on room move must emit .cameraShutdownFailed(handle:)")
         XCTAssertEqual(roomB.disconnectCallCount, 1)
     }
 
@@ -411,7 +411,7 @@ final class KoderaMediaTests: XCTestCase {
         var failCont: CheckedContinuation<Void, Never>?
         coordinator.onEvent = { event in
             events.append(event)
-            if event == .cameraShutdownFailed {
+            if event == .cameraShutdownFailed(handle: handle) {
                 failCont?.resume()
                 failCont = nil
             }
@@ -421,7 +421,7 @@ final class KoderaMediaTests: XCTestCase {
             failCont = cont
             coordinator.handleUnexpectedLocalCameraActivity(handle: handle, room: room)
         }
-        XCTAssertTrue(events.contains(.cameraShutdownFailed), "Unverified stop on retired room with activeHandle == nil must still emit .cameraShutdownFailed")
+        XCTAssertTrue(events.contains(.cameraShutdownFailed(handle: handle)), "Unverified stop on retired room with activeHandle == nil must still emit .cameraShutdownFailed(handle:)")
     }
 
     @MainActor
@@ -582,6 +582,51 @@ final class KoderaMediaTests: XCTestCase {
     }
 
     @MainActor
+    func testOrdinaryStopSuspendedInUnpublishPreservesConcurrentlyRetainedTrackBForRetiringStop() async throws {
+        let resolver = FakeCameraDeviceResolver()
+        let room = FakeCameraDriverRoom()
+        let coordinator = CameraLifecycleCoordinator(deviceResolver: resolver)
+        let handle = UUID()
+        coordinator.bindConnection(handle: handle, room: room, listenOnly: false, pausedForHold: false)
+
+        // Start camera cleanly -> physical track A is retained and published.
+        let started = try await coordinator.setCameraEnabled(handle: handle, enabled: true, facing: .front)
+        XCTAssertTrue(started)
+        let trackA = try XCTUnwrap(room.activeTrack)
+        trackA.stopsCleanly = true
+
+        // Suspend ordinary stop inside `unpublishCameraPublication()` after snapshotting track A.
+        room.suspendNextUnpublish = true
+        let ordinaryStopTask = Task {
+            try await coordinator.setCameraEnabled(handle: handle, enabled: false, facing: .front)
+        }
+        await waitUntil { room.unpublishContinuation != nil }
+
+        // While ordinary stop is suspended in `unpublish`, distinct physical track B appears on room,
+        // `beginRetiringStop` synchronously retains B into `retainedTracksByHandle[handle]`,
+        // and then the room publication for B disappears BEFORE ordinary stop finishes!
+        let trackB = FakeCameraDriverTrack(facing: .front, stopsCleanly: false)
+        room.activeTrack = trackB
+        room.isCameraEnabled = true
+
+        let retiringTask = coordinator.beginRetiringStop(handle: handle, explicitRoom: room)
+        _ = coordinator.detachActiveConnection(expectedHandle: handle)
+
+        room.activeTrack = nil
+        room.isCameraEnabled = false
+
+        // Resume ordinary stop -> verifies ONLY track A and must remove ONLY track A (NOT wipe track B!).
+        room.resumeUnpublish()
+        let ordinaryResult = try await ordinaryStopTask.value
+        let retiringResult = await retiringTask.value
+
+        XCTAssertTrue(ordinaryResult, "Ordinary stop verified track A cleanly")
+        XCTAssertTrue(trackA.isCapturerStopped)
+        XCTAssertFalse(retiringResult, "Retiring stop must still find and verify concurrently retained track B and propagate false")
+        XCTAssertEqual(trackB.stopCaptureCallCount, 8)
+    }
+
+    @MainActor
     private func waitUntil(
         timeoutSeconds: TimeInterval = 2.0,
         file: StaticString = #filePath,
@@ -671,12 +716,12 @@ final class KoderaMediaTests: XCTestCase {
         XCTAssertTrue(startedA)
         let trackA = try XCTUnwrap(roomA.activeTrack)
 
-        // Simulate handle A's hardware refusing to stop on disconnect -> emits .cameraShutdownFailed AND keeps retained track!
+        // Simulate handle A's hardware refusing to stop on disconnect -> emits .cameraShutdownFailed(handle: handleA) AND keeps retained track!
         trackA.stopsCleanly = false
         var shutdownFailCont: CheckedContinuation<Void, Never>?
         coordinator.onEvent = { event in
             events.append(event)
-            if event == .cameraShutdownFailed {
+            if event == .cameraShutdownFailed(handle: handleA) {
                 shutdownFailCont?.resume()
                 shutdownFailCont = nil
             }
@@ -685,7 +730,7 @@ final class KoderaMediaTests: XCTestCase {
             shutdownFailCont = cont
             coordinator.handleDisconnected(handle: handleA, room: roomA)
         }
-        XCTAssertTrue(events.contains(.cameraShutdownFailed))
+        XCTAssertTrue(events.contains(.cameraShutdownFailed(handle: handleA)))
         XCTAssertTrue(coordinator.hasUnverifiedRetainedTrack)
 
         // Bind new connection handle B -> attempting to start camera MUST fail closed with .shutdownFailed
