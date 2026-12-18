@@ -67,11 +67,11 @@ struct WorkspaceSearchSnapshot: Sendable {
 /// - Precomputes folded haystacks on insert and executes search matching off the MainActor on immutable snapshots.
 /// - Wiped completely on sign-out, workspace sign-out, account deletion, organisation switch, or authority loss.
 @MainActor
-final class WorkspaceSearchCache {
+final class WorkspaceSearchCache: ObservableObject {
     static let maxCachedRooms = 64
     private var entries: [String: CachedOrdinaryTimeline] = [:]
     private var lruOrder: [String] = []
-    private(set) var revision: UInt64 = 0
+    @Published private(set) var revision: UInt64 = 0
 
     private func compositeKey(organisationId: String, roomKey: String) -> String {
         "\(organisationId):\(roomKey)"
@@ -181,30 +181,39 @@ final class WorkspaceSearchCache {
     var cachedRoomCount: Int { entries.count }
 
     /// Builds an immutable, security-checked & membership-reconciled search snapshot on the MainActor.
+    ///
+    /// - Requires explicit `channel.isConfidential == false` (treats `nil` / unknown as NOT ordinary/searchable).
+    /// - Requires confirmed joined DM membership (`confirmedJoinedDirectRoomIds`) for DM timelines.
     func makeSearchSnapshot(
         organisationId: String,
         boundary: ConfidentialBoundaryTracker,
         channels: [WorkspaceChannel],
         directs: [DirectSummary],
+        confirmedJoinedDirectRoomIds: Set<String>? = nil,
         isChannelConfidential: (String) -> Bool
     ) -> WorkspaceSearchSnapshot {
         let activeChannels = channels.filter { $0.lifecycle == .active }
-        let activeChannelIds = Set(activeChannels.map(\.id))
-        let joinedDirectRoomIds = Set(directs.map(\.roomId))
+        // Only channels explicitly confirmed ordinary (`isConfidential == false`) may expose cached messages.
+        let ordinaryActiveChannelIds = Set(
+            activeChannels
+                .filter { $0.isConfidential == false }
+                .map(\.id)
+        )
+        let allowedDirectRoomIds = confirmedJoinedDirectRoomIds ?? Set(directs.map(\.roomId))
 
         var eligibleTimelines: [CachedOrdinaryTimeline] = []
         var staleKeys: [String] = []
         for (key, entry) in entries {
             guard entry.organisationId == organisationId else { continue }
-            let hasActiveMembership = entry.isDirect
-                ? joinedDirectRoomIds.contains(entry.roomKey)
-                : activeChannelIds.contains(entry.roomKey)
+            let hasActiveOrdinaryMembership = entry.isDirect
+                ? allowedDirectRoomIds.contains(entry.roomKey)
+                : ordinaryActiveChannelIds.contains(entry.roomKey)
             let isProtected = entry.isConfidential
                 || boundary.isProtected(organisationId: organisationId, channelId: entry.roomKey)
                 || boundary.quarantineReason(organisationId: organisationId, channelId: entry.roomKey) != nil
                 || boundary.unsupportedReason(organisationId: organisationId, channelId: entry.roomKey) != nil
                 || isChannelConfidential(entry.roomKey)
-            if !hasActiveMembership || isProtected {
+            if !hasActiveOrdinaryMembership || isProtected {
                 staleKeys.append(key)
                 continue
             }
@@ -221,7 +230,7 @@ final class WorkspaceSearchCache {
         return WorkspaceSearchSnapshot(
             revision: revision,
             channels: activeChannels,
-            directs: directs,
+            directs: directs.filter { allowedDirectRoomIds.contains($0.roomId) },
             timelines: eligibleTimelines
         )
     }
@@ -233,6 +242,7 @@ final class WorkspaceSearchCache {
         boundary: ConfidentialBoundaryTracker,
         channels: [WorkspaceChannel],
         directs: [DirectSummary],
+        confirmedJoinedDirectRoomIds: Set<String>? = nil,
         isChannelConfidential: (String) -> Bool
     ) -> WorkspaceSearchResults {
         let terms = MessageSearchMatcher.queryTerms(query)
@@ -242,6 +252,7 @@ final class WorkspaceSearchCache {
             boundary: boundary,
             channels: channels,
             directs: directs,
+            confirmedJoinedDirectRoomIds: confirmedJoinedDirectRoomIds,
             isChannelConfidential: isChannelConfidential
         )
         return Self.executeSearch(snapshot: snapshot, terms: terms)
@@ -255,6 +266,7 @@ final class WorkspaceSearchCache {
         boundary: ConfidentialBoundaryTracker,
         channels: [WorkspaceChannel],
         directs: [DirectSummary],
+        confirmedJoinedDirectRoomIds: Set<String>? = nil,
         isChannelConfidential: (String) -> Bool
     ) async -> WorkspaceSearchResults {
         let terms = MessageSearchMatcher.queryTerms(query)
@@ -264,6 +276,7 @@ final class WorkspaceSearchCache {
             boundary: boundary,
             channels: channels,
             directs: directs,
+            confirmedJoinedDirectRoomIds: confirmedJoinedDirectRoomIds,
             isChannelConfidential: isChannelConfidential
         )
         let capturedRevision = snapshot.revision

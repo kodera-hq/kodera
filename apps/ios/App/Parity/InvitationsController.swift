@@ -36,9 +36,15 @@ final class InvitationsController: ObservableObject {
         case failed
     }
 
+    struct InviteLinkTarget: Equatable, Sendable {
+        let organisationId: String
+        let channelId: String?
+    }
+
     @Published private(set) var workspaceLinks: [WorkspaceInviteLink] = []
     @Published private(set) var organisationInvitations: [OrganisationInvitation] = []
     @Published private(set) var lastCreatedLink: CreatedWorkspaceInviteLink?
+    @Published private(set) var lastCreatedLinkTarget: InviteLinkTarget?
     @Published private(set) var isLoading = false
     @Published private(set) var isMutating = false
     @Published private(set) var statusKey: String?
@@ -54,6 +60,9 @@ final class InvitationsController: ObservableObject {
 
     private var activeTask: Task<Void, Never>?
     private var activeLoadTaskId: UUID?
+    private var createLinkTask: Task<Void, Never>?
+    private var createLinkOperationId = UUID()
+    private var activeCreateLinkTarget: InviteLinkTarget?
     private var incomingPreviewTask: Task<Void, Never>?
     private var confirmIncomingTask: Task<Void, Never>?
     private var incomingOperationId = UUID()
@@ -79,9 +88,9 @@ final class InvitationsController: ObservableObject {
         activeLoadTaskId = nil
         activeTask?.cancel()
         activeTask = nil
+        clearLastCreatedLink()
         workspaceLinks = []
         organisationInvitations = []
-        lastCreatedLink = nil
         isLoading = false
         isMutating = false
         statusKey = nil
@@ -91,9 +100,19 @@ final class InvitationsController: ObservableObject {
         }
     }
 
-    /// Clears the freshly created invite link secret from memory (on sheet dismiss or target change).
+    /// Clears the freshly created invite link secret from memory, cancels any in-flight link creation
+    /// task, and advances `createLinkOperationId` so late completions can never repopulate `lastCreatedLink`.
     func clearLastCreatedLink() {
+        let hadInFlightCreate = (createLinkTask != nil)
+        createLinkOperationId = UUID()
+        createLinkTask?.cancel()
+        createLinkTask = nil
+        activeCreateLinkTarget = nil
         lastCreatedLink = nil
+        lastCreatedLinkTarget = nil
+        if hadInFlightCreate {
+            isMutating = false
+        }
     }
 
     func clearTransientFeedback() {
@@ -162,33 +181,51 @@ final class InvitationsController: ObservableObject {
             errorKey = "invite.error_create"
             return
         }
+        createLinkTask?.cancel()
         let currentGen = generation
+        let opId = UUID()
+        let target = InviteLinkTarget(organisationId: organisationId, channelId: channelId)
+        createLinkOperationId = opId
+        activeCreateLinkTarget = target
         isMutating = true
         errorKey = nil
         statusKey = nil
-        defer {
-            if generation == currentGen { isMutating = false }
-        }
+
         let expiry = Date().addingTimeInterval(TimeInterval(max(1, expiresInHours) * 3600))
-        let result = await client.createWorkspaceInviteLink(
-            organisationId: organisationId,
-            expiresAt: expiry,
-            maxUses: maxUses,
-            channelId: channelId,
-            role: "org_member",
-            idempotencyKey: key
-        )
-        guard generation == currentGen else { return }
-        switch result {
-        case let .success(created):
-            lastCreatedLink = created
-            workspaceLinks.insert(created.link, at: 0)
-            statusKey = "invite.status_link_created"
-        case .failure(.forbidden):
-            errorKey = "invite.error_forbidden"
-        case .failure:
-            errorKey = "invite.error_create"
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.generation == currentGen && self.createLinkOperationId == opId {
+                    self.isMutating = false
+                    self.createLinkTask = nil
+                }
+            }
+            let result = await client.createWorkspaceInviteLink(
+                organisationId: organisationId,
+                expiresAt: expiry,
+                maxUses: maxUses,
+                channelId: channelId,
+                role: "org_member",
+                idempotencyKey: key
+            )
+            guard self.generation == currentGen,
+                  self.createLinkOperationId == opId,
+                  self.activeCreateLinkTarget == target,
+                  !Task.isCancelled else { return }
+            switch result {
+            case let .success(created):
+                self.lastCreatedLink = created
+                self.lastCreatedLinkTarget = target
+                self.workspaceLinks.insert(created.link, at: 0)
+                self.statusKey = "invite.status_link_created"
+            case .failure(.forbidden):
+                self.errorKey = "invite.error_forbidden"
+            case .failure:
+                self.errorKey = "invite.error_create"
+            }
         }
+        createLinkTask = task
+        await task.value
     }
 
     func revokeWorkspaceLink(

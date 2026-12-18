@@ -1841,6 +1841,37 @@ public extension ChannelConversationTransport {
     }
 }
 
+/// Workspace-scoped authoritative registry of Matrix room IDs bound to Core channels.
+/// Shared across channel transports and the shared DM transport so `bindDirectRoomSecurity`
+/// refuses any room belonging to a Core channel even across separate `MatrixRoomClient` instances.
+public final class CoreChannelRoomRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var boundKeys: Set<String> = []
+    private var boundRoomIds: Set<String> = []
+
+    public init() {}
+
+    public func register(origin: String, roomId: String) {
+        lock.withLock {
+            boundKeys.insert(origin + "/" + roomId)
+            boundRoomIds.insert(roomId)
+        }
+    }
+
+    public func contains(origin: String, roomId: String) -> Bool {
+        lock.withLock {
+            boundKeys.contains(origin + "/" + roomId) || boundRoomIds.contains(roomId)
+        }
+    }
+
+    public func clear() {
+        lock.withLock {
+            boundKeys.removeAll()
+            boundRoomIds.removeAll()
+        }
+    }
+}
+
 /// Matrix Client-Server v3 room transport + Core-scoped 3-step attachment uploader.
 /// Enforces origin validation, zero redirects, ephemeral credential-free sessions, and bounded JSON responses.
 public actor MatrixRoomClient {
@@ -1906,13 +1937,16 @@ public actor MatrixRoomClient {
         let previous = security[key]
         security[key] = RoomSecurity(corePublic: isConfidential == false, matrixKnown: previous?.matrixKnown == true, blocked: previous?.blocked == true || isConfidential == true)
         channelRooms[organisationId + ":" + channelId] = key
+        coreChannelRoomRegistry.register(origin: origin, roomId: roomId)
     }
 
     /// Binds a direct-message room as ordinary until Matrix `/sync` confirms or observes encryption.
-    /// Refuses rooms already bound to a Core channel and preserves existing `corePublic` and sticky `blocked`.
+    /// Refuses rooms already bound to a Core channel (locally or in the shared workspace registry)
+    /// and preserves existing `corePublic` and sticky `blocked`.
     public func bindDirectRoomSecurity(origin: String, roomId: String) throws(MatrixClientFailure) {
         let key = securityKey(origin, roomId)
-        guard !channelRooms.values.contains(key) else {
+        guard !channelRooms.values.contains(key),
+              !coreChannelRoomRegistry.contains(origin: origin, roomId: roomId) else {
             throw .invalidInput
         }
         let previous = security[key]
@@ -1990,6 +2024,7 @@ public actor MatrixRoomClient {
     private let coreRequester: CoreRequester
     private let loopback: LoopbackPolicy
     private let fence: SessionFence
+    private let coreChannelRoomRegistry: CoreChannelRoomRegistry
     private let protocolClass: URLProtocol.Type?
     private let timeout: TimeInterval
 
@@ -1997,12 +2032,14 @@ public actor MatrixRoomClient {
         coreRequester: CoreRequester,
         loopback: LoopbackPolicy,
         fence: SessionFence = SessionFence(),
+        coreChannelRoomRegistry: CoreChannelRoomRegistry = CoreChannelRoomRegistry(),
         protocolClass: URLProtocol.Type? = nil,
         timeout: TimeInterval = 15
     ) {
         self.coreRequester = coreRequester
         self.loopback = loopback
         self.fence = fence
+        self.coreChannelRoomRegistry = coreChannelRoomRegistry
         self.protocolClass = protocolClass
         self.timeout = timeout
     }
@@ -4202,18 +4239,20 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     private let matrixDomain: String
     private var matrixServerName: String
     private let authStrategy: AuthStrategy
+    /// Coalescing key for 401 auth recovery: strictly `(account, homeserver, expiredAccessToken)`
+    /// regardless of caller prompt/fallback flags so concurrent callers never double-spend a refresh token.
     private struct AuthRecoveryKey: Hashable, Sendable {
+        let account: String
+        let homeserver: String
         let failedToken: String
-        let allowsSignInPrompt: Bool
-        let armed: Bool
-        let epoch: UInt64?
-        let generation: UInt64?
     }
 
     private var cachedHomeserverOrigin: String?
     private var cachedSession: PersistedMatrixSession?
     private var voiceRefreshTask: Task<RoomAccessRenewalOutcome, Never>?
     private var inFlightDirectCreations: [String: Task<String, Error>] = [:]
+    /// Pending newly-created DM rooms keyed by sorted participants until `history_visibility` + `m.direct` succeed.
+    private var pendingDirectRooms: [String: String] = [:]
     private var inFlightAuthRecoveries: [AuthRecoveryKey: Task<(PersistedMatrixSession, MatrixAccountAdmission?), Error>] = [:]
     /// The account generation `cachedSession` was stored or restored under (`nil` without an account gate): a
     /// cached session is reused only while the account is still at it and was not ended since.
@@ -4376,6 +4415,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         cachedSession = nil
         cachedHomeserverOrigin = nil
         cachedSessionGeneration = nil
+        pendingDirectRooms.removeAll()
     }
 
     private func cache(_ session: PersistedMatrixSession, admission: MatrixAccountAdmission?) {
@@ -4942,11 +4982,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 }
             }
             let recoveryKey = AuthRecoveryKey(
-                failedToken: token,
-                allowsSignInPrompt: allowsSignInPrompt,
-                armed: armed,
-                epoch: epoch,
-                generation: startAdmission?.generation
+                account: ownUserId,
+                homeserver: matrixServerName,
+                failedToken: token
             )
             let (recovered, held): (PersistedMatrixSession, MatrixAccountAdmission?)
             if let existingRecovery = inFlightAuthRecoveries[recoveryKey] {
@@ -5532,34 +5570,46 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         people: [String],
         knownJoinedRoomIds: Set<String>
     ) async throws(MatrixClientFailure) -> String {
-        // Step 1: Check `m.direct` for an existing *joined* room; only create if absent.
-        // Kept in its own `withAuthenticatedRetry` so a 401 on step 2 or 3 never re-runs `POST /createRoom`.
-        let (roomId, created): (String, Bool) = try await withAuthenticatedRetry(allowsSignInPrompt: true) { origin, token, admission, expectedEpoch in
-            try ensureAuthorityHolds(expectedEpoch)
-            try ensureAdmissionHolds(admission)
-            let currentMap = try await roomClient.getDirectAccountData(
-                homeserverOrigin: origin,
-                matrixAccessToken: token,
-                userId: self.ownUserId
-            )
-            let rooms = DirectConversations.directRooms(from: currentMap)
-            // Only reuse rooms confirmed joined (never treat an empty joined set as "all rooms joined").
-            if let existing = DirectConversations.existingDirect(
-                rooms: rooms,
-                people: people,
-                isJoined: { knownJoinedRoomIds.contains($0) }
-            ) {
-                return (existing, false)
+        let participantKey = people.joined(separator: "\n")
+        // Step 1: Reuse a pending newly created room (from an earlier partial failure after createRoom),
+        // or an existing *joined* room in `m.direct`; only call `POST /createRoom` when neither exists.
+        let (roomId, created): (String, Bool)
+        if let pendingRoomId = pendingDirectRooms[participantKey] {
+            roomId = pendingRoomId
+            created = true
+        } else {
+            let step1: (String, Bool) = try await withAuthenticatedRetry(allowsSignInPrompt: true) { origin, token, admission, expectedEpoch in
+                try ensureAuthorityHolds(expectedEpoch)
+                try ensureAdmissionHolds(admission)
+                let currentMap = try await roomClient.getDirectAccountData(
+                    homeserverOrigin: origin,
+                    matrixAccessToken: token,
+                    userId: self.ownUserId
+                )
+                let rooms = DirectConversations.directRooms(from: currentMap)
+                // Only reuse rooms confirmed joined (never treat an empty joined set as "all rooms joined").
+                if let existing = DirectConversations.existingDirect(
+                    rooms: rooms,
+                    people: people,
+                    isJoined: { knownJoinedRoomIds.contains($0) }
+                ) {
+                    return (existing, false)
+                }
+                try ensureAuthorityHolds(expectedEpoch)
+                try ensureAdmissionHolds(admission)
+                let createdRoomId = try await roomClient.createDirectRoom(
+                    homeserverOrigin: origin,
+                    matrixAccessToken: token,
+                    ownUserId: self.ownUserId,
+                    invitees: people
+                )
+                return (createdRoomId, true)
             }
-            try ensureAuthorityHolds(expectedEpoch)
-            try ensureAdmissionHolds(admission)
-            let createdRoomId = try await roomClient.createDirectRoom(
-                homeserverOrigin: origin,
-                matrixAccessToken: token,
-                ownUserId: self.ownUserId,
-                invitees: people
-            )
-            return (createdRoomId, true)
+            roomId = step1.0
+            created = step1.1
+            if created {
+                pendingDirectRooms[participantKey] = roomId
+            }
         }
 
         guard created else { return roomId }
@@ -5579,6 +5629,10 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         // Step 3: Register in `m.direct` via serialized RMW in its own retryable request.
         _ = try await updateDirectAccountData(allowsSignInPrompt: true) { latest in
             DirectConversations.withDirect(latest, roomId: roomId, people: people)
+        }
+        // Only clear pending room cache once both history_visibility and m.direct succeeded.
+        if pendingDirectRooms[participantKey] == roomId {
+            pendingDirectRooms.removeValue(forKey: participantKey)
         }
         return roomId
     }

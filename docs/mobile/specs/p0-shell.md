@@ -142,7 +142,7 @@ What Core exposes today, checked in `packages/api-contract/core-api.openapi.yaml
 
 Until B14 ships both, Release builds have no Invite button anywhere.
 
-**B14 update.** Core `0.76.0` now emits per-channel and workspace `can_invite` capabilities on workspace payloads. The Release `InviteSheet` reads live `can_invite` from the active snapshot and enforces zero-URL-fabrication: it renders `ShareLink` and a QR code only when Core returns a valid HTTPS `share_url`, and otherwise shows the opaque code explicitly labelled as an invitation code with local-only clipboard copy alongside email invitations.
+**B14 update (supersedes the interim fallback on lines 137 and 143 above).** Core `0.76.0` now emits per-channel and workspace `can_invite` capabilities on workspace payloads. The Release `InviteSheet` reads live `can_invite` from the active snapshot and enforces zero-URL-fabrication: it renders `ShareLink` and a QR code only when Core returns a valid HTTPS `share_url`, and otherwise shows the opaque code explicitly labelled as an invitation code with local-only clipboard copy alongside email invitations.
 
 Other notes:
 

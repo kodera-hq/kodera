@@ -71,7 +71,11 @@ struct InviteSheet: View {
                     }
 
                     workspaceLinkCreationSection
-                    if let created = controller.lastCreatedLink {
+                    if let created = controller.lastCreatedLink,
+                       controller.lastCreatedLinkTarget == InvitationsController.InviteLinkTarget(
+                           organisationId: organisationId,
+                           channelId: channelId
+                       ) {
                         createdInviteCard(created)
                     }
                     activeLinksSection
@@ -89,6 +93,9 @@ struct InviteSheet: View {
         .onAppear {
             controller.clearTransientFeedback()
             if liveCanInvite { onLoad() }
+        }
+        .onDisappear {
+            controller.clearLastCreatedLink()
         }
     }
 

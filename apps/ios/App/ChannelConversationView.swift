@@ -1003,8 +1003,13 @@ final class ChannelConversationModel: ObservableObject {
         var remainingPayloads = stagedPayloads
 
         if !remainingPayloads.isEmpty {
-            let uploadTask = Task<Result<([AttachmentMetadataRef], [AttachmentUploadPayload]), MatrixClientFailure>, Never> { @MainActor [weak self] in
-                guard let self else { return .failure(.signedOut) }
+            enum UploadStepOutcome {
+                case succeeded([AttachmentMetadataRef], [AttachmentUploadPayload])
+                case failed(MatrixClientFailure, [AttachmentMetadataRef], [AttachmentUploadPayload])
+                case cancelled
+            }
+            let uploadTask = Task<UploadStepOutcome, Never> { @MainActor [weak self] in
+                guard let self else { return .cancelled }
                 var localCompleted = completedRefs
                 var localRemaining = remainingPayloads
                 do throws(MatrixClientFailure) {
@@ -1012,7 +1017,7 @@ final class ChannelConversationModel: ObservableObject {
                         guard !self.fence.isInvalidated,
                               !Task.isCancelled,
                               !self.cancelledUploadTransactions.contains(transactionId) else {
-                            return .failure(.signedOut)
+                            return .cancelled
                         }
                         let nextPayload = localRemaining[0]
                         let stepBox = UploadTicketState()
@@ -1067,20 +1072,20 @@ final class ChannelConversationModel: ObservableObject {
                               !self.cancelledUploadTransactions.contains(transactionId),
                               !Task.isCancelled,
                               !self.fence.isInvalidated else {
-                            return .failure(.signedOut)
+                            return .cancelled
                         }
                         localCompleted.append(ref)
                         localRemaining.removeFirst()
                         // Kept as it goes: if the channel closes before the send ends, Try again does not upload it again.
                         self.updateOutbound(transactionId, stagedPayloads: localRemaining, uploadedRefs: localCompleted)
                     }
-                    return .success((localCompleted, localRemaining))
+                    return .succeeded(localCompleted, localRemaining)
                 } catch {
                     if let box = self.activeUploadStepBoxes.removeValue(forKey: transactionId) {
                         _ = box.closeIfNotCancelled()
                     }
                     self.activeUploadTickets.removeValue(forKey: transactionId)
-                    return .failure(error)
+                    return .failed(error, localCompleted, localRemaining)
                 }
             }
             activeUploadCancels[transactionId] = { uploadTask.cancel() }
@@ -1104,17 +1109,20 @@ final class ChannelConversationModel: ObservableObject {
                 return
             }
             switch uploadOutcome {
-            case let .success((doneRefs, doneRemaining)):
+            case let .succeeded(doneRefs, doneRemaining):
                 completedRefs = doneRefs
                 remainingPayloads = doneRemaining
-            case let .failure(uploadError):
+            case let .failed(uploadError, doneRefs, doneRemaining):
                 guard !fence.isInvalidated,
                       !Task.isCancelled,
                       !cancelledUploadTransactions.contains(transactionId) else { return }
                 onTransportFailure(uploadError)
-                recordFailedSend(transactionId: transactionId, stagedPayloads: remainingPayloads, uploadedRefs: completedRefs)
+                // Preserve already-completed refs so retrying multi-attachment sends never re-uploads completed items.
+                recordFailedSend(transactionId: transactionId, stagedPayloads: doneRemaining, uploadedRefs: doneRefs)
                 reducer.markOptimisticFailed(transactionId: transactionId)
                 messages = reducer.messages
+                return
+            case .cancelled:
                 return
             }
         }
@@ -1603,7 +1611,12 @@ struct ChannelConversationView: View {
                                 isHighlighted: highlightedMessageKey == message.key,
                                 onOpenAttachment: (model.isConfidential == false && message.deliveryStatus == .sent && model.hasLiveTransport)
                                     ? { ref in previewingAttachment = ref }
-                                    : nil
+                                    : nil,
+                                canCancelUpload: message.deliveryStatus == .sending
+                                    && message.transactionId.map { model.activeUploadTransactionIds.contains($0) } == true,
+                                onCancelUpload: { txnId in
+                                    model.cancelInFlightUpload(transactionId: txnId)
+                                }
                             )
                             .padding(.top, grouped ? KoderaTokens.Space.s1 : KoderaTokens.Space.s3)
                             .id(message.key)
@@ -2078,6 +2091,8 @@ struct ConversationMessageRow: View {
     let onDeleteFailedSend: (String) -> Void
     var isHighlighted: Bool = false
     var onOpenAttachment: ((AttachmentMetadataRef) -> Void)? = nil
+    var canCancelUpload: Bool = false
+    var onCancelUpload: ((String) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
@@ -2282,6 +2297,20 @@ struct ConversationMessageRow: View {
                             .padding(.vertical, KoderaTokens.Space.s2)
                             .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
                     }
+                }
+                if canCancelUpload, let txnId = message.transactionId, let onCancelUpload {
+                    HStack(spacing: KoderaTokens.Space.s2) {
+                        ProgressView()
+                            .tint(palette.action)
+                        Text("attachment.uploading_status")
+                            .koderaTextStyle(.caption)
+                            .foregroundStyle(palette.ink2)
+                        Spacer(minLength: 0)
+                        KButton(Text("attachment.cancel_upload_action"), variant: .secondary, size: .sm) {
+                            onCancelUpload(txnId)
+                        }
+                    }
+                    .padding(.top, KoderaTokens.Space.s1)
                 }
             }
         }

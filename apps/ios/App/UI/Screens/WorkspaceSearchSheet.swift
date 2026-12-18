@@ -7,6 +7,9 @@ import KoderaDomain
 /// and re-checks confidential/quarantine and active-membership boundaries on every read.
 @MainActor
 struct WorkspaceSearchSheet: View {
+    /// Changes whenever search cache, workspace membership/confidentiality, or DM membership changes
+    /// so already-displayed results immediately recompute or clear.
+    let invalidationToken: String
     let search: @MainActor (String) async -> WorkspaceSearchResults
     let onSelectChannel: (WorkspaceChannel) -> Void
     let onSelectDirect: (DirectSummary) -> Void
@@ -147,7 +150,7 @@ struct WorkspaceSearchSheet: View {
                 }
             }
         }
-        .task(id: query) {
+        .task(id: "\(query)|\(invalidationToken)") {
             if trimmedLength < MessageSearchMatcher.minQueryLength {
                 results = .empty
                 return

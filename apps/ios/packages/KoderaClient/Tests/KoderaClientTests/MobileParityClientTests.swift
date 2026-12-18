@@ -496,6 +496,170 @@ final class MobileParityClientTests: XCTestCase {
         XCTAssertTrue(stillBlocked)
     }
 
+    func testSharedCoreChannelRoomRegistryRefusesChannelRoomAcrossSeparateClients() async throws {
+        let registry = CoreChannelRoomRegistry()
+        let channelClient = MatrixRoomClient(
+            coreRequester: try makeRequester(),
+            loopback: .refuse,
+            coreChannelRoomRegistry: registry,
+            protocolClass: ParityMockURLProtocol.self
+        )
+        let dmClient = MatrixRoomClient(
+            coreRequester: try makeRequester(),
+            loopback: .refuse,
+            coreChannelRoomRegistry: registry,
+            protocolClass: ParityMockURLProtocol.self
+        )
+        let coreChannelRoom = "!crossTransportChan:atelier.kodera.test"
+        await channelClient.bindChannelSecurity(
+            organisationId: orgId,
+            channelId: channelId,
+            origin: hsOrigin,
+            roomId: coreChannelRoom,
+            isConfidential: false
+        )
+        do {
+            try await dmClient.bindDirectRoomSecurity(origin: hsOrigin, roomId: coreChannelRoom)
+            XCTFail("Separate DM client sharing CoreChannelRoomRegistry must refuse Core channel room")
+        } catch let failure {
+            XCTAssertEqual(failure, .invalidInput)
+        }
+    }
+
+    func testOpenOrCreateDirectRoomReusesPendingRoomAfterNonAuthPartialFailure() async throws {
+        final class PartialFailCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var createCalls = 0
+            var historyCalls = 0
+            func incCreate() -> Int { lock.withLock { createCalls += 1; return createCalls } }
+            func incHistory() -> Int { lock.withLock { historyCalls += 1; return historyCalls } }
+            func snapshot() -> (Int, Int) { lock.withLock { (createCalls, historyCalls) } }
+        }
+        let counter = PartialFailCounter()
+        let createdRoom = "!pendingReuse:atelier.kodera.test"
+
+        ParityMockURLProtocol.install { req in
+            let path = req.url?.path ?? ""
+            if path == "/.well-known/matrix/client" { return (404, [:], Data()) }
+            if path.hasSuffix("/account_data/m.direct") && req.httpMethod == "GET" {
+                return (404, ["Content-Type": "application/json"], Data(#"{"errcode":"M_NOT_FOUND"}"#.utf8))
+            }
+            if path == "/_matrix/client/v3/createRoom" {
+                _ = counter.incCreate()
+                return (200, ["Content-Type": "application/json"], Data(#"{"room_id":"\#(createdRoom)"}"#.utf8))
+            }
+            if req.url?.absoluteString.hasSuffix("/state/m.room.history_visibility/") == true {
+                if counter.incHistory() == 1 {
+                    return (503, ["Content-Type": "application/json"], Data(#"{"errcode":"M_UNKNOWN"}"#.utf8))
+                }
+                return (200, ["Content-Type": "application/json"], Data(#"{"event_id":"$hvOk"}"#.utf8))
+            }
+            if path.hasSuffix("/account_data/m.direct") && req.httpMethod == "PUT" {
+                return (200, ["Content-Type": "application/json"], Data("{}".utf8))
+            }
+            return (404, [:], Data())
+        }
+
+        let roomClient = MatrixRoomClient(
+            coreRequester: try makeRequester(),
+            loopback: .refuse,
+            protocolClass: ParityMockURLProtocol.self
+        )
+        let transport = MatrixChannelConversationTransport(
+            ownUserId: ownUserId,
+            roomClient: roomClient,
+            organisationSlug: "atelier",
+            matrixDomain: "kodera.test",
+            matrixServerName: "atelier.kodera.test",
+            matrixAccessToken: matrixToken
+        )
+
+        // First attempt creates room then fails with 503 on history_visibility.
+        do {
+            _ = try await transport.openOrCreateDirectRoom(invitees: ["@carol:atelier.kodera.test"], knownJoinedRoomIds: [])
+            XCTFail("Expected 503 failure on first attempt")
+        } catch let failure {
+            XCTAssertEqual(failure, .serviceUnavailable)
+        }
+
+        // Second attempt must reuse pending room and NEVER call POST /createRoom a second time!
+        let finalRoomId = try await transport.openOrCreateDirectRoom(invitees: ["@carol:atelier.kodera.test"], knownJoinedRoomIds: [])
+        XCTAssertEqual(finalRoomId, createdRoom)
+        let (creates, histories) = counter.snapshot()
+        XCTAssertEqual(creates, 1, "Retrying after partial failure must reuse pending room instead of creating a duplicate")
+        XCTAssertEqual(histories, 2)
+    }
+
+    func testConcurrent401AuthRecoveryCoalescesAcrossDifferentPromptFlags() async throws {
+        final class RefreshCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var refreshCalls = 0
+            var initial401s = 0
+            let gate = DispatchSemaphore(value: 0)
+            func incRefresh() { lock.withLock { refreshCalls += 1 } }
+            func inc401() -> Int { lock.withLock { initial401s += 1; return initial401s } }
+            func refreshes() -> Int { lock.withLock { refreshCalls } }
+        }
+        let counter = RefreshCounter()
+
+        ParityMockURLProtocol.install { req in
+            let path = req.url?.path ?? ""
+            let auth = req.value(forHTTPHeaderField: "Authorization")
+            if path == "/.well-known/matrix/client" { return (404, [:], Data()) }
+            if path == "/_matrix/client/v3/refresh" {
+                counter.incRefresh()
+                // Hold briefly so the second concurrent 401 joins the same in-flight recovery task.
+                Thread.sleep(forTimeInterval: 0.05)
+                return (200, ["Content-Type": "application/json"], Data(#"{"access_token":"tok_coalesced","refresh_token":"ref_2"}"#.utf8))
+            }
+            if auth == "Bearer tok_expired" {
+                _ = counter.inc401()
+                return (401, ["Content-Type": "application/json"], Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8))
+            }
+            if path.hasSuffix("/account_data/m.direct") {
+                return (200, ["Content-Type": "application/json"], Data("{}".utf8))
+            }
+            if path == "/_matrix/client/v3/capabilities" {
+                return (200, ["Content-Type": "application/json"], Data(#"{"capabilities":{}}"#.utf8))
+            }
+            return (404, [:], Data())
+        }
+
+        let initialSession = try PersistedMatrixSession(
+            homeserverOrigin: hsOrigin,
+            serverName: "atelier.kodera.test",
+            userId: ownUserId,
+            deviceId: "DEV02",
+            accessToken: "tok_expired",
+            refreshToken: "ref_1"
+        )
+        let vaultData = try initialSession.encodeVaultData()
+        let roomClient = MatrixRoomClient(
+            coreRequester: try makeRequester(),
+            loopback: .refuse,
+            protocolClass: ParityMockURLProtocol.self
+        )
+        let transport = MatrixChannelConversationTransport(
+            roomClient: roomClient,
+            organisationId: orgId,
+            organisationSlug: "atelier",
+            matrixDomain: "kodera.test",
+            vaultDeviceId: "DEV02",
+            initialExpectedSubject: "me",
+            expectedSubjectProvider: { "me" },
+            ssoAuthorizer: { _ throws(MatrixClientFailure) in throw .interactionRequired },
+            loadVault: { _, _ in vaultData },
+            saveVault: { _, _, _, _, _ in true }
+        )
+
+        // One call has `allowsSignInPrompt: false` (fetchCapabilities), one has `allowsSignInPrompt: true` (getDirectAccountData).
+        async let caps = transport.fetchCapabilities()
+        async let directMap = transport.getDirectAccountData(allowsSignInPrompt: true)
+        _ = try await (caps, directMap)
+
+        XCTAssertEqual(counter.refreshes(), 1, "Concurrent 401 recoveries for the same (account, homeserver, token) must coalesce across prompt flags")
+    }
+
     func testDeclineOrLeaveDirectRoomPropagatesDirectMapCleanupFailure() async throws {
         ParityMockURLProtocol.install { req in
             let path = req.url?.path ?? ""

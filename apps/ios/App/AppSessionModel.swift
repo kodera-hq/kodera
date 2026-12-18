@@ -119,8 +119,14 @@ final class AppSessionModel: ObservableObject {
     @Published var confidentialUnsupportedPrompt: ConfidentialUnsupportedPrompt?
     @Published private(set) var activeConversationHighlightEventId: String?
     @Published private(set) var activeMatrixCapabilities: MatrixCapabilities = .failClosed
+    @Published private(set) var searchInvalidationRevision: UInt64 = 0
     private var capabilitiesRequestGeneration: UInt64 = 0
     private var directRefreshBootstrapTask: Task<Void, Never>?
+    var currentWorkspaceOperationFence: SessionFence { workspaceOperationFence }
+    private var workspaceOperationFence = SessionFence()
+    private var workspaceOperationParentRegistration: (fence: SessionFence, token: UUID?)?
+    private let coreChannelRoomRegistry = CoreChannelRoomRegistry()
+    private var lastConfirmedAuthorityLostState = false
     let directMessagesController = DirectMessagesController()
     let invitationsController = InvitationsController()
     let workspaceSearchCache = WorkspaceSearchCache()
@@ -325,6 +331,10 @@ final class AppSessionModel: ObservableObject {
         self.matrixAccessEndedAccounts = MatrixAccessEndedAccounts(store: matrixAccessEndedStore)
         let sessionFence = SessionFence()
         self.activeSessionFence = sessionFence
+        let wsFence = SessionFence()
+        let wsReg = sessionFence.registerCancellation { wsFence.invalidate() }
+        self.workspaceOperationFence = wsFence
+        self.workspaceOperationParentRegistration = (sessionFence, wsReg)
         self.failedSends = FailedSendStore(fence: sessionFence)
         let (reportedEnds, sessionEnds) = AsyncStream.makeStream(of: UInt64.self)
         self.sessionEnds = sessionEnds
@@ -350,18 +360,21 @@ final class AppSessionModel: ObservableObject {
             self?.member = state.member
             self?.workspace = state.workspace
             if let self, Self.workspaceAuthorityConfirmedLost(state) {
-                self.retireWorkspaceParityOnConfirmedAuthorityLoss(state: state)
+                self.retireWorkspaceParityOnConfirmedAuthorityLoss()
             }
             if let self, case let .loaded(snapshot) = state.workspace {
+                self.lastConfirmedAuthorityLostState = false
+                self.searchInvalidationRevision &+= 1
                 self.observeWorkspaceConfidentialBoundaries(snapshot)
-                let activeChannelIds = Set(
+                // Only channels explicitly confirmed ordinary (`isConfidential == false`) remain searchable.
+                let ordinaryActiveChannelIds = Set(
                     (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
-                        .filter { $0.lifecycle == .active }
+                        .filter { $0.lifecycle == .active && $0.isConfidential == false }
                         .map(\.id)
                 )
                 self.workspaceSearchCache.reconcileActiveRooms(
                     organisationId: snapshot.organisationId,
-                    activeChannelIds: activeChannelIds
+                    activeChannelIds: ordinaryActiveChannelIds
                 )
                 if let activeVoiceOrg = self.voiceCallSession.target?.organisationId,
                    activeVoiceOrg != snapshot.organisationId {
@@ -2462,17 +2475,43 @@ final class AppSessionModel: ObservableObject {
             || state.workspace == .targetUnavailable
     }
 
-    /// Centralizes confirmed workspace authority loss retirement: invalidates workspace transport/capabilities
-    /// and clears DMs, search cache, and workspace-scoped invitations without disturbing transient reloads.
-    private func retireWorkspaceParityOnConfirmedAuthorityLoss(state: OrganisationChannelsLoader.State) {
+    /// Rotates `workspaceOperationFence` (fencing all workspace-level Matrix requests & transport installs)
+    /// and links the new fence as a child of `activeSessionFence`.
+    @discardableResult
+    private func rotateWorkspaceOperationFence() -> SessionFence {
+        if let reg = workspaceOperationParentRegistration {
+            reg.fence.unregisterCancellation(reg.token)
+            workspaceOperationParentRegistration = nil
+        }
+        let retiring = workspaceOperationFence
+        let next = SessionFence()
+        let token = activeSessionFence.registerCancellation {
+            next.invalidate()
+        }
+        workspaceOperationFence = next
+        workspaceOperationParentRegistration = (activeSessionFence, token)
+        retiring.invalidate()
+        return retiring
+    }
+
+    /// Centralizes confirmed workspace authority loss retirement (transition-only):
+    /// rotates `workspaceOperationFence` to cancel outstanding workspace Matrix work, clears
+    /// Core-channel room bindings, DMs, search cache, workspace-scoped invitations, and capabilities,
+    /// while ALWAYS preserving account-level `pendingIncomingInvite` and never firing twice across
+    /// repeated reloads in the same lost state.
+    private func retireWorkspaceParityOnConfirmedAuthorityLoss() {
+        guard !lastConfirmedAuthorityLostState else { return }
+        lastConfirmedAuthorityLostState = true
+        rotateWorkspaceOperationFence()
+        coreChannelRoomRegistry.clear()
         workspaceMatrixStart?.task.cancel()
         workspaceMatrixStart = nil
         workspaceMatrixTransport = nil
         resolvedTenantSlug = nil
         workspaceMessages = .idle
-        // Keep `pendingIncomingInvite` when the member simply has no organisation yet so they can accept it.
-        let keepIncoming = (state.member == .unavailable(.noOrganisationYet))
-        resetParityControllers(clearPendingIncoming: !keepIncoming)
+        // Incoming invitations belong to the signed-in account, not the lost workspace.
+        resetParityControllers(clearPendingIncoming: false)
+        searchInvalidationRevision &+= 1
     }
 
     static func conversationAuthorityLost(scope: ChannelConversationScope, state: OrganisationChannelsLoader.State) -> Bool {
@@ -2531,12 +2570,16 @@ final class AppSessionModel: ObservableObject {
         if case .signedIn = phase { isSignedIn = true } else { isSignedIn = false }
         router.reset(clearPending: isSignedIn && !preservingPendingDeepLink)
         activeSessionFence = SessionFence()
+        lastConfirmedAuthorityLostState = false
+        rotateWorkspaceOperationFence()
+        coreChannelRoomRegistry.clear()
         // The workspace start is fenced by the retiring session: it stops with it.
         workspaceMatrixStart = nil
         workspaceMatrixTransport = nil
         resolvedTenantSlug = nil
         workspaceMessages = .idle
         resetParityControllers(clearPendingIncoming: !preservingPendingDeepLink)
+        searchInvalidationRevision &+= 1
         retiring.invalidate()
         replaceFailedSends()
         return retiring
@@ -2598,25 +2641,21 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
-    /// Reuses the single workspace Matrix transport so DM overview, DM conversation, and directory search
-    /// share one session/token transport and refresh-token rotations never race.
-    ///
-    /// Returns `nil` while `startWorkspaceMessages` is in flight for `organisationId` so a duplicate
-    /// transport is never spun up; async callers should use `resolveSharedDirectMessagesTransport`.
+    /// Reuses the single workspace Matrix transport (fenced by `workspaceOperationFence`) so workspace start,
+    /// DM overview, DM conversation bootstrap, and directory search share one session/token transport and
+    /// refresh-token rotations never race.
     func sharedDirectMessagesTransport(organisationId: String) -> MatrixChannelConversationTransport? {
         if let existing = workspaceMatrixTransport,
+           !workspaceOperationFence.isInvalidated,
            channels.loadedOrganisation?.id == organisationId {
             return existing
         }
-        // Never spin up a second transport while the workspace's own start is creating `workspaceMatrixTransport`.
-        if workspaceMatrixStart?.organisationId == organisationId {
-            return nil
-        }
         guard case .signedIn = phase, !workspaceIsSignedOut(organisationId),
+              !workspaceOperationFence.isInvalidated,
               case .loaded = member,
               case let .loaded(snapshot) = workspace,
               snapshot.organisationId == organisationId else { return nil }
-        let fence = activeSessionFence
+        let fence = workspaceOperationFence
         let homeserver: HomeserverSource
         if matrixSessionExchange.isEnabled {
             homeserver = .tenant { [weak self] () async throws(MatrixClientFailure) -> String in
@@ -2632,7 +2671,7 @@ final class AppSessionModel: ObservableObject {
             accountFence: signInFence,
             homeserver: homeserver
         )
-        if let created {
+        if let created, !fence.isInvalidated {
             workspaceMatrixTransport = created
         }
         return created
@@ -2642,10 +2681,11 @@ final class AppSessionModel: ObservableObject {
     /// workspace Matrix transport.
     func resolveSharedDirectMessagesTransport(organisationId: String) async -> MatrixChannelConversationTransport? {
         if let existing = workspaceMatrixTransport,
+           !workspaceOperationFence.isInvalidated,
            channels.loadedOrganisation?.id == organisationId {
             return existing
         }
-        let fence = activeSessionFence
+        let fence = workspaceOperationFence
         if let start = workspaceMatrixStart, start.organisationId == organisationId {
             _ = await Self.firstValue(of: start.task, fence: fence)
             guard !fence.isInvalidated else { return nil }
@@ -2682,7 +2722,7 @@ final class AppSessionModel: ObservableObject {
               case let .loaded(snapshot) = workspace,
               snapshot.setup.state == .ready else { return }
         let orgId = snapshot.organisationId
-        let fence = activeSessionFence
+        let fence = workspaceOperationFence
         directRefreshBootstrapTask?.cancel()
         if let transport = sharedDirectMessagesTransport(organisationId: orgId) {
             runDirectMessagesRefresh(
@@ -2813,13 +2853,9 @@ final class AppSessionModel: ObservableObject {
         let transport: (any ChannelConversationTransport)?
         if let customFactory = conversationTransportFactory {
             transport = customFactory(scope, core?.requester)
-        } else if let shared = sharedDirectMessagesTransport(organisationId: organisationId) {
-            transport = shared
         } else {
-            // While `startWorkspaceMessages` is still resolving, use a per-conversation transport that
-            // awaits `workspaceTenantSlug` without overwriting `workspaceMatrixTransport`.
-            transport = makeProductionConversationTransport(scope: scope, fence: conversationFence,
-                                                            accountFence: signInFence)
+            // Always reuse the single shared workspace transport for DM rooms (never construct a second one).
+            transport = sharedDirectMessagesTransport(organisationId: organisationId)
         }
         activeConversation = ChannelConversationModel(
             scope: scope,
@@ -2955,6 +2991,7 @@ final class AppSessionModel: ObservableObject {
             boundary: confidentialBoundaryTracker,
             channels: allChannels,
             directs: directMessagesController.summaries,
+            confirmedJoinedDirectRoomIds: directMessagesController.activeDirectRoomIds,
             isChannelConfidential: { roomKey in
                 confidentialIds.contains(roomKey)
                     || self.isDirectRoomProtected(organisationId: orgId, roomId: roomKey)
@@ -2968,13 +3005,14 @@ final class AppSessionModel: ObservableObject {
         let orgId = snapshot.organisationId
         let allChannels = snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels)
         let confidentialIds = confidentialOrQuarantinedChannelIds(in: snapshot)
-        let fence = activeSessionFence
+        let fence = workspaceOperationFence
         let computed = await workspaceSearchCache.searchAsync(
             organisationId: orgId,
             query: query,
             boundary: confidentialBoundaryTracker,
             channels: allChannels,
             directs: directMessagesController.summaries,
+            confirmedJoinedDirectRoomIds: directMessagesController.activeDirectRoomIds,
             isChannelConfidential: { roomKey in
                 confidentialIds.contains(roomKey)
                     || self.isDirectRoomProtected(organisationId: orgId, roomId: roomKey)
@@ -3169,10 +3207,15 @@ final class AppSessionModel: ObservableObject {
               let requester = core?.requester, service is any ExchangeIDTokenSource else { return }
         let fence = SessionFence()
         let parent = activeSessionFence
+        let wsParent = workspaceOperationFence
         let accountFence = signInFence
-        // Let go again if the start fails, so retries leave no handler behind on the session's fence.
+        // Register on both the session fence and the workspace operation fence; release both on failure.
         let registration = parent.registerCancellation { fence.invalidate() }
-        let release = { parent.unregisterCancellation(registration) }
+        let wsRegistration = wsParent.registerCancellation { fence.invalidate() }
+        let release = {
+            parent.unregisterCancellation(registration)
+            wsParent.unregisterCancellation(wsRegistration)
+        }
         workspaceMessages = .connecting
         let id = UUID()
         let task = Task { @MainActor [weak self] () -> String? in
@@ -3184,14 +3227,19 @@ final class AppSessionModel: ObservableObject {
                 return nil
             }
             self.resolvedTenantSlug = (organisationId, tenant.slug)
-            guard let transport = self.makeMatrixTransport(organisationId: organisationId, fence: fence,
-                                                           accountFence: accountFence, homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
-                                                               tenant.slug
-                                                           })) else {
+            let transport: MatrixChannelConversationTransport
+            if let existing = self.workspaceMatrixTransport, !parent.isInvalidated {
+                transport = existing
+            } else if let created = self.makeMatrixTransport(organisationId: organisationId, fence: fence,
+                                                             accountFence: accountFence, homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
+                                                                 tenant.slug
+                                                             })) {
+                self.workspaceMatrixTransport = created
+                transport = created
+            } else {
                 self.workspaceStartFailed(id: id, .serviceUnavailable, release: release)
                 return tenant.slug
             }
-            self.workspaceMatrixTransport = transport
             do throws(MatrixClientFailure) {
                 let renew = self.renewalCheck(organisationId: organisationId, tenant: tenant)
                 _ = try await transport.syncWorkspace(renew: renew)
@@ -3569,6 +3617,7 @@ final class AppSessionModel: ObservableObject {
             coreRequester: clients.requester,
             loopback: AppConfiguration.loopback,
             fence: fence,
+            coreChannelRoomRegistry: coreChannelRoomRegistry,
             protocolClass: matrixProtocolClass
         )
         // Nil while the exchange is switched off, or without an ID token source: today's path, and no tenant read.

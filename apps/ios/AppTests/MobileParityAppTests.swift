@@ -508,7 +508,7 @@ final class MobileParityAppTests: XCTestCase {
         XCTAssertEqual(Set(tabs).count, 4)
     }
 
-    // MARK: - 8. Encrypted DM Never Trips False `.markerRemoved` Quarantine (Opus P1-1)
+    // MARK: - 8. Encrypted DM Never Trips False `.markerRemoved` Quarantine
 
     func testEncryptedDirectMessageRefreshAndOpenNeverTripsMarkerRemovedQuarantine() async throws {
         let dmKoderaConf = "!dmConfNoAlg:atelier.kodera.test"
@@ -661,13 +661,14 @@ final class MobileParityAppTests: XCTestCase {
         await model.stopForTeardown()
     }
 
-    // MARK: - 9. Per-Transaction Upload Cancellation (Codex P1-01 + Opus P1-2)
+    // MARK: - 9. Per-Transaction Upload Cancellation
 
     func testPerTransactionUploadCancellationBlocksSendMessageAndIsolatesConcurrentUploads() async throws {
         final class SuspendingUploadTransport: ChannelConversationTransport, @unchecked Sendable {
             let ownUserId = "@me:atelier.kodera.test"
             private let lock = NSLock()
             private var continuations: [String: CheckedContinuation<AttachmentMetadataRef, Never>] = [:]
+            private var pendingResumes: [String: AttachmentMetadataRef] = [:]
             private var sentBodies: [String] = []
             private var cancelledTickets: [String] = []
             private var ticketWaiters: [String: CheckedContinuation<Void, Never>] = [:]
@@ -686,7 +687,13 @@ final class MobileParityAppTests: XCTestCase {
 
             func resumeUpload(filename: String, attachmentId: String) {
                 let ref = try! AttachmentMetadataRef(id: attachmentId, filename: filename, contentType: .plainText, sizeBytes: 4)
-                let cont = lock.withLock { continuations.removeValue(forKey: filename) }
+                let cont: CheckedContinuation<AttachmentMetadataRef, Never>? = lock.withLock {
+                    if let waiting = continuations.removeValue(forKey: filename) {
+                        return waiting
+                    }
+                    pendingResumes[filename] = ref
+                    return nil
+                }
                 cont?.resume(returning: ref)
             }
 
@@ -723,15 +730,21 @@ final class MobileParityAppTests: XCTestCase {
                     ? "0192f3a4-5b6c-7d8e-9f01-23456789aa01"
                     : "0192f3a4-5b6c-7d8e-9f01-23456789bb02"
                 onTicketCreated?(ticketId)
-                let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
-                    emittedTickets.insert(payload.filename)
-                    return ticketWaiters.removeValue(forKey: payload.filename)
-                }
-                waiter?.resume()
-                // Intentionally ignore task cancellation and return success when resumed to verify
-                // the synchronous MainActor cancel gate STILL prevents `sendMessage` from running!
+                // Install continuation BEFORE signalling `ticketWaiter` (and buffer early resumes) so there is zero race.
                 return await withCheckedContinuation { cont in
-                    lock.withLock { continuations[payload.filename] = cont }
+                    let (buffered, waiter): (AttachmentMetadataRef?, CheckedContinuation<Void, Never>?) = lock.withLock {
+                        emittedTickets.insert(payload.filename)
+                        let w = ticketWaiters.removeValue(forKey: payload.filename)
+                        if let early = pendingResumes.removeValue(forKey: payload.filename) {
+                            return (early, w)
+                        }
+                        continuations[payload.filename] = cont
+                        return (nil, w)
+                    }
+                    waiter?.resume()
+                    if let buffered {
+                        cont.resume(returning: buffered)
+                    }
                 }
             }
             func cancelAttachmentUpload(organisationId: String, attachmentId: String) async throws(MatrixClientFailure) {
@@ -791,15 +804,22 @@ final class MobileParityAppTests: XCTestCase {
         XCTAssertEqual(transportB.recordedCancelledTickets(), ["0192f3a4-5b6c-7d8e-9f01-23456789aa01"])
     }
 
-    // MARK: - 10. 50-Room DM Sync Chunking & `rooms.leave` Pruning (Codex P1-06 + P2-02)
+    // MARK: - 10. 50-Room DM Sync Chunking, Per-Chunk Cursors & Accumulated `rooms.leave` Pruning
 
     func testDirectMessagesSyncChunksAt50RoomsAndPrunesLeftRoomsFromDirectMap() async throws {
         final class ChunkMockState: @unchecked Sendable {
             private let lock = NSLock()
             var chunkSizes: [Int] = []
+            var chunkSinces: [(count: Int, since: String?)] = []
             var phase = 0
-            func recordChunk(_ count: Int) { lock.withLock { chunkSizes.append(count) } }
+            func recordChunk(_ count: Int, since: String?) {
+                lock.withLock {
+                    chunkSizes.append(count)
+                    chunkSinces.append((count, since))
+                }
+            }
             func sizes() -> [Int] { lock.withLock { chunkSizes } }
+            func sinces() -> [(count: Int, since: String?)] { lock.withLock { chunkSinces } }
             func setPhase(_ value: Int) { lock.withLock { phase = value } }
             func currentPhase() -> Int { lock.withLock { phase } }
         }
@@ -808,6 +828,7 @@ final class MobileParityAppTests: XCTestCase {
             let path = request.url?.path ?? ""
             let comps = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
             let filterJSON = comps?.queryItems?.first(where: { $0.name == "filter" })?.value ?? ""
+            let sinceParam = comps?.queryItems?.first(where: { $0.name == "since" })?.value
             if path == "/.well-known/matrix/client" {
                 return (404, [:], Data())
             } else if path.hasSuffix("/account_data/m.direct") {
@@ -822,11 +843,34 @@ final class MobileParityAppTests: XCTestCase {
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let room = obj["room"] as? [String: Any],
                    let rooms = room["rooms"] as? [String] {
-                    chunkState.recordChunk(rooms.count)
-                    if chunkState.currentPhase() == 1, rooms.contains("!dm1:atelier.kodera.test") {
-                        return (200, ["Content-Type": "application/json"], Data(#"{"next_batch":"b_leave","rooms":{"join":{},"leave":{"!dm1:atelier.kodera.test":{}}}}"#.utf8))
+                    chunkState.recordChunk(rooms.count, since: sinceParam)
+                    let chunkTag = rooms.count == 50 ? "c1" : "c2"
+                    if chunkState.currentPhase() == 0 {
+                        // Return real `rooms.join` entries for every room in this chunk so membership is confirmed.
+                        var joinObj: [String: Any] = [:]
+                        for roomId in rooms {
+                            joinObj[roomId] = ["state": ["events": []], "timeline": ["events": []]]
+                        }
+                        let payload: [String: Any] = [
+                            "next_batch": "batch_\(chunkTag)_1",
+                            "rooms": ["join": joinObj, "leave": [:]],
+                        ]
+                        return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: payload))
+                    } else if rooms.contains("!dm1:atelier.kodera.test") {
+                        return (200, ["Content-Type": "application/json"], Data(#"{"next_batch":"batch_c1_2","rooms":{"join":{},"leave":{"!dm1:atelier.kodera.test":{}}}}"#.utf8))
+                    } else {
+                        // Even if a later chunk echoes stale `m.direct` containing `!dm1`, accumulated leaves MUST keep it pruned!
+                        var staleMap: [String: [String]] = [:]
+                        for i in 1...65 {
+                            staleMap["@user\(i):atelier.kodera.test"] = ["!dm\(i):atelier.kodera.test"]
+                        }
+                        let payload: [String: Any] = [
+                            "next_batch": "batch_c2_2",
+                            "account_data": ["events": [["type": "m.direct", "content": staleMap]]],
+                            "rooms": ["join": [:], "leave": [:]],
+                        ]
+                        return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: payload))
                     }
-                    return (200, ["Content-Type": "application/json"], Data(#"{"next_batch":"b_chunk","rooms":{"join":{},"leave":{}}}"#.utf8))
                 }
                 return (200, ["Content-Type": "application/json"], Data(#"{"next_batch":"b_inv","rooms":{"invite":{},"leave":{}}}"#.utf8))
             }
@@ -866,8 +910,10 @@ final class MobileParityAppTests: XCTestCase {
 
         XCTAssertEqual(chunkState.sizes(), [50, 15], "DM room sync MUST chunk at 50 rooms per request")
         XCTAssertEqual(controller.summaries.count, 65)
+        XCTAssertEqual(controller.activeDirectRoomIds.count, 65)
 
-        // Now simulate `rooms.leave` for `!dm1:atelier.kodera.test` on incremental sync -> must prune from directMap & summaries!
+        // Second refresh: each chunk MUST pass its own independent `since` cursor (`batch_c1_1`, `batch_c2_1`),
+        // and `!dm1` left in chunk 1 MUST remain pruned even when chunk 2 echoes stale `m.direct`!
         chunkState.setPhase(1)
         let task2 = controller.refresh(
             organisationId: orgA,
@@ -877,11 +923,17 @@ final class MobileParityAppTests: XCTestCase {
             isRoomConfidential: { _, _ in false }
         )
         await task2?.value
+
+        let recordedSinces = chunkState.sinces()
+        XCTAssertEqual(recordedSinces.count, 4)
+        XCTAssertEqual(recordedSinces[2].since, "batch_c1_1")
+        XCTAssertEqual(recordedSinces[3].since, "batch_c2_1")
         XCTAssertEqual(controller.summaries.count, 64)
+        XCTAssertEqual(controller.activeDirectRoomIds.count, 64)
         XCTAssertFalse(controller.activeDirectRoomIds.contains("!dm1:atelier.kodera.test"))
     }
 
-    // MARK: - 11. Confirmed Authority Loss Parity Reset (Codex P1-02)
+    // MARK: - 11. Confirmed Authority Loss Parity Reset & Workspace Operation Fence
 
     func testConfirmedAuthorityLossResetsParityStateIndependentlyOfSignOut() async throws {
         // Verify all 4 confirmed loss conditions via static predicate.
@@ -953,7 +1005,7 @@ final class MobileParityAppTests: XCTestCase {
         await model.stopForTeardown()
     }
 
-    // MARK: - 12. Search Cache Membership Reconciliation & Off-MainActor Async Search (Codex P1-03 + Opus P1-3)
+    // MARK: - 12. Search Cache Membership Reconciliation & Off-MainActor Async Search
 
     func testSearchCacheReconciliationEvictsRemovedChannelsAndLeftDmsImmediately() async {
         let cache = WorkspaceSearchCache()
@@ -1005,7 +1057,7 @@ final class MobileParityAppTests: XCTestCase {
         XCTAssertEqual(Set(asyncHits.messages.map(\.roomKey)), [chanA, dmRoomA])
     }
 
-    // MARK: - 13. Invitations Dedicated Identity, Double-Tap Guard & Clear Secret (Codex P1-05 + Opus #5/#12)
+    // MARK: - 13. Invitations Dedicated Identity, Double-Tap Guard & Clear Secret
 
     func testInvitationsControllerDoubleTapGuardDismissalCancellationAndClearLastCreatedLink() async throws {
         final class InviteGateState: @unchecked Sendable {
@@ -1094,7 +1146,7 @@ final class MobileParityAppTests: XCTestCase {
         XCTAssertNil(controller.lastCreatedLink)
     }
 
-    // MARK: - 14. AttachmentPreviewSheet ImageIO Bounded Decode & Server MIME Trust (Opus P1-4)
+    // MARK: - 14. AttachmentPreviewSheet ImageIO Bounded Decode & Server MIME Trust
 
     func testAttachmentPreviewBoundedImageIODecodeRejectsExcessivePixelsAndTrustsServerMime() async throws {
         // Generate a tiny 10x10 PNG in memory.
@@ -1129,5 +1181,333 @@ final class MobileParityAppTests: XCTestCase {
         XCTAssertTrue(AttachmentPreviewSheet.shouldPreviewAsRaster(serverContentType: .jpeg))
         XCTAssertFalse(AttachmentPreviewSheet.shouldPreviewAsRaster(serverContentType: .octetStream))
         XCTAssertFalse(AttachmentPreviewSheet.shouldPreviewAsRaster(serverContentType: .pdf))
+    }
+
+    // MARK: - 15. Pending Incoming Invite Survives Confirmed Authority Loss & Repeated Lost Reloads
+
+    func testPendingIncomingInviteAndWorkspaceOperationFenceOnConfirmedAuthorityLoss() async throws {
+        let defaults = makeDefaults()
+        let service = ParityFakeSignInService()
+        let session = Session(issuer: "https://auth.kodera.test/realms/atelier", realm: "atelier")
+        service.setSession(session, subject: "me")
+
+        let values: [String: String] = [
+            "KoderaCoreOrigin": "https://core.kodera.test",
+            "KoderaIssuerOrigins": "https://auth.kodera.test",
+            "KoderaClientID": "kodera-test-client",
+        ]
+        let config = AppConfiguration.read(
+            { key in values[key] ?? "" },
+            loopback: .refuse,
+            admitsDevelopmentIssuer: false
+        )
+        final class AuthorityLossFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            var forbidden = false
+            func setForbidden(_ value: Bool) { lock.withLock { forbidden = value } }
+            func isForbidden() -> Bool { lock.withLock { forbidden } }
+        }
+        let lossFlag = AuthorityLossFlag()
+        let orgId = orgA
+        let chanId = chanA
+        AppParityMockURLProtocol.state.install { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/v1/me" {
+                let meJson = """
+                {
+                  "id": "22222222-2222-4222-8222-222222222222",
+                  "email": "me@kodera.test",
+                  "display_name": "Me",
+                  "organisations": [
+                    {
+                      "organisation": {"id": "\(orgId)", "slug": "atelier", "name": "Atelier", "realm": "atelier"},
+                      "role": "org_member",
+                      "state": "active"
+                    }
+                  ]
+                }
+                """
+                return (200, ["Content-Type": "application/json"], Data(meJson.utf8))
+            }
+            if path == "/api/v1/organisations/\(orgId)/workspace" {
+                if lossFlag.isForbidden() {
+                    return (403, ["Content-Type": "application/json"], Data(#"{"code":"forbidden"}"#.utf8))
+                }
+                let wsJson = """
+                {
+                  "organisation_id": "\(orgId)",
+                  "state": "initialised",
+                  "setup": {"state": "ready", "reason": null},
+                  "can_initialise": false,
+                  "id": "99999999-9999-4999-8999-999999999999",
+                  "categories": [],
+                  "uncategorised_channels": [
+                    {"id": "\(chanId)", "kind": "text", "name": "general", "template_key": "general", "topic": "", "lifecycle": "active", "room_state": "ready", "is_confidential": false}
+                  ]
+                }
+                """
+                return (200, ["Content-Type": "application/json"], Data(wsJson.utf8))
+            }
+            return (404, [:], Data())
+        }
+        let model = AppSessionModel(
+            configuration: config,
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, svc in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: svc,
+                    protocolClass: AppParityMockURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            matrixSessionExchange: MatrixSessionExchangeWiring(isEnabled: false, interactiveFallbackAvailable: false)
+        )
+        model.setForeground(true)
+        await model.start()
+
+        // Wait until the workspace loads cleanly.
+        for _ in 0..<50 {
+            if case .loaded = model.workspace { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard case .loaded = model.workspace else {
+            XCTFail("Expected workspace to load before authority loss, got \(model.workspace)")
+            await model.stopForTeardown()
+            return
+        }
+
+        // Capture workspace fence while loaded and queue an account-level incoming invite.
+        let activeWorkspaceFence = model.currentWorkspaceOperationFence
+        model.receiveIncomingInvite(.workspace(code: "SurvivesForbidden_123"))
+        XCTAssertEqual(model.invitationsController.pendingIncomingInvite, .workspace(code: "SurvivesForbidden_123"))
+
+        // Transition from loaded workspace -> confirmed `.forbidden` authority loss:
+        // workspaceOperationFence MUST invalidate, while account-level `pendingIncomingInvite` MUST survive!
+        lossFlag.setForbidden(true)
+        model.retryChannels()
+        for _ in 0..<50 where model.workspace != .unavailable(.forbidden) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(model.workspace, .unavailable(.forbidden))
+        XCTAssertTrue(activeWorkspaceFence.isInvalidated, "Confirmed workspace authority loss MUST invalidate workspaceOperationFence")
+        XCTAssertEqual(model.invitationsController.pendingIncomingInvite, .workspace(code: "SurvivesForbidden_123"))
+
+        // A repeated reload staying in `.unavailable(.forbidden)` MUST NOT re-retire or rotate the fence again.
+        let postLossFence = model.currentWorkspaceOperationFence
+        model.retryChannels()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertFalse(postLossFence.isInvalidated, "Repeated reloads in the same confirmed-lost state must not re-run retirement")
+        XCTAssertEqual(model.invitationsController.pendingIncomingInvite, .workspace(code: "SurvivesForbidden_123"))
+        await model.stopForTeardown()
+    }
+
+    // MARK: - 16. Search Cache Requires Explicit `isConfidential == false` & Confirmed Joined DM Membership
+
+    func testSearchCacheRequiresExplicitNonConfidentialFalseAndConfirmedJoinedDmMembership() {
+        let cache = WorkspaceSearchCache()
+        let boundary = ConfidentialBoundaryTracker()
+        let unknownConfChannelId = "0192f3a4-5b6c-7d8e-9f01-23456789abd1"
+        let unjoinedDmId = "!dmUnjoinedOnlyInMap:atelier.kodera.test"
+
+        let msgChan = MatrixTimelineMessage(
+            key: "evt:$u1", eventId: "$u1", transactionId: nil,
+            sender: "@alice:atelier.kodera.test", senderDisplayName: "Alice",
+            body: "unknown confidentiality secret", originServerTs: 100, deliveryStatus: .sent
+        )
+        let msgDm = MatrixTimelineMessage(
+            key: "evt:$u2", eventId: "$u2", transactionId: nil,
+            sender: "@bob:atelier.kodera.test", senderDisplayName: "Bob",
+            body: "unjoined direct secret", originServerTs: 200, deliveryStatus: .sent
+        )
+        // Seed both as ordinary before metadata becomes unknown / DM membership unconfirmed.
+        cache.recordOrdinaryMessages(organisationId: orgA, roomKey: unknownConfChannelId, roomTitle: "mystery", isDirect: false, isConfidential: false, boundary: boundary, messages: [msgChan])
+        cache.recordOrdinaryMessages(organisationId: orgA, roomKey: unjoinedDmId, roomTitle: "Bob", isDirect: true, isConfidential: false, boundary: boundary, messages: [msgDm])
+        XCTAssertEqual(cache.cachedRoomCount, 2)
+
+        // Channel with `isConfidential == nil` (unknown) AND DM absent from `confirmedJoinedDirectRoomIds` MUST return 0 hits and be evicted!
+        let unknownChannel = WorkspaceChannel(id: unknownConfChannelId, kind: .text, name: "mystery", templateKey: "custom", topic: "", lifecycle: .active, roomState: .ready, isConfidential: nil)
+        let staleSummary = DirectSummary(roomId: unjoinedDmId, userIds: ["@bob:atelier.kodera.test"], name: "Bob", unread: 0)
+        let results = cache.search(
+            organisationId: orgA,
+            query: "secret",
+            boundary: boundary,
+            channels: [unknownChannel],
+            directs: [staleSummary],
+            confirmedJoinedDirectRoomIds: [],
+            isChannelConfidential: { _ in false }
+        )
+        XCTAssertTrue(results.messages.isEmpty, "Unknown-confidentiality channels and unconfirmed DMs must NEVER match search")
+        XCTAssertTrue(results.directs.isEmpty, "Unconfirmed DMs must not appear in search direct results")
+        XCTAssertEqual(cache.cachedRoomCount, 0)
+    }
+
+    // MARK: - 17. Invite Link Creation Cancels & Discards Late Secret on Sheet Dismiss / Target Change
+
+    func testCreateInviteLinkCancelsAndDiscardsLateSecretOnDismissOrTargetChange() async throws {
+        final class CreateLinkGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            let semaphore = DispatchSemaphore(value: 0)
+
+            func markEntered() {
+                let w: CheckedContinuation<Void, Never>? = lock.withLock {
+                    entered = true
+                    let waiter = enteredWaiter
+                    enteredWaiter = nil
+                    return waiter
+                }
+                w?.resume()
+            }
+
+            func waitUntilEntered() async {
+                await withCheckedContinuation { cont in
+                    let already: Bool = lock.withLock {
+                        if entered { return true }
+                        enteredWaiter = cont
+                        return false
+                    }
+                    if already { cont.resume() }
+                }
+            }
+        }
+        let gate = CreateLinkGate()
+        let orgId = orgA
+        let chanId = chanA
+        AppParityMockURLProtocol.state.install { request in
+            if request.url?.path == "/api/v1/organisations/\(orgId)/workspace/invite-links" && request.httpMethod == "POST" {
+                gate.markEntered()
+                gate.semaphore.wait()
+                let resp = """
+                {
+                  "link": {
+                    "id": "0192f3a4-5b6c-7d8e-9f01-23456789abe2",
+                    "createdBy": null,
+                    "auto_role_ids": [],
+                    "expiresAt": "2027-01-01T00:00:00Z",
+                    "maxUses": 5,
+                    "usesCount": 0,
+                    "revokedAt": null,
+                    "channelId": "\(chanId)",
+                    "role": "org_member"
+                  },
+                  "code": "LateSecretCode_999"
+                }
+                """
+                return (201, ["Content-Type": "application/json"], Data(resp.utf8))
+            }
+            return (404, [:], Data())
+        }
+
+        let service = ParityFakeSignInService()
+        let requester = try CoreRequester(
+            coreApiOrigin: "https://core.kodera.test",
+            loopback: .refuse,
+            tokens: service,
+            protocolClass: AppParityMockURLProtocol.self,
+            timeout: 5
+        )
+        let client = CoreInvitationsClient(requester: requester)
+        let controller = InvitationsController()
+
+        let createTask = Task {
+            await controller.createWorkspaceLink(
+                organisationId: orgA,
+                channelId: chanA,
+                expiresInHours: 24,
+                maxUses: 5,
+                client: client
+            )
+        }
+        await gate.waitUntilEntered()
+        // Dismiss sheet / change target while link creation is in flight.
+        controller.clearLastCreatedLink()
+        gate.semaphore.signal()
+        await createTask.value
+
+        XCTAssertNil(controller.lastCreatedLink, "Late invite link creation response after dismiss must NEVER populate lastCreatedLink")
+        XCTAssertNil(controller.lastCreatedLinkTarget)
+    }
+
+    // MARK: - 18. Multi-Attachment Upload Failure Preserves Already-Uploaded Refs on Retry
+
+    func testMultiAttachmentUploadFailurePreservesAlreadyUploadedRefsForRetry() async throws {
+        final class MultiUploadTransport: ChannelConversationTransport, @unchecked Sendable {
+            let ownUserId = "@me:atelier.kodera.test"
+            private let lock = NSLock()
+            private var uploadCounts: [String: Int] = [:]
+            private var failSecondOnce = true
+            private var sentAttachments: [[AttachmentMetadataRef]] = []
+
+            func counts() -> [String: Int] { lock.withLock { uploadCounts } }
+            func recordedSentAttachments() -> [[AttachmentMetadataRef]] { lock.withLock { sentAttachments } }
+
+            func bootstrapRoom(organisationId: String, channelId: String) async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch) {
+                var batch = MatrixSyncBatch(nextBatch: "b1", roomEvents: ["!chan:atelier.kodera.test": []])
+                batch.plaintextAllowedRooms = ["!chan:atelier.kodera.test"]
+                return ("!chan:atelier.kodera.test", batch)
+            }
+            func syncRoom(roomId: String, since: String?) async throws(MatrixClientFailure) -> MatrixSyncBatch {
+                var batch = MatrixSyncBatch(nextBatch: "b2", roomEvents: [roomId: []])
+                batch.plaintextAllowedRooms = [roomId]
+                return batch
+            }
+            func sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?, attachments: [AttachmentMetadataRef]) async throws(MatrixClientFailure) -> String {
+                lock.withLock { sentAttachments.append(attachments) }
+                return "$evt_multi"
+            }
+            func editMessage(roomId: String, transactionId: String, targetEventId: String, newBody: String) async throws(MatrixClientFailure) -> String { "$e" }
+            func redactEvent(roomId: String, transactionId: String, targetEventId: String) async throws(MatrixClientFailure) -> String { "$r" }
+            func sendReaction(roomId: String, transactionId: String, targetEventId: String, emojiKey: String) async throws(MatrixClientFailure) -> String { "$x" }
+            func uploadAttachment(organisationId: String, channelId: String, payload: AttachmentUploadPayload) async throws(MatrixClientFailure) -> AttachmentMetadataRef {
+                try await uploadAttachment(organisationId: organisationId, channelId: channelId, payload: payload, onTicketCreated: nil)
+            }
+            func uploadAttachment(
+                organisationId: String,
+                channelId: String,
+                payload: AttachmentUploadPayload,
+                onTicketCreated: (@Sendable (String) -> Void)?
+            ) async throws(MatrixClientFailure) -> AttachmentMetadataRef {
+                let shouldFail: Bool = lock.withLock {
+                    uploadCounts[payload.filename, default: 0] += 1
+                    if payload.filename == "two.txt" && failSecondOnce {
+                        failSecondOnce = false
+                        return true
+                    }
+                    return false
+                }
+                if shouldFail { throw .serviceUnavailable }
+                let id = payload.filename == "one.txt"
+                    ? "0192f3a4-5b6c-7d8e-9f01-23456789cc01"
+                    : "0192f3a4-5b6c-7d8e-9f01-23456789cc02"
+                return try! AttachmentMetadataRef(id: id, filename: payload.filename, contentType: payload.contentType, sizeBytes: payload.data.count)
+            }
+        }
+
+        let transport = MultiUploadTransport()
+        let channel = WorkspaceChannel(id: chanA, kind: .text, name: "general", templateKey: "general", topic: "", lifecycle: .active, roomState: .ready, isConfidential: false)
+        let scope = try XCTUnwrap(ChannelConversationScope(organisationId: orgA, channel: channel))
+        let model = ChannelConversationModel(scope: scope, transport: transport, initialForeground: true)
+        _ = await model.bootstrap()
+
+        model.stageAttachment(try AttachmentUploadPayload(filename: "one.txt", contentType: .plainText, data: Data("111".utf8)))
+        model.stageAttachment(try AttachmentUploadPayload(filename: "two.txt", contentType: .plainText, data: Data("222".utf8)))
+        model.composerText = "two files"
+        await model.sendComposerMessage()
+
+        let failedTxn = try XCTUnwrap(model.messages.first(where: { $0.deliveryStatus == .failed })?.transactionId)
+        XCTAssertEqual(transport.counts()["one.txt"], 1)
+        XCTAssertEqual(transport.counts()["two.txt"], 1)
+
+        // Retry: `one.txt` MUST NOT be re-uploaded; only `two.txt` retries, and `sendMessage` receives BOTH refs!
+        await model.retryFailedMessage(transactionId: failedTxn)
+        XCTAssertEqual(transport.counts()["one.txt"], 1, "Already-uploaded first attachment must be preserved across retry")
+        XCTAssertEqual(transport.counts()["two.txt"], 2)
+        XCTAssertEqual(transport.recordedSentAttachments().first?.map(\.filename), ["one.txt", "two.txt"])
     }
 }

@@ -21,6 +21,8 @@ struct SignedInView: View {
     @ObservedObject private var router: AppRouter
     @ObservedObject private var voiceCallSession: VoiceCallSession
     @ObservedObject private var invitationsController: InvitationsController
+    @ObservedObject private var directMessagesController: DirectMessagesController
+    @ObservedObject private var workspaceSearchCache: WorkspaceSearchCache
 
     private struct InviteTarget: Equatable, Identifiable {
         let organisationId: String
@@ -35,6 +37,8 @@ struct SignedInView: View {
         self.router = session.router
         self.voiceCallSession = session.voiceCallSession
         self.invitationsController = session.invitationsController
+        self.directMessagesController = session.directMessagesController
+        self.workspaceSearchCache = session.workspaceSearchCache
     }
 
     private var palette: KoderaTokens.Palette {
@@ -108,6 +112,7 @@ struct SignedInView: View {
         }
         .sheet(isPresented: $isShowingWorkspaceSearch) {
             WorkspaceSearchSheet(
+                invalidationToken: "\(workspaceSearchCache.revision):\(session.searchInvalidationRevision):\(directMessagesController.membershipRevision)",
                 search: { query in await session.searchWorkspaceAsync(query: query) },
                 onSelectChannel: { channel in
                     if case let .loaded(snapshot) = session.workspace {
