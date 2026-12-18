@@ -960,7 +960,9 @@ public final class VoiceCallSession: VoiceCallObservable {
             let opVersion = cameraOpVersion
             desiredCameraOn = false
             isFlippingCamera = false
-            videoProblem = nil
+            if !isTearingDown && !hasUnresolvedCameraShutdown {
+                videoProblem = nil
+            }
             await shutdownCameraVerified(
                 owner: generation,
                 epoch: connectionEpoch,
@@ -1345,6 +1347,15 @@ public final class VoiceCallSession: VoiceCallObservable {
             return true
         }
         guard let handle = activeEngineHandle else {
+            // If teardown intentionally detached the handle and already owns a pending camera
+            // shutdown task, coalesce onto that task instead of calling failClosedCameraShutdown
+            // (which would falsely latch `hasUnresolvedCameraShutdown = true`!).
+            if let pendingTask = pendingCameraShutdownTask {
+                return await pendingTask.value
+            }
+            if isTearingDown {
+                return true
+            }
             if lastAppliedCameraOn {
                 await failClosedCameraShutdown(handle: nil, owner: owner)
                 return false
@@ -1836,7 +1847,6 @@ public final class VoiceCallSession: VoiceCallObservable {
         phaseBeforeHold = nil
         desiredCameraOn = false
         isFlippingCamera = false
-        let hadCamera = lastAppliedCameraOn || cameraState != .off
         let previousFacing = cameraFacing
 
         let callUUID = activeCallUUID
@@ -1844,12 +1854,13 @@ public final class VoiceCallSession: VoiceCallObservable {
         let handleToDisconnect = activeEngineHandle
         activeEngineHandle = nil
 
-        // Launch camera hardware shutdown concurrently so a blocked/suspended camera op NEVER delays
-        // audio suppression or transport disconnect! Chain onto any already in-flight `pendingCameraShutdownTask`
-        // so an overlapping teardown (`A -> B -> C`) NEVER defaults to verified `true` while A's stop is suspended!
+        // Always include engine-owned camera shutdown verification in `pendingCameraShutdownTask`
+        // whenever a handle was active — even when the session believes camera was `.off` — so any
+        // engine-owned unexpected-camera shutdown is strictly awaited and verified before replacement joins!
+        // Runs concurrently so a blocked/suspended camera op NEVER delays audio suppression or disconnect.
         let priorStopTask = pendingCameraShutdownTask
         let stopTaskForThisTeardown: Task<Bool, Never>?
-        if hadCamera, let handle = handleToDisconnect {
+        if let handle = handleToDisconnect {
             pendingCameraShutdownId &+= 1
             let task = Task<Bool, Never> { @MainActor [engine] in
                 let priorOk = await priorStopTask?.value ?? true

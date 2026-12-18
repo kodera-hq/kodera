@@ -920,7 +920,13 @@ final class VoiceCameraSessionTests: XCTestCase {
         await waitUntil { engine.cameraOffContinuation != nil }
 
         let switchToC = Task { await session.join(roomC) }
-        await Task.yield()
+        // Deterministically wait until switchToC enters teardownCall (disconnect(nil)) and awaits A's stop.
+        await waitUntil { engine.ops.contains(.disconnect(nil)) }
+        XCTAssertEqual(
+            engine.ops.filter { if case .connect = $0 { return true }; return false }.count,
+            connectCountBefore,
+            "No replacement connect may start before roomA's suspended camera stop resolves"
+        )
 
         // A's camera shutdown fails -> BOTH B and C MUST fail closed without connecting!
         engine.resumeCameraOff(false)
@@ -945,6 +951,68 @@ final class VoiceCameraSessionTests: XCTestCase {
             return false
         }.count
         XCTAssertEqual(connectCountAfterRetry, connectCountBefore)
+    }
+
+    @MainActor
+    func testRoomSwitchWithEngineOwnedUnexpectedCameraWhenSessionIsOffFailsClosed() async {
+        let engine = CameraTestMediaEngine()
+        let session = makeSession(engine: engine, bridge: CameraTestSystemBridge())
+
+        await session.join(roomA)
+        // Session believes camera is `.off`, yet engine has an unexpected hardware camera whose shutdown is suspended!
+        XCTAssertEqual(session.cameraState, .off)
+        let connectCountBefore = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+
+        engine.suspendCameraOff = true
+        let switchTask = Task { await session.join(roomB) }
+        await waitUntil { engine.cameraOffContinuation != nil }
+
+        // Engine-owned hardware stop fails -> replacement join(roomB) MUST fail closed and NOT connect!
+        engine.resumeCameraOff(false)
+        await switchTask.value
+
+        XCTAssertEqual(session.phase, .ended, "Replacement join must await engine-owned camera verification even when session was .off")
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+        let connectCountAfter = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(connectCountAfter, connectCountBefore)
+    }
+
+    @MainActor
+    func testCameraOffTapDuringSuspendedTeardownCoalescesAndAllowsSubsequentJoin() async {
+        let engine = CameraTestMediaEngine()
+        let session = makeSession(engine: engine, bridge: CameraTestSystemBridge())
+
+        await session.join(roomA)
+        await session.setCameraEnabled(true)
+        XCTAssertEqual(session.cameraState, .on)
+
+        // Suspend leave() teardown inside camera stop; while detached, user taps Camera Off!
+        engine.suspendCameraOff = true
+        let leaveTask = Task { await session.leave() }
+        await waitUntil { engine.cameraOffContinuation != nil }
+
+        let camOffTap = Task { await session.setCameraEnabled(false) }
+        await Task.yield()
+
+        // Pending hardware stop succeeds -> coalesced tap MUST NOT latch unresolved failure!
+        engine.resumeCameraOff(true)
+        await camOffTap.value
+        await leaveTask.value
+
+        XCTAssertEqual(session.phase, .ended)
+        XCTAssertNil(session.videoProblem)
+
+        // Subsequent join(roomB) MUST succeed cleanly!
+        await session.join(roomB)
+        XCTAssertEqual(session.phase, .connected)
+        XCTAssertEqual(session.target?.channelId, roomB.channelId)
+        await session.leave()
     }
 
     @MainActor
