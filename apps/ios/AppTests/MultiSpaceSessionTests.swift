@@ -796,18 +796,32 @@ final class MultiSpaceSessionTests: XCTestCase {
         }
 
         // Codex P1-05: A subsequent space switch tap while `voiceCallTeardownUnresolved == true` MUST
-        // STILL be intercepted by LeaveCallGuard (never silently bypassing the unresolved latch!).
+        // STILL be intercepted by LeaveCallGuard (never silently bypassing the unresolved latch!),
+        // AND joining a replacement voice channel B MUST be blocked fail-closed while channel A's
+        // CallKit UUID remains unresolved!
         model.switchToSpace(acmeSpace)
         XCTAssertEqual(model.pendingLeaveCallSwitch, .switchSpace(acmeSpace))
         model.cancelLeaveCallSwitch()
 
+        let channelBTarget = VoiceCallTarget(
+            organisationId: Self.communityOrgId,
+            channelId: "33333333-3333-4333-8333-333333333333",
+            channelName: "voice-b",
+            roomId: "!voice-b:kodera.test",
+            isConfidential: false
+        )
+        await model.voiceCallSession.join(channelBTarget)
+        XCTAssertFalse(model.voiceCallSession.isActive, "Failed CallKit end on channel A must block replacement join to channel B")
+        XCTAssertTrue(model.voiceCallSession.hasUnresolvedTeardownFailure)
+
         // Recover CallKit bridge and run verified stop -> bridge MUST genuinely be called a 2nd time
-        // with the retained `unresolvedCallKitUUID`, and ONLY then does the latch clear!
+        // with channel A's retained UUID in `unresolvedCallKitUUIDs`, and ONLY then does the latch clear!
         bridge.failEndTransaction = false
         let recovered = await model.awaitVerifiedVoiceCallTeardown()
         XCTAssertTrue(recovered)
         XCTAssertEqual(bridge.endTransactionCalls, 2, "Retry must re-invoke reportEndedVerified with retained CallKit UUID")
         XCTAssertFalse(model.voiceCallTeardownUnresolved)
+        XCTAssertFalse(model.voiceCallSession.hasUnresolvedTeardownFailure)
 
         await model.stopForTeardown()
     }
