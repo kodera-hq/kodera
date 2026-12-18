@@ -120,11 +120,11 @@ final class KoderaMediaTests: XCTestCase {
 
         resolverA.suspendNextResolve = true
         let startTaskA = Task { try await coordinatorA.setCameraEnabled(handle: handleA, enabled: true, facing: .front) }
-        while resolverA.resolveContinuation == nil { await Task.yield() }
+        await waitUntil { resolverA.resolveContinuation != nil }
 
         let offTaskA = Task { try await coordinatorA.setCameraEnabled(handle: handleA, enabled: false, facing: .front) }
         // Wait deterministically until OFF intent has synchronously flipped desiredCameraEnabled = false.
-        while coordinatorA.isCameraDesiredOn { await Task.yield() }
+        await waitUntil { !coordinatorA.isCameraDesiredOn }
 
         resolverA.resumeResolve("front-cam")
         do {
@@ -147,7 +147,7 @@ final class KoderaMediaTests: XCTestCase {
 
         resolverB.suspendNextResolve = true
         let startTaskB = Task { try await coordinatorB.setCameraEnabled(handle: handleB, enabled: true, facing: .front) }
-        while resolverB.resolveContinuation == nil { await Task.yield() }
+        await waitUntil { resolverB.resolveContinuation != nil }
 
         coordinatorB.handleReconnectStarted(handle: handleB, room: roomB)
         resolverB.resumeResolve("front-cam")
@@ -178,7 +178,7 @@ final class KoderaMediaTests: XCTestCase {
 
         track.suspendNextSwitch = true
         let firstFlip = Task { try await coordinator.flipCamera(handle: handle) }
-        while track.switchContinuation == nil { await Task.yield() }
+        await waitUntil { track.switchContinuation != nil }
 
         // Second overlapping flip MUST be rejected immediately before queueing.
         do {
@@ -265,7 +265,7 @@ final class KoderaMediaTests: XCTestCase {
         coordinator.updatePausedForHold(false)
         resolver.suspendNextResolve = true
         let startTask = Task { try await coordinator.setCameraEnabled(handle: handle, enabled: true, facing: .front) }
-        while resolver.resolveContinuation == nil { await Task.yield() }
+        await waitUntil { resolver.resolveContinuation != nil }
 
         var disconnectCont: CheckedContinuation<Void, Never>?
         room.onDisconnect = {
@@ -469,25 +469,52 @@ final class KoderaMediaTests: XCTestCase {
     }
 
     @MainActor
-    func testRetiringAudioSuppressionTokensFenceReentrantTeardown() async {
-        let engine = LiveKitMediaEngine()
+    func testRetiringAudioSuppressionTokensFenceReentrantTeardown() async throws {
+        var appliedAvailability: [Bool] = []
+        let engine = LiveKitMediaEngine(applyAudioEngineAvailability: { enabled in
+            appliedAvailability.append(enabled)
+        })
         XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 0)
 
         let tokenA = engine.beginRetiringAudioSuppressionTokenForTesting()
         let tokenB = engine.beginRetiringAudioSuppressionTokenForTesting()
         XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 2)
+        XCTAssertEqual(appliedAvailability, [false, false])
 
-        // Reentrant idle disconnect MUST NOT clear active retiring tokens from another in-flight disconnect!
+        // Reentrant idle disconnect AND `setAudioPaused(false)` MUST NEVER restore `.default` (true)
+        // while retiring transport tokens remain active!
         await engine.disconnect()
+        try await engine.setAudioPaused(false)
         XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 2)
+        XCTAssertFalse(appliedAvailability.contains(true), "Audio availability must never flip to .default while retiring disconnects are in flight")
 
-        // Idempotent release of tokenA keeps tokenB fenced until tokenB also finishes.
+        // Idempotent release of tokenA keeps tokenB fenced (still false).
         engine.endRetiringAudioSuppressionTokenForTesting(tokenA)
         engine.endRetiringAudioSuppressionTokenForTesting(tokenA)
         XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 1)
+        XCTAssertEqual(appliedAvailability.last, false)
 
+        // Only once the final tokenB finishes does centralized reconciliation restore `.default` (true)!
         engine.endRetiringAudioSuppressionTokenForTesting(tokenB)
         XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 0)
+        XCTAssertEqual(appliedAvailability.last, true)
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeoutSeconds: TimeInterval = 2.0,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition() {
+            if Date() >= deadline {
+                XCTFail("waitUntil timed out after \(timeoutSeconds)s", file: file, line: line)
+                return
+            }
+            await Task.yield()
+        }
     }
 
     @MainActor

@@ -18,6 +18,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
 
     private let cameraCoordinator: CameraLifecycleCoordinator
     private let deviceResolver = LiveKitCameraDeviceResolver()
+    private let applyAudioEngineAvailability: @MainActor (Bool) throws -> Void
     private var room: Room?
     private var roomDriver: LiveKitRoomCameraDriver?
     private var delegateProxy: RoomDelegateProxy?
@@ -40,6 +41,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
     internal func beginRetiringAudioSuppressionTokenForTesting() -> UUID {
         let token = UUID()
         retiringAudioSuppressionTokens.insert(token)
+        try? reconcileAudioEngineAvailability(throwing: false)
         return token
     }
 
@@ -60,11 +62,22 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         }
     }
 
-    public init() {
+    public convenience init() {
+        self.init(applyAudioEngineAvailability: { enabled in
+            #if os(iOS)
+            try AudioManager.shared.setEngineAvailability(enabled ? .default : .none)
+            #else
+            _ = enabled
+            #endif
+        })
+    }
+
+    internal init(applyAudioEngineAvailability: @escaping @MainActor (Bool) throws -> Void) {
         #if !DEBUG
         // Keep LiveKit SDK logging completely disabled in Release builds.
         LiveKitSDK.setLogger(SilentLiveKitLogger())
         #endif
+        self.applyAudioEngineAvailability = applyAudioEngineAvailability
         let resolver = deviceResolver
         self.cameraCoordinator = CameraLifecycleCoordinator(deviceResolver: resolver)
         self.cameraCoordinator.onEvent = { [weak self] event in
@@ -203,12 +216,8 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
 
         #if os(iOS)
         AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = false
-        if isPausedForHold {
-            try AudioManager.shared.setEngineAvailability(.none)
-        } else {
-            try? AudioManager.shared.setEngineAvailability(.default)
-        }
         #endif
+        try reconcileAudioEngineAvailability(throwing: isPausedForHold)
 
         let connectOptions = ConnectOptions(autoSubscribe: false)
         let options = Self.makeRoomOptions(captureOptions: currentCameraCaptureOptions(facing: .front, device: nil))
@@ -219,6 +228,14 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                 let device = self?.deviceResolver.cachedDevice(forId: deviceId)
                 return self?.currentCameraCaptureOptions(facing: facing, device: device)
                     ?? CameraCaptureOptions(device: device, position: Self.avPosition(for: facing))
+            },
+            onSuppressAudioNonBlocking: { [weak self] retiredRoom in
+                if let self {
+                    try? self.reconcileAudioEngineAvailability(throwing: false)
+                }
+                Task { @MainActor in
+                    _ = try? await retiredRoom.localParticipant.setMicrophone(enabled: false)
+                }
             }
         )
         let proxy = RoomDelegateProxy { [weak self] event in
@@ -276,21 +293,45 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         if !isListenOnly && desiredMicEnabled && !isPausedForHold {
             do {
                 try await newRoom.localParticipant.setMicrophone(enabled: true)
+                guard activeHandle == handle, self.room === newRoom else {
+                    newRoom.remove(delegate: proxy)
+                    await newRoom.disconnect()
+                    throw CancellationError()
+                }
                 if !newRoom.localParticipant.isMicrophoneEnabled() {
                     desiredMicEnabled = false
                     onEvent?(.microphoneCaptureFailed)
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                guard activeHandle == handle, self.room === newRoom else {
+                    newRoom.remove(delegate: proxy)
+                    await newRoom.disconnect()
+                    throw CancellationError()
+                }
                 desiredMicEnabled = false
                 onEvent?(.microphoneCaptureFailed)
             }
         } else {
             do {
                 try await newRoom.localParticipant.setMicrophone(enabled: false)
+                guard activeHandle == handle, self.room === newRoom else {
+                    newRoom.remove(delegate: proxy)
+                    await newRoom.disconnect()
+                    throw CancellationError()
+                }
                 if newRoom.localParticipant.isMicrophoneEnabled() {
                     throw VoiceCallFailure.microphoneDenied
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                guard activeHandle == handle, self.room === newRoom else {
+                    newRoom.remove(delegate: proxy)
+                    await newRoom.disconnect()
+                    throw CancellationError()
+                }
                 await disconnect(handle: handle)
                 throw VoiceCallFailure.microphoneDenied
             }
@@ -304,14 +345,24 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
 
         if isPausedForHold {
             do {
-                #if os(iOS)
-                try AudioManager.shared.setEngineAvailability(.none)
-                #endif
+                try reconcileAudioEngineAvailability(throwing: true)
                 try await newRoom.localParticipant.setMicrophone(enabled: false)
+                guard activeHandle == handle, self.room === newRoom else {
+                    newRoom.remove(delegate: proxy)
+                    await newRoom.disconnect()
+                    throw CancellationError()
+                }
                 if newRoom.localParticipant.isMicrophoneEnabled() {
                     throw VoiceCallFailure.microphoneDenied
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                guard activeHandle == handle, self.room === newRoom else {
+                    newRoom.remove(delegate: proxy)
+                    await newRoom.disconnect()
+                    throw CancellationError()
+                }
                 await disconnect(handle: handle)
                 throw VoiceCallFailure.microphoneDenied
             }
@@ -367,20 +418,15 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
     public func setAudioPaused(_ paused: Bool) async throws {
         isPausedForHold = paused
         cameraCoordinator.updatePausedForHold(paused)
-        if paused {
-            #if os(iOS)
-            try AudioManager.shared.setEngineAvailability(.none)
-            #endif
-            if let room {
-                try await room.localParticipant.setMicrophone(enabled: false)
-                if room.localParticipant.isMicrophoneEnabled() {
-                    throw VoiceCallFailure.microphoneDenied
-                }
+        // Always route through centralized reconciliation so `.default` is NEVER restored
+        // while any retiring transport disconnect still holds an audio-suppression token!
+        try reconcileAudioEngineAvailability(throwing: true)
+        if paused, let capturedHandle = activeHandle, let capturedRoom = room {
+            try await capturedRoom.localParticipant.setMicrophone(enabled: false)
+            guard activeHandle == capturedHandle, room === capturedRoom else { return }
+            if capturedRoom.localParticipant.isMicrophoneEnabled() {
+                throw VoiceCallFailure.microphoneDenied
             }
-        } else {
-            #if os(iOS)
-            try AudioManager.shared.setEngineAvailability(.default)
-            #endif
         }
     }
 
@@ -499,34 +545,31 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         }
     }
 
+    /// Single centralized source of truth for process-wide audio engine availability:
+    /// enables `.default` ONLY when ALL retiring transport disconnects have completed AND the call is not held.
+    private func reconcileAudioEngineAvailability(throwing: Bool) throws {
+        let shouldEnable = retiringAudioSuppressionTokens.isEmpty && !isPausedForHold
+        if throwing {
+            try applyAudioEngineAvailability(shouldEnable)
+        } else {
+            try? applyAudioEngineAvailability(shouldEnable)
+        }
+    }
+
     private func beginRetiringAudioSuppression(for retiredRoom: Room) -> UUID {
         let token = UUID()
         retiringAudioSuppressionTokens.insert(token)
-        Self.suppressOutgoingAudioNonBlocking(for: retiredRoom)
+        try? reconcileAudioEngineAvailability(throwing: false)
+        // Fire-and-forget mic unpublish/mute on the retired room ONLY; never awaited before `room.disconnect()`.
+        Task { @MainActor in
+            _ = try? await retiredRoom.localParticipant.setMicrophone(enabled: false)
+        }
         return token
     }
 
     private func endRetiringAudioSuppression(_ token: UUID) {
         guard retiringAudioSuppressionTokens.remove(token) != nil else { return }
-        #if os(iOS)
-        if retiringAudioSuppressionTokens.isEmpty && !isPausedForHold {
-            try? AudioManager.shared.setEngineAvailability(.default)
-        }
-        #endif
-    }
-
-    @MainActor
-    fileprivate static func suppressOutgoingAudioNonBlocking(for retiredRoom: Room) {
-        #if os(iOS)
-        // Synchronously cuts process-wide audio capture outside LiveKit's `_publishSerialRunner`;
-        // fenced by `retiringAudioSuppressionTokens` so `.default` is only restored once all retiring
-        // disconnects finish (and only if not held).
-        try? AudioManager.shared.setEngineAvailability(.none)
-        #endif
-        // Fire-and-forget mic unpublish/mute on the retired room ONLY; never awaited before `room.disconnect()`.
-        Task { @MainActor in
-            _ = try? await retiredRoom.localParticipant.setMicrophone(enabled: false)
-        }
+        try? reconcileAudioEngineAvailability(throwing: false)
     }
 
     private func resetCallStateForTermination(clearingHandle: UUID?) {
@@ -543,11 +586,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         needsAnotherSubscriptionReconcile = false
         videoTrackRegistry.clear(forHandle: clearingHandle)
         stopPathMonitor()
-        #if os(iOS)
-        if retiringAudioSuppressionTokens.isEmpty {
-            try? AudioManager.shared.setEngineAvailability(.default)
-        }
-        #endif
+        try? reconcileAudioEngineAvailability(throwing: false)
     }
 
     private func installCleanupDelegate(
@@ -672,35 +711,39 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
 
                 if self.isPausedForHold {
                     do {
-                        #if os(iOS)
-                        try AudioManager.shared.setEngineAvailability(.none)
-                        #endif
+                        try self.reconcileAudioEngineAvailability(throwing: true)
                         try await activeRoom.localParticipant.setMicrophone(enabled: false)
+                        guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
                         if activeRoom.localParticipant.isMicrophoneEnabled() {
                             throw VoiceCallFailure.microphoneDenied
                         }
                     } catch {
+                        guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
                         self.onEvent?(.audioControlFailed)
                         return
                     }
                 } else if !self.isListenOnly && self.desiredMicEnabled {
                     do {
                         try await activeRoom.localParticipant.setMicrophone(enabled: true)
+                        guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
                         if !activeRoom.localParticipant.isMicrophoneEnabled() {
                             self.desiredMicEnabled = false
                             self.onEvent?(.microphoneCaptureFailed)
                         }
                     } catch {
+                        guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
                         self.desiredMicEnabled = false
                         self.onEvent?(.microphoneCaptureFailed)
                     }
                 } else {
                     do {
                         try await activeRoom.localParticipant.setMicrophone(enabled: false)
+                        guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
                         if activeRoom.localParticipant.isMicrophoneEnabled() {
                             throw VoiceCallFailure.microphoneDenied
                         }
                     } catch {
+                        guard self.activeHandle == eventHandle, self.room === activeRoom else { return }
                         self.onEvent?(.audioControlFailed)
                         return
                     }
@@ -1105,13 +1148,16 @@ private final class LiveKitCameraDriverTrack: CameraDriverTrack {
 private final class LiveKitRoomCameraDriver: CameraDriverRoom {
     private let room: Room
     private let optionsBuilder: @MainActor (VoiceCameraFacing, String) -> CameraCaptureOptions
+    private let onSuppressAudioNonBlocking: @MainActor (Room) -> Void
 
     init(
         room: Room,
-        optionsBuilder: @escaping @MainActor (VoiceCameraFacing, String) -> CameraCaptureOptions
+        optionsBuilder: @escaping @MainActor (VoiceCameraFacing, String) -> CameraCaptureOptions,
+        onSuppressAudioNonBlocking: @escaping @MainActor (Room) -> Void
     ) {
         self.room = room
         self.optionsBuilder = optionsBuilder
+        self.onSuppressAudioNonBlocking = onSuppressAudioNonBlocking
     }
 
     var isConnected: Bool { room.connectionState == .connected }
@@ -1154,7 +1200,7 @@ private final class LiveKitRoomCameraDriver: CameraDriverRoom {
     }
 
     func suppressAudioNonBlocking() {
-        LiveKitMediaEngine.suppressOutgoingAudioNonBlocking(for: room)
+        onSuppressAudioNonBlocking(room)
     }
 
     func disconnectRoom() async {

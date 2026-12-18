@@ -227,6 +227,14 @@ final class VoiceCameraSessionTests: XCTestCase {
         isConfidential: false
     )
 
+    private let roomC = VoiceCallTarget(
+        organisationId: "11111111-1111-4111-8111-111111111111",
+        channelId: "22222222-2222-4222-8222-222222222223",
+        channelName: "ops-room",
+        roomId: "!roomC:community.kodera.example",
+        isConfidential: false
+    )
+
     func testCanonicalFeedOrderingSpotlightAndRemoteOnlyPiP() {
         let localCam = VoiceVideoFeed(
             key: "local-cam",
@@ -501,7 +509,8 @@ final class VoiceCameraSessionTests: XCTestCase {
         XCTAssertEqual(session.cameraState, .off)
 
         // 2. Camera shutdown failure during reconnect emits .cameraShutdownFailed -> fail-closed
-        // with .unavailable / .cameraUnavailable (NEVER .microphoneDenied!).
+        // with .unavailable / .cameraUnavailable (NEVER .microphoneDenied!), and retry() stays fail-closed!
+        let connectsBeforeFail = engine.ops.filter { if case .connect = $0 { return true }; return false }.count
         var failDisconnectCont: CheckedContinuation<Void, Never>?
         engine.onOp = { op in
             if case .disconnect = op {
@@ -519,16 +528,25 @@ final class VoiceCameraSessionTests: XCTestCase {
         XCTAssertEqual(session.videoProblem, .cameraUnavailable)
         XCTAssertNotEqual(session.errorBanner, .microphoneDenied)
 
+        await session.retry()
+        XCTAssertEqual(session.phase, .ended, "retry() must fail closed while camera shutdown remains unresolved")
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+        let connectsAfterRetry = engine.ops.filter { if case .connect = $0 { return true }; return false }.count
+        XCTAssertEqual(connectsAfterRetry, connectsBeforeFail)
+
         // 3. Server-directed room move while held -> hard authorization boundary: fail-closed disconnect with .forbidden,
         // and rejoining afterwards MUST NOT inherit held/muted state!
-        await session.join(roomA)
-        await session.setCameraEnabled(true)
-        XCTAssertEqual(session.cameraState, .on)
-        bridge.onAction?(.setHeld(true))
-        await waitUntil { session.phase == .held }
+        let moveEngine = CameraTestMediaEngine()
+        let moveBridge = CameraTestSystemBridge()
+        let moveSession = makeSession(engine: moveEngine, bridge: moveBridge)
+        await moveSession.join(roomA)
+        await moveSession.setCameraEnabled(true)
+        XCTAssertEqual(moveSession.cameraState, .on)
+        moveBridge.onAction?(.setHeld(true))
+        await waitUntil { moveSession.phase == .held }
 
         var moveDisconnectCont: CheckedContinuation<Void, Never>?
-        engine.onOp = { op in
+        moveEngine.onOp = { op in
             if case .disconnect = op {
                 moveDisconnectCont?.resume()
                 moveDisconnectCont = nil
@@ -536,20 +554,20 @@ final class VoiceCameraSessionTests: XCTestCase {
         }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             moveDisconnectCont = cont
-            engine.onEvent?(.roomMovedUnexpectedly)
+            moveEngine.onEvent?(.roomMovedUnexpectedly)
         }
-        engine.onOp = nil
-        await waitUntil { session.phase == .ended }
+        moveEngine.onOp = nil
+        await waitUntil { moveSession.phase == .ended }
 
-        XCTAssertEqual(session.phase, .ended)
-        XCTAssertEqual(session.cameraState, .off)
-        XCTAssertEqual(session.errorBanner, .forbidden)
+        XCTAssertEqual(moveSession.phase, .ended)
+        XCTAssertEqual(moveSession.cameraState, .off)
+        XCTAssertEqual(moveSession.errorBanner, .forbidden)
 
         // Rejoin after held room-move -> must connect unheld with microphone active!
-        await session.join(roomA)
-        XCTAssertEqual(session.phase, .connected)
-        XCTAssertFalse(session.isMuted)
-        await session.leave()
+        await moveSession.join(roomA)
+        XCTAssertEqual(moveSession.phase, .connected)
+        XCTAssertFalse(moveSession.isMuted)
+        await moveSession.leave()
     }
 
     @MainActor
@@ -884,6 +902,52 @@ final class VoiceCameraSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testOverlappingRoomSwitchABCWithUnverifiedAStopFailsClosedWithoutConnectingC() async {
+        let engine = CameraTestMediaEngine()
+        let session = makeSession(engine: engine, bridge: CameraTestSystemBridge())
+
+        await session.join(roomA)
+        await session.setCameraEnabled(true)
+        XCTAssertEqual(session.cameraState, .on)
+        let connectCountBefore = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+
+        // Suspend A's camera stop during A -> B, then supersede B with join(C) while activeEngineHandle == nil!
+        engine.suspendCameraOff = true
+        let switchToB = Task { await session.join(roomB) }
+        await waitUntil { engine.cameraOffContinuation != nil }
+
+        let switchToC = Task { await session.join(roomC) }
+        await Task.yield()
+
+        // A's camera shutdown fails -> BOTH B and C MUST fail closed without connecting!
+        engine.resumeCameraOff(false)
+        await switchToB.value
+        await switchToC.value
+
+        XCTAssertEqual(session.phase, .ended, "Superseding join(C) must await A's pending camera stop and fail closed when it fails")
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+        let connectCountAfter = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(connectCountAfter, connectCountBefore, "Neither roomB nor roomC may connect after unverified roomA camera stop")
+
+        // Even subsequent join(roomC) or retry() from inactive state MUST fail closed while unresolved!
+        await session.join(roomC)
+        await session.retry()
+        XCTAssertEqual(session.phase, .ended)
+        XCTAssertEqual(session.videoProblem, .cameraUnavailable)
+        let connectCountAfterRetry = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(connectCountAfterRetry, connectCountBefore)
+    }
+
+    @MainActor
     func testDelayedMicrophoneCompletionFromRoomANeverClobbersRoomB() async {
         let engine = CameraTestMediaEngine()
         let session = makeSession(engine: engine, bridge: CameraTestSystemBridge())
@@ -946,9 +1010,10 @@ final class VoiceCameraSessionTests: XCTestCase {
         await waitUntil { engineB.cameraOffContinuation != nil }
 
         bridgeB.onAction?(.endCall)
-        await waitUntil { sessionB.phase == .ended }
+        await Task.yield()
         engineB.resumeCameraOff(true)
         await switchTaskB.value
+        await waitUntil { sessionB.phase == .ended }
 
         XCTAssertEqual(sessionB.phase, .ended, "CallKit endCall during room-switch teardown must cancel room switch")
         let connectCountAfter = engineB.ops.filter {
@@ -1096,12 +1161,14 @@ final class VoiceCameraSessionTests: XCTestCase {
         let switchTask = Task { await session.join(roomB) }
         await waitUntil { engine.cameraOffContinuation != nil }
 
-        // User taps Leave while room switch teardown is suspended -> Leave supersedes room switch!
-        await session.leave()
-        XCTAssertEqual(session.phase, .ended)
+        // User taps Leave while room switch teardown is suspended -> Leave supersedes room switch
+        // and awaits the pending camera shutdown before transitioning to `.ended`!
+        let leaveTask = Task { await session.leave() }
+        await Task.yield()
 
-        // Release suspended roomA camera teardown -> superseded switchTask MUST abort and NOT connect roomB!
+        // Release suspended roomA camera teardown -> Leave finishes cleanly & superseded switchTask aborts!
         engine.resumeCameraOff(true)
+        await leaveTask.value
         await switchTask.value
 
         XCTAssertEqual(session.phase, .ended)
