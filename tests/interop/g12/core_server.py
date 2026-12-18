@@ -1,8 +1,9 @@
 """Disposable local Core HTTP server for G-12 3-way confidential interop.
 
-Runs real Django (`config.settings.e2e`, `ROOT_URLCONF=config.customer_urls`,
-`KODERA_E2EE_RELAY_ENABLED=true`) against a fresh PostgreSQL database with an
-ephemeral runtime-generated RS256 OIDC trust anchor (zero committed keys or secrets).
+Runs real Django (`config.settings.test`, `ROOT_URLCONF=config.customer_urls`,
+`KODERA_E2EE_RELAY_ENABLED=true`, `DEBUG=False`) against a fresh PostgreSQL
+database (passed via `DATABASE_URL` env var, never CLI argv) with an ephemeral
+runtime-generated RS256 OIDC trust anchor (zero committed keys or secrets).
 """
 
 from __future__ import annotations
@@ -64,10 +65,12 @@ def _build_trust_and_tokens(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-root", required=True, type=Path)
-    parser.add_argument("--database-url", required=True)
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--ready-file", required=True, type=Path)
     args = parser.parse_args()
+
+    if not os.environ.get("DATABASE_URL"):
+        raise RuntimeError("DATABASE_URL environment variable is required")
 
     slug = f"g12-{uuid4().hex[:10]}"
     issuer = f"http://127.0.0.1:{args.port}/realms/{slug}"
@@ -79,7 +82,7 @@ def main() -> None:
     trust_json, bearer_tokens = _build_trust_and_tokens(issuer=issuer, subjects=subjects)
 
     os.environ["DJANGO_SETTINGS_MODULE"] = "config.settings.test"
-    os.environ["DATABASE_URL"] = args.database_url
+    os.environ["DJANGO_DEBUG"] = "0"
     os.environ["DJANGO_SECRET_KEY"] = secrets.token_urlsafe(48)
     os.environ["DJANGO_ALLOWED_HOSTS"] = "127.0.0.1,localhost"
     os.environ["KODERA_E2EE_RELAY_ENABLED"] = "true"
@@ -102,6 +105,8 @@ def main() -> None:
     from django.db import transaction
     from django.utils import timezone
 
+    if settings.DEBUG is not False:
+        raise RuntimeError("settings.DEBUG must be False")
     if getattr(settings, "KODERA_E2EE_RELAY_ENABLED", False) is not True:
         raise RuntimeError("KODERA_E2EE_RELAY_ENABLED did not activate")
     if settings.ROOT_URLCONF != "config.customer_urls":

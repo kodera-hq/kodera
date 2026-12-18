@@ -907,6 +907,26 @@ final class IosDriverSession {
         return out
     }
 
+    func fenceIncarnation() throws -> [String: Any] {
+        room?.close()
+        room = nil
+        device?.close()
+        device = nil
+        let secretURL = vaultDir.appendingPathComponent("host_secret.bin")
+        if FileManager.default.fileExists(atPath: secretURL.path) {
+            try Data(repeating: 0, count: 32).write(to: secretURL, options: .atomic)
+            try FileManager.default.removeItem(at: secretURL)
+        }
+        let markerURL = vaultDir.appendingPathComponent("fenced.json")
+        let deviceId = host?.meta.deviceId ?? ""
+        let marker = Data("{\"fenced\":true,\"deviceId\":\"\(deviceId)\"}".utf8)
+        try marker.write(to: markerURL, options: .atomic)
+        return [
+            "fenced": true,
+            "fencedMarkerPath": markerURL.path,
+        ]
+    }
+
     func restoreKeyBackup(_ req: [String: Any]) async throws -> [String: Any] {
         guard let origin = req["origin"] as? String,
               let orgId = req["organisationId"] as? String,
@@ -979,6 +999,13 @@ final class IosDriverSession {
         )
         let expectedKey = try hexDecode(expectedKeyHex)
         let newHostSecret = randomBytes(32)
+        guard let fencedMarkerPath = req["fencedIncarnationMarkerPath"] as? String else {
+            throw DriverError.message("missing fencedIncarnationMarkerPath")
+        }
+        let priorIncarnationActuallyFenced = FileManager.default.fileExists(atPath: fencedMarkerPath)
+        guard priorIncarnationActuallyFenced else {
+            throw DriverError.message("refusing restore: prior incarnation tombstone missing at \(fencedMarkerPath)")
+        }
 
         var negativeUnfencedError: String? = nil
         if (req["testNegativeUnfenced"] as? Bool) == true {
@@ -994,8 +1021,8 @@ final class IosDriverSession {
                     expectedGeneration: expectedNativeGen
                 )
                 throw DriverError.message("unfenced restore unexpectedly succeeded")
-            } catch let err as ConfidentialFfiError {
-                negativeUnfencedError = "\(err)"
+            } catch ConfidentialFfiError.RestoreRequired {
+                negativeUnfencedError = "RestoreRequired"
             }
         }
 
@@ -1010,13 +1037,13 @@ final class IosDriverSession {
                     expectedEpoch: expectedEpoch,
                     backupSecret: wrongSecret,
                     newHostSecret: newHostSecret,
-                    priorIncarnationFenced: true,
+                    priorIncarnationFenced: priorIncarnationActuallyFenced,
                     expectedDeviceKey: expectedKey,
                     expectedGeneration: expectedNativeGen
                 )
                 throw DriverError.message("wrong-secret restore unexpectedly succeeded")
-            } catch let err as ConfidentialFfiError {
-                negativeWrongSecretError = "\(err)"
+            } catch ConfidentialFfiError.InvalidBackupSecret {
+                negativeWrongSecretError = "InvalidBackupSecret"
             }
         }
 
@@ -1026,7 +1053,7 @@ final class IosDriverSession {
             expectedEpoch: expectedEpoch,
             backupSecret: backupSecret,
             newHostSecret: newHostSecret,
-            priorIncarnationFenced: true,
+            priorIncarnationFenced: priorIncarnationActuallyFenced,
             expectedDeviceKey: expectedKey,
             expectedGeneration: expectedNativeGen
         )
@@ -1107,6 +1134,8 @@ struct G12IosDriverMain {
                     result = try await session.coldRestore(req)
                 case "publish_key_backup":
                     result = try await session.publishKeyBackup(req)
+                case "fence_incarnation":
+                    result = try session.fenceIncarnation()
                 case "restore_key_backup":
                     result = try await session.restoreKeyBackup(req)
                 case "shutdown":

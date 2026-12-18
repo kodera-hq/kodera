@@ -2687,7 +2687,10 @@ fn sign_revoke_device_and_retire_room_device_fail_closed_on_bad_inputs_and_handl
 #[test]
 fn sign_publish_key_backup_validates_capsule_and_signs_request() {
     let id = identity(6);
+    let peer = identity(7);
     let device = &id.created.device;
+    let own_pk: [u8; 32] = id.created.device_public_key.clone().try_into().unwrap();
+    let other_pk: [u8; 32] = peer.created.device_public_key.clone().try_into().unwrap();
     let capsule = device
         .seal_mobile_backup(
             id.snapshot.device_checkpoint.clone(),
@@ -2699,23 +2702,150 @@ fn sign_publish_key_backup_validates_capsule_and_signs_request() {
         )
         .unwrap();
     let signed = device.sign_publish_key_backup(1, capsule.clone()).unwrap();
+
+    // Matches Core's exact RelayStatement::PublishKeyBackup serialization byte-for-byte.
+    let core_body = {
+        let guard = device.state.lock().unwrap();
+        let s = guard.as_ref().unwrap();
+        s.device
+            .sign_relay_request(kodera_rs::RelayStatement::PublishKeyBackup {
+                backup_epoch: 1,
+                capsule: &capsule,
+            })
+            .unwrap()
+            .body()
+            .to_vec()
+    };
+    assert_eq!(signed, core_body);
+
+    // Structural parse of canonical sorted JSON layout:
+    // {"backupEpoch":1,"capsule":"<b64>","deviceId":"<uuid>","signature":"<b64>"}
     let body_text = std::str::from_utf8(&signed).unwrap();
-    assert!(body_text.contains("\"backupEpoch\":1"));
-    assert!(body_text.contains("\"capsule\":\""));
-    assert!(body_text.contains("\"signature\":\""));
-    assert!(body_text.contains(&format!("\"deviceId\":\"{}\"", id.target.device_id)));
+    let rest = body_text
+        .strip_prefix("{\"backupEpoch\":1,\"capsule\":\"")
+        .expect("canonical publish-key-backup prefix");
+    let mid_marker = format!("\",\"deviceId\":\"{}\",\"signature\":\"", id.target.device_id);
+    let (capsule_b64, sig_and_tail) = rest
+        .split_once(&mid_marker)
+        .expect("canonical publish-key-backup deviceId and signature fields");
+    let sig_b64 = sig_and_tail
+        .strip_suffix("\"}")
+        .expect("canonical publish-key-backup suffix");
+    assert!(!capsule_b64.contains('"') && !sig_b64.contains('"'));
+
+    // Verify exact base64 encoding of capsule and cryptographic Ed25519 signature over relay transcript.
     assert_eq!(
-        device.sign_publish_key_backup(0, capsule.clone()),
-        Err(ConfidentialFfiError::InvalidEpoch)
+        capsule_b64,
+        {
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(4 * capsule.len().div_ceil(3));
+            for c in capsule.chunks(3) {
+                let a = c[0] as usize;
+                let b = c.get(1).copied().unwrap_or(0) as usize;
+                let d = c.get(2).copied().unwrap_or(0) as usize;
+                out.push(ALPHABET[a >> 2] as char);
+                out.push(ALPHABET[((a & 3) << 4) | (b >> 4)] as char);
+                out.push(if c.len() > 1 {
+                    ALPHABET[((b & 15) << 2) | (d >> 6)] as char
+                } else {
+                    '='
+                });
+                out.push(if c.len() > 2 {
+                    ALPHABET[d & 63] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
     );
+    let sig = ed25519_test_verify::decode_base64_64(sig_b64);
+    let transcript = format!(
+        "kodera-e2ee-relay-v1\0[\"publish-key-backup\",\"{}\",\"{}\",null,{{\"backupEpoch\":1,\"capsule\":\"{capsule_b64}\",\"deviceId\":\"{}\"}}]",
+        id.scope.org_id, id.scope.membership_id, id.target.device_id
+    );
+    assert!(ed25519_test_verify::verify(
+        &own_pk,
+        transcript.as_bytes(),
+        &sig
+    ));
+    assert!(!ed25519_test_verify::verify(
+        &other_pk,
+        transcript.as_bytes(),
+        &sig
+    ));
+    let mut tampered = sig;
+    tampered[0] ^= 0x01;
+    assert!(!ed25519_test_verify::verify(
+        &own_pk,
+        transcript.as_bytes(),
+        &tampered
+    ));
+
+    // Negative epoch bounds & epoch mismatch.
+    for bad_epoch in [0u64, MAX_SAFE_INTEGER + 1, u64::MAX] {
+        assert_eq!(
+            device.sign_publish_key_backup(bad_epoch, capsule.clone()),
+            Err(ConfidentialFfiError::InvalidEpoch)
+        );
+    }
     assert_eq!(
         device.sign_publish_key_backup(2, capsule.clone()),
         Err(ConfidentialFfiError::BackupEpochMismatch)
     );
+
+    // Undersized and oversized capsules fail closed with CapsuleBounds.
     assert_eq!(
         device.sign_publish_key_backup(1, vec![0; 10]),
         Err(ConfidentialFfiError::CapsuleBounds)
     );
+    assert_eq!(
+        device.sign_publish_key_backup(1, vec![0; kodera_rs::MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES + 1]),
+        Err(ConfidentialFfiError::CapsuleBounds)
+    );
+
+    // Wrong-organisation and wrong-account capsules fail closed with ScopeMismatch.
+    let mut other_org_scope = scope(8);
+    other_org_scope.org_id = uuid(900);
+    let other_org_vault = create_vault(other_org_scope, host(7), b"other-org".to_vec()).unwrap();
+    let other_org_capsule = other_org_vault
+        .device
+        .seal_mobile_backup(
+            other_org_vault.device_checkpoint.clone(),
+            1,
+            FfiBackupKdfKind::RecoveryKey,
+            0,
+            None,
+            backup(42),
+        )
+        .unwrap();
+    assert_eq!(
+        device.sign_publish_key_backup(1, other_org_capsule),
+        Err(ConfidentialFfiError::OrganisationMismatch)
+    );
+
+    let mut other_account_scope = scope(9);
+    other_account_scope.account_id = uuid(901);
+    let other_account_vault =
+        create_vault(other_account_scope, host(7), b"other-acct".to_vec()).unwrap();
+    let other_account_capsule = other_account_vault
+        .device
+        .seal_mobile_backup(
+            other_account_vault.device_checkpoint.clone(),
+            1,
+            FfiBackupKdfKind::RecoveryKey,
+            0,
+            None,
+            backup(42),
+        )
+        .unwrap();
+    assert_eq!(
+        device.sign_publish_key_backup(1, other_account_capsule),
+        Err(ConfidentialFfiError::AccountMismatch)
+    );
+
+    // Unadmitted device fails closed with UnauthorisedDevice.
     let unadmitted = make(10);
     let unadm_capsule = unadmitted
         .device
@@ -2731,5 +2861,12 @@ fn sign_publish_key_backup_validates_capsule_and_signs_request() {
     assert_eq!(
         unadmitted.device.sign_publish_key_backup(1, unadm_capsule),
         Err(ConfidentialFfiError::UnauthorisedDevice)
+    );
+
+    // Closed handle fails closed with Closed.
+    device.close();
+    assert_eq!(
+        device.sign_publish_key_backup(1, capsule),
+        Err(ConfidentialFfiError::Closed)
     );
 }

@@ -3,12 +3,15 @@
  * G-12 Live Web Confidential Driver.
  *
  * Loads the real compiled WebAssembly crypto core (`kodera_rs.js` + `kodera_rs_bg.wasm`),
- * WebCrypto (`node:crypto`), and live HTTP `fetch` against Core's `/confidential/*` API.
- * Speaks newline-delimited JSON RPC over stdin/stdout.
+ * imports real Web app discovery/verification helpers directly from
+ * `apps/web/src/features/confidential/confidential-discovery-http.ts` via Node 22
+ * `--experimental-strip-types` + `node:module` `registerHooks`, and talks over live HTTP `fetch`
+ * to Core's `/confidential/*` API. Speaks newline-delimited JSON RPC over stdin/stdout.
  */
 
 import { createHash, randomUUID, webcrypto } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { registerHooks } from 'node:module'
 import path from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -19,7 +22,43 @@ if (!globalThis.crypto) {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(HERE, '../../../../..')
-const NATIVE_DIR = path.join(REPO_ROOT, 'apps/web/src/features/confidential/native')
+const CONFIDENTIAL_DIR = path.join(REPO_ROOT, 'apps/web/src/features/confidential')
+const NATIVE_DIR = path.join(CONFIDENTIAL_DIR, 'native')
+
+// Stub only the browser-only `../../api/client` module and add `.ts` resolution for
+// relative imports so the real Web production TypeScript modules load verbatim in Node 22.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '../../api/client') {
+      return {
+        shortCircuit: true,
+        url: 'data:text/javascript,export class ApiProblem extends Error {}; export function coreApi() { throw new Error("coreApi unused in live fetch driver"); }',
+      }
+    }
+    if (specifier.startsWith('./') && !specifier.endsWith('.ts') && !specifier.endsWith('.js')) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    return nextResolve(specifier, context)
+  },
+})
+
+const discoveryMod = await import(
+  pathToFileURL(path.join(CONFIDENTIAL_DIR, 'confidential-discovery-http.ts')).href
+)
+const {
+  parseConfidentialRoomDiscovery,
+  crossSigningSecurityCode: webCrossSigningSecurityCode,
+  verifyDiscoveredDevices: webVerifyDiscoveredDevices,
+} = discoveryMod
+
+const keyBackupMod = await import(
+  pathToFileURL(path.join(CONFIDENTIAL_DIR, 'key-backup.worker.ts')).href
+)
+const {
+  formatRecoveryKey: webFormatRecoveryKey,
+  openBackup: webOpenBackup,
+  parseKvkb1EnvelopeHeader: webParseKvkb1EnvelopeHeader,
+} = keyBackupMod
 
 const nativeMod = await import(pathToFileURL(path.join(NATIVE_DIR, 'kodera_rs.js')).href)
 const {
@@ -178,6 +217,7 @@ function decodeBackupVaultArchive(archiveBytes) {
     publicKeyHex: header[5],
     hostGeneration: header[6],
     recordId: header[7],
+    kwe1: new Uint8Array(kwe),
     seed32,
     kdv1,
     kdh1,
@@ -199,20 +239,6 @@ async function hkdfCrossSigningSeeds(seed32, organisationId, membershipId, devic
   }
 }
 
-async function ed25519PublicKeyFromSeed(seed32) {
-  // PKCS#8 DER prefix for raw 32-byte Ed25519 private key (RFC 8410)
-  const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex')
-  const pkcs8 = Buffer.concat([pkcs8Prefix, Buffer.from(seed32)])
-  const privKey = await webcrypto.subtle.importKey('pkcs8', pkcs8, { name: 'Ed25519' }, true, [
-    'sign',
-  ])
-  const jwk = await webcrypto.subtle.exportKey('jwk', privKey)
-  const rawPub = Buffer.from(jwk.x, 'base64url')
-  const out = new Uint8Array(rawPub.byteLength)
-  out.set(rawPub)
-  return out
-}
-
 async function verifyEd25519(publicKeyBytes, signatureBytes, messageBytes) {
   try {
     const key = await webcrypto.subtle.importKey('raw', publicKeyBytes, { name: 'Ed25519' }, false, [
@@ -224,29 +250,34 @@ async function verifyEd25519(publicKeyBytes, signatureBytes, messageBytes) {
   }
 }
 
-function crossSigningSecurityCode(organisationId, deviceId, masterKeyBytes) {
-  const prefix = encoder.encode(`kodera-cross-signing-code-v1\0${organisationId}\0${deviceId}\0`)
-  const input = new Uint8Array(prefix.byteLength + masterKeyBytes.byteLength)
-  input.set(prefix, 0)
-  input.set(masterKeyBytes, prefix.byteLength)
-  const digest = sha256Bytes(input)
-  const dv = new DataView(digest.buffer, digest.byteOffset, digest.byteLength)
-  return Array.from({ length: 8 }, (_, idx) => String(dv.getUint32(idx * 4, false) % 10000).padStart(4, '0'))
-}
-
-function verificationStatement(organisationId, bundle, purpose) {
-  return encoder.encode(
-    JSON.stringify({
-      deviceId: bundle.deviceId,
-      masterKey: bundle.masterKey,
-      membershipId: bundle.membershipId,
-      organisationId,
-      purpose,
-      revision: bundle.revision,
-      selfSigningKey: bundle.selfSigningKey,
-      signingKey: bundle.signingKey,
-    })
+async function verifyRelaySignedRequest({
+  operation,
+  organisationId,
+  membershipId,
+  roomId,
+  publicKey,
+  requestBody,
+}) {
+  const parsed = JSON.parse(decoder.decode(requestBody))
+  if (typeof parsed.signature !== 'string') {
+    throw new Error('Missing signature in signed relay body')
+  }
+  const unsigned = Object.fromEntries(
+    Object.entries(parsed)
+      .filter(([k]) => k !== 'signature')
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   )
+  const transcript = JSON.stringify([operation, organisationId, membershipId, roomId, unsigned])
+  const prefix = encoder.encode('kodera-e2ee-relay-v1\0')
+  const tail = encoder.encode(transcript)
+  const full = new Uint8Array(prefix.byteLength + tail.byteLength)
+  full.set(prefix, 0)
+  full.set(tail, prefix.byteLength)
+  const ok = await verifyEd25519(publicKey, fromBase64(parsed.signature), full)
+  if (!ok) {
+    throw new Error(`Ed25519 verification failed for ${operation}`)
+  }
+  return parsed
 }
 
 async function pbkdf2Sha512(passphrase, salt, iterations) {
@@ -266,25 +297,14 @@ async function pbkdf2Sha512(passphrase, salt, iterations) {
   )
 }
 
-function formatRecoveryKey(key32) {
-  const digest = sha256Bytes(key32)
-  const full = toHex(key32) + toHex(digest.subarray(0, 2))
-  return full.match(/.{4}/g).join('-')
-}
-
-function parseRecoveryKey(formatted) {
-  const compact = formatted.replaceAll('-', '').toLowerCase()
-  if (!/^[0-9a-f]{68}$/.test(compact)) {
-    throw new Error('Malformed recovery key')
-  }
-  const key32 = fromHex(compact.slice(0, 64))
-  if (formatRecoveryKey(key32) !== formatted.toLowerCase()) {
-    throw new Error('Recovery key checksum mismatch')
-  }
-  return key32
-}
-
-async function coreRequest({ origin, bearerToken, method, routePath, bodyBytes = null, idempotencyKey = null }) {
+async function coreRequest({
+  origin,
+  bearerToken,
+  method,
+  routePath,
+  bodyBytes = null,
+  idempotencyKey = null,
+}) {
   const headers = {
     Authorization: `Bearer ${bearerToken}`,
   }
@@ -321,7 +341,6 @@ async function coreRequest({ origin, bearerToken, method, routePath, bodyBytes =
 let ctx = null
 let devHandle = null
 let roomHandle = null
-let roomIdActive = null
 let roomCursor = 0
 let roomGeneration = 0
 let roomSealed = null
@@ -478,6 +497,7 @@ async function handleInitDevice(req) {
     admissionOpId: regOpId,
     admissionBodyBytes: regReqBytes,
     admissionResponseBytes: regRes.rawBytes,
+    fenced: false,
   }
 
   // Admit device via real WASM BrowserConfidentialDevice
@@ -548,7 +568,9 @@ async function handleInitDevice(req) {
   }
 
   const masterKey = new Uint8Array(bundleOut.masterKey)
-  const code = crossSigningSecurityCode(organisationId, deviceId, masterKey)
+  const masterKeyB64 = toBase64(masterKey)
+  // Compute 8x4 security code via REAL Web app export `confidential-discovery-http.ts`.
+  const code = Array.from(await webCrossSigningSecurityCode(organisationId, deviceId, masterKeyB64))
   ctx.masterKey = masterKey
   ctx.securityCode = code
 
@@ -567,7 +589,7 @@ async function handleInitDevice(req) {
     deviceId,
     publicKeyHex,
     signingKeyB64: toBase64(publicKey),
-    masterKeyB64: toBase64(masterKey),
+    masterKeyB64,
     securityCode: code,
     nativeGeneration: ctx.nativeGeneration,
     hostGeneration: ctx.hostGeneration,
@@ -586,41 +608,25 @@ async function handleDiscoverRoom(req) {
   if (res.status !== 200) {
     throw new Error(`discover-room failed: HTTP ${res.status} ${decoder.decode(res.rawBytes)}`)
   }
-  const discovery = res.json
-  const byId = new Map(discovery.verificationBundles.map((b) => [b.deviceId, b]))
+  // Parse & verify via REAL Web production exports (`confidential-discovery-http.ts`).
+  const discovery = parseConfidentialRoomDiscovery(res.json)
+  const verified = await webVerifyDiscoveredDevices(ctx.organisationId, discovery)
+  const bundleById = new Map(discovery.verificationBundles.map((b) => [b.deviceId, b]))
   const devices = {}
-  for (const deviceId of discovery.deviceIds) {
-    const bundle = byId.get(deviceId)
-    if (!bundle) {
-      devices[deviceId] = { state: 'missing', revision: null, securityCode: null }
-      continue
-    }
-    const masterBytes = fromBase64(bundle.masterKey)
-    const selfBytes = fromBase64(bundle.selfSigningKey)
-    const ok =
-      bundle.masterKey !== bundle.selfSigningKey &&
-      (await verifyEd25519(
-        masterBytes,
-        fromBase64(bundle.crossSigningSignature),
-        verificationStatement(ctx.organisationId, bundle, 'self-signing-key')
-      )) &&
-      (await verifyEd25519(
-        selfBytes,
-        fromBase64(bundle.deviceSignature),
-        verificationStatement(ctx.organisationId, bundle, 'device-verification')
-      ))
-    devices[deviceId] = {
-      state: ok ? 'signed' : 'invalid',
-      revision: bundle.revision,
-      signingKeyB64: bundle.signingKey,
-      masterKeyB64: bundle.masterKey,
-      securityCode: ok ? crossSigningSecurityCode(ctx.organisationId, deviceId, masterBytes) : null,
+  for (const item of verified) {
+    const bundle = bundleById.get(item.deviceId)
+    devices[item.deviceId] = {
+      state: item.state,
+      revision: item.revision,
+      signingKeyB64: bundle?.signingKey ?? null,
+      masterKeyB64: bundle?.masterKey ?? null,
+      securityCode: item.code ? Array.from(item.code) : null,
     }
   }
   return {
     epoch: discovery.epoch,
     rekeyRequired: discovery.rekeyRequired,
-    deviceIds: discovery.deviceIds,
+    deviceIds: Array.from(discovery.deviceIds),
     devices,
   }
 }
@@ -640,7 +646,6 @@ async function handleCreateRoom(req) {
     throw new Error(`create-room failed: HTTP ${res.status} ${decoder.decode(res.rawBytes)}`)
   }
   const roomId = res.json.roomId
-  roomIdActive = roomId
   roomCursor = 0
 
   roomHandle = new BrowserConfidentialRoom(
@@ -773,6 +778,16 @@ async function handleSendMessage(req) {
   }
 }
 
+async function handleSealLocalMessage(req) {
+  const { text } = req
+  const payload = encoder.encode(JSON.stringify({ v: 1, text, attachments: [] }))
+  const sealed = await roomHandle.sealMessage(payload)
+  return {
+    epoch: sealed.epoch,
+    ciphertextB64: toBase64(sealed.ciphertext),
+  }
+}
+
 async function handleSync(req) {
   const { roomId, roster } = req
   const keyByDevice = new Map(roster.map((r) => [r.deviceId, fromHex(r.publicKeyHex)]))
@@ -814,7 +829,6 @@ async function handleSync(req) {
       }
       if (env.kind === 'application') {
         if (env.senderDeviceId === ctx.deviceId) {
-          // Own message was already sealed by this actor; advance cursor without self-decrypting.
           roomCursor = env.sequence
           continue
         }
@@ -884,6 +898,9 @@ async function handleRemoveMember(req) {
 
 async function handlePublishKeyBackup(req) {
   const { backupEpoch, mode, passphrase, iterations = 600000 } = req
+  if (!devHandle || ctx.fenced) {
+    throw new Error('Cannot publish backup from fenced/closed device incarnation')
+  }
   const hostGen = Math.max(ctx.hostGeneration, ctx.nativeGeneration + 1)
   const kwe1 = wrapKwe1(ctx.vaultId, ctx.seed32, ctx.sealedDevice)
   const kdh1 = buildKdh1({
@@ -926,7 +943,7 @@ async function handlePublishKeyBackup(req) {
     )
   } else if (mode === 'recovery-key') {
     const rawKey = webcrypto.getRandomValues(new Uint8Array(32))
-    recoveryKey = formatRecoveryKey(rawKey)
+    recoveryKey = await webFormatRecoveryKey(rawKey)
     capsule = devHandle.sealKvkb1Capsule(
       ctx.accountId,
       backupEpoch,
@@ -969,6 +986,34 @@ async function handlePublishKeyBackup(req) {
   }
 }
 
+async function handleFenceIncarnation() {
+  if (roomHandle) {
+    roomHandle.close()
+    roomHandle.free()
+    roomHandle = null
+  }
+  if (devHandle) {
+    devHandle.close()
+    devHandle.free()
+    devHandle = null
+  }
+  if (ctx) {
+    ctx.seed32.fill(0)
+    ctx.fenced = true
+    await writeFile(
+      path.join(ctx.vaultDir, 'fenced.json'),
+      JSON.stringify({ fencedAt: new Date().toISOString(), deviceId: ctx.deviceId })
+    )
+  }
+  return { fenced: true }
+}
+
+/**
+ * S6c: Restore a cross-platform KVKB1 backup into a FRESH WASM `BrowserConfidentialDevice`,
+ * unlock its real Ed25519 signing identity from `KWE1`+`KDV1`, sign a real relay verification
+ * bundle statement with the restored WASM device, and cryptographically verify its Ed25519
+ * signature against the original `expectedDeviceKeyHex`.
+ */
 async function handleRestoreKeyBackup(req) {
   const {
     origin,
@@ -981,6 +1026,7 @@ async function handleRestoreKeyBackup(req) {
     passphrase,
     recoveryKey,
     expectedDeviceKeyHex,
+    expectedNativeGeneration,
     deviceId,
   } = req
 
@@ -998,47 +1044,98 @@ async function handleRestoreKeyBackup(req) {
     throw new Error('capsuleSha256 mismatch on fetched backup')
   }
 
-  // Validate header via real WASM BEFORE PBKDF2!
-  const header = devHandle.validateKvkb1Capsule(accountId, expectedBackupEpoch, capsule)
-
-  let secret32
-  if (mode === 'passphrase') {
-    if (header.kdfKind !== 'passphrase') {
-      throw new Error(`Unexpected kdfKind ${header.kdfKind}`)
-    }
-    secret32 = await pbkdf2Sha512(passphrase, header.salt, header.iterations)
-  } else if (mode === 'recovery-key') {
-    if (header.kdfKind !== 'recovery-key') {
-      throw new Error(`Unexpected kdfKind ${header.kdfKind}`)
-    }
-    secret32 = parseRecoveryKey(recoveryKey)
-  } else {
-    throw new Error(`Unsupported restore mode: ${mode}`)
+  // 1. Pre-PBKDF2 KVKB1 header inspection via REAL Web app `key-backup.worker.ts`.
+  const parsedHeader = webParseKvkb1EnvelopeHeader(capsule)
+  if (parsedHeader.organisationId !== organisationId || parsedHeader.accountId !== accountId) {
+    throw new Error('KVKB1 header principal mismatch')
+  }
+  if (parsedHeader.backupEpoch !== expectedBackupEpoch) {
+    throw new Error(`KVKB1 header epoch ${parsedHeader.backupEpoch} != ${expectedBackupEpoch}`)
   }
 
-  const archiveBytes = devHandle.openKvkb1Capsule(accountId, expectedBackupEpoch, secret32, capsule)
+  // 2. Decrypt KVKB1 capsule via REAL Web app `key-backup.worker.ts` `openBackup`.
+  const openOpts =
+    mode === 'passphrase'
+      ? { kind: 'passphrase', passphrase }
+      : { kind: 'recovery-key', recoveryKey }
+  const archiveBytes = await webOpenBackup(
+    { organisationId, accountId, backupEpoch: expectedBackupEpoch },
+    capsule,
+    openOpts
+  )
   const decoded = decodeBackupVaultArchive(archiveBytes)
   if (decoded.publicKeyHex !== expectedDeviceKeyHex) {
     throw new Error(
       `Restored publicKeyHex ${decoded.publicKeyHex} != expected ${expectedDeviceKeyHex}`
     )
   }
+  if (decoded.kdh1.byteLength < 8 || decoder.decode(decoded.kdh1.subarray(0, 4)) !== 'KDH1') {
+    throw new Error('Restored backup archive missing valid KDH1 device record')
+  }
 
-  const { masterSeed } = await hkdfCrossSigningSeeds(
-    decoded.seed32,
+  // 3. Open a FRESH WASM `BrowserConfidentialDevice` from the restored KWE1+KDV1 checkpoint!
+  const restoreHost = {
+    checkCurrent: () => true,
+    async compareAndSwapDevice(metadataJson, sealedDevice) {
+      const meta = JSON.parse(metadataJson)
+      return {
+        deviceGeneration: meta.deviceGeneration,
+        sealedDeviceSha256: sha256Hex(sealedDevice),
+      }
+    },
+  }
+  const restoredDev = new BrowserConfidentialDevice(
+    restoreHost,
+    accountId,
     organisationId,
     membershipId,
     deviceId
   )
-  const restoredMasterKey = await ed25519PublicKeyFromSeed(masterSeed)
-  const restoredSecurityCode = crossSigningSecurityCode(organisationId, deviceId, restoredMasterKey)
+  try {
+    const expectedPubKey = fromHex(expectedDeviceKeyHex)
+    await restoredDev.openDevice(expectedPubKey, expectedNativeGeneration, decoded.kwe1, null)
+    const restoredPubKey = new Uint8Array(restoredDev.publicKey())
+    const restoredPubKeyHex = toHex(restoredPubKey)
+    if (restoredPubKeyHex !== expectedDeviceKeyHex) {
+      throw new Error(
+        `WASM openDevice publicKey mismatch: ${restoredPubKeyHex} != ${expectedDeviceKeyHex}`
+      )
+    }
 
-  return {
-    restoredPublicKeyHex: decoded.publicKeyHex,
-    restoredMasterKeyB64: toBase64(restoredMasterKey),
-    restoredSecurityCode,
-    headerKdfKind: header.kdfKind,
-    headerIterations: header.iterations,
+    // 4. Sign a real relay statement with the restored WASM device and verify its Ed25519 signature!
+    const { masterSeed, selfSigningSeed } = await hkdfCrossSigningSeeds(
+      decoded.seed32,
+      organisationId,
+      membershipId,
+      deviceId
+    )
+    const bundleOut = restoredDev.prepareVerificationBundle(2, masterSeed, selfSigningSeed)
+    await verifyRelaySignedRequest({
+      operation: 'publish-verification-bundle',
+      organisationId,
+      membershipId,
+      roomId: null,
+      publicKey: expectedPubKey,
+      requestBody: bundleOut.requestBody,
+    })
+
+    const restoredMasterKey = new Uint8Array(bundleOut.masterKey)
+    const restoredMasterKeyB64 = toBase64(restoredMasterKey)
+    const restoredSecurityCode = Array.from(
+      await webCrossSigningSecurityCode(organisationId, deviceId, restoredMasterKeyB64)
+    )
+
+    return {
+      restoredPublicKeyHex: restoredPubKeyHex,
+      restoredMasterKeyB64,
+      restoredSecurityCode,
+      headerKdfKind: parsedHeader.kdfKind,
+      headerIterations: parsedHeader.iterations,
+      wasmRestoredDeviceVerified: true,
+    }
+  } finally {
+    restoredDev.close()
+    restoredDev.free()
   }
 }
 
@@ -1054,12 +1151,16 @@ async function dispatch(req) {
       return await handleAdmitMember(req)
     case 'send_message':
       return await handleSendMessage(req)
+    case 'seal_local_message':
+      return await handleSealLocalMessage(req)
     case 'sync':
       return await handleSync(req)
     case 'remove_member':
       return await handleRemoveMember(req)
     case 'publish_key_backup':
       return await handlePublishKeyBackup(req)
+    case 'fence_incarnation':
+      return await handleFenceIncarnation()
     case 'restore_key_backup':
       return await handleRestoreKeyBackup(req)
     case 'shutdown':

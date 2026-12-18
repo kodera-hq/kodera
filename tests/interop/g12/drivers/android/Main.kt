@@ -7,6 +7,7 @@ import com.google.gson.JsonParser
 import io.kodera.android.client.AccessToken
 import io.kodera.android.client.AccessTokenProvider
 import io.kodera.android.client.CoreRequester
+import io.kodera.android.client.confidential.ConfidentialDeviceVerificationState
 import io.kodera.android.client.confidential.ConfidentialEnvelopeKind
 import io.kodera.android.client.confidential.ConfidentialRelayClient
 import io.kodera.android.client.confidential.ConfidentialRelayEnvelope
@@ -14,12 +15,11 @@ import io.kodera.android.client.confidential.ConfidentialRelayError
 import io.kodera.android.client.confidential.ConfidentialRelayFeatureGate
 import io.kodera.android.client.confidential.ConfidentialRelayRequestSigner
 import io.kodera.android.client.confidential.ConfidentialRelayResult
-import io.kodera.android.client.confidential.ConfidentialRelayScope
 import io.kodera.android.client.confidential.ConfidentialRosterEntry
+import io.kodera.android.client.confidential.verifyDiscoveredDevices
 import io.kodera.android.domain.Kvkb1
 import io.kodera.android.domain.Kvkb1Context
 import io.kodera.android.domain.LoopbackPolicy
-import io.kodera.android.domain.PlatformOrBundledEd25519
 import io.kodera.crypto.ConfidentialDevice
 import io.kodera.crypto.ConfidentialFfiException
 import io.kodera.crypto.ConfidentialRoomActor
@@ -59,7 +59,6 @@ private val gson = Gson()
 private val b64Enc = Base64.getEncoder()
 private val b64Dec = Base64.getDecoder()
 private val rng = SecureRandom()
-private val ed25519 = PlatformOrBundledEd25519()
 
 private fun sha256Bytes(data: ByteArray): ByteArray =
     MessageDigest.getInstance("SHA-256").digest(data)
@@ -115,21 +114,6 @@ private fun pbkdf2Sha512(passphrase: String, salt: ByteArray, iterations: Int): 
         first.fill(0)
         u.fill(0)
         result.fill(0)
-    }
-}
-
-/** Eight 4-digit groups matching Web `crossSigningSecurityCode` and iOS `crossSigningSecurityCode`. */
-private fun crossSigningSecurityCode(organisationId: String, deviceId: String, masterKey: ByteArray): List<String> {
-    require(masterKey.size == 32) { "masterKey must be 32 bytes" }
-    val prefix = "kodera-cross-signing-code-v1\u0000$organisationId\u0000$deviceId\u0000".toByteArray(Charsets.UTF_8)
-    val input = ByteArray(prefix.size + masterKey.size)
-    prefix.copyInto(input, 0)
-    masterKey.copyInto(input, prefix.size)
-    val digest = sha256Bytes(input)
-    val buf = ByteBuffer.wrap(digest)
-    return List(8) { idx ->
-        val word = buf.getInt(idx * 4).toLong() and 0xffffffffL
-        "%04d".format(word % 10_000L)
     }
 }
 
@@ -420,7 +404,11 @@ private class AndroidDriverSession {
         relay.publishVerificationBundle(organisationId, bundle.requestBody, canonicalUuid())
             .requireSuccess("publishVerificationBundle")
         masterKey = bundle.masterKey
-        securityCode = crossSigningSecurityCode(organisationId, deviceId, bundle.masterKey)
+        securityCode = ConfidentialRelayRequestSigner.crossSigningSecurityCodeGroups(
+            organisationId,
+            deviceId,
+            bundle.masterKey,
+        )
 
         val meta = PersistedVaultMeta(
             vaultId = vaultId,
@@ -464,35 +452,21 @@ private class AndroidDriverSession {
         val diskHost = requireNotNull(host)
         val discovery = relay.discoverRoom(organisationId, roomId, diskHost.meta.deviceId)
             .requireSuccess("discoverRoom")
-        val byDevice = discovery.verificationBundles.associateBy { it.deviceId }
+        // Verify all bundles locally using REAL Android :client `verifyDiscoveredDevices`.
+        val verified = verifyDiscoveredDevices(organisationId, discovery)
         val devices = linkedMapOf<String, Any?>()
-        for (devId in discovery.deviceIds) {
-            val bundle = byDevice[devId]
-            if (bundle == null) {
-                devices[devId] = mapOf("state" to "missing", "revision" to null, "securityCode" to null)
-                continue
+        for (item in verified) {
+            val stateWire = when (item.state) {
+                ConfidentialDeviceVerificationState.SIGNED -> "signed"
+                ConfidentialDeviceVerificationState.MISSING -> "missing"
+                ConfidentialDeviceVerificationState.INVALID -> "invalid"
             }
-            val masterBytes = b64Dec.decode(bundle.masterKey)
-            val selfBytes = b64Dec.decode(bundle.selfSigningKey)
-            val signingBytes = b64Dec.decode(bundle.signingKey)
-            val crossSig = b64Dec.decode(bundle.crossSigningSignature)
-            val devSig = b64Dec.decode(bundle.deviceSignature)
-            val relayScope = ConfidentialRelayScope(organisationId, bundle.membershipId)
-            val stmtCross = ConfidentialRelayRequestSigner.buildVerificationStatement(
-                relayScope, bundle.deviceId, bundle.revision, masterBytes, selfBytes, signingBytes, "self-signing-key"
-            )
-            val stmtDev = ConfidentialRelayRequestSigner.buildVerificationStatement(
-                relayScope, bundle.deviceId, bundle.revision, masterBytes, selfBytes, signingBytes, "device-verification"
-            )
-            val valid = bundle.masterKey != bundle.selfSigningKey &&
-                ed25519.verify(masterBytes, stmtCross, crossSig) &&
-                ed25519.verify(selfBytes, stmtDev, devSig)
-            devices[devId] = mapOf(
-                "state" to if (valid) "signed" else "invalid",
-                "revision" to bundle.revision,
-                "signingKeyB64" to bundle.signingKey,
-                "masterKeyB64" to bundle.masterKey,
-                "securityCode" to if (valid) crossSigningSecurityCode(organisationId, devId, masterBytes) else null,
+            devices[item.deviceId] = mapOf(
+                "state" to stateWire,
+                "revision" to item.revision,
+                "signingKeyB64" to item.signingKey,
+                "masterKeyB64" to item.masterKey,
+                "securityCode" to item.securityCode?.split(" "),
             )
         }
         return mapOf(
@@ -689,7 +663,11 @@ private class AndroidDriverSession {
         val historyTexts = history.map { it.text.toString(Charsets.UTF_8) }
         val bundle = unlocked.crossSigningBundle(2uL)
         masterKey = bundle.masterKey
-        securityCode = crossSigningSecurityCode(meta.orgId, meta.deviceId, bundle.masterKey)
+        securityCode = ConfidentialRelayRequestSigner.crossSigningSecurityCodeGroups(
+            meta.orgId,
+            meta.deviceId,
+            bundle.masterKey,
+        )
 
         return mapOf(
             "deviceId" to meta.deviceId,
@@ -703,12 +681,54 @@ private class AndroidDriverSession {
 
     fun probeRemovedAccess(req: JsonObject): Map<String, Any?> {
         val roomId = req.get("roomId").asString
-        val envObj = req.getAsJsonObject("epoch3Envelope")
+        val epoch2Obj = req.getAsJsonObject("epoch2ValidEnvelope")
+        val epoch3Obj = req.getAsJsonObject("epoch3Envelope")
         val relay = requireNotNull(client)
         val actor = requireNotNull(room)
         val diskHost = requireNotNull(host)
+        val roster = parseRequestedRoster(req) ?: emptyList()
 
-        // 1. Live Core GET envelopes after removal: must either refuse (403/404) or never expose epoch 3 envelopes!
+        // 1. Positive calibration: prove the exact injection/decrypt path succeeds on a valid
+        //    epoch-2 ciphertext sealed before Carol's removal (without sealing any send beforehand!).
+        val nextSeqEpoch2 = (diskHost.meta.roomCursor + 1L).toULong()
+        val validEpoch2Env = FfiFeedEnvelope(
+            id = canonicalUuid(),
+            kind = FfiEnvelopeKind.APPLICATION,
+            epoch = epoch2Obj.get("epoch").asLong.toULong(),
+            sequence = nextSeqEpoch2,
+            senderDeviceId = epoch2Obj.get("senderDeviceId").asString,
+            ciphertext = b64Dec.decode(epoch2Obj.get("ciphertextB64").asString),
+        )
+        diskHost.updateFeed(roster, listOf(validEpoch2Env), validEpoch2Env.sequence, true)
+        val openedCalibration = actor.openApplicationMessage()
+        actor.acknowledgeDelivery(openedCalibration.sequence)
+        val calibrationParsed = JsonParser.parseString(openedCalibration.message.toString(Charsets.UTF_8)).asJsonObject
+        val calibrationText = calibrationParsed.get("text").asString
+
+        // 2. Cryptographic MLS forward-secrecy proof: immediately feed Alice's epoch-3 ciphertext
+        //    through the EXACT SAME injection path (zero prior send sealed!) and require the exact
+        //    `ConfidentialFfiException.EpochMismatch` exception (never a generic catch!).
+        val nextSeqEpoch3 = (diskHost.meta.roomCursor + 1L).toULong()
+        val injectedEpoch3Env = FfiFeedEnvelope(
+            id = epoch3Obj.get("id").asString,
+            kind = FfiEnvelopeKind.APPLICATION,
+            epoch = epoch3Obj.get("epoch").asLong.toULong(),
+            sequence = nextSeqEpoch3,
+            senderDeviceId = epoch3Obj.get("senderDeviceId").asString,
+            ciphertext = b64Dec.decode(epoch3Obj.get("ciphertextB64").asString),
+        )
+        diskHost.updateFeed(roster, listOf(injectedEpoch3Env), injectedEpoch3Env.sequence, true)
+        var mlsDecryptRefused = false
+        var mlsDecryptError: String? = null
+        try {
+            actor.openApplicationMessage()
+            mlsDecryptRefused = false
+        } catch (ex: ConfidentialFfiException.EpochMismatch) {
+            mlsDecryptRefused = true
+            mlsDecryptError = ex.javaClass.simpleName
+        }
+
+        // 3. Live Core GET envelopes after removal: must refuse strictly with 403/404 and never expose epoch 3.
         var coreGetStatus = 200
         var coreGetEpoch3Visible = false
         var coreGetError: String? = null
@@ -726,7 +746,7 @@ private class AndroidDriverSession {
             }
         }
 
-        // 2. Live Core POST envelope at Carol's stale epoch: must be refused by Core (403/409)!
+        // 4. Live Core POST envelope at Carol's stale epoch: must be refused strictly with 403/404.
         val payloadBytes = """{"v":1,"text":"unauthorized post-removal probe","attachments":[]}""".toByteArray(Charsets.UTF_8)
         val sealed = actor.sealApplicationMessage(payloadBytes)
         var coreSendStatus = 201
@@ -747,29 +767,8 @@ private class AndroidDriverSession {
             }
         }
 
-        // 3. Cryptographic MLS forward-secrecy proof: inject the raw epoch 3 application envelope directly
-        //    into Carol's HostVaultCallback feed and assert OpenMLS refuses to decrypt it!
-        val injectedEnv = FfiFeedEnvelope(
-            id = envObj.get("id").asString,
-            kind = FfiEnvelopeKind.APPLICATION,
-            epoch = envObj.get("epoch").asLong.toULong(),
-            sequence = envObj.get("sequence").asLong.toULong(),
-            senderDeviceId = envObj.get("senderDeviceId").asString,
-            ciphertext = b64Dec.decode(envObj.get("ciphertextB64").asString),
-        )
-        val roster = parseRequestedRoster(req) ?: emptyList()
-        diskHost.updateFeed(roster, listOf(injectedEnv), injectedEnv.sequence, true)
-        var mlsDecryptRefused = false
-        var mlsDecryptError: String? = null
-        try {
-            actor.openApplicationMessage()
-            mlsDecryptRefused = false
-        } catch (ex: ConfidentialFfiException) {
-            mlsDecryptRefused = true
-            mlsDecryptError = ex.javaClass.simpleName
-        }
-
         return mapOf(
+            "calibrationDecryptedText" to calibrationText,
             "coreGetStatus" to coreGetStatus,
             "coreGetEpoch3Visible" to coreGetEpoch3Visible,
             "coreGetError" to coreGetError,
@@ -826,6 +825,12 @@ private class AndroidDriverSession {
             val scope = FfiVaultScope(vaultId, acctId, orgId, memId, deviceId)
             val expectedKey = hexDecode(expectedKeyHex)
             val newHostSecret = randomBytes(32)
+            val fencedMarkerPath = req.get("fencedIncarnationMarkerPath")?.asString
+                ?: throw IllegalArgumentException("missing fencedIncarnationMarkerPath")
+            val priorIncarnationActuallyFenced = File(fencedMarkerPath).isFile
+            require(priorIncarnationActuallyFenced) {
+                "refusing restore: prior incarnation tombstone not found at $fencedMarkerPath"
+            }
 
             var negativeUnfencedError: String? = null
             if (req.get("testNegativeUnfenced")?.asBoolean == true) {
@@ -835,7 +840,7 @@ private class AndroidDriverSession {
                         false, expectedKey, expectedNativeGen.toULong(),
                     )
                     throw RuntimeException("unfenced restore unexpectedly succeeded")
-                } catch (ex: ConfidentialFfiException) {
+                } catch (ex: ConfidentialFfiException.RestoreRequired) {
                     negativeUnfencedError = ex.javaClass.simpleName
                 }
             }
@@ -846,21 +851,25 @@ private class AndroidDriverSession {
                 try {
                     restoreMobileBackup(
                         scope, capsule, expectedEpoch.toULong(), wrongSecret, newHostSecret,
-                        true, expectedKey, expectedNativeGen.toULong(),
+                        priorIncarnationActuallyFenced, expectedKey, expectedNativeGen.toULong(),
                     )
                     throw RuntimeException("wrong-secret restore unexpectedly succeeded")
-                } catch (ex: ConfidentialFfiException) {
+                } catch (ex: ConfidentialFfiException.InvalidBackupSecret) {
                     negativeWrongSecretError = ex.javaClass.simpleName
                 }
             }
 
             val restored = restoreMobileBackup(
                 scope, capsule, expectedEpoch.toULong(), backupSecret, newHostSecret,
-                true, expectedKey, expectedNativeGen.toULong(),
+                priorIncarnationActuallyFenced, expectedKey, expectedNativeGen.toULong(),
             )
             try {
                 val bundle = restored.device.crossSigningBundle(2uL)
-                val restoredCode = crossSigningSecurityCode(orgId, deviceId, bundle.masterKey)
+                val restoredCode = ConfidentialRelayRequestSigner.crossSigningSecurityCodeGroups(
+                    orgId,
+                    deviceId,
+                    bundle.masterKey,
+                )
                 val out = linkedMapOf<String, Any?>(
                     "restoredPublicKeyHex" to hexEncode(restored.devicePublicKey),
                     "restoredMasterKeyB64" to b64Enc.encodeToString(bundle.masterKey),
