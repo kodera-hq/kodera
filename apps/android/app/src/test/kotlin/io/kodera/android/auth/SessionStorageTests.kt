@@ -1,11 +1,27 @@
 package io.kodera.android.auth
 
+import io.kodera.android.client.EncryptedFileTokenStore
+import io.kodera.android.client.EncryptedMultiIssuerOidcStore
+import io.kodera.android.client.KnownSpace
+import io.kodera.android.client.KnownSpaceDirectory
+import io.kodera.android.client.OidcIssuerKey
+import io.kodera.android.client.SessionKeys
+import io.kodera.android.client.TokenStoreException
+import io.kodera.android.client.orderKnownSpaces
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.w3c.dom.Element
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
@@ -77,6 +93,8 @@ class SessionStorageTests {
     @Test fun everySessionStoreIsExcludedByNameFromBackupAndTransfer() {
         val stores = listOf(
             SessionStorage.sessionFile(filesDir),
+            SessionStorage.oidcIssuersDirectory(filesDir),
+            SessionStorage.knownSpacesFile(filesDir),
             SessionStorage.signOutDirectory(filesDir),
             SessionStorage.rustVaultFile(filesDir),
             SessionStorage.vaultV2Directory(filesDir),
@@ -108,6 +126,14 @@ class SessionStorageTests {
         assertFalse(issuer.alias == legacy.alias)
         assertEquals("AndroidKeyStore", KeystoreSessionKeys.PROVIDER)
         assertEquals("vault-v2", SessionStorage.vaultV2Directory(filesDir).name)
+        val issuerHash = OidcIssuerKey.sha256Hex(url("https", "id.kodera.test/realms/acme"))
+        val oidcKey = SessionStorage.oidcIssuerKeys(issuerHash) as KeystoreSessionKeys
+        assertEquals(SessionStorage.OIDC_ISSUER_KEY_ALIAS_PREFIX + issuerHash, oidcKey.alias)
+        assertTrue(oidcKey.alias.startsWith("io.kodera.app.oidc_issuer."))
+        val knownSpacesKey = SessionStorage.knownSpacesKeys() as KeystoreSessionKeys
+        assertEquals("io.kodera.app.known_spaces", knownSpacesKey.alias)
+        assertEquals("oidc-issuers", SessionStorage.oidcIssuersDirectory(filesDir).name)
+        assertEquals("known-spaces.bin", SessionStorage.knownSpacesFile(filesDir).name)
     }
     @Test fun unknownAdmissionsShareTheEncryptedDirectoryExcludedFromEveryBackupAndTransfer() {
         val directory = SessionStorage.signOutDirectory(filesDir)
@@ -131,6 +157,179 @@ class SessionStorageTests {
             val excluded = directory.relativeTo(filesDir).invariantSeparatorsPath
             for ((name, section) in sections()) assertTrue(name, excludes(section, excluded))
         } finally { directory.deleteRecursively() }
+    }
+
+    private class SoftwareKeyRing : SessionKeys {
+        var key: SecretKey? = null
+        var destroyed = 0
+        override fun existing(): SecretKey? = key
+        override fun getOrCreate(): SecretKey =
+            key ?: KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also { key = it }
+        override fun destroy() { destroyed++; key = null }
+    }
+
+    @Test fun multiIssuerSaveLoadDeleteIsolationAndOwnerOnlyPermissions() {
+        val root = Files.createTempDirectory("kodera-oidc-store").toFile()
+        try {
+            val issuerA = url("https", "id.kodera.test/realms/community")
+            val issuerB = url("https", "id.kodera.test/realms/acme")
+            val keysByHash = HashMap<String, SoftwareKeyRing>()
+            val knownSpacesKeys = SoftwareKeyRing()
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { hash -> keysByHash.getOrPut(hash) { SoftwareKeyRing() } },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = knownSpacesKeys,
+                legacyFile = SessionStorage.sessionFile(root),
+                legacyKeys = SoftwareKeyRing(),
+            )
+            val payloadA = """{"version":1,"issuer":"$issuerA","state":"secret-token-A"}""".toByteArray()
+            val payloadB = """{"version":1,"issuer":"$issuerB","state":"secret-token-B"}""".toByteArray()
+            store.save(issuerA, payloadA)
+            store.save(issuerB, payloadB)
+
+            assertArrayEquals(payloadA, store.load(issuerA))
+            assertArrayEquals(payloadB, store.load(issuerB))
+            // Canonical equivalence: uppercase host + default :443 + trailing slash map to the same slot.
+            assertArrayEquals(payloadA, store.load(url("HTTPS", "ID.KODERA.TEST:443/realms/community/")))
+
+            val fileA = File(SessionStorage.oidcIssuersDirectory(root), "${OidcIssuerKey.sha256Hex(issuerA)}.bin")
+            val fileB = File(SessionStorage.oidcIssuersDirectory(root), "${OidcIssuerKey.sha256Hex(issuerB)}.bin")
+            assertTrue(fileA.isFile)
+            assertTrue(fileB.isFile)
+            assertFalse(String(fileA.readBytes(), Charsets.ISO_8859_1).contains("secret-token-A"))
+            assertFalse(String(fileB.readBytes(), Charsets.ISO_8859_1).contains("secret-token-B"))
+            // Owner-only 0600 permissions
+            val permsA = Files.getPosixFilePermissions(fileA.toPath())
+            assertEquals(PosixFilePermissions.fromString("rw-------"), permsA)
+
+            // Deleting issuer A destroys only issuer A's key and file; issuer B remains intact.
+            store.wipe(issuerA)
+            assertFalse(fileA.exists())
+            assertNull(store.load(issuerA))
+            assertEquals(1, keysByHash.getValue(OidcIssuerKey.sha256Hex(issuerA)).destroyed)
+            assertTrue(fileB.exists())
+            assertArrayEquals(payloadB, store.load(issuerB))
+            assertEquals(0, keysByHash.getValue(OidcIssuerKey.sha256Hex(issuerB)).destroyed)
+
+            // Full wipeAll clears everything.
+            store.wipeAll()
+            assertFalse(fileB.exists())
+            assertNull(store.load(issuerB))
+            assertEquals(1, keysByHash.getValue(OidcIssuerKey.sha256Hex(issuerB)).destroyed)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun crossIssuerAadTamperRejectionFailsClosed() {
+        val root = Files.createTempDirectory("kodera-oidc-aad").toFile()
+        try {
+            val issuerA = url("https", "id.kodera.test/realms/alpha")
+            val issuerB = url("https", "id.kodera.test/realms/beta")
+            // Deliberately share the EXACT SAME AES key across both issuers to prove AEAD AAD
+            // alone rejects cross-issuer file swap / replay fail-closed!
+            val sharedKey = SoftwareKeyRing()
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { sharedKey },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = SoftwareKeyRing(),
+            )
+            val payloadA = """{"version":1,"issuer":"$issuerA","state":"grant-A"}""".toByteArray()
+            store.save(issuerA, payloadA)
+            val fileA = File(SessionStorage.oidcIssuersDirectory(root), "${OidcIssuerKey.sha256Hex(issuerA)}.bin")
+            val fileB = File(SessionStorage.oidcIssuersDirectory(root), "${OidcIssuerKey.sha256Hex(issuerB)}.bin")
+            fileB.writeBytes(fileA.readBytes())
+
+            // Original issuer still opens cleanly.
+            assertArrayEquals(payloadA, store.load(issuerA))
+            // Swapped file under issuer B MUST fail closed on GCM AAD verification!
+            try {
+                store.load(issuerB)
+                fail("Cross-issuer swapped ciphertext must be rejected by AEAD AAD")
+            } catch (_: TokenStoreException) {
+                // Expected fail-closed rejection.
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun idempotentMigrationFromLegacyCoreSessionBinPreservesSessionAndCleansUpSafely() {
+        val root = Files.createTempDirectory("kodera-oidc-migrate").toFile()
+        try {
+            val issuer = url("https", "id.kodera.test/realms/community")
+            val legacyKeys = SoftwareKeyRing()
+            val legacyFile = SessionStorage.sessionFile(root)
+            val legacyBytes = """{"version":1,"issuer":"$issuer","state":"legacy-grant-1"}""".toByteArray()
+            EncryptedFileTokenStore(legacyFile, legacyKeys).save(legacyBytes)
+            assertTrue(legacyFile.isFile)
+
+            val issuerKeys = HashMap<String, SoftwareKeyRing>()
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { hash -> issuerKeys.getOrPut(hash) { SoftwareKeyRing() } },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = SoftwareKeyRing(),
+                legacyFile = legacyFile,
+                legacyKeys = legacyKeys,
+            )
+
+            // First open migrates legacy core-session.bin -> session/oidc-issuers/<sha256>.bin and cleans legacy.
+            store.migrateLegacyIfNeeded()
+            assertFalse("Legacy file removed only after durable per-issuer write", legacyFile.exists())
+            assertEquals(1, legacyKeys.destroyed)
+            assertArrayEquals(legacyBytes, store.load(issuer))
+            assertEquals(OidcIssuerKey.canonicalize(issuer), store.activeIssuer())
+
+            // Second open is strictly idempotent and preserves the migrated session.
+            store.migrateLegacyIfNeeded()
+            assertArrayEquals(legacyBytes, store.load(issuer))
+
+            // Crash-window simulation: orphaned unreadable legacy file left behind after key destruction
+            // while per-issuer file already exists is cleaned up without losing the migrated session.
+            legacyFile.writeBytes(ByteArray(40) { 0x5A })
+            store.migrateLegacyIfNeeded()
+            assertFalse(legacyFile.exists())
+            assertArrayEquals(legacyBytes, store.load(issuer))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun knownSpacesDirectoryIsSealedOrderedAndRejectsAuthorityFields() {
+        val root = Files.createTempDirectory("kodera-known-spaces").toFile()
+        try {
+            val knownKeys = SoftwareKeyRing()
+            val knownFile = SessionStorage.knownSpacesFile(root)
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { SoftwareKeyRing() },
+                knownSpacesFile = knownFile,
+                knownSpacesKeys = knownKeys,
+            )
+            val issuerA = url("https", "id.kodera.test/realms/community")
+            val issuerB = url("https", "id.kodera.test/realms/beta-sa")
+            val spaces = listOf(
+                KnownSpace("01935800-0000-7000-8000-000000000002", "zeta-org", "Zeta Org", issuerB, "beta-sa", false, 3, false),
+                KnownSpace("01935800-0000-7000-8000-000000000003", "alpha-org", "Alpha Org", issuerA, "community", false, 0, true),
+                KnownSpace("01935800-0000-7000-8000-000000000001", "community", "Community", issuerA, "community", true, 0, false),
+            )
+            store.saveKnownSpaces(KnownSpaceDirectory(issuerA, "01935800-0000-7000-8000-000000000001", spaces))
+            assertTrue(knownFile.isFile)
+            assertFalse(String(knownFile.readBytes(), Charsets.ISO_8859_1).contains("Zeta Org"))
+            assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(knownFile.toPath()))
+
+            val loaded = store.loadKnownSpaces()
+            assertEquals(OidcIssuerKey.canonicalize(issuerA), loaded.activeIssuer)
+            assertEquals(listOf("community", "alpha-org", "zeta-org"), loaded.spaces.map { it.slug })
+            assertEquals(3, loaded.spaces.last().lastKnownUnreadCount)
+            assertTrue(loaded.spaces[1].needsReauth)
+            assertNotNull(orderKnownSpaces(spaces).first().takeIf { it.isCommunity })
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
 }

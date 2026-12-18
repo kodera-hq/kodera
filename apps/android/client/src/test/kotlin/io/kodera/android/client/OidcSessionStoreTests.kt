@@ -1,0 +1,151 @@
+package io.kodera.android.client
+
+import io.kodera.android.domain.AdmittedIssuer
+import io.kodera.android.domain.LoopbackPolicy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class OidcSessionStoreTests {
+    private val issuerOrigin = "https://id.kodera.test"
+    private val issuerCommunity = "$issuerOrigin/realms/community"
+    private val issuerBeta = "$issuerOrigin/realms/beta-sa"
+    private val config = SignInConfiguration("kodera-android", setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+
+    private class FakeBackend : AuthorizationBackend {
+        val revoked = mutableListOf<String>()
+        var nextCancel = false
+        override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant {
+            if (nextCancel) throw BackendException(BackendFailure.CANCELLED)
+            return StoredGrant(issuer.issuer, "grant-for-${issuer.realm}")
+        }
+        override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken =
+            FreshToken("access-${grant.state}", grant)
+        override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) {
+            revoked += grant.issuer
+        }
+        override fun authenticatedSubject(grant: StoredGrant): String = "sub-${grant.state}"
+    }
+
+    @Test fun canonicalizeIssuerNormalizesAndRejectsHostileInputs() {
+        assertEquals(
+            "https://id.kodera.test/realms/community",
+            OidcIssuerKey.canonicalize("  HTTPS://ID.KODERA.TEST:443/realms/community/  "),
+        )
+        assertEquals(
+            "https://id.kodera.test:8443/realms/beta",
+            OidcIssuerKey.canonicalize("https://id.kodera.test:8443/realms/beta/"),
+        )
+        assertEquals(
+            "http://localhost:8080/realms/dev",
+            OidcIssuerKey.canonicalize("http://LOCALHOST:8080/realms/dev/"),
+        )
+        assertEquals(
+            "http://localhost/realms/dev",
+            OidcIssuerKey.canonicalize("http://localhost:80/realms/dev"),
+        )
+        for (bad in listOf(
+            "",
+            "   ",
+            "ftp://id.kodera.test/realms/a",
+            "https://user@id.kodera.test/realms/a",
+            "https://id.kodera.test/realms/a?foo=1",
+            "https://id.kodera.test/realms/a#frag",
+            "https://id.kodera.test/realms/../other",
+            "https://id.kodera.test/realms//a",
+            "https://id.kodera.test\\realms/a",
+        )) {
+            try {
+                OidcIssuerKey.canonicalize(bad)
+                fail("Should have rejected malformed issuer: $bad")
+            } catch (_: TokenStoreException) {
+                // expected
+            }
+        }
+    }
+
+    @Test fun signingIntoDedicatedRealmPreservesSiblingIssuersWithoutReplacedWipe() {
+        val store = InMemoryOidcSessionStore()
+        val backend = FakeBackend()
+        val service = KoderaSignInService(config, store, backend)
+        val endedEvents = mutableListOf<SessionEnded>()
+        service.addSessionEndedListener { endedEvents += it }
+
+        val ownerCommunity = service.signInAccepted(issuerCommunity)
+        assertEquals(issuerCommunity, ownerCommunity.session.issuer)
+        assertTrue(store.hasStoredGrant(issuerCommunity))
+
+        // Sign into dedicated realm beta: MUST NOT wipe community grant or emit REPLACED!
+        val ownerBeta = service.signInAccepted(issuerBeta)
+        assertEquals(issuerBeta, ownerBeta.session.issuer)
+        assertTrue(ownerCommunity.isRetired)
+        assertTrue(endedEvents.isEmpty())
+        assertTrue(store.hasStoredGrant(issuerCommunity))
+        assertTrue(store.hasStoredGrant(issuerBeta))
+
+        // Hot-switch back to community with zero browser round-trip.
+        val hotSwitched = service.switchIssuerAccepted(issuerCommunity)
+        assertNotNull(hotSwitched)
+        assertEquals(issuerCommunity, hotSwitched!!.session.issuer)
+        assertTrue(ownerBeta.isRetired)
+        assertTrue(store.hasStoredGrant(issuerBeta))
+        assertEquals("access-grant-for-community", service.accessToken(false).value)
+
+        // Cancelled sign-in to beta leaves community active and intact.
+        backend.nextCancel = true
+        try {
+            service.signInAccepted(issuerBeta)
+            fail("Expected cancellation")
+        } catch (error: SignInException) {
+            assertEquals(SignInFailure.CANCELLED, error.failure)
+        }
+        assertFalse(hotSwitched.isRetired)
+        assertEquals(issuerCommunity, service.captureAcceptedOwner()?.session?.issuer)
+        assertTrue(store.hasStoredGrant(issuerCommunity))
+        assertTrue(store.hasStoredGrant(issuerBeta))
+    }
+
+    @Test fun signOutIssuerRetiresOnlyTargetWhileSignOutAllWipesEverything() {
+        val store = InMemoryOidcSessionStore()
+        val backend = FakeBackend()
+        val service = KoderaSignInService(config, store, backend)
+
+        service.signInAccepted(issuerCommunity)
+        service.signInAccepted(issuerBeta)
+        assertEquals(setOf(issuerCommunity, issuerBeta), service.storedIssuers())
+
+        // Scoped sign-out of beta leaves community intact.
+        assertTrue(service.signOutIssuer(issuerBeta))
+        assertFalse(store.hasStoredGrant(issuerBeta))
+        assertTrue(store.hasStoredGrant(issuerCommunity))
+        assertEquals(listOf(issuerBeta), backend.revoked)
+
+        // Restore/hot-switch back to community works cleanly.
+        val communityOwner = service.switchIssuerAccepted(issuerCommunity)
+        assertNotNull(communityOwner)
+        assertEquals(issuerCommunity, communityOwner!!.session.issuer)
+
+        // Full signOutAll wipes remaining issuers and revokes.
+        service.signOutAll()
+        assertFalse(service.isSignedIn)
+        assertTrue(service.storedIssuers().isEmpty())
+        assertEquals(listOf(issuerBeta, issuerCommunity), backend.revoked)
+    }
+
+    @Test fun restoreMigratesLegacySingleStoreIdempotently() {
+        val legacy = InMemoryTokenStore()
+        legacy.save("""{"version":1,"issuer":"$issuerCommunity","state":"legacy-grant"}""".toByteArray())
+        val multi = InMemoryOidcSessionStore(legacyStore = legacy)
+        val service = KoderaSignInService(config, multi, FakeBackend())
+
+        val restored = service.restoreAccepted()
+        assertNotNull(restored)
+        assertEquals(issuerCommunity, restored!!.session.issuer)
+        assertNull("Legacy store wiped after migration", legacy.load())
+        assertTrue(multi.hasStoredGrant(issuerCommunity))
+    }
+}

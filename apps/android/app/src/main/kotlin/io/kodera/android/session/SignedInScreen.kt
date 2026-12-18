@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -38,15 +39,18 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -55,6 +59,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -93,6 +98,7 @@ import io.kodera.android.ui.kit.KBannerTone
 import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.client.ChannelPollSession
 import io.kodera.android.client.DocsWorkspaceSession
+import io.kodera.android.client.KnownSpace
 import io.kodera.android.client.MatrixTimelineMessage
 import io.kodera.android.client.SoundPreferencesSession
 import io.kodera.android.client.VoiceAudioRoute
@@ -115,11 +121,16 @@ import io.kodera.android.ui.kit.KIconSize
 import io.kodera.android.ui.kit.KMarkTile
 import io.kodera.android.ui.kit.KMarkTileSize
 import io.kodera.android.ui.kit.kHitTarget
+import io.kodera.android.ui.screens.AdaptiveLayoutMode
 import io.kodera.android.ui.screens.ChannelListScreen
 import io.kodera.android.ui.screens.AppearanceSheet
 import io.kodera.android.ui.screens.DirectMessagesScreen
 import io.kodera.android.ui.screens.IncomingInviteSheet
 import io.kodera.android.ui.screens.InviteSheet
+import io.kodera.android.ui.screens.LeaveCallGuardSheet
+import io.kodera.android.ui.screens.SpaceRail
+import io.kodera.android.ui.screens.SpaceReauthSheet
+import io.kodera.android.ui.screens.SplitViewEmptyConversationPane
 import io.kodera.android.ui.screens.VoiceCallBar
 import io.kodera.android.ui.screens.VoiceCallEndedBanner
 import io.kodera.android.ui.screens.VoiceCallSheet
@@ -127,6 +138,7 @@ import io.kodera.android.ui.screens.VoiceVideoSurfaceRenderer
 import io.kodera.android.ui.screens.WorkspaceSearchSheet
 import io.kodera.android.ui.screens.YouScreen
 import io.kodera.android.ui.screens.nextVoiceAudioRoute
+import io.kodera.android.ui.screens.resolveAdaptiveLayoutMode
 import io.kodera.android.ui.theme.CielBadgePill
 import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
@@ -205,6 +217,19 @@ fun SignedInScreen(
     onDismissPendingInvite: (() -> Unit)? = null,
     cachedSearchMessages: Map<String, List<MatrixTimelineMessage>> = emptyMap(),
     isScopePlaintextSearchAllowed: (String, Boolean?) -> Boolean = { _, isConfidential -> isConfidential != true },
+    spaces: List<KnownSpace> = emptyList(),
+    activeSpaceKey: String? = null,
+    activeSpaceIssuer: String? = null,
+    onSelectSpace: ((KnownSpace) -> Unit)? = null,
+    onJoinSpace: (() -> Unit)? = null,
+    pendingSpaceSwitchConfirmation: PendingSpaceSwitch? = null,
+    onConfirmLeaveCallAndSwitch: () -> Unit = {},
+    onCancelSpaceSwitch: () -> Unit = {},
+    pendingSpaceReauth: KnownSpace? = null,
+    spaceReauthInProgress: Boolean = false,
+    @StringRes spaceReauthNotice: Int? = null,
+    onSignInSpaceReauth: ((KnownSpace) -> Unit)? = null,
+    onDismissSpaceReauth: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val safetyController = SessionController.safetyController(member, workspace)
@@ -283,6 +308,22 @@ fun SignedInScreen(
             videoSurface = voiceVideoSurface,
         )
     }
+    if (pendingSpaceSwitchConfirmation != null) {
+        LeaveCallGuardSheet(
+            pending = pendingSpaceSwitchConfirmation,
+            onConfirmLeaveAndSwitch = onConfirmLeaveCallAndSwitch,
+            onCancel = onCancelSpaceSwitch,
+        )
+    }
+    if (pendingSpaceReauth != null && onSignInSpaceReauth != null) {
+        SpaceReauthSheet(
+            space = pendingSpaceReauth,
+            signingIn = spaceReauthInProgress,
+            notice = spaceReauthNotice,
+            onSignIn = { onSignInSpaceReauth(pendingSpaceReauth) },
+            onDismiss = onDismissSpaceReauth,
+        )
+    }
     Column(Modifier.fillMaxSize()) {
         if (signOutFinishing) SignOutFinishingBanner(onSignOutRetry)
         if (router.otherWorkspaceNotice || router.unsupportedNotice) KBanner(
@@ -313,7 +354,8 @@ fun SignedInScreen(
                     if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
                 return@Box
             }
-            val tabState = key(presentation.workspace.snapshot.organisationId) {
+            val stateHolderKey = activeSpaceIssuer.orEmpty() to presentation.workspace.snapshot.organisationId
+            val tabState = key(stateHolderKey) {
                 rememberSaveableStateHolder()
             }
             val actionsEnabled = member is MemberState.Loaded && (workspace as? WorkspaceViewState.Loaded)?.snapshot?.let {
@@ -329,207 +371,355 @@ fun SignedInScreen(
             BackHandler(enabled = closeComposer != null || (router.canGoBack && !imeVisible)) {
                 navigateBack()
             }
-            AnimatedContent(
-                targetState = conversationTarget,
-                transitionSpec = {
-                    if (!reduceMotion) {
-                        fadeIn(animationSpec = KoderaMotion.gentleSpring()) togetherWith
-                            fadeOut(animationSpec = KoderaMotion.snappySpring())
-                    } else {
-                        EnterTransition.None togetherWith ExitTransition.None
+            val palette = LocalKoderaPalette.current
+            if (router.route == AppRoute.Diagnostics && DeveloperDiagnostics.available) {
+                Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
+                    DeveloperDiagnostics.Screen(
+                        workspace = workspace,
+                        voiceCallSession = voiceCallSession,
+                        docsSession = docsSession,
+                        soundPreferencesSession = soundPreferencesSession,
+                        pollSession = pollSession,
+                        workspacePreferencesSession = workspacePreferencesSession,
+                        telecomCoordinator = telecomCoordinator,
+                        passkeyCoordinator = passkeyCoordinator,
+                        onBack = navigateBack,
+                    )
+                }
+            } else {
+                @Composable
+                fun ConversationPane(targetConversation: ChannelConversationController) {
+                    CompositionLocalProvider(
+                        LocalSafetyReportActions provides reportActions,
+                        LocalAbuseReportAttempts provides safetyController?.let { it::abuseReportAttempt },
+                    ) {
+                        val liveChannelCanInvite = if (targetConversation.scope.isDirectMessage) {
+                            false
+                        } else {
+                            val snapshot = presentation.workspace.snapshot
+                            val liveChannel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels })
+                                .firstOrNull { it.id == targetConversation.scope.channelId }
+                            liveChannel?.effectiveCanInvite ?: targetConversation.scope.canInvite
+                        }
+                        ChannelConversationScreen(
+                            controller = targetConversation,
+                            onBack = {
+                                pendingSearchFocusEventId = null
+                                navigateBack()
+                            },
+                            confidentialController = activeConfidentialConversation?.takeIf {
+                                it.scope.key == targetConversation.scope.key
+                            },
+                            focusEventId = pendingSearchFocusEventId
+                                ?: (router.route as? AppRoute.Conversation)?.focusEventId,
+                            canInvite = liveChannelCanInvite,
+                            onInvite = productionInviteController
+                                ?.takeIf { liveChannelCanInvite }
+                                ?.let {
+                                    {
+                                        activeInviteChannelId = targetConversation.scope.channelId
+                                        activeInviteChannelName = targetConversation.scope.channelName
+                                        inviteSheetOpen = true
+                                    }
+                                },
+                        )
                     }
-                },
-                contentKey = { it?.scope?.key },
-                label = "signedInSurfaceTransition",
-            ) { targetConversation ->
-                if (targetConversation != null && onCloseChannel != null) {
-                    Column(Modifier.fillMaxSize()) {
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
-                            CompositionLocalProvider(
-                                LocalSafetyReportActions provides reportActions,
-                                LocalAbuseReportAttempts provides safetyController?.let { it::abuseReportAttempt },
-                            ) {
-                                val liveChannelCanInvite = if (targetConversation.scope.isDirectMessage) {
-                                    false
+                }
+
+                @Composable
+                fun VoiceDockSlot() {
+                    if (voiceCall.isActive) {
+                        VoiceCallBar(
+                            snapshot = voiceCall,
+                            onExpand = { voiceSheetOpen = true },
+                            onToggleMute = onToggleVoiceMute,
+                            onCycleAudioRoute = { onSelectVoiceAudioRoute(nextVoiceAudioRoute(voiceCall)) },
+                            onLeave = onLeaveVoiceChannel,
+                        )
+                    } else if (voiceCall.phase == VoiceSessionPhase.ENDED && voiceCall.problem != null) {
+                        VoiceCallEndedBanner(
+                            snapshot = voiceCall,
+                            onDismiss = onDismissVoiceEndedNotice,
+                            modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
+                        )
+                    }
+                }
+
+                @Composable
+                fun ActiveTabContent(constrainDocumentWidth: Boolean) {
+                    val listModifier = if (constrainDocumentWidth) {
+                        Modifier.widthIn(max = KoderaTokens.Space.shellDocumentMinWidth)
+                    } else {
+                        Modifier.fillMaxSize()
+                    }
+                    when (selectedTab) {
+                        WorkspaceTab.CHANNELS -> tabState.SaveableStateProvider(WorkspaceTab.CHANNELS.name) {
+                            val openProximity = { selectTab(WorkspaceTab.PROXIMITY) }
+                            ChannelListScreen(
+                                organisationName = presentation.member.organisation,
+                                workspace = workspace,
+                                presentation = presentation.workspace,
+                                actionsEnabled = actionsEnabled,
+                                onRefresh = onWorkspaceRetry,
+                                onOpenProximity = openProximity.takeIf { voluntaryProximityController != null },
+                                onOpenChannel = onOpenChannel,
+                                voiceCall = voiceCall,
+                                onEnterVoiceChannel = onEnterVoiceChannel,
+                                onOpenActiveVoiceCall = { voiceSheetOpen = true },
+                                onSignOutWorkspace = onSignOutWorkspace?.let { signOutWorkspace ->
+                                    { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
+                                },
+                                modifier = listModifier,
+                                proximityCard = voluntaryProximityController?.let { controller ->
+                                    { ProximityQuickCard(controller, onOpen = openProximity) }
+                                },
+                                workspaceSignOutNotice = workspaceSignOutNotice,
+                                isChannelConfidentialOrQuarantined = isChannelConfidentialOrQuarantined,
+                                onInviteWorkspace = productionInviteController
+                                    ?.takeIf { presentation.workspace.snapshot.effectiveCanInvite }
+                                    ?.let {
+                                        {
+                                            activeInviteChannelId = null
+                                            activeInviteChannelName = null
+                                            inviteSheetOpen = true
+                                        }
+                                    },
+                                onOpenWorkspaceSearch = { workspaceSearchOpen = true },
+                                spaces = spaces,
+                                activeSpaceKey = activeSpaceKey,
+                                onSelectSpace = onSelectSpace,
+                                onJoinSpace = onJoinSpace,
+                            )
+                        }
+                        WorkspaceTab.MESSAGES -> tabState.SaveableStateProvider(WorkspaceTab.MESSAGES.name) {
+                            DirectMessagesScreen(
+                                controller = directMessagesController,
+                                actionsEnabled = actionsEnabled,
+                                onOpenDirect = { summary ->
+                                    onOpenDirectRoom?.invoke(summary, presentation.workspace.snapshot.organisationId)
+                                },
+                                onOpenWorkspaceSearch = { workspaceSearchOpen = true },
+                                modifier = listModifier,
+                            )
+                        }
+                        WorkspaceTab.PROXIMITY -> tabState.SaveableStateProvider(WorkspaceTab.PROXIMITY.name) {
+                            ShellColumn {
+                                if (presentation.workspace.snapshot.id != null &&
+                                    voluntaryProximityController != null && (voluntaryProximityController.organisationId == null ||
+                                        voluntaryProximityController.organisationId == presentation.workspace.snapshot.id)) {
+                                    ProximityVoluntaryCheckInScreen(
+                                        controller = voluntaryProximityController,
+                                        onOpenProximityChannel = onOpenProximityChannel.takeIf { actionsEnabled },
+                                        onPrepareConsent = onProximityConsent,
+                                        preparing = proximityPreparing,
+                                        statusMessage = proximityMessage,
+                                        statusNoteIsShared = true,
+                                        onActivate = onActivateProximity,
+                                        onLeave = onLeaveProximity,
+                                        canPrepare = if (actionsEnabled) canActivateProximity else
+                                            presentation.workspace.snapshot.setup.state == WorkspaceSetupState.READY,
+                                        actionsEnabled = actionsEnabled,
+                                        clearsProvisioningOnDisappear = false,
+                                    )
                                 } else {
-                                    val snapshot = presentation.workspace.snapshot
-                                    val liveChannel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels })
-                                        .firstOrNull { it.id == targetConversation.scope.channelId }
-                                    liveChannel?.effectiveCanInvite ?: targetConversation.scope.canInvite
+                                    Text(stringResource(R.string.proximity_voluntary_workspace_pending), style = NativeTypography.body,
+                                        color = palette.ink2)
                                 }
-                                ChannelConversationScreen(
-                                    controller = targetConversation,
-                                    onBack = {
-                                        pendingSearchFocusEventId = null
-                                        navigateBack()
-                                    },
-                                    confidentialController = activeConfidentialConversation?.takeIf {
-                                        it.scope.key == targetConversation.scope.key
-                                    },
-                                    focusEventId = pendingSearchFocusEventId
-                                        ?: (router.route as? AppRoute.Conversation)?.focusEventId,
-                                    canInvite = liveChannelCanInvite,
-                                    onInvite = productionInviteController
-                                        ?.takeIf { liveChannelCanInvite }
-                                        ?.let {
-                                            {
-                                                activeInviteChannelId = targetConversation.scope.channelId
-                                                activeInviteChannelName = targetConversation.scope.channelName
-                                                inviteSheetOpen = true
-                                            }
+                            }
+                        }
+                        WorkspaceTab.PROFILE -> tabState.SaveableStateProvider(WorkspaceTab.PROFILE.name) {
+                            CompositionLocalProvider(LocalAccountDeletionAttempts provides
+                                safetyController?.takeIf { onRequestAccountDeletion == null }?.let { it::accountDeletionAttempt }) {
+                                YouScreen(
+                                    member = presentation.member,
+                                    onRetry = onRetry,
+                                    onCheckAgain = onCheckAgain,
+                                    onSignOut = onSignOut,
+                                    onRequestAccountDeletion = deletionSubmit,
+                                    onSignOutWorkspace = onSignOutWorkspace
+                                        ?.takeIf { workspace is WorkspaceViewState.Loaded }
+                                        ?.let { signOutWorkspace ->
+                                            { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
                                         },
+                                    workspaceSignOutNotice = workspaceSignOutNotice,
+                                    onDiagnostics = { router.openDiagnostics() },
                                 )
                             }
                         }
-                        if (voiceCall.isActive) {
-                            VoiceCallBar(
-                                snapshot = voiceCall,
-                                onExpand = { voiceSheetOpen = true },
-                                onToggleMute = onToggleVoiceMute,
-                                onCycleAudioRoute = { onSelectVoiceAudioRoute(nextVoiceAudioRoute(voiceCall)) },
-                                onLeave = onLeaveVoiceChannel,
-                            )
-                        } else if (voiceCall.phase == VoiceSessionPhase.ENDED && voiceCall.problem != null) {
-                            VoiceCallEndedBanner(
-                                snapshot = voiceCall,
-                                onDismiss = onDismissVoiceEndedNotice,
-                                modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
-                            )
-                        }
                     }
-                    return@AnimatedContent
                 }
-                val palette = LocalKoderaPalette.current
-                Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
-                    if (router.route == AppRoute.Diagnostics && DeveloperDiagnostics.available) {
-                        DeveloperDiagnostics.Screen(
-                            workspace = workspace,
-                            voiceCallSession = voiceCallSession,
-                            docsSession = docsSession,
-                            soundPreferencesSession = soundPreferencesSession,
-                            pollSession = pollSession,
-                            workspacePreferencesSession = workspacePreferencesSession,
-                            telecomCoordinator = telecomCoordinator,
-                            passkeyCoordinator = passkeyCoordinator,
-                            onBack = navigateBack,
-                        )
-                        return@Surface
-                    }
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        Box(
-                            modifier = Modifier.weight(1f).fillMaxWidth()
-                                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                                .imePadding(),
-                            contentAlignment = Alignment.TopCenter,
-                        ) {
-                            when (selectedTab) {
-                                WorkspaceTab.CHANNELS -> tabState.SaveableStateProvider(WorkspaceTab.CHANNELS.name) {
-                                    val openProximity = { selectTab(WorkspaceTab.PROXIMITY) }
-                                    ChannelListScreen(
-                                        organisationName = presentation.member.organisation,
-                                        workspace = workspace,
-                                        presentation = presentation.workspace,
-                                        actionsEnabled = actionsEnabled,
-                                        onRefresh = onWorkspaceRetry,
-                                        onOpenProximity = openProximity.takeIf { voluntaryProximityController != null },
-                                        onOpenChannel = onOpenChannel,
-                                        voiceCall = voiceCall,
-                                        onEnterVoiceChannel = onEnterVoiceChannel,
-                                        onOpenActiveVoiceCall = { voiceSheetOpen = true },
-                                        onSignOutWorkspace = onSignOutWorkspace?.let { signOutWorkspace ->
-                                            { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
-                                        },
-                                        modifier = Modifier.widthIn(max = KoderaTokens.Space.shellDocumentMinWidth),
-                                        proximityCard = voluntaryProximityController?.let { controller ->
-                                            { ProximityQuickCard(controller, onOpen = openProximity) }
-                                        },
-                                        workspaceSignOutNotice = workspaceSignOutNotice,
-                                        isChannelConfidentialOrQuarantined = isChannelConfidentialOrQuarantined,
-                                        onInviteWorkspace = productionInviteController
-                                            ?.takeIf { presentation.workspace.snapshot.effectiveCanInvite }
-                                            ?.let {
-                                                {
-                                                    activeInviteChannelId = null
-                                                    activeInviteChannelName = null
-                                                    inviteSheetOpen = true
-                                                }
-                                            },
-                                        onOpenWorkspaceSearch = { workspaceSearchOpen = true },
-                                    )
-                                }
-                                WorkspaceTab.MESSAGES -> tabState.SaveableStateProvider(WorkspaceTab.MESSAGES.name) {
-                                    DirectMessagesScreen(
-                                        controller = directMessagesController,
-                                        actionsEnabled = actionsEnabled,
-                                        onOpenDirect = { summary ->
-                                            onOpenDirectRoom?.invoke(summary, presentation.workspace.snapshot.organisationId)
-                                        },
-                                        onOpenWorkspaceSearch = { workspaceSearchOpen = true },
-                                        modifier = Modifier.widthIn(max = KoderaTokens.Space.shellDocumentMinWidth),
-                                    )
-                                }
-                                WorkspaceTab.PROXIMITY -> tabState.SaveableStateProvider(WorkspaceTab.PROXIMITY.name) {
-                                    ShellColumn {
-                                        if (presentation.workspace.snapshot.id != null &&
-                                            voluntaryProximityController != null && (voluntaryProximityController.organisationId == null ||
-                                                voluntaryProximityController.organisationId == presentation.workspace.snapshot.id)) {
-                                            ProximityVoluntaryCheckInScreen(
-                                                controller = voluntaryProximityController,
-                                                onOpenProximityChannel = onOpenProximityChannel.takeIf { actionsEnabled },
-                                                onPrepareConsent = onProximityConsent,
-                                                preparing = proximityPreparing,
-                                                statusMessage = proximityMessage,
-                                                statusNoteIsShared = true,
-                                                onActivate = onActivateProximity,
-                                                onLeave = onLeaveProximity,
-                                                canPrepare = if (actionsEnabled) canActivateProximity else
-                                                    presentation.workspace.snapshot.setup.state == WorkspaceSetupState.READY,
-                                                actionsEnabled = actionsEnabled,
-                                                clearsProvisioningOnDisappear = false,
-                                            )
-                                        } else {
-                                            Text(stringResource(R.string.proximity_voluntary_workspace_pending), style = NativeTypography.body,
-                                                color = palette.ink2)
-                                        }
+
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val layoutMode = resolveAdaptiveLayoutMode(maxWidth)
+                    when (layoutMode) {
+                        AdaptiveLayoutMode.COMPACT -> {
+                            AnimatedContent(
+                                targetState = conversationTarget,
+                                transitionSpec = {
+                                    if (!reduceMotion) {
+                                        fadeIn(animationSpec = KoderaMotion.gentleSpring()) togetherWith
+                                            fadeOut(animationSpec = KoderaMotion.snappySpring())
+                                    } else {
+                                        EnterTransition.None togetherWith ExitTransition.None
                                     }
+                                },
+                                contentKey = { it?.scope?.key },
+                                label = "signedInSurfaceTransition",
+                            ) { targetConversation ->
+                                if (targetConversation != null && onCloseChannel != null) {
+                                    Column(Modifier.fillMaxSize()) {
+                                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                                            ConversationPane(targetConversation)
+                                        }
+                                        VoiceDockSlot()
+                                    }
+                                    return@AnimatedContent
                                 }
-                                WorkspaceTab.PROFILE -> tabState.SaveableStateProvider(WorkspaceTab.PROFILE.name) {
-                                    CompositionLocalProvider(LocalAccountDeletionAttempts provides
-                                        safetyController?.takeIf { onRequestAccountDeletion == null }?.let { it::accountDeletionAttempt }) {
-                                        YouScreen(
-                                            member = presentation.member,
-                                            onRetry = onRetry,
-                                            onCheckAgain = onCheckAgain,
-                                            onSignOut = onSignOut,
-                                            onRequestAccountDeletion = deletionSubmit,
-                                            onSignOutWorkspace = onSignOutWorkspace
-                                                ?.takeIf { workspace is WorkspaceViewState.Loaded }
-                                                ?.let { signOutWorkspace ->
-                                                    { signOutWorkspace(presentation.workspace.snapshot.organisationId) }
-                                                },
-                                            workspaceSignOutNotice = workspaceSignOutNotice,
-                                            onDiagnostics = { router.openDiagnostics() },
-                                        )
+                                Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
+                                    Column(modifier = Modifier.fillMaxSize()) {
+                                        Box(
+                                            modifier = Modifier.weight(1f).fillMaxWidth()
+                                                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                                                .imePadding(),
+                                            contentAlignment = Alignment.TopCenter,
+                                        ) {
+                                            ActiveTabContent(constrainDocumentWidth = true)
+                                        }
+                                        VoiceDockSlot()
+                                        WorkspaceNavigationBar(selected = selectedTab, onSelect = ::selectTab)
                                     }
                                 }
                             }
                         }
-                        if (voiceCall.isActive) {
-                            VoiceCallBar(
-                                snapshot = voiceCall,
-                                onExpand = { voiceSheetOpen = true },
-                                onToggleMute = onToggleVoiceMute,
-                                onCycleAudioRoute = { onSelectVoiceAudioRoute(nextVoiceAudioRoute(voiceCall)) },
-                                onLeave = onLeaveVoiceChannel,
+                        AdaptiveLayoutMode.MEDIUM -> {
+                            val railSpaces = if (spaces.isNotEmpty()) spaces else listOf(
+                                KnownSpace(
+                                    organisationId = presentation.workspace.snapshot.organisationId,
+                                    slug = "workspace",
+                                    name = presentation.member.organisation ?: stringResource(R.string.workspace_title),
+                                    issuer = activeSpaceIssuer.orEmpty(),
+                                    realm = "",
+                                )
                             )
-                        } else if (voiceCall.phase == VoiceSessionPhase.ENDED && voiceCall.problem != null) {
-                            VoiceCallEndedBanner(
-                                snapshot = voiceCall,
-                                onDismiss = onDismissVoiceEndedNotice,
-                                modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
-                            )
+                            val effectiveActiveKey = activeSpaceKey ?: railSpaces.firstOrNull()?.spaceKey
+                            Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
+                                Column(modifier = Modifier.fillMaxSize().testTag("adaptive_medium_shell")) {
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                                            .imePadding(),
+                                    ) {
+                                        if (conversationTarget != null && onCloseChannel != null) {
+                                            // Medium tablet 2-pane when conversation open: List + Conversation detail
+                                            Column(
+                                                modifier = Modifier
+                                                    .width(280.dp)
+                                                    .fillMaxHeight()
+                                                    .testTag("medium_list_pane"),
+                                            ) {
+                                                Box(Modifier.weight(1f).fillMaxWidth()) {
+                                                    ActiveTabContent(constrainDocumentWidth = false)
+                                                }
+                                                WorkspaceNavigationBar(selected = selectedTab, onSelect = ::selectTab)
+                                            }
+                                            VerticalDivider(color = palette.borderSoft)
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                                    .testTag("conversation_detail_pane"),
+                                            ) {
+                                                ConversationPane(conversationTarget)
+                                            }
+                                        } else {
+                                            // Medium tablet 2-pane default: Space Rail (64.dp) + active tab list
+                                            SpaceRail(
+                                                spaces = railSpaces,
+                                                activeSpaceKey = effectiveActiveKey,
+                                                onSelectSpace = { onSelectSpace?.invoke(it) },
+                                                onJoinSpace = onJoinSpace,
+                                                width = 64.dp,
+                                            )
+                                            VerticalDivider(color = palette.borderSoft)
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                                    .testTag("medium_list_pane"),
+                                            ) {
+                                                Box(Modifier.weight(1f).fillMaxWidth()) {
+                                                    ActiveTabContent(constrainDocumentWidth = false)
+                                                }
+                                                WorkspaceNavigationBar(selected = selectedTab, onSelect = ::selectTab)
+                                            }
+                                        }
+                                    }
+                                    VoiceDockSlot()
+                                }
+                            }
                         }
-                        WorkspaceNavigationBar(selected = selectedTab, onSelect = ::selectTab)
+                        AdaptiveLayoutMode.EXPANDED -> {
+                            val railSpaces = if (spaces.isNotEmpty()) spaces else listOf(
+                                KnownSpace(
+                                    organisationId = presentation.workspace.snapshot.organisationId,
+                                    slug = "workspace",
+                                    name = presentation.member.organisation ?: stringResource(R.string.workspace_title),
+                                    issuer = activeSpaceIssuer.orEmpty(),
+                                    realm = "",
+                                )
+                            )
+                            val effectiveActiveKey = activeSpaceKey ?: railSpaces.firstOrNull()?.spaceKey
+                            Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
+                                Column(modifier = Modifier.fillMaxSize().testTag("adaptive_expanded_shell")) {
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                                            .imePadding(),
+                                    ) {
+                                        // Pane 1: Space Rail (72.dp)
+                                        SpaceRail(
+                                            spaces = railSpaces,
+                                            activeSpaceKey = effectiveActiveKey,
+                                            onSelectSpace = { onSelectSpace?.invoke(it) },
+                                            onJoinSpace = onJoinSpace,
+                                            width = 72.dp,
+                                        )
+                                        VerticalDivider(color = palette.borderSoft)
+                                        // Pane 2: Channel / DM / Tab List (300.dp)
+                                        Column(
+                                            modifier = Modifier
+                                                .width(300.dp)
+                                                .fillMaxHeight()
+                                                .testTag("expanded_list_pane"),
+                                        ) {
+                                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                                ActiveTabContent(constrainDocumentWidth = false)
+                                            }
+                                            WorkspaceNavigationBar(selected = selectedTab, onSelect = ::selectTab)
+                                        }
+                                        VerticalDivider(color = palette.borderSoft)
+                                        // Pane 3: Conversation detail (weight 1f) or empty-selection prompt
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                                .testTag("conversation_detail_pane"),
+                                        ) {
+                                            if (conversationTarget != null && onCloseChannel != null) {
+                                                ConversationPane(conversationTarget)
+                                            } else {
+                                                SplitViewEmptyConversationPane()
+                                            }
+                                        }
+                                    }
+                                    VoiceDockSlot()
+                                }
+                            }
+                        }
                     }
                 }
             }

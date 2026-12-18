@@ -8,6 +8,8 @@
         <exclude domain="file" path="session" />
         <exclude domain="file" path="session/sign-out-intents" />
         <exclude domain="file" path="session/core-session.bin" />
+        <exclude domain="file" path="session/oidc-issuers" />
+        <exclude domain="file" path="session/known-spaces.bin" />
         <exclude domain="file" path="session/rust-vault.bin" />
         <exclude domain="file" path="session/vault-v2" />
         <exclude domain="file" path="session/vault-device-id.txt" />
@@ -18,6 +20,8 @@
         <exclude domain="file" path="session" />
         <exclude domain="file" path="session/sign-out-intents" />
         <exclude domain="file" path="session/core-session.bin" />
+        <exclude domain="file" path="session/oidc-issuers" />
+        <exclude domain="file" path="session/known-spaces.bin" />
         <exclude domain="file" path="session/rust-vault.bin" />
         <exclude domain="file" path="session/vault-v2" />
         <exclude domain="file" path="session/vault-device-id.txt" />

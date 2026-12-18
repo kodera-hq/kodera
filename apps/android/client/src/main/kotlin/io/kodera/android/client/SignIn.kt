@@ -171,6 +171,23 @@ interface SignInService : AccessTokenProvider {
     fun signOut()
     /** Strict disk cleanup for interrupted sign-out recovery; failures must retain the refusal marker. */
     fun forgetStoredGrantForSignOut() { signOut() }
+    /** True when backed by a per-issuer [OidcSessionStore] (`F7`). */
+    val supportsMultiIssuer: Boolean get() = false
+    /** Underlying per-issuer store when multi-issuer storage is enabled. */
+    val oidcStore: OidcSessionStore? get() = null
+    /**
+     * Hot-switches the active in-memory owner to [issuer]'s stored OIDC grant without wiping any
+     * other stored issuer. Returns null if no usable grant exists for [issuer] (re-auth needed).
+     */
+    fun switchIssuerAccepted(issuer: String): AcceptedOwner? = null
+    /** True if a stored grant currently exists for [issuer]. */
+    fun hasStoredGrant(issuer: String): Boolean = false
+    /** Retires and wipes only [issuer]'s OIDC grant without touching sibling stored issuers. */
+    fun signOutIssuer(issuer: String): Boolean = false
+    /** Wipes every stored issuer grant, key, and local space directory, revoking stored grants. */
+    fun signOutAll() { signOut() }
+    /** Canonical issuers currently holding stored grants on this device. */
+    fun storedIssuers(): Set<String> = emptySet()
     /** Whether a session is held in memory right now. Never blocks, never touches the store. */
     val isSignedIn: Boolean
     /**

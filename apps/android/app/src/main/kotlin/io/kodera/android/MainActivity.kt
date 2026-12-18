@@ -57,6 +57,8 @@ import io.kodera.android.calls.NativeTelecomRuntime
 import io.kodera.android.calls.VoiceRoomTelecomBridge
 import io.kodera.android.client.VoiceCallSnapshot
 import io.kodera.android.client.VoiceCameraState
+import io.kodera.android.entry.EntryStart
+import io.kodera.android.entry.JoinWorkspaceScreen
 import io.kodera.android.entry.OrganisationEntryScreen
 import io.kodera.android.entry.OrganisationEntryViewModel
 import io.kodera.android.entry.SignInPanel
@@ -314,7 +316,13 @@ class MainActivity : ComponentActivity() {
                 CompositionLocalProvider(LocalUiPreferences provides uiPreferences) {
                     val router = rememberAppRouter()
                     var joinPrefillCount by rememberSaveable { mutableIntStateOf(0) }
+                    var joinSpaceOpen by rememberSaveable { mutableStateOf(false) }
                     val loaded = session.workspace as? WorkspaceViewState.Loaded
+                    LaunchedEffect(session.phase) {
+                        if (session.phase !is SessionPhase.SignedIn) {
+                            joinSpaceOpen = false
+                        }
+                    }
                     LaunchedEffect(session.phase, session.navigationFenceId, session.workspace, session.member,
                         session.navigationOrganisationSlug, deepLinkSequence, router.pendingDeepLink) {
                         if (session.phase != SessionPhase.Restoring) {
@@ -377,6 +385,46 @@ class MainActivity : ComponentActivity() {
                     when (session.phase) {
                         SessionPhase.Restoring -> RestoringScreen()
                         is SessionPhase.SignedIn -> {
+                            if (joinSpaceOpen) {
+                                JoinWorkspaceScreen(
+                                    state = model.state,
+                                    signIn = SignInPanel(
+                                        configured = session.signInConfigured,
+                                        canSignIn = session.signInConfigured && !session.spaceReauthInProgress,
+                                        signingIn = session.spaceReauthInProgress,
+                                        cancelling = session.cancellingSignIn,
+                                        developmentIssuer = session.developmentIssuer,
+                                        notice = session.spaceReauthNotice,
+                                    ),
+                                    busyStart = EntryStart.MANUAL,
+                                    onBack = {
+                                        joinSpaceOpen = false
+                                        session.dismissSpaceReauth()
+                                        model.clear()
+                                    },
+                                    onSlugChanged = model::updateSlug,
+                                    onLookup = { model.lookup(session::dismissSpaceReauth) },
+                                    onClear = model::clear,
+                                    onCancel = model::cancelLookup,
+                                    onSelect = model::select,
+                                    onSignIn = { issuer, organisationId, organisationSlug ->
+                                        session.signInAdditionalSpace(
+                                            issuer = issuer,
+                                            organisationId = organisationId,
+                                            organisationSlug = organisationSlug,
+                                            onSuccess = {
+                                                joinSpaceOpen = false
+                                                model.clear()
+                                            },
+                                        )
+                                    },
+                                    onCancelSignIn = session::cancelSignIn,
+                                    onSelectRecent = { model.selectRecentWorkspace(it, session::dismissSpaceReauth) },
+                                    onClearRecents = model::clearRecentWorkspaces,
+                                    signOutFinishing = session.signOutFinishing,
+                                    onSignOutRetry = session::retrySignOuts,
+                                )
+                            } else {
                             key(session.navigationFenceId) {
                                 val proximityTextChannel = session.proximityTextChannel
                                 SignedInScreen(
@@ -428,7 +476,31 @@ class MainActivity : ComponentActivity() {
                                     onDismissPendingInvite = session::dismissPendingInvite,
                                     cachedSearchMessages = session.cachedSearchMessages,
                                     isScopePlaintextSearchAllowed = session::isScopePlaintextSearchAllowed,
+                                    spaces = session.knownSpaces,
+                                    activeSpaceKey = session.activeSpaceKey,
+                                    activeSpaceIssuer = session.activeSpaceIssuer,
+                                    onSelectSpace = session::requestSwitchSpace,
+                                    onJoinSpace = {
+                                        model.clear()
+                                        session.dismissSpaceReauth()
+                                        joinSpaceOpen = true
+                                    },
+                                    pendingSpaceSwitchConfirmation = session.pendingSpaceSwitchConfirmation,
+                                    onConfirmLeaveCallAndSwitch = session::confirmLeaveCallAndSwitchSpace,
+                                    onCancelSpaceSwitch = session::cancelPendingSpaceSwitch,
+                                    pendingSpaceReauth = session.pendingSpaceReauth,
+                                    spaceReauthInProgress = session.spaceReauthInProgress,
+                                    spaceReauthNotice = session.spaceReauthNotice,
+                                    onSignInSpaceReauth = { space ->
+                                        session.signInAdditionalSpace(
+                                            issuer = space.issuer,
+                                            organisationId = space.organisationId,
+                                            organisationSlug = space.slug,
+                                        )
+                                    },
+                                    onDismissSpaceReauth = session::dismissSpaceReauth,
                                 )
+                            }
                             }
                         }
                         else -> Column(Modifier.fillMaxSize().background(LocalKoderaPalette.current.page)) {
