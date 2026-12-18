@@ -566,13 +566,18 @@ class SessionController internal constructor(
     private val pendingFailedIssuerOidcCleanups = linkedSetOf<String>()
     /** Dedicated issuers whose Matrix KDV2 vault retirement failed (canonicalIssuer -> orgIds). */
     private val pendingFailedIssuerVaultCleanups = LinkedHashMap<String, MutableSet<String>>()
+    /** True when remote sign-out intent replay is still incomplete or unreadable. */
+    private var hasPendingSignOutReplay = false
     private var preferredOrganisationExplicit = false
 
     private fun hasPendingFailedIssuerCleanups(): Boolean =
         pendingFailedIssuerOidcCleanups.isNotEmpty() || pendingFailedIssuerVaultCleanups.isNotEmpty()
 
-    private fun publishSignOutFinishing(complete: Boolean) {
-        signOutFinishing = !complete || pendingWorkspaceSignOuts.isNotEmpty() || hasPendingFailedIssuerCleanups()
+    private fun publishSignOutFinishing(replayComplete: Boolean? = null) {
+        if (replayComplete != null) {
+            hasPendingSignOutReplay = !replayComplete
+        }
+        signOutFinishing = hasPendingSignOutReplay || pendingWorkspaceSignOuts.isNotEmpty() || hasPendingFailedIssuerCleanups()
     }
 
     fun retrySignOuts() {
@@ -651,13 +656,13 @@ class SessionController internal constructor(
                     if (workspaceSignOutNotice == R.string.session_not_wiped) workspaceSignOutNotice = null
                 }
                 val wasFinishing = signOutFinishing
-                publishSignOutFinishing(complete && allIssuersCleaned)
+                publishSignOutFinishing(replayComplete = replayComplete)
                 if (signedOut && recovery?.localComplete == true && recovery.preserveActiveSession &&
                     phase == SessionPhase.SignedOut && service != null) {
                     started = true
                     phase = SessionPhase.Restoring
                     workers.execute { restoreSession(service, recovery) }
-                } else if (complete && allIssuersCleaned && phase is SessionPhase.SignedIn && (wasFinishing ||
+                } else if (complete && allIssuersCleaned && !hasPendingSignOutReplay && phase is SessionPhase.SignedIn && (wasFinishing ||
                     (workspaceMessages as? WorkspaceMessagesState.Failed)?.reason?.let { it != MatrixClientError.ACCESS_ENDED } == true)) retryWorkspace()
             }
         }
@@ -862,6 +867,8 @@ class SessionController internal constructor(
     private var voiceCallTeardownInProgress = false
     /** True when a teardown timed out or threw/rejected and has not yet completed cleanly. */
     private var voiceCallTeardownUnresolved = false
+    /** True once [voiceCallTeardownBarrier]'s completion result has been applied on the main thread. */
+    private var voiceCallTeardownResultApplied = true
     private var voiceCallTeardownBarrier: CompletableFuture<Boolean>? = null
     private var voiceCallTeardownTimeout: Timer? = null
     internal var voiceCallTeardownTimeoutMillis: Long = 10_000L
@@ -1284,14 +1291,15 @@ class SessionController internal constructor(
                         teardownActiveSpaceBeforeEnter()
                         val canonical = canonicalIssuerOf(accepted.session.issuer)
                         if (canonical != null) {
-                            // Fresh reauthentication supersedes any earlier pending cleanup retry for this issuer!
+                            // Fresh reauthentication supersedes any earlier pending cleanup retry for this issuer
+                            // ONLY — never hide an outstanding sign-out intent replay obligation!
                             pendingFailedIssuerOidcCleanups.remove(canonical)
                             pendingFailedIssuerVaultCleanups.remove(canonical)
-                            if (!hasPendingFailedIssuerCleanups()) {
+                            if (!hasPendingFailedIssuerCleanups() && !hasPendingSignOutReplay) {
                                 if (workspaceSignOutNotice == R.string.session_not_wiped) workspaceSignOutNotice = null
                                 if (notice == R.string.session_not_wiped) notice = null
-                                publishSignOutFinishing(true)
                             }
+                            publishSignOutFinishing()
                             if (organisationId != null) {
                                 signedOutSpaceKeys.remove("$canonical|$organisationId")
                             }
@@ -1776,10 +1784,10 @@ class SessionController internal constructor(
                         canonicalIssuerOf(it.session.issuer)?.let { canon ->
                             pendingFailedIssuerOidcCleanups.remove(canon)
                             pendingFailedIssuerVaultCleanups.remove(canon)
-                            if (!hasPendingFailedIssuerCleanups()) {
+                            if (!hasPendingFailedIssuerCleanups() && !hasPendingSignOutReplay) {
                                 if (workspaceSignOutNotice == R.string.session_not_wiped) workspaceSignOutNotice = null
-                                publishSignOutFinishing(true)
                             }
+                            publishSignOutFinishing()
                         }
                         if (!enter(it, refreshFirst = false) && !closed && phase == SessionPhase.SigningIn) leaveEndedSession()
                     }.onFailure { error ->
@@ -1918,7 +1926,7 @@ class SessionController internal constructor(
         if (!runningWorkspaceSignOuts.add(targetSpaceKey)) return
         pendingWorkspaceSignOuts[targetSpaceKey] = PendingWorkspaceSignOut(org, issuerCanonical)
         workspaceSignOutNotice = null
-        publishSignOutFinishing(false)
+        publishSignOutFinishing()
         val organisations = activeMemberProfile?.organisations.orEmpty()
         val spacesSnapshot = knownSpaces.toList()
         val originEpoch = directoryEpoch.get()
@@ -2012,7 +2020,7 @@ class SessionController internal constructor(
                     notice = R.string.session_not_wiped
                     workspaceSignOutNotice = R.string.session_not_wiped
                 }
-                publishSignOutFinishing(complete)
+                publishSignOutFinishing(replayComplete = replayed)
                 if (globalSignOutGeneration.get() != signOutGen) return@execute
                 if (retireDedicatedIssuer && sealed && !shared) {
                     recordRetiredSpaceSaveKey(issuerCanonical, organisationId)
@@ -2205,7 +2213,7 @@ class SessionController internal constructor(
                         }
                         notice = R.string.session_not_wiped
                         workspaceSignOutNotice = R.string.session_not_wiped
-                        publishSignOutFinishing(false)
+                        publishSignOutFinishing(replayComplete = if (issuerStillOccupied) false else null)
                     }
                     reconcileControllerWithServiceOwnerOnMain()
                 }
@@ -2292,7 +2300,7 @@ class SessionController internal constructor(
                 if (!ok) {
                     notice = R.string.session_not_wiped
                     workspaceSignOutNotice = R.string.session_not_wiped
-                    publishSignOutFinishing(false)
+                    publishSignOutFinishing()
                 }
                 recordRetiredSpaceSaveKey(issuerCanonical, organisationId)
                 finishDedicatedSpaceSignOutOnMain(
@@ -2344,7 +2352,7 @@ class SessionController internal constructor(
                 if (preserveNotWipedNotice || hasPendingFailedIssuerCleanups()) {
                     notice = R.string.session_not_wiped
                     workspaceSignOutNotice = R.string.session_not_wiped
-                    publishSignOutFinishing(false)
+                    publishSignOutFinishing()
                 }
                 return
             }
@@ -4874,7 +4882,16 @@ class SessionController internal constructor(
             voiceRoomAccessClient = null
         }
         val existingBarrier = voiceCallTeardownBarrier
-        if (existingBarrier != null && !existingBarrier.isDone) {
+        if (existingBarrier != null && (!existingBarrier.isDone || !voiceCallTeardownResultApplied)) {
+            if (existingBarrier.isDone && existingBarrier.getNow(false) != true) {
+                // Previous barrier already completed FALSE on mediaExecutor before its main-thread
+                // callback ran: latch unresolved immediately and NEVER overwrite the barrier!
+                voiceCallTeardownUnresolved = true
+                voiceCallTeardownInProgress = true
+                spaceReauthNotice = R.string.voice_call_error_unavailable
+                onComplete?.invoke(false)
+                return
+            }
             if (onComplete != null) awaitVoiceCallTeardown(onComplete)
             return
         }
@@ -4889,6 +4906,7 @@ class SessionController internal constructor(
         if (session == null) {
             voiceCallTeardownInProgress = voiceCallTeardownUnresolved
             voiceCallTeardownBarrier = null
+            voiceCallTeardownResultApplied = true
             if (clearSessionContext) {
                 voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
             }
@@ -4898,6 +4916,7 @@ class SessionController internal constructor(
         val barrier = CompletableFuture<Boolean>()
         val callerSettled = java.util.concurrent.atomic.AtomicBoolean(false)
         voiceCallTeardownInProgress = true
+        voiceCallTeardownResultApplied = false
         voiceCallTeardownBarrier = barrier
         val timeoutMs = voiceCallTeardownTimeoutMillis
         if (timeoutMs > 0L) {
@@ -4930,6 +4949,7 @@ class SessionController internal constructor(
                     if (voiceCallTeardownBarrier === barrier) {
                         voiceCallTeardownTimeout?.cancel()
                         voiceCallTeardownTimeout = null
+                        voiceCallTeardownResultApplied = true
                         if (ok) {
                             voiceCallTeardownBarrier = null
                             voiceCallTeardownInProgress = false
@@ -4966,6 +4986,7 @@ class SessionController internal constructor(
             voiceCallTeardownTimeout = null
             if (voiceCallTeardownBarrier === barrier) {
                 voiceCallTeardownBarrier = null
+                voiceCallTeardownResultApplied = true
                 voiceCallTeardownInProgress = voiceCallTeardownUnresolved
             }
             if (callerSettled.compareAndSet(false, true)) {
@@ -6669,10 +6690,12 @@ class SessionController internal constructor(
         voiceCallTeardownBarrier = null
         voiceCallTeardownInProgress = false
         voiceCallTeardownUnresolved = false
+        voiceCallTeardownResultApplied = true
         directoryHydrationBlocked = false
         directoryHydrated = false
         pendingFailedIssuerOidcCleanups.clear()
         pendingFailedIssuerVaultCleanups.clear()
+        hasPendingSignOutReplay = false
         preferredOrganisationExplicit = false
         globalSignOutGeneration.incrementAndGet()
         spaceTransitionSeq.incrementAndGet()

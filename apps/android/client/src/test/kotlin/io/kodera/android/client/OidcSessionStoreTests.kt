@@ -881,4 +881,101 @@ class OidcSessionStoreTests {
             assertTrue("Fresh Beta grant stays stored", delegate.hasStoredGrant(issuerBeta))
         }
     }
+
+    @Test fun switchIssuerAbortsOnTransientDirectoryReadFencesPostRenameAndRejectsStaleOwnerAfterThirdSignIn() {
+        // (a) R7-02: One-shot transient directory read failure during Phase 3 snapshot aborts BEFORE mutating!
+        run {
+            val delegate = InMemoryOidcSessionStore()
+            var failNextCheckedLoad = false
+            var setActiveCalls = 0
+            val store = object : OidcSessionStore by delegate {
+                override fun loadKnownSpacesChecked(): KnownSpaceDirectoryLoad {
+                    if (failNextCheckedLoad) {
+                        failNextCheckedLoad = false
+                        return KnownSpaceDirectoryLoad.TransientFailure(TokenStoreException("keystore busy", isTransient = true))
+                    }
+                    return delegate.loadKnownSpacesChecked()
+                }
+                override fun setActiveIssuer(issuer: String?) {
+                    setActiveCalls++
+                    delegate.setActiveIssuer(issuer)
+                }
+            }
+            val service = KoderaSignInService(config, store, FakeBackend())
+            service.signInAccepted(issuerBeta)
+            val commOwner = service.signInAccepted(issuerCommunity)
+            val orgId = "11111111-1111-4111-8111-111111111111"
+            delegate.saveKnownSpaces(delegate.loadKnownSpaces().copy(activeIssuer = issuerCommunity, activeOrganisationId = orgId))
+
+            setActiveCalls = 0
+            failNextCheckedLoad = true
+            var calls = 0
+            assertNull(service.switchIssuerAccepted(issuerBeta) { calls++; calls < 4 })
+            assertEquals("setActiveIssuer must NOT be called when directory snapshot failed transiently", 0, setActiveCalls)
+            assertEquals("Persistent activeIssuer stays Community", issuerCommunity, delegate.loadKnownSpaces().activeIssuer)
+            assertEquals("Persistent activeOrganisationId stays intact", orgId, delegate.loadKnownSpaces().activeOrganisationId)
+            assertEquals(commOwner, service.captureAcceptedOwner())
+
+            // Post-rename failure in setActiveIssuer (mutated disk then threw) MUST restore previous pointer!
+            var failPostRenameSetActive = true
+            val postRenameStore = object : OidcSessionStore by delegate {
+                override fun setActiveIssuer(issuer: String?) {
+                    delegate.setActiveIssuer(issuer)
+                    if (failPostRenameSetActive && issuer == issuerBeta) {
+                        failPostRenameSetActive = false
+                        throw TokenStoreException("post-rename fsync failed", isTransient = true)
+                    }
+                }
+            }
+            val service2 = KoderaSignInService(config, postRenameStore, FakeBackend())
+            service2.restoreAccepted()
+            assertNull(service2.switchIssuerAccepted(issuerBeta))
+            assertEquals("Post-rename setActiveIssuer failure restored activeIssuer", issuerCommunity, delegate.loadKnownSpaces().activeIssuer)
+            assertEquals("Post-rename setActiveIssuer failure restored activeOrganisationId", orgId, delegate.loadKnownSpaces().activeOrganisationId)
+        }
+
+        // (b) R7-03: Suspended Community -> Beta switch resumes AFTER a 3rd-issuer Gamma sign-in ->
+        // rejected cleanly WITHOUT retiring the live Gamma owner!
+        run {
+            val issuerGamma = "$issuerOrigin/realms/gamma-sa"
+            val store = InMemoryOidcSessionStore()
+            val subEntered = CountDownLatch(1)
+            val releaseSub = CountDownLatch(1)
+            var pauseBetaSub = false
+            val backend = object : AuthorizationBackend {
+                override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                    StoredGrant(issuer.issuer, "grant-${issuer.realm}")
+                override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) = FreshToken("tok", grant)
+                override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+                override fun authenticatedSubject(grant: StoredGrant): String {
+                    if (pauseBetaSub && grant.issuer == issuerBeta) {
+                        pauseBetaSub = false
+                        subEntered.countDown()
+                        assertTrue(releaseSub.await(5, TimeUnit.SECONDS))
+                    }
+                    return "sub-${grant.state}"
+                }
+            }
+            val service = KoderaSignInService(config, store, backend)
+            service.signInAccepted(issuerBeta)
+            service.signInAccepted(issuerCommunity)
+            pauseBetaSub = true
+            val staleSwitchRef = AtomicReference<AcceptedOwner?>(null)
+            val tSwitch = Thread { staleSwitchRef.set(service.switchIssuerAccepted(issuerBeta)) }
+            tSwitch.start()
+            assertTrue(subEntered.await(5, TimeUnit.SECONDS))
+
+            // While Community -> Beta switch is suspended off-lock, user signs into 3rd issuer Gamma!
+            val gammaOwner = service.signInAccepted(issuerGamma)
+            assertEquals(issuerGamma, gammaOwner.session.issuer)
+
+            releaseSub.countDown()
+            tSwitch.join(5_000)
+
+            assertNull("Stale Community->Beta switch rejected after 3rd-issuer sign-in", staleSwitchRef.get())
+            assertFalse("Live 3rd-issuer Gamma owner must NOT be retired", gammaOwner.isRetired)
+            assertEquals("Gamma remains active owner", gammaOwner, service.captureAcceptedOwner())
+            assertEquals("Active pointer stays Gamma", issuerGamma, store.activeIssuer())
+        }
+    }
 }

@@ -2979,4 +2979,211 @@ class MultiSpaceControllerTests {
             controller.close()
         }
     }
+
+    @Test fun secondLeaveBeforeFailedBarrierMainCallbackRunsStillBlocksWorkspaceSwitch() {
+        val store = InMemoryOidcSessionStore()
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, TestBackend())
+        val immediate = Executor { it.run() }
+
+        val disconnectFailed = java.util.concurrent.CountDownLatch(1)
+        val throwingMediaEngine = object : VoiceMediaEngine {
+            override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult =
+                VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+            override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+            override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+            override fun disconnect(handle: Any) {
+                try {
+                    throw IllegalStateException("disconnect threw before main callback")
+                } finally {
+                    disconnectFailed.countDown()
+                }
+            }
+        }
+        val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+        val mainTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+        val mainArrived = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+        val mainExec = Executor {
+            mainTasks.add(it)
+            mainArrived.get()?.countDown()
+        }
+        fun drainMain() {
+            while (true) {
+                val next = mainTasks.poll() ?: break
+                next.run()
+            }
+        }
+        fun awaitMainCondition(description: String, condition: () -> Boolean) {
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                mainArrived.set(latch)
+                drainMain()
+                if (condition()) {
+                    mainArrived.set(null)
+                    return
+                }
+                val remaining = (deadline - System.nanoTime()).coerceAtLeast(1L)
+                latch.await(remaining, java.util.concurrent.TimeUnit.NANOSECONDS)
+            }
+            mainArrived.set(null)
+            org.junit.Assert.fail("Timed out waiting for $description")
+        }
+        val testMainThread = Thread.currentThread()
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = mainExec,
+            onMainThread = { Thread.currentThread() === testMainThread },
+            workers = immediate,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            voiceMediaEngine = throwingMediaEngine,
+            voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            drainMain()
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            drainMain()
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+            drainMain()
+            val commSpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+            val betaSpace = controller.knownSpaces.first { it.organisationId == orgBeta.id }
+            controller.requestSwitchSpace(commSpace)
+            drainMain()
+
+            controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+            awaitMainCondition("voice call connected") {
+                controller.voiceCallSnapshot.isActive && controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+            }
+
+            // 1. Trigger leaveVoiceChannel() -> disconnect throws -> wait until barrier completes FALSE
+            //    and its main-thread callback is queued (DO NOT drainMain yet!).
+            val callbackQueued = java.util.concurrent.CountDownLatch(1)
+            mainArrived.set(callbackQueued)
+            controller.leaveVoiceChannel()
+            assertTrue("Disconnect attempted", disconnectFailed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Barrier main-thread callback queued", callbackQueued.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            mainArrived.set(null)
+
+            // 2. BEFORE draining the queued failure callback, invoke a 2nd leaveVoiceChannel()!
+            //    It MUST NOT overwrite the failed barrier or clear voiceCallTeardownInProgress!
+            controller.leaveVoiceChannel()
+
+            // 3. Now drain all queued main-thread callbacks and attempt workspace switch -> MUST STAY BLOCKED!
+            drainMain()
+            controller.requestSwitchSpace(betaSpace)
+            drainMain()
+            assertEquals(
+                "Workspace switch stays blocked after 2nd leave raced failed barrier main callback",
+                issuerCommunity,
+                (controller.phase as SessionPhase.SignedIn).session.issuer,
+            )
+            assertEquals(io.kodera.android.R.string.voice_call_error_unavailable, controller.spaceReauthNotice)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test fun replacementSignInNeverHidesPendingSignOutIntentReplayUntilReplaySucceeds() {
+        val delegate = InMemoryOidcSessionStore()
+        var failBetaOidcWipe = false
+        val store = object : OidcSessionStore by delegate {
+            override fun wipe(issuer: String) {
+                if (failBetaOidcWipe && issuer == issuerBeta) {
+                    throw io.kodera.android.client.TokenStoreException("transient oidc wipe failure", isTransient = true)
+                }
+                delegate.wipe(issuer)
+            }
+        }
+        val root = Files.createTempDirectory("kodera-replay-banner-preserved").toFile()
+        val sessionDir = SessionStorage.sessionDirectory(root)
+        val intentBackingKey = SoftwareKeys()
+        var failIntentStoreRead = false
+        val flakyIntentKeys = object : SessionKeys {
+            override fun existing() = if (failIntentStoreRead) throw java.security.GeneralSecurityException("intent keystore locked") else intentBackingKey.existing()
+            override fun getOrCreate() = intentBackingKey.getOrCreate()
+            override fun destroy() = intentBackingKey.destroy()
+        }
+        var httpOnline = false
+        val exchangeClient = MatrixSessionExchangeClient(
+            httpStub = MatrixHttpStub {
+                if (httpOnline) io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray())
+                else throw java.io.IOException("offline")
+            },
+            clockMillis = { 0L },
+            sleep = { _, _ -> },
+            jitter = { 0.0 },
+        )
+        val intents = SignOutIntentStore(
+            directory = SessionStorage.signOutDirectory(root),
+            keys = flakyIntentKeys,
+            client = exchangeClient,
+        )
+        val vault = RustSessionVault(
+            directory = SessionStorage.vaultV2Directory(root),
+            issuerKeys = { SoftwareKeys() },
+            legacyFile = SessionStorage.rustVaultFile(root),
+            legacyKeys = SoftwareKeys(),
+            sync = {},
+        )
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, TestBackend())
+        val immediate = Executor { it.run() }
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediate,
+            onMainThread = { true },
+            workers = immediate,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            rustSessionVault = vault,
+            sessionStateDir = sessionDir,
+            signOutIntents = intents,
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+
+            // Seed a pending sign-out intent and make the intent store transiently unreadable + fail Beta OIDC wipe.
+            intents.seal(SignOutIntent(issuerBeta, "sub-beta", url(ConnectionPolicy.HTTPS, "beta-corp.kodera.test"), "beta-corp.kodera.test", null, null, "tok-b"))
+            failBetaOidcWipe = true
+            failIntentStoreRead = true
+            controller.signOutWorkspace(orgBeta.id, issuerBeta)
+            assertTrue("signOutFinishing visible when replay and OIDC cleanup failed", controller.signOutFinishing)
+
+            // OIDC storage recovers while intent store STILL fails reads -> user reauthenticates Beta!
+            // Replacement sign-in clears Beta's OIDC cleanup obligation ONLY, NEVER hiding the pending replay banner!
+            failBetaOidcWipe = false
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+            assertEquals(issuerBeta, (controller.phase as SessionPhase.SignedIn).session.issuer)
+            assertTrue("signOutFinishing MUST remain true across replacement sign-in while replay is pending", controller.signOutFinishing)
+
+            // Once intent store recovers and HTTP is online, controller.retrySignOuts() replays cleanly and clears banner!
+            failIntentStoreRead = false
+            httpOnline = true
+            controller.retrySignOuts()
+            assertFalse("signOutFinishing clears once replay succeeds cleanly", controller.signOutFinishing)
+        } finally {
+            controller.close()
+            root.deleteRecursively()
+        }
+    }
 }

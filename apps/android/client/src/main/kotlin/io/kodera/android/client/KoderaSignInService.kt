@@ -540,9 +540,10 @@ class KoderaSignInService private constructor(
         val targetCanonical = canonicalIssuerOrNull(targetAdmitted.issuer) ?: return null
         val startedGlobalRetirement = globalRetirementGeneration.get()
 
-        // Phase 1: Load candidate grant under [lock] and release ALL monitors BEFORE calling
-        // backend.authenticatedSubject() so concurrent readers like hasStoredGrant() never block!
-        val candidateGrant: StoredGrant = synchronized(lock) {
+        // Phase 1: Load candidate grant and capture (originalOwner, originalGeneration) under [lock],
+        // then release ALL monitors BEFORE calling backend.authenticatedSubject() so concurrent
+        // readers like hasStoredGrant() never block!
+        val phase1: Triple<StoredGrant, AcceptedOwner?, Long> = synchronized(lock) {
             if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                 return null
             }
@@ -570,17 +571,22 @@ class KoderaSignInService private constructor(
                 runCatching { multi.wipe(targetCanonical) }
                 return null
             }
-            StoredGrant(envelope.first, envelope.second)
+            Triple(StoredGrant(envelope.first, envelope.second), currentOwner, generation)
         }
+        val (candidateGrant, originalOwner, originalGeneration) = phase1
 
         // Phase 2 (no locks held): Resolve authenticated subject off-monitor.
         val resolvedSub = runCatching { backend.authenticatedSubject(candidateGrant) }.getOrNull()
 
         // Phase 3: Serialize commit with in-flight refresh (strict lock order: refreshing -> lock)
-        // and revalidate candidate grant, retirement generation, and shouldCommit() atomically.
+        // and revalidate (originalOwner, originalGeneration), candidate grant, retirement
+        // generation, and shouldCommit() atomically.
         return refreshing.withLock {
             synchronized(lock) {
                 if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
+                    return@synchronized null
+                }
+                if (acceptedOwner !== originalOwner || generation != originalGeneration) {
                     return@synchronized null
                 }
                 retryPendingRetireIssuersLocked(multi)
@@ -615,20 +621,32 @@ class KoderaSignInService private constructor(
                     return@synchronized null
                 }
                 // Snapshot complete previous active pointer (issuer + organisationId) BEFORE mutating.
-                val previousLoad = try { multi.loadKnownSpacesChecked() } catch (_: TokenStoreException) { null }
-                val previousDir = (previousLoad as? KnownSpaceDirectoryLoad.Loaded)?.directory
+                // Abort immediately on transient read failure so rollback state is ALWAYS known!
+                val previousDir: KnownSpaceDirectory? = when (val previousLoad = try {
+                    multi.loadKnownSpacesChecked()
+                } catch (_: TokenStoreException) {
+                    return@synchronized null
+                }) {
+                    is KnownSpaceDirectoryLoad.TransientFailure -> return@synchronized null
+                    is KnownSpaceDirectoryLoad.Loaded -> previousLoad.directory
+                    KnownSpaceDirectoryLoad.Absent -> null
+                }
                 fun restorePreviousActivePointerLocked() {
-                    if (previousDir != null) {
-                        try {
+                    try {
+                        if (previousDir != null) {
                             multi.restoreActivePointer(previousDir.activeIssuer, previousDir.activeOrganisationId)
-                        } catch (_: TokenStoreException) {
-                            pendingRetireIssuers += targetCanonical
+                        } else {
+                            multi.restoreActivePointer(null, null)
                         }
+                    } catch (_: TokenStoreException) {
+                        pendingRetireIssuers += targetCanonical
                     }
                 }
                 try {
                     multi.setActiveIssuer(targetCanonical)
                 } catch (_: TokenStoreException) {
+                    // Roll back in case setActiveIssuer failed AFTER atomic rename (e.g. post-rename syncDir).
+                    restorePreviousActivePointerLocked()
                     return@synchronized null
                 }
                 if (globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
