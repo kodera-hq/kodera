@@ -720,7 +720,15 @@ public final class VoiceCallSession: VoiceCallObservable {
         }
 
         if phase.isActive {
-            await teardownCall(endReason: .localEnded, preserveMutedChoice: true, finalPhase: .idle, error: nil)
+            let teardownOwned = await teardownCall(
+                endReason: .localEnded,
+                preserveMutedChoice: true,
+                finalPhase: .idle,
+                error: nil
+            )
+            // If another teardown (e.g. Leave or account boundary) superseded this room switch,
+            // do NOT advance generation or resurrect a connection to the new target!
+            guard teardownOwned, !Task.isCancelled else { return }
         }
 
         generation &+= 1
@@ -1222,24 +1230,29 @@ public final class VoiceCallSession: VoiceCallObservable {
         await reconcileVideoSubscriptions()
     }
 
-    /// Synchronously marks PiP active (called from `willStartPictureInPicture`) fenced by call ID.
-    /// Requires a non-nil matching `callId` when activating PiP so stale callbacks can never activate a newer call.
+    /// Synchronously marks PiP active/inactive (called from `willStart` / `stopIfActive`) fenced by call ID.
+    /// Requires a non-nil matching `callId` in BOTH directions so stale or unbound callbacks can never
+    /// mutate another call's PiP state; reconciles remote subscriptions when effective policy diverges.
     public func setPiPActiveSync(_ active: Bool, forCallId callId: UUID? = nil) {
+        guard let callId, callId == activeCallUUID else { return }
         if active {
-            guard let callId, callId == activeCallUUID else { return }
             cancelPiPGrace()
-        } else if let callId, callId != activeCallUUID {
-            return
         }
+        let stateChanged = (isPiPActive != active)
         isPiPActive = active
+        if stateChanged || shouldPauseVideoSubscriptions != isVideoSubscriptionsPaused {
+            let owner = generation
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == owner else { return }
+                await self.reconcileVideoSubscriptions()
+            }
+        }
     }
 
     public func setPiPActive(_ active: Bool, forCallId callId: UUID? = nil) async {
+        guard let callId, callId == activeCallUUID else { return }
         if active {
-            guard let callId, callId == activeCallUUID else { return }
             cancelPiPGrace()
-        } else if let callId, callId != activeCallUUID {
-            return
         }
         let stateChanged = (isPiPActive != active)
         isPiPActive = active
@@ -1251,11 +1264,7 @@ public final class VoiceCallSession: VoiceCallObservable {
     }
 
     public func setPiPAutoStartReady(_ ready: Bool, forCallId callId: UUID? = nil) {
-        if ready {
-            guard let callId, callId == activeCallUUID else { return }
-        } else if let callId, callId != activeCallUUID {
-            return
-        }
+        guard let callId, callId == activeCallUUID else { return }
         isPiPAutoStartReady = ready
     }
 
@@ -1765,21 +1774,32 @@ public final class VoiceCallSession: VoiceCallObservable {
         let handleToDisconnect = activeEngineHandle
         activeEngineHandle = nil
 
-        // Stop local camera before tearing down the room; preserve conservative `lastAppliedCameraOn`
-        // until hardware stop + disconnect complete.
-        if hadCamera, let handle = handleToDisconnect {
-            _ = try? await engine.setCameraEnabled(handle, enabled: false, facing: previousFacing)
+        // Launch camera hardware shutdown concurrently so a blocked/suspended camera op NEVER delays
+        // microphone suppression or transport disconnect! Preserve conservative camera state until done.
+        let cameraStopTask: Task<Bool, Never>? = if hadCamera, let handle = handleToDisconnect {
+            Task { @MainActor [engine] in
+                (try? await engine.setCameraEnabled(handle, enabled: false, facing: previousFacing)) ?? false
+            }
+        } else {
+            nil
         }
 
+        // Immediately suppress outgoing microphone AND disconnect transport independent of camera queue!
+        if handleToDisconnect != nil {
+            try? await engine.setMicrophoneEnabled(false)
+        }
         await engine.disconnect(handle: handleToDisconnect)
-        if generation == teardownOwner {
-            intentionalDisconnect = false
-            isTearingDown = false
-        }
-
         if let callUUID {
             systemBridge.setVoiceRoomVideoActive(callId: callUUID, active: false, cameraActive: false)
             systemBridge.reportEnded(callUUID: callUUID, reason: endReason)
+        }
+
+        // Now wait for camera hardware stop verification before releasing conservative camera state.
+        _ = await cameraStopTask?.value
+
+        if generation == teardownOwner {
+            intentionalDisconnect = false
+            isTearingDown = false
         }
 
         // Handle-bound teardown: if a newer call started while disconnecting, never clobber its state.
@@ -2114,47 +2134,16 @@ public final class VoiceCallSession: VoiceCallObservable {
             isAudioSessionDeactivated = false
             holdOpVersion &+= 1
             guard phase.isActive else { return }
-            let owner = generation
-            let opVersion = micOpVersion
-            let currentHoldVersion = holdOpVersion
-            if isHeld {
-                Task { @MainActor [weak self] in
-                    guard let self, self.generation == owner,
-                          self.holdOpVersion == currentHoldVersion, self.isHeld else { return }
-                    do {
-                        try await self.engine.setAudioPaused(true)
-                    } catch {
-                        guard self.generation == owner else { return }
-                        _ = await self.teardownCall(
-                            endReason: .failed,
-                            preserveMutedChoice: true,
-                            finalPhase: .ended,
-                            error: .microphoneDenied
-                        )
-                    }
-                }
-            } else {
+            if !isHeld {
                 // Resume using member's durable preferredMuted (never temporary suspension isMuted).
                 isMuted = isListenOnly || preferredMuted
-                Task { @MainActor [weak self] in
-                    guard let self, self.generation == owner, self.holdOpVersion == currentHoldVersion,
-                          !self.isHeld, !self.isAudioSessionDeactivated else { return }
-                    try? await self.engine.setAudioPaused(false)
-                    guard self.generation == owner, self.micOpVersion == opVersion,
-                          self.holdOpVersion == currentHoldVersion,
-                          self.phase == .connected, !self.isHeld, !self.isAudioSessionDeactivated else { return }
-                    if !self.preferredMuted && !self.isListenOnly {
-                        do {
-                            try await self.engine.setMicrophoneEnabled(true)
-                        } catch {
-                            guard self.generation == owner, self.micOpVersion == opVersion else { return }
-                            self.preferredMuted = true
-                            self.isMuted = true
-                            self.errorBanner = .microphoneDenied
-                        }
-                    }
-                }
             }
+            scheduleAudioHoldPolicyReconciliation(
+                owner: generation,
+                opVersion: micOpVersion,
+                holdVersion: holdOpVersion,
+                fromSystem: true
+            )
         case .audioSessionDeactivated:
             isAudioSessionDeactivated = true
             holdOpVersion &+= 1
@@ -2179,22 +2168,12 @@ public final class VoiceCallSession: VoiceCallObservable {
                         )
                     }
                 }
-                Task { @MainActor [weak self] in
-                    guard let self, self.generation == owner,
-                          self.holdOpVersion == currentHoldVersion,
-                          self.isAudioSessionDeactivated || self.isHeld else { return }
-                    do {
-                        try await self.engine.setAudioPaused(true)
-                    } catch {
-                        guard self.generation == owner else { return }
-                        _ = await self.teardownCall(
-                            endReason: .failed,
-                            preserveMutedChoice: true,
-                            finalPhase: .ended,
-                            error: .microphoneDenied
-                        )
-                    }
-                }
+                scheduleAudioHoldPolicyReconciliation(
+                    owner: owner,
+                    opVersion: micOpVersion,
+                    holdVersion: currentHoldVersion,
+                    fromSystem: true
+                )
             }
         case .audioInterruptionBegan:
             applyHoldState(true, fromSystem: false)
@@ -2243,22 +2222,12 @@ public final class VoiceCallSession: VoiceCallObservable {
                     )
                 }
             }
-            Task { @MainActor [weak self] in
-                guard let self, self.generation == owner,
-                      self.holdOpVersion == currentHoldVersion,
-                      self.isHeld || self.isAudioSessionDeactivated else { return }
-                do {
-                    try await self.engine.setAudioPaused(true)
-                } catch {
-                    guard self.generation == owner else { return }
-                    _ = await self.teardownCall(
-                        endReason: .failed,
-                        preserveMutedChoice: true,
-                        finalPhase: .ended,
-                        error: .microphoneDenied
-                    )
-                }
-            }
+            scheduleAudioHoldPolicyReconciliation(
+                owner: owner,
+                opVersion: micOpVersion,
+                holdVersion: currentHoldVersion,
+                fromSystem: fromSystem
+            )
         } else {
             guard isHeld else { return }
             micOpVersion &+= 1
@@ -2275,26 +2244,59 @@ public final class VoiceCallSession: VoiceCallObservable {
             if !fromSystem, let callUUID = activeCallUUID {
                 systemBridge.reportHeld(callUUID: callUUID, held: false)
             }
-            let owner = generation
-            Task { @MainActor [weak self] in
-                guard let self, self.generation == owner, self.holdOpVersion == currentHoldVersion,
-                      !self.isHeld, !self.isAudioSessionDeactivated else { return }
-                try? await self.engine.setAudioPaused(false)
-                guard self.generation == owner, self.micOpVersion == opVersion,
-                      self.holdOpVersion == currentHoldVersion,
-                      self.phase == .connected, !self.isHeld, !self.isAudioSessionDeactivated else { return }
-                if !self.preferredMuted && !self.isListenOnly {
-                    do {
-                        try await self.engine.setMicrophoneEnabled(true)
-                    } catch {
-                        guard self.generation == owner, self.micOpVersion == opVersion else { return }
-                        self.preferredMuted = true
-                        self.isMuted = true
-                        if !fromSystem, let callUUID = self.activeCallUUID {
-                            self.systemBridge.reportMuted(callUUID: callUUID, muted: true)
-                        }
-                        self.errorBanner = .microphoneDenied
+            scheduleAudioHoldPolicyReconciliation(
+                owner: generation,
+                opVersion: opVersion,
+                holdVersion: currentHoldVersion,
+                fromSystem: fromSystem
+            )
+        }
+    }
+
+    /// Reconciles the latest effective audio pause policy (`isHeld || isAudioSessionDeactivated`)
+    /// after EVERY hold/unhold/deactivation/activation transition so interleaved sequences such as
+    /// `hold -> deactivate -> unhold` ALWAYS enforce required audio suppression.
+    private func scheduleAudioHoldPolicyReconciliation(
+        owner: UInt64,
+        opVersion: UInt64,
+        holdVersion: UInt64,
+        fromSystem: Bool
+    ) {
+        Task { @MainActor [weak self] in
+            guard let self, self.generation == owner, self.holdOpVersion == holdVersion else { return }
+            if self.isHeld || self.isAudioSessionDeactivated {
+                do {
+                    try await self.engine.setAudioPaused(true)
+                } catch {
+                    guard self.generation == owner else { return }
+                    _ = await self.teardownCall(
+                        endReason: .failed,
+                        preserveMutedChoice: true,
+                        finalPhase: .ended,
+                        error: .microphoneDenied
+                    )
+                }
+                return
+            }
+
+            try? await self.engine.setAudioPaused(false)
+            guard self.generation == owner,
+                  self.micOpVersion == opVersion,
+                  self.holdOpVersion == holdVersion,
+                  self.phase == .connected,
+                  !self.isHeld,
+                  !self.isAudioSessionDeactivated else { return }
+            if !self.preferredMuted && !self.isListenOnly {
+                do {
+                    try await self.engine.setMicrophoneEnabled(true)
+                } catch {
+                    guard self.generation == owner, self.micOpVersion == opVersion else { return }
+                    self.preferredMuted = true
+                    self.isMuted = true
+                    if !fromSystem, let callUUID = self.activeCallUUID {
+                        self.systemBridge.reportMuted(callUUID: callUUID, muted: true)
                     }
+                    self.errorBanner = .microphoneDenied
                 }
             }
         }

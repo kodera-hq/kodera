@@ -127,16 +127,40 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         needsAnotherSubscriptionReconcile = false
         videoTrackRegistry.clear()
 
-        if let previousHandle {
+        if let previousRoom {
+            if let previousProxy {
+                previousRoom.remove(delegate: previousProxy)
+            }
+            let cleanupProxy: RoomDelegateProxy? = if let prevHandle = previousHandle, let prevDriver = previousDriver {
+                installCleanupDelegate(on: previousRoom, handle: prevHandle, driver: prevDriver)
+            } else {
+                nil
+            }
+            // Immediately suppress mic & disconnect retired transport independent of any blocked camera op.
+            let stopCameraTask: Task<Bool, Never>? = previousHandle.map { prevHandle in
+                Task { @MainActor [cameraCoordinator] in
+                    await cameraCoordinator.stopForTeardown(handle: prevHandle, explicitRoom: previousDriver)
+                }
+            }
+            _ = try? await previousRoom.localParticipant.setMicrophone(enabled: false)
+            await previousRoom.disconnect()
+            if let stopCameraTask {
+                let stopped = await stopCameraTask.value
+                if let cleanupProxy {
+                    previousRoom.remove(delegate: cleanupProxy)
+                }
+                if !stopped {
+                    onEvent?(.cameraShutdownFailed)
+                }
+            } else if let cleanupProxy {
+                previousRoom.remove(delegate: cleanupProxy)
+            }
+        } else if let previousHandle {
             let stopped = await cameraCoordinator.stopForTeardown(handle: previousHandle, explicitRoom: previousDriver)
             if !stopped {
                 onEvent?(.cameraShutdownFailed)
             }
         }
-        if let previousRoom, let previousProxy {
-            previousRoom.remove(delegate: previousProxy)
-        }
-        await previousRoom?.disconnect()
 
         guard activeHandle == handle else {
             throw CancellationError()
@@ -382,11 +406,68 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         let currentProxy = delegateProxy
         let clearingHandle = activeHandle
 
+        resetCallStateForTermination(clearingHandle: clearingHandle)
+        _ = cameraCoordinator.detachActiveConnection(expectedHandle: clearingHandle)
+
+        // Immediately suppress microphone AND disconnect transport independent of any blocked camera FIFO op!
+        if let currentRoom {
+            if let currentProxy {
+                currentRoom.remove(delegate: currentProxy)
+            }
+            let cleanupProxy: RoomDelegateProxy? = if let clearingHandle, let currentDriver {
+                installCleanupDelegate(on: currentRoom, handle: clearingHandle, driver: currentDriver)
+            } else {
+                nil
+            }
+
+            let disconnectTask = Task { @MainActor in
+                _ = try? await currentRoom.localParticipant.setMicrophone(enabled: false)
+                await currentRoom.disconnect()
+            }
+
+            if let clearingHandle {
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        await disconnectTask.value
+                        if let cleanupProxy {
+                            currentRoom.remove(delegate: cleanupProxy)
+                        }
+                        return
+                    }
+                    let stopped = await self.cameraCoordinator.stopForTeardown(
+                        handle: clearingHandle,
+                        explicitRoom: currentDriver
+                    )
+                    await disconnectTask.value
+                    if let cleanupProxy {
+                        currentRoom.remove(delegate: cleanupProxy)
+                    }
+                    if !stopped {
+                        self.onEvent?(.cameraShutdownFailed)
+                    }
+                }
+            } else {
+                await disconnectTask.value
+                if let cleanupProxy {
+                    currentRoom.remove(delegate: cleanupProxy)
+                }
+                return
+            }
+
+            await disconnectTask.value
+        } else if let clearingHandle {
+            let stopped = await cameraCoordinator.stopForTeardown(handle: clearingHandle, explicitRoom: currentDriver)
+            if !stopped {
+                onEvent?(.cameraShutdownFailed)
+            }
+        }
+    }
+
+    private func resetCallStateForTermination(clearingHandle: UUID?) {
         activeHandle = nil
         room = nil
         roomDriver = nil
         delegateProxy = nil
-        _ = cameraCoordinator.detachActiveConnection(expectedHandle: clearingHandle)
         isPausedForHold = false
         isListenOnly = false
         desiredMicEnabled = false
@@ -396,17 +477,24 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         needsAnotherSubscriptionReconcile = false
         videoTrackRegistry.clear(forHandle: clearingHandle)
         stopPathMonitor()
+        #if os(iOS)
+        try? AudioManager.shared.setEngineAvailability(.default)
+        #endif
+    }
 
-        if let clearingHandle {
-            let stopped = await cameraCoordinator.stopForTeardown(handle: clearingHandle, explicitRoom: currentDriver)
-            if !stopped {
-                onEvent?(.cameraShutdownFailed)
+    private func installCleanupDelegate(
+        on retiredRoom: Room,
+        handle: UUID,
+        driver: any CameraDriverRoom
+    ) -> RoomDelegateProxy {
+        let cleanupProxy = RoomDelegateProxy { [weak self] event in
+            guard case .localCameraPublishedOrUnmuted = event else { return }
+            Task { @MainActor [weak self] in
+                self?.cameraCoordinator.handleUnexpectedLocalCameraActivity(handle: handle, room: driver)
             }
         }
-        if let currentRoom, let currentProxy {
-            currentRoom.remove(delegate: currentProxy)
-        }
-        await currentRoom?.disconnect()
+        retiredRoom.add(delegate: cleanupProxy)
+        return cleanupProxy
     }
 
     // MARK: - Subscription Reconciliation
@@ -561,16 +649,22 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                 self.emitVideoFeedsSnapshot(for: activeRoom, expectedHandle: eventHandle)
             }
         case .roomMoved:
-            // Immediately revoke active handle & emit .roomMovedUnexpectedly BEFORE awaiting cleanup!
-            activeHandle = nil
-            self.room = nil
-            self.roomDriver = nil
-            if let proxy = delegateProxy {
-                room.remove(delegate: proxy)
+            // Hard authorization boundary: reset ALL engine call state synchronously so the next call
+            // never inherits held/paused state, swap to a lightweight cleanup-only delegate for late
+            // camera republication, suppress mic immediately, and disconnect transport independently of
+            // the serialized camera queue!
+            let movedProxy = delegateProxy
+            resetCallStateForTermination(clearingHandle: eventHandle)
+            if let movedProxy {
+                room.remove(delegate: movedProxy)
             }
-            self.delegateProxy = nil
-            videoTrackRegistry.clear(forHandle: eventHandle)
-            cameraCoordinator.handleRoomMoved(handle: eventHandle, room: driver)
+            let cleanupProxy = installCleanupDelegate(on: room, handle: eventHandle, driver: driver)
+            Task { @MainActor in
+                _ = try? await room.localParticipant.setMicrophone(enabled: false)
+            }
+            cameraCoordinator.handleRoomMoved(handle: eventHandle, room: driver) {
+                room.remove(delegate: cleanupProxy)
+            }
         case .localCameraPublishedOrUnmuted:
             cameraCoordinator.handleUnexpectedLocalCameraActivity(handle: eventHandle, room: driver)
         case .remoteTrackPublished:

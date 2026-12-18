@@ -19,7 +19,7 @@ internal protocol CameraDriverTrack: AnyObject {
 }
 
 @MainActor
-internal protocol CameraDriverRoom: AnyObject {
+internal protocol CameraDriverRoom: AnyObject, Sendable {
     var isConnected: Bool { get }
     var isCameraEnabled: Bool { get }
     var currentCameraTrack: (any CameraDriverTrack)? { get }
@@ -68,7 +68,9 @@ internal final class CameraLifecycleCoordinator {
     private var isFlipInFlight = false
     private var currentFacing: VoiceCameraFacing = .front
     private var cameraIntentVersion: UInt64 = 0
-    private var retainedTracksByHandle: [UUID: any CameraDriverTrack] = [:]
+    /// Retains ALL distinct physical camera tracks per connection handle (keyed by track ObjectIdentifier)
+    /// so every published/leaked/replaced track is individually verified stopped before release.
+    private var retainedTracksByHandle: [UUID: [ObjectIdentifier: any CameraDriverTrack]] = [:]
     private var operationTail: Task<Void, Never>?
 
     init(deviceResolver: any CameraDeviceResolver) {
@@ -77,7 +79,17 @@ internal final class CameraLifecycleCoordinator {
 
     var currentCameraFacing: VoiceCameraFacing { currentFacing }
     var isCameraDesiredOn: Bool { desiredCameraEnabled }
-    var hasUnverifiedRetainedTrack: Bool { !retainedTracksByHandle.isEmpty }
+    var hasUnverifiedRetainedTrack: Bool {
+        retainedTracksByHandle.values.contains { !$0.isEmpty }
+    }
+
+    private func retainTrack(_ track: any CameraDriverTrack, for handle: UUID) {
+        retainedTracksByHandle[handle, default: [:]][track.trackIdentifier] = track
+    }
+
+    private func hasUnverifiedTracksForOtherHandle(_ handle: UUID) -> Bool {
+        retainedTracksByHandle.contains { $0.key != handle && !$0.value.isEmpty }
+    }
 
     func bindConnection(handle: UUID, room: any CameraDriverRoom, listenOnly: Bool, pausedForHold: Bool) {
         activeHandle = handle
@@ -157,7 +169,7 @@ internal final class CameraLifecycleCoordinator {
             return false
         }
         // Refuse to start a new camera if an unverified retained track from a prior connection is still held!
-        if retainedTracksByHandle.keys.contains(where: { $0 != handle }) {
+        if hasUnverifiedTracksForOtherHandle(handle) {
             throw VoiceCameraFailure.shutdownFailed
         }
         cameraIntentVersion &+= 1
@@ -235,25 +247,49 @@ internal final class CameraLifecycleCoordinator {
         return activeHandle == handle && activeRoom === room && room.isConnected
     }
 
-    /// Hard authorization boundary: immediately revokes active handle & emits `.roomMovedUnexpectedly`
-    /// BEFORE waiting for serialized camera cleanup, then stops/disconnects any live/late publication.
-    func handleRoomMoved(handle: UUID, room: any CameraDriverRoom) {
-        guard activeHandle == handle else { return }
+    /// Hard authorization boundary: immediately revokes active handle, emits `.roomMovedUnexpectedly`,
+    /// and initiates `room.disconnectRoom()` IMMEDIATELY and independently of the serialized camera FIFO queue,
+    /// while also running serialized camera shutdown (emitting `.cameraShutdownFailed` if unverified) and
+    /// invoking `onCleanupComplete` only once BOTH disconnect and camera cleanup finish.
+    func handleRoomMoved(
+        handle: UUID,
+        room: any CameraDriverRoom,
+        onCleanupComplete: (@MainActor () -> Void)? = nil
+    ) {
+        guard activeHandle == handle else {
+            onCleanupComplete?()
+            return
+        }
         desiredCameraEnabled = false
         isFlipInFlight = false
+        isPausedForHold = false
+        isListenOnly = false
         cameraIntentVersion &+= 1
         activeHandle = nil
         activeRoom = nil
-        // Emit immediately so session revokes authorization before serialized cleanup awaits!
+        // Emit immediately so session revokes authorization before any await!
         onEvent?(.roomMovedUnexpectedly)
 
+        // Disconnect transport IMMEDIATELY & independently of any blocked camera FIFO op!
+        let disconnectTask = Task { @MainActor in
+            await room.disconnectRoom()
+        }
+
+        // Independently stop/verify any live or late camera tracks on the serialized camera queue.
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            _ = await self.enqueue { [weak self] in
-                guard let self else { return true }
-                let stopped = await self.stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room)
-                await room.disconnectRoom()
-                return stopped
+            guard let self else {
+                await disconnectTask.value
+                onCleanupComplete?()
+                return
+            }
+            let stopped = await self.enqueue { [weak self] in
+                guard let self else { return false }
+                return await self.stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room)
+            }
+            await disconnectTask.value
+            onCleanupComplete?()
+            if !stopped {
+                self.onEvent?(.cameraShutdownFailed)
             }
         }
     }
@@ -367,7 +403,7 @@ internal final class CameraLifecycleCoordinator {
               isStartIntentStillValid(handle: handle, room: room, expectedVersion: expectedVersion) else {
             return false
         }
-        if retainedTracksByHandle.keys.contains(where: { $0 != handle }) {
+        if hasUnverifiedTracksForOtherHandle(handle) {
             throw VoiceCameraFailure.shutdownFailed
         }
 
@@ -407,7 +443,7 @@ internal final class CameraLifecycleCoordinator {
             }
             // If a track somehow started before throwing, retain and verify cleanup!
             if let leaked = room.currentCameraTrack {
-                retainedTracksByHandle[handle] = leaked
+                retainTrack(leaked, for: handle)
                 let stopped = await stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room)
                 if !stopped {
                     throw VoiceCameraFailure.shutdownFailed
@@ -418,7 +454,7 @@ internal final class CameraLifecycleCoordinator {
 
         let localTrack = publishedTrack ?? room.currentCameraTrack
         if let localTrack {
-            retainedTracksByHandle[handle] = localTrack
+            retainTrack(localTrack, for: handle)
         }
 
         // Revalidate AFTER async publish — if superseded during publish, run compensating verified stop!
@@ -463,7 +499,12 @@ internal final class CameraLifecycleCoordinator {
         }
 
         // Route current-handle flip precondition failures through verified shutdown so hardware is never orphaned!
-        guard let ownedTrack = retainedTracksByHandle[handle],
+        let liveTrack = room.currentCameraTrack
+        if let liveTrack {
+            retainTrack(liveTrack, for: handle)
+        }
+        let ownedTrack: (any CameraDriverTrack)? = liveTrack ?? retainedTracksByHandle[handle]?.values.first
+        guard let ownedTrack,
               ownedTrack.confirmedFacing != nil else {
             desiredCameraEnabled = false
             let stopped = await stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room)
@@ -474,20 +515,11 @@ internal final class CameraLifecycleCoordinator {
         }
 
         let targetFacing = currentFacing.toggled
-        let targetDeviceId: String
+        let matchedDeviceId: String?
         do {
-            guard let matched = try await deviceResolver.resolveDeviceId(for: targetFacing) else {
-                desiredCameraEnabled = false
-                let stopped = await stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room, fallbackTrack: ownedTrack)
-                if !stopped {
-                    throw VoiceCameraFailure.shutdownFailed
-                }
-                throw VoiceCameraFailure.facingUnavailable
-            }
-            targetDeviceId = matched
-        } catch let failure as VoiceCameraFailure {
-            throw failure
+            matchedDeviceId = try await deviceResolver.resolveDeviceId(for: targetFacing)
         } catch {
+            // Always run verified camera shutdown on ANY device-lookup error (including VoiceCameraFailure).
             desiredCameraEnabled = false
             let stopped = await stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room, fallbackTrack: ownedTrack)
             if !stopped {
@@ -495,10 +527,18 @@ internal final class CameraLifecycleCoordinator {
             }
             throw error
         }
+        guard let targetDeviceId = matchedDeviceId else {
+            desiredCameraEnabled = false
+            let stopped = await stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room, fallbackTrack: ownedTrack)
+            if !stopped {
+                throw VoiceCameraFailure.shutdownFailed
+            }
+            throw VoiceCameraFailure.facingUnavailable
+        }
 
         // Revalidate after captureDevices() await before touching hardware!
         guard isStartIntentStillValid(handle: handle, room: room, expectedVersion: expectedVersion),
-              retainedTracksByHandle[handle]?.trackIdentifier == ownedTrack.trackIdentifier else {
+              retainedTracksByHandle[handle]?[ownedTrack.trackIdentifier] != nil else {
             let stopped = await stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room, fallbackTrack: ownedTrack)
             if !stopped {
                 throw VoiceCameraFailure.shutdownFailed
@@ -519,7 +559,7 @@ internal final class CameraLifecycleCoordinator {
 
         // Revalidate after flip await!
         guard isStartIntentStillValid(handle: handle, room: room, expectedVersion: expectedVersion),
-              retainedTracksByHandle[handle]?.trackIdentifier == ownedTrack.trackIdentifier else {
+              retainedTracksByHandle[handle]?[ownedTrack.trackIdentifier] != nil else {
             desiredCameraEnabled = false
             let stopped = await stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room, fallbackTrack: ownedTrack)
             if !stopped {
@@ -542,9 +582,11 @@ internal final class CameraLifecycleCoordinator {
         return targetFacing
     }
 
-    /// Retains the physical track reference BEFORE `unpublish(publication:)`, drains `stopCapture()` boundedly,
-    /// and verifies stop from confirmed hardware state (tolerating signaling-only `unpublish` errors on a closed
-    /// transport when hardware capture is positively verified stopped).
+    /// Captures and retains ALL distinct physical tracks for `expectedHandle` (retained + fallback +
+    /// pre-unpublish room track + post-unpublish room track), drains `stopCapture()` boundedly on every
+    /// distinct track, preserves any unverified track for retry cleanup, and verifies stop from positive
+    /// hardware state (tolerating signaling-only `unpublish` errors on closed transports when every track's
+    /// hardware capture is positively verified stopped).
     private func stopOwnedTrackVerified(
         expectedHandle: UUID,
         explicitRoom: (any CameraDriverRoom)?,
@@ -554,13 +596,16 @@ internal final class CameraLifecycleCoordinator {
         let targetRoom: (any CameraDriverRoom)? = explicitRoom ?? (isCurrentHandle ? activeRoom : nil)
 
         // Strictly fence retained track lookup by owning handle so stale handle A NEVER touches handle B!
-        let retainedForHandle = retainedTracksByHandle[expectedHandle]
-
+        var distinctTracks: [ObjectIdentifier: any CameraDriverTrack] = retainedTracksByHandle[expectedHandle] ?? [:]
+        if let fallbackTrack {
+            distinctTracks[fallbackTrack.trackIdentifier] = fallbackTrack
+        }
         // Capture & retain publication's physical track BEFORE calling unpublish(publication:)!
-        let preUnpublishRoomTrack = targetRoom?.currentCameraTrack
-        let physicalTrack: (any CameraDriverTrack)? = retainedForHandle ?? fallbackTrack ?? preUnpublishRoomTrack
-        if let physicalTrack {
-            retainedTracksByHandle[expectedHandle] = physicalTrack
+        if let preUnpublishRoomTrack = targetRoom?.currentCameraTrack {
+            distinctTracks[preUnpublishRoomTrack.trackIdentifier] = preUnpublishRoomTrack
+        }
+        if !distinctTracks.isEmpty {
+            retainedTracksByHandle[expectedHandle] = distinctTracks
         }
 
         var unpublishSignalingError = false
@@ -581,40 +626,48 @@ internal final class CameraLifecycleCoordinator {
             }
         }
 
-        // Also inspect post-unpublish room track if a late track appeared.
-        let postTrack = targetRoom?.currentCameraTrack
-        var tracksToDrain: [any CameraDriverTrack] = []
-        if let physicalTrack {
-            tracksToDrain.append(physicalTrack)
-        }
-        if let postTrack, postTrack.trackIdentifier != physicalTrack?.trackIdentifier {
-            tracksToDrain.append(postTrack)
+        // Also capture any late/replaced post-unpublish room track!
+        if let postTrack = targetRoom?.currentCameraTrack {
+            distinctTracks[postTrack.trackIdentifier] = postTrack
+            retainTrack(postTrack, for: expectedHandle)
         }
 
-        for track in tracksToDrain {
+        var unverifiedTracks: [ObjectIdentifier: any CameraDriverTrack] = [:]
+        for (trackId, track) in distinctTracks {
+            var trackStopErrored = false
             var remainingStops = 8
             while !track.isCapturerStopped && remainingStops > 0 {
                 remainingStops -= 1
                 do {
                     try await track.stopCaptureOnce()
                 } catch {
+                    trackStopErrored = true
                     hardwareStopError = true
                     break
                 }
             }
+            if trackStopErrored || !track.isCapturerStopped || track.isCaptureSessionRunning {
+                unverifiedTracks[trackId] = track
+            }
         }
 
-        // Decide stop verification on positive hardware evidence!
-        let roomStillEnabled = targetRoom?.isCameraEnabled ?? false
-        let anyCapturerStillStarted = tracksToDrain.contains(where: { !$0.isCapturerStopped })
-        let anySessionStillRunning = tracksToDrain.contains(where: { $0.isCaptureSessionRunning })
-        let hadNoTrackEvidenceAndSignalingFailed = tracksToDrain.isEmpty && unpublishSignalingError && (targetRoom?.hasPublishedCameraTrack() ?? false)
+        // Preserve ONLY unverified tracks for retry cleanup; drop individually verified tracks.
+        if unverifiedTracks.isEmpty {
+            retainedTracksByHandle.removeValue(forKey: expectedHandle)
+        } else {
+            retainedTracksByHandle[expectedHandle] = unverifiedTracks
+        }
 
-        if hardwareStopError || roomStillEnabled || anyCapturerStillStarted || anySessionStillRunning || hadNoTrackEvidenceAndSignalingFailed {
+        // Decide stop verification on positive hardware evidence across EVERY distinct physical track!
+        let roomStillEnabled = targetRoom?.isCameraEnabled ?? false
+        let hadNoTrackEvidenceAndSignalingFailed = distinctTracks.isEmpty
+            && unpublishSignalingError
+            && (targetRoom?.hasPublishedCameraTrack() ?? false)
+
+        if hardwareStopError || !unverifiedTracks.isEmpty || roomStillEnabled || hadNoTrackEvidenceAndSignalingFailed {
             return false
         }
 
-        retainedTracksByHandle.removeValue(forKey: expectedHandle)
         if isCurrentHandle {
             desiredCameraEnabled = false
             onEvent?(.feedsNeedRefresh(expectedHandle))

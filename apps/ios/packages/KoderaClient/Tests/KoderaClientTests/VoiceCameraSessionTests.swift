@@ -63,7 +63,9 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
     }
 
     func setMicrophoneEnabled(_ enabled: Bool) async throws {
-        ops.append(.mic(enabled))
+        let op = Op.mic(enabled)
+        ops.append(op)
+        onOp?(op)
         onEvent?(.localMuteChanged(!enabled))
     }
 
@@ -245,7 +247,7 @@ final class VoiceCameraSessionTests: XCTestCase {
     func testCameraStartsOffAndIsNeverCarriedAcrossRoomSwitchOrReconnect() async throws {
         let engine = CameraTestMediaEngine()
         let bridge = CameraTestSystemBridge()
-        let session = makeSession(engine: engine, bridge: bridge, sleepMs: 5)
+        let session = makeSession(engine: engine, bridge: bridge)
 
         await session.join(roomA)
         XCTAssertEqual(session.cameraState, .off)
@@ -270,8 +272,19 @@ final class VoiceCameraSessionTests: XCTestCase {
         await session.flipCamera()
         XCTAssertEqual(session.cameraFacing, .back)
 
-        engine.onEvent?(.disconnected(.connectionLost))
-        try await Task.sleep(nanoseconds: 60_000_000)
+        var reconnectCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .connect = op {
+                reconnectCont?.resume()
+                reconnectCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            reconnectCont = cont
+            engine.onEvent?(.disconnected(.connectionLost))
+        }
+        engine.onOp = nil
+        await waitUntil { session.phase == .connected }
 
         XCTAssertEqual(session.phase, .connected)
         XCTAssertEqual(session.cameraState, .off)
@@ -378,8 +391,19 @@ final class VoiceCameraSessionTests: XCTestCase {
 
         // Order 2: SDK unexpectedly reports unmuted local camera while Kodera expects `.off`
         // (e.g. if background suspension tried to resume capture) -> session fails closed by disconnecting!
-        engine.onEvent?(.unexpectedLocalCameraActive)
-        try await Task.sleep(nanoseconds: 30_000_000)
+        var disconnectCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .disconnect = op {
+                disconnectCont?.resume()
+                disconnectCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            disconnectCont = cont
+            engine.onEvent?(.unexpectedLocalCameraActive)
+        }
+        engine.onOp = nil
+        await waitUntil { session.phase == .ended }
 
         XCTAssertEqual(session.phase, .ended)
         XCTAssertEqual(session.cameraState, .off)
@@ -407,8 +431,19 @@ final class VoiceCameraSessionTests: XCTestCase {
         // 1. Reconnect start (.reconnecting fires for BOTH quick & full reconnects):
         // immediately invalidates permission epoch and shuts down camera BEFORE reconnect completes.
         engine.ops.removeAll()
-        engine.onEvent?(.reconnecting)
-        try await Task.sleep(nanoseconds: 30_000_000)
+        var camOffCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .camera(_, false, _) = op {
+                camOffCont?.resume()
+                camOffCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            camOffCont = cont
+            engine.onEvent?(.reconnecting)
+        }
+        engine.onOp = nil
+        await waitUntil { session.cameraState == .off }
 
         XCTAssertEqual(session.phase, .reconnecting)
         XCTAssertEqual(session.cameraState, .off)
@@ -418,8 +453,18 @@ final class VoiceCameraSessionTests: XCTestCase {
         })
 
         // Reconnect completes -> camera stays OFF and stale pre-reconnect permission context is rejected!
-        engine.onEvent?(.reconnected)
-        try await Task.sleep(nanoseconds: 30_000_000)
+        var micSyncCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .mic = op {
+                micSyncCont?.resume()
+                micSyncCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            micSyncCont = cont
+            engine.onEvent?(.reconnected)
+        }
+        engine.onOp = nil
         XCTAssertEqual(session.phase, .connected)
         XCTAssertEqual(session.cameraState, .off)
         if let preReconnectContext {
@@ -429,22 +474,54 @@ final class VoiceCameraSessionTests: XCTestCase {
 
         // 2. Camera shutdown failure during reconnect emits .cameraShutdownFailed -> fail-closed
         // with .unavailable / .cameraUnavailable (NEVER .microphoneDenied!).
-        engine.onEvent?(.cameraShutdownFailed)
-        try await Task.sleep(nanoseconds: 30_000_000)
+        var failDisconnectCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .disconnect = op {
+                failDisconnectCont?.resume()
+                failDisconnectCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            failDisconnectCont = cont
+            engine.onEvent?(.cameraShutdownFailed)
+        }
+        engine.onOp = nil
+        await waitUntil { session.phase == .ended }
         XCTAssertEqual(session.phase, .ended)
         XCTAssertEqual(session.videoProblem, .cameraUnavailable)
         XCTAssertNotEqual(session.errorBanner, .microphoneDenied)
 
-        // 3. Server-directed room move -> hard authorization boundary: fail-closed disconnect with .forbidden!
+        // 3. Server-directed room move while held -> hard authorization boundary: fail-closed disconnect with .forbidden,
+        // and rejoining afterwards MUST NOT inherit held/muted state!
         await session.join(roomA)
         await session.setCameraEnabled(true)
         XCTAssertEqual(session.cameraState, .on)
-        engine.onEvent?(.roomMovedUnexpectedly)
-        try await Task.sleep(nanoseconds: 30_000_000)
+        bridge.onAction?(.setHeld(true))
+        await waitUntil { session.phase == .held }
+
+        var moveDisconnectCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .disconnect = op {
+                moveDisconnectCont?.resume()
+                moveDisconnectCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            moveDisconnectCont = cont
+            engine.onEvent?(.roomMovedUnexpectedly)
+        }
+        engine.onOp = nil
+        await waitUntil { session.phase == .ended }
 
         XCTAssertEqual(session.phase, .ended)
         XCTAssertEqual(session.cameraState, .off)
         XCTAssertEqual(session.errorBanner, .forbidden)
+
+        // Rejoin after held room-move -> must connect unheld with microphone active!
+        await session.join(roomA)
+        XCTAssertEqual(session.phase, .connected)
+        XCTAssertFalse(session.isMuted)
+        await session.leave()
     }
 
     @MainActor
@@ -489,15 +566,35 @@ final class VoiceCameraSessionTests: XCTestCase {
         engine.suspendFlip = true
         let flipHoldTask = Task { await session.flipCamera() }
         while engine.flipContinuation == nil { await Task.yield() }
-        bridge.onAction?(.setHeld(true))
-        try await Task.sleep(nanoseconds: 20_000_000)
+        var holdPausedCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if op == .audioPaused(true) {
+                holdPausedCont?.resume()
+                holdPausedCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            holdPausedCont = cont
+            bridge.onAction?(.setHeld(true))
+        }
+        engine.onOp = nil
         engine.resumeFlip(.back)
         await flipHoldTask.value
         XCTAssertEqual(session.phase, .held)
         XCTAssertEqual(session.cameraState, .off)
 
-        bridge.onAction?(.setHeld(false))
-        try await Task.sleep(nanoseconds: 20_000_000)
+        var unholdResumedCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if op == .audioPaused(false) {
+                unholdResumedCont?.resume()
+                unholdResumedCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            unholdResumedCont = cont
+            bridge.onAction?(.setHeld(false))
+        }
+        engine.onOp = nil
 
         // Case C: flip -> background -> compensating shutdown keeps camera OFF.
         await session.setCameraEnabled(true)
@@ -682,10 +779,11 @@ final class VoiceCameraSessionTests: XCTestCase {
             sleepMilliseconds: { ms in
                 if ms != 1_000 {
                     await sleepGate.recordSleep(ms: ms)
+                    return
                 }
                 try await Task.sleep(nanoseconds: 1_000_000_000)
             },
-            randomUnit: { 1.0 }
+            randomUnit: { 0.0 } // First reconnect delay is 500ms, strictly distinct from 1000ms elapsed clock!
         )
 
         await session.join(roomA)
@@ -700,10 +798,15 @@ final class VoiceCameraSessionTests: XCTestCase {
         // Suspend leave() inside camera shutdown, then inject a late `.disconnected(.connectionLost)`.
         engine.suspendCameraOff = true
         let leaveTask = Task { await session.leave() }
-        while engine.cameraOffContinuation == nil { await Task.yield() }
+        await waitUntil { engine.cameraOffContinuation != nil }
+
+        // Even while camera shutdown is suspended, mic suppression AND transport disconnect MUST ALREADY have fired!
+        XCTAssertTrue(engine.ops.contains(.mic(false)), "Teardown must suppress mic immediately independent of suspended camera stop")
+        XCTAssertTrue(engine.ops.contains { if case .disconnect = $0 { return true }; return false }, "Teardown must disconnect transport immediately independent of suspended camera stop")
 
         engine.onEvent?(.disconnected(.connectionLost))
         await Task.yield()
+        XCTAssertNotEqual(session.phase, .reconnecting, "Late connectionLost during teardown must never enter .reconnecting")
 
         engine.resumeCameraOff(true)
         await leaveTask.value
@@ -731,10 +834,11 @@ final class VoiceCameraSessionTests: XCTestCase {
             sleepMilliseconds: { ms in
                 if ms != 1_000 {
                     await sleepGate.recordSleep(ms: ms)
+                    return
                 }
                 try await Task.sleep(nanoseconds: 1_000_000_000)
             },
-            randomUnit: { 1.0 }
+            randomUnit: { 0.0 } // First reconnect delay is 500ms, strictly distinct from 1000ms elapsed clock!
         )
 
         await session.join(roomA)
@@ -760,17 +864,102 @@ final class VoiceCameraSessionTests: XCTestCase {
             engine.onEvent?(.disconnected(.connectionLost))
         }
         engine.onOp = nil
-        while session.phase != .ended { await Task.yield() }
+        await waitUntil { session.phase == .ended }
 
         XCTAssertEqual(session.phase, .ended)
         XCTAssertEqual(session.cameraState, .off)
         XCTAssertEqual(session.videoProblem, .cameraUnavailable)
-        XCTAssertFalse(sleepGate.invoked)
+        XCTAssertFalse(sleepGate.invoked, "Unverified camera stop must fail closed BEFORE scheduling reconnect delay")
         let connectCountAfter = engine.ops.filter {
             if case .connect = $0 { return true }
             return false
         }.count
         XCTAssertEqual(connectCountAfter, connectCountBefore)
+    }
+
+    @MainActor
+    func testSupersededRoomSwitchInterruptedByLeaveNeverConnectsTargetRoom() async {
+        let engine = CameraTestMediaEngine()
+        let bridge = CameraTestSystemBridge()
+        let session = makeSession(engine: engine, bridge: bridge)
+
+        await session.join(roomA)
+        await session.setCameraEnabled(true)
+        XCTAssertEqual(session.cameraState, .on)
+        let connectCountBefore = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+
+        // Start switching from roomA -> roomB, suspended inside roomA's camera teardown.
+        engine.suspendCameraOff = true
+        let switchTask = Task { await session.join(roomB) }
+        await waitUntil { engine.cameraOffContinuation != nil }
+
+        // User taps Leave while room switch teardown is suspended -> Leave supersedes room switch!
+        await session.leave()
+        XCTAssertEqual(session.phase, .ended)
+
+        // Release suspended roomA camera teardown -> superseded switchTask MUST abort and NOT connect roomB!
+        engine.resumeCameraOff(true)
+        await switchTask.value
+
+        XCTAssertEqual(session.phase, .ended)
+        XCTAssertNotEqual(session.target?.channelId, roomB.channelId)
+        let connectCountAfter = engine.ops.filter {
+            if case .connect = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(connectCountAfter, connectCountBefore, "Superseded room switch interrupted by leave must never connect target room")
+    }
+
+    @MainActor
+    func testHoldDeactivateUnholdKeepsAudioPausedUntilAudioSessionActivates() async {
+        let engine = CameraTestMediaEngine()
+        let bridge = CameraTestSystemBridge()
+        let session = makeSession(engine: engine, bridge: bridge)
+
+        await session.join(roomA)
+        engine.ops.removeAll()
+
+        // Fire hold -> audioSessionDeactivated -> unhold synchronously before any spawned task executes!
+        var pausedCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if op == .audioPaused(true) {
+                pausedCont?.resume()
+                pausedCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            pausedCont = cont
+            bridge.onAction?(.setHeld(true))
+            bridge.onAction?(.audioSessionDeactivated)
+            bridge.onAction?(.setHeld(false))
+        }
+        engine.onOp = nil
+
+        let pauseOpsAfterUnhold = engine.ops.compactMap { op -> Bool? in
+            if case let .audioPaused(paused) = op { return paused }
+            return nil
+        }
+        XCTAssertEqual(pauseOpsAfterUnhold.last, true, "Unhold while audio session remains deactivated must enforce setAudioPaused(true)")
+        XCTAssertFalse(engine.ops.contains(.mic(true)), "Mic must not resume while audio session is deactivated")
+
+        // Now audio session activates -> audio unpauses and mic resumes cleanly!
+        var micResumedCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if op == .mic(true) {
+                micResumedCont?.resume()
+                micResumedCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            micResumedCont = cont
+            bridge.onAction?(.audioSessionActivated)
+        }
+        engine.onOp = nil
+        XCTAssertEqual(engine.ops.last, .mic(true))
+        await session.leave()
     }
 
     @MainActor
@@ -847,7 +1036,21 @@ final class VoiceCameraSessionTests: XCTestCase {
     func testPiPTeardownResetWillStartOrderingCallIDFencingAndInitialLowDataPause() async throws {
         let engine = CameraTestMediaEngine()
         let bridge = CameraTestSystemBridge()
-        let session = makeSession(engine: engine, bridge: bridge, sleepMs: 15)
+        let graceGate = CameraTestSleepGate()
+        let session = VoiceCallSession(
+            engine: engine,
+            systemBridge: bridge,
+            grantProvider: { _ in
+                RoomGrant(url: URL(string: "wss://community.kodera.example/")!, token: "jwt-pip-order", listenOnly: false)
+            },
+            sleepMilliseconds: { ms in
+                if ms == 400 {
+                    try await graceGate.suspendUntilResumed()
+                } else {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            }
+        )
 
         // Pre-set Low Data Mode BEFORE join -> connect(...) receives startVideoSubscriptionsPaused: true directly!
         await session.setLowDataMode(true)
@@ -876,23 +1079,39 @@ final class VoiceCameraSessionTests: XCTestCase {
         await session.handleAppDidEnterBackground()
         XCTAssertFalse(session.isVideoSubscriptionsPaused)
 
-        // Stale callId callback MUST be ignored.
+        // Nil and mismatched callId deactivation callbacks MUST be ignored in BOTH sync and async paths!
+        session.setPiPActiveSync(false, forCallId: nil)
+        await session.setPiPActive(false, forCallId: nil)
+        session.setPiPActiveSync(false, forCallId: UUID())
         await session.setPiPActive(false, forCallId: UUID())
-        XCTAssertFalse(session.isVideoSubscriptionsPaused)
+        XCTAssertFalse(session.isVideoSubscriptionsPaused, "Nil/mismatched callId deactivation must be ignored")
 
-        // Matching callId PiP stop while backgrounded pauses remote video.
-        await session.setPiPActive(false, forCallId: callAId)
+        // Synchronous deactivation with matching callId while backgrounded MUST reconcile & pause remote video!
+        var syncPauseCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .videoSubscriptionsPaused(_, true) = op {
+                syncPauseCont?.resume()
+                syncPauseCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            syncPauseCont = cont
+            session.setPiPActiveSync(false, forCallId: callAId)
+        }
+        engine.onOp = nil
         XCTAssertTrue(session.isVideoSubscriptionsPaused)
         await session.handleAppWillEnterForeground()
         XCTAssertFalse(session.isVideoSubscriptionsPaused)
 
         // Order B: `.background` fires slightly BEFORE `willStart` while auto-start is ready ->
-        // remote video does NOT pause when `willStart` arrives within the grace window.
+        // remote video does NOT pause when `willStart` cancels the grace window!
         session.setPiPAutoStartReady(true, forCallId: callAId)
         await session.handleAppDidEnterBackground()
         XCTAssertFalse(session.isVideoSubscriptionsPaused)
+        await waitUntil { graceGate.isSuspended }
         session.setPiPActiveSync(true, forCallId: callAId)
-        try await Task.sleep(nanoseconds: 35_000_000)
+        graceGate.resume()
+        await Task.yield()
         XCTAssertFalse(session.isVideoSubscriptionsPaused)
 
         // Teardown synchronously resets PiP state so a subsequent call in roomB does NOT inherit PiP active!
@@ -916,8 +1135,19 @@ final class VoiceCameraSessionTests: XCTestCase {
         XCTAssertEqual(session.cameraState, .on)
         engine.ops.removeAll()
 
-        bridge.onAction?(.setHeld(true))
-        try await Task.sleep(nanoseconds: 30_000_000)
+        var holdPauseCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if op == .audioPaused(true) {
+                holdPauseCont?.resume()
+                holdPauseCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            holdPauseCont = cont
+            bridge.onAction?(.setHeld(true))
+        }
+        engine.onOp = nil
+        await waitUntil { session.cameraState == .off }
 
         XCTAssertEqual(session.phase, .held)
         XCTAssertEqual(session.cameraState, .off)
@@ -941,15 +1171,36 @@ final class VoiceCameraSessionTests: XCTestCase {
         XCTAssertEqual(engine.ops.count, opsBeforeMuteToggle)
         XCTAssertTrue(session.isMuted)
 
-        bridge.onAction?(.setHeld(false))
-        try await Task.sleep(nanoseconds: 30_000_000)
+        var unholdCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if op == .audioPaused(false) {
+                unholdCont?.resume()
+                unholdCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            unholdCont = cont
+            bridge.onAction?(.setHeld(false))
+        }
+        engine.onOp = nil
         XCTAssertEqual(session.phase, .connected)
         XCTAssertEqual(session.cameraState, .off)
 
         await session.setCameraEnabled(true)
         XCTAssertEqual(session.cameraState, .on)
-        engine.onEvent?(.publishPermissionChanged(canPublish: false))
-        try await Task.sleep(nanoseconds: 30_000_000)
+        var listenOnlyCamOffCont: CheckedContinuation<Void, Never>?
+        engine.onOp = { op in
+            if case .camera(_, false, _) = op {
+                listenOnlyCamOffCont?.resume()
+                listenOnlyCamOffCont = nil
+            }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            listenOnlyCamOffCont = cont
+            engine.onEvent?(.publishPermissionChanged(canPublish: false))
+        }
+        engine.onOp = nil
+        await waitUntil { session.cameraState == .off }
 
         XCTAssertTrue(session.isListenOnly)
         XCTAssertEqual(session.cameraState, .off)
@@ -979,10 +1230,16 @@ final class VoiceCameraSessionTests: XCTestCase {
     }
 
     @MainActor
+    private func waitUntil(_ condition: () -> Bool) async {
+        while !condition() {
+            await Task.yield()
+        }
+    }
+
+    @MainActor
     private func makeSession(
         engine: CameraTestMediaEngine,
-        bridge: CameraTestSystemBridge,
-        sleepMs: UInt64 = 1_000
+        bridge: CameraTestSystemBridge
     ) -> VoiceCallSession {
         VoiceCallSession(
             engine: engine,
@@ -990,7 +1247,13 @@ final class VoiceCameraSessionTests: XCTestCase {
             grantProvider: { _ in
                 RoomGrant(url: URL(string: "wss://community.kodera.example/")!, token: "jwt-cam", listenOnly: false)
             },
-            sleepMilliseconds: { _ in try await Task.sleep(nanoseconds: sleepMs * 1_000_000) }
+            sleepMilliseconds: { ms in
+                // Elapsed clock ticks every 1_000 ms; reconnect delays (randomUnit=0.0 -> 500ms) resolve immediately.
+                if ms == 1_000 {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            },
+            randomUnit: { 0.0 }
         )
     }
 }
