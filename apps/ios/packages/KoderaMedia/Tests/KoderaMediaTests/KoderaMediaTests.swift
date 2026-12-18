@@ -853,7 +853,7 @@ final class KoderaMediaTests: XCTestCase {
 
     @MainActor
     func testDisconnectVerifiedReturnsFalseWhenAudioEngineAvailabilityThrows() async {
-        // Codex P1-04: Production LiveKitMediaEngine.disconnectVerified(handle:) must surface audio
+        // Production LiveKitMediaEngine.disconnectVerified(handle:) must surface audio
         // availability errors rather than silently swallowing them with `try?` and returning `true`!
         struct AudioError: Error {}
         final class FailBox { var shouldFail = true }
@@ -872,7 +872,6 @@ final class KoderaMediaTests: XCTestCase {
 
     @MainActor
     func testDisconnectVerifiedAwaitsRetiredHandleTeardownAndPropagatesThrownMicShutdownError() async {
-        // Codex P1-04:
         // 1. A handle retired by `.roomMoved` must have its complete teardown task awaited by
         //    `disconnectVerified(handle:)` so a failing transport/audio/mic stop returns `false`
         //    even after `activeHandle` was cleared.

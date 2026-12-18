@@ -1544,6 +1544,63 @@ extension MatrixRoomAndWakeupTests {
             guard case .transport = error else { return XCTFail("expected a transport failure, found \(error)") }
         }
     }
+
+    func testPushWakeupInboxAcceptsReminderAndSkipsUnknownFutureKinds() async throws {
+        let requester = try makeRequester()
+        let coordinator = PushWakeupCoordinator(requester: requester)
+
+        let inboxJSON = Data(#"""
+        {
+          "data": [
+            {
+              "id": "01935800-0000-7000-8000-000000000411",
+              "kind": "reminder",
+              "resourceId": "\#(Self.channelId)",
+              "createdAt": "2026-12-18T10:00:00Z",
+              "readAt": null
+            },
+            {
+              "id": "01935800-0000-7000-8000-000000000412",
+              "kind": "future_kind_v2",
+              "resourceId": "\#(Self.channelId)",
+              "createdAt": "2026-12-18T10:01:00Z",
+              "readAt": null
+            }
+          ],
+          "has_more": false,
+          "next_cursor": null
+        }
+        """#.utf8)
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [inboxJSON]))
+        let page = try await coordinator.fetchNotificationInbox(limit: 20)
+        XCTAssertEqual(page.items.count, 1)
+        XCTAssertEqual(page.items.first?.kind, .reminder)
+        XCTAssertEqual(page.items.first?.id, "01935800-0000-7000-8000-000000000411")
+
+        // An unknown future kind with malformed fields must still fail closed with .protocolViolation.
+        let malformedFutureJSON = Data(#"""
+        {
+          "data": [
+            {
+              "id": "01935800-0000-7000-8000-000000000413",
+              "kind": "future_kind_v2",
+              "resourceId": "not-a-uuid",
+              "createdAt": "2026-12-18T10:02:00Z",
+              "readAt": null
+            }
+          ],
+          "has_more": false,
+          "next_cursor": null
+        }
+        """#.utf8)
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [malformedFutureJSON]))
+        do {
+            _ = try await coordinator.fetchNotificationInbox(limit: 20)
+            XCTFail("Expected protocolViolation for malformed unknown-kind item")
+        } catch {
+            XCTAssertEqual(error, .protocolViolation)
+        }
+    }
 }
 
 private extension MatrixRoomClient {

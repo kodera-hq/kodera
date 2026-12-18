@@ -867,4 +867,78 @@ class SessionStorageTests {
         }
     }
 
+    @Test fun scopedRetirementPendingFenceVaultMarkersAndKeyRetireSweepSurviveColdRestart() {
+        val root = Files.createTempDirectory("kodera-cold-retire-durability").toFile()
+        try {
+            val issuerA = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/community")
+            val issuerB = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/beta-sa")
+            val orgA = "11111111-1111-4111-8111-111111111111"
+            val hashA = OidcIssuerKey.sha256Hex(issuerA)
+            val hashB = OidcIssuerKey.sha256Hex(issuerB)
+            val backingA = SoftwareKeyRing()
+            val backingB = SoftwareKeyRing()
+            val knownBacking = SoftwareKeyRing()
+            var failDestroyA = true
+            val flakyKeyA = object : SessionKeys {
+                override fun existing() = backingA.existing()
+                override fun getOrCreate() = backingA.getOrCreate()
+                override fun destroy() {
+                    if (failDestroyA) throw java.security.GeneralSecurityException("keystore locked")
+                    backingA.destroy()
+                }
+            }
+            fun openStore() = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { h ->
+                    when (h) {
+                        hashA -> flakyKeyA
+                        hashB -> backingB
+                        else -> SoftwareKeyRing()
+                    }
+                },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = knownBacking,
+            )
+
+            // Process 1: save issuerA + issuerB, then scoped wipe(issuerA) fails on key destruction.
+            val store1 = openStore()
+            store1.saveAndActivate(issuerB, """{"version":1,"issuer":"$issuerB","state":"b-tok"}""".toByteArray())
+            store1.saveAndActivate(issuerA, """{"version":1,"issuer":"$issuerA","state":"a-tok"}""".toByteArray())
+            store1.markPendingVaultRetirement(issuerA, orgA)
+            try {
+                store1.wipe(issuerA)
+                fail("Expected wipe(issuerA) to fail when keystore destroy fails")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+            }
+            assertTrue(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.key-retire").isFile)
+            assertTrue(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.retire").isFile)
+            assertTrue(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.vault-retire").isFile)
+            assertTrue("Sibling issuer B must stay intact", store1.hasStoredGrant(issuerB))
+
+            // Process 2 (cold restart, keystore still locked): pending retirement & vault markers survive!
+            val store2 = openStore()
+            assertEquals(setOf(issuerA), store2.pendingRetireIssuers())
+            assertEquals(mapOf(issuerA to setOf(orgA)), store2.pendingVaultRetirements())
+            assertFalse("Key-retire sweep returns false while keystore is locked", store2.sweepPendingKeyRetires())
+            assertTrue(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.key-retire").isFile)
+
+            // Process 3 (keystore recovers): cold sweep destroys alias A without calling wipeAll(),
+            // and scoped retry clears issuerA markers while preserving sibling issuer B!
+            failDestroyA = false
+            val store3 = openStore()
+            assertTrue("Cold sweep destroys orphaned key alias", store3.sweepPendingKeyRetires())
+            assertEquals("Keystore alias A destroyed by cold sweep", 1, backingA.destroyed)
+            assertFalse(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.key-retire").exists())
+            store3.wipe(issuerA)
+            assertTrue(store3.pendingRetireIssuers().isEmpty())
+            store3.clearPendingVaultRetirement(issuerA)
+            assertTrue(store3.pendingVaultRetirements().isEmpty())
+            assertTrue("Sibling issuer B untouched across cold retirement recovery", store3.hasStoredGrant(issuerB))
+            assertEquals(0, backingB.destroyed)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
 }

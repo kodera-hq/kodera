@@ -744,6 +744,7 @@ class SessionController internal constructor(
                     ?.session?.issuer?.let(::canonicalIssuerOf)
                 if (activeLiveCanon == failedIssuer) {
                     // Freshly reauthenticated on this issuer: do NOT wipe its live vault!
+                    runCatching { svc?.oidcStore?.clearPendingVaultRetirement(failedIssuer) }
                     retriedVaultSucceeded += failedIssuer
                     continue
                 }
@@ -754,6 +755,7 @@ class SessionController internal constructor(
                     }.getOrDefault(false)
                 } else true
                 if (wiped) {
+                    runCatching { svc?.oidcStore?.clearPendingVaultRetirement(failedIssuer) }
                     retriedVaultSucceeded += failedIssuer
                 } else {
                     vaultRetryComplete = false
@@ -1534,6 +1536,9 @@ class SessionController internal constructor(
                             // ONLY — never hide an outstanding sign-out intent replay obligation!
                             pendingFailedIssuerOidcCleanups.remove(canonical)
                             pendingFailedIssuerVaultCleanups.remove(canonical)
+                            spaceTransitionQueue.execute {
+                                runCatching { oidcStore?.clearPendingVaultRetirement(canonical) }
+                            }
                             if (!hasPendingFailedIssuerCleanups() && !hasPendingSignOutReplay) {
                                 if (workspaceSignOutNotice == R.string.session_not_wiped) workspaceSignOutNotice = null
                                 if (notice == R.string.session_not_wiped) notice = null
@@ -1962,9 +1967,21 @@ class SessionController internal constructor(
             space.copy(needsReauth = !owner.hasStoredGrant(space.issuer))
         }.orEmpty()
         val hydratedTombstones = restoredDirectory?.signedOutSpaceKeys.orEmpty()
+        val persistedPendingOidc = runCatching { owner.oidcStore?.pendingRetireIssuers().orEmpty() }.getOrDefault(emptySet())
+        val persistedPendingVault = runCatching { owner.oidcStore?.pendingVaultRetirements().orEmpty() }.getOrDefault(emptyMap())
         val complete = recovery?.complete ?: replaySignOuts(session, grantDefinitelyAbsent = true, fence = fence)
         main.execute {
             if (closed || phase != SessionPhase.Restoring) return@execute
+            if (persistedPendingOidc.isNotEmpty()) {
+                pendingFailedIssuerOidcCleanups.addAll(persistedPendingOidc)
+            }
+            for ((failedIssuer, failedOrgs) in persistedPendingVault) {
+                pendingFailedIssuerVaultCleanups.getOrPut(failedIssuer) { LinkedHashSet() }.addAll(failedOrgs)
+            }
+            if (hasPendingFailedIssuerCleanups()) {
+                notice = R.string.session_not_wiped
+                if (session != null) workspaceSignOutNotice = R.string.session_not_wiped
+            }
             if (directoryReadFailedTransiently) {
                 // Never flatten tombstones or allow automatic /me selection to resurrect a retired
                 // workspace while known-spaces.bin is transiently unreadable.
@@ -2044,6 +2061,9 @@ class SessionController internal constructor(
                         canonicalIssuerOf(it.session.issuer)?.let { canon ->
                             pendingFailedIssuerOidcCleanups.remove(canon)
                             pendingFailedIssuerVaultCleanups.remove(canon)
+                            spaceTransitionQueue.execute {
+                                runCatching { oidcStore?.clearPendingVaultRetirement(canon) }
+                            }
                             if (!hasPendingFailedIssuerCleanups() && !hasPendingSignOutReplay) {
                                 if (workspaceSignOutNotice == R.string.session_not_wiped) workspaceSignOutNotice = null
                             }
@@ -2480,6 +2500,9 @@ class SessionController internal constructor(
                 }
                 if (!issuerStillOccupied) {
                     if (!ownerService.signOutIssuer(target.issuer)) oidcCleanupOk = false
+                    if (!vaultCleanupOk) {
+                        runCatching { ownerService.oidcStore?.markPendingVaultRetirement(targetCanonical, target.organisationId) }
+                    }
                 }
                 main.execute {
                     pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
@@ -2590,6 +2613,9 @@ class SessionController internal constructor(
                 rustSessionVault?.retireAndWipe(owner.session.issuer, listOf(organisationId), synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
             }.onFailure { vaultOk = false }
             if (!ownerService.signOutIssuer(owner.session.issuer)) oidcOk = false
+            if (!vaultOk) {
+                runCatching { ownerService.oidcStore?.markPendingVaultRetirement(issuerCanonical, organisationId) }
+            }
             val ok = vaultOk && oidcOk
             main.execute {
                 pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)

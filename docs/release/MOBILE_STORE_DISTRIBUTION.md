@@ -91,16 +91,18 @@ All store signing keys and upload credentials live exclusively inside the GitHub
 
 ## 4. Android 14+ Foreground Service Play Console Declaration
 
-`apps/android/app/src/main/AndroidManifest.xml` declares `FOREGROUND_SERVICE_PHONE_CALL` and `FOREGROUND_SERVICE_MICROPHONE` for `KoderaConnectionService` (`android.telecom.ConnectionService`). When submitting the **Foreground Service Permissions** form in Google Play Console (`App content -> Foreground service permissions`), enter:
+`apps/android/app/src/main/AndroidManifest.xml` declares `FOREGROUND_SERVICE_PHONE_CALL`, `FOREGROUND_SERVICE_MICROPHONE`, and `FOREGROUND_SERVICE_CAMERA` for `KoderaConnectionService` (`android.telecom.ConnectionService`). When submitting the **Foreground Service Permissions** form in Google Play Console (`App content -> Foreground service permissions`), enter:
 
 - **`FOREGROUND_SERVICE_PHONE_CALL` justification**:
-  > Kodera provides real-time workspace voice channels and incoming workspace calls integrated with Android `ConnectionService` (`MANAGE_OWN_CALLS`). Keeping the active call alive when the member locks the screen or switches apps is core user-initiated call functionality; terminating the service would drop the ongoing voice call.
+  > Kodera provides real-time workspace voice and video channels and incoming workspace calls integrated with Android `ConnectionService` (`MANAGE_OWN_CALLS`). Keeping the active call alive when the member locks the screen or switches apps is core user-initiated call functionality; terminating the service would drop the ongoing call.
 - **`FOREGROUND_SERVICE_MICROPHONE` justification**:
-  > During an active, user-joined workspace voice call, Kodera captures microphone audio (when unmuted by the member) while displaying the persistent Android active-call notification so colleagues continue hearing the speaker when switching to another app or locking the device.
+  > During an active, user-joined workspace voice or video call, Kodera captures microphone audio (when unmuted by the member) while displaying the persistent Android active-call notification so colleagues continue hearing the speaker when switching to another app or locking the device.
+- **`FOREGROUND_SERVICE_CAMERA` justification**:
+  > During an active, user-joined workspace video call, Kodera publishes local camera video only when explicitly toggled on by the member (default off) while the persistent Android active-call notification is visible, and releases camera capture immediately when toggled off or when the call ends.
 - **Video Walkthrough Checklist** (required by Google Play Review for FGS):
   1. Open Kodera on an Android device signed into a test workspace.
-  2. Join an active audio room (or answer a test workspace call) and unmute microphone.
-  3. Swipe home / lock screen to show the persistent Android system call notification while audio continues.
+  2. Join an active voice/video channel (or answer a test workspace call), unmute microphone, and optionally toggle camera on/off.
+  3. Swipe home / lock screen to show the persistent Android system call notification while the active call continues.
   4. Hang up from the notification or in-app dock and show the foreground service stopping immediately.
 
 ---

@@ -109,9 +109,10 @@ Only the separately provisioned `dispatch_push` worker loads native provider cre
   optional `badge`) when `event_id` is present (triggering `UNNotificationServiceExtension` with
   zero plaintext), and `apns-push-type: background` + `apns-priority: 5` + strictly
   `aps: {"content-available": 1}` (no `badge` or `alert`) when `event_id` is absent.
-  **Cross-lane rollout prerequisite:** do not provision live APNs credentials in production until
-  the iOS app bundle (`A4.3b` / `IO4`) ships the localized `"push.new_message"` string key in
-  `Localizable.xcstrings`.
+  **Cross-lane rollout note:** the iOS app bundle (`A4.3b` / `IO4`) ships localized EN/FR
+  `"push.new_message"` and `"push.new_confidential_message"` keys in both `App/Localizable.xcstrings`
+  and `NotificationService/Localizable.xcstrings`; verify the deployed iOS build includes `IO4`
+  before enabling live APNs credentials in production.
 - FCM HTTP v1 (optional): `KODERA_FCM_SERVICE_ACCOUNT_FILE` (bounded `<= 32 KiB`). Exchanges cached
   RS256 OAuth2 tokens outside the cache lock (invalidated on HTTP `401`), sends strictly data-only
   messages (no `notification` block), and classifies `dead` only on explicit structured

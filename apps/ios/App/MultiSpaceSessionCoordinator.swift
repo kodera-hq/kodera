@@ -244,7 +244,7 @@ extension AppSessionModel {
         queue.enqueue(snapshot, expectedBarrier: barrier)
     }
 
-    // MARK: - Shared Retirement-Aware Restoration Prerequisite (Codex P1-02)
+    // MARK: - Shared Retirement-Aware Restoration Prerequisite
 
     /// Shared prerequisite invoked by BOTH foreground `start()` and background `refreshStoredWorkspaces()`
     /// before any `service.restore()` / `service.resume()`. Refuses restoration whenever a global
@@ -266,7 +266,7 @@ extension AppSessionModel {
     // MARK: - Voice Call Teardown Barrier & LeaveCallGuard
 
     /// True whenever an active call, an in-flight teardown, or an unresolved teardown failure must
-    /// gate any space switch, add-space flow, or invite-driven workspace switch (Codex P1-05).
+    /// gate any space switch, add-space flow, or invite-driven workspace switch.
     var requiresLeaveCallGuard: Bool {
         voiceCallSession.isActive
             || isVoiceTeardownInFlight
@@ -340,7 +340,7 @@ extension AppSessionModel {
             pendingLeaveCallSwitch = .switchSpace(space)
             return
         }
-        // Codex P1-03 + Opus P2 #1: Serialize space transitions latest-wins. If a switch is in flight,
+        // Serialize space transitions latest-wins. If a switch is in flight,
         // veto any pre-commit switch via `invalidateTransitions()` and queue `space` to run cleanly
         // after any already-committed service transition reconciles on MainActor (preventing split-brain!).
         if activeSpaceSwitchTask != nil {
@@ -555,7 +555,7 @@ extension AppSessionModel {
 
         switch outcome {
         case let .switched(newSession, resolvedSubject):
-            // Codex P1-03 + Opus P2 #1: The service has ALREADY committed `newSession`. As long as
+            // The service has ALREADY committed `newSession`. As long as
             // global retirement / sign-out / account deletion did NOT race, ALWAYS reconcile MainActor
             // ownership to `newSession` (even if a newer rail tap arrived right after commit) so UI,
             // CoreRequester, and KoderaSignInService can NEVER become split-brained!
@@ -646,7 +646,7 @@ extension AppSessionModel {
                 self.isCancellingAdditionalSignIn = false
             }
 
-            // Opus P1-1: Run LeaveCallGuard verified teardown BEFORE calling `service.signIn(...)`!
+            // Run LeaveCallGuard verified teardown BEFORE calling `service.signIn(...)`!
             if self.voiceCallSession.isActive || self.voiceCallSession.target != nil || self.voiceCallTeardownUnresolved {
                 let verified = await self.awaitVerifiedVoiceCallTeardown()
                 guard verified else {
