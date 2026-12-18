@@ -31,6 +31,7 @@ INSTALLED_APPS = [
     "apps.legal",
     "apps.tenancy",
     "apps.billing",
+    "apps.support",
     "apps.engine_intents",
     "apps.workspaces",
     "apps.media",

@@ -678,6 +678,7 @@ def test_deploy_push_worker_profile_admits_apns_fcm_while_deploy_api_refuses(tmp
         "from apps.notifications import providers; "
         "from apps.notifications.management.commands import dispatch_push; "
         "cmd = dispatch_push.Command(); "
+        "cmd.check(databases=[]); "
         "reg = providers.load_provider_registry_from_env(os.environ); "
         "print(json.dumps({'cmd': cmd.__class__.__name__, 'apns': reg.apns is not None, 'fcm': reg.fcm is not None, 'up': reg.unifiedpush is not None})); "
         "reg.close()"
