@@ -239,7 +239,13 @@ class MobileParityAppTests : DebugComposeTest() {
             since: String?,
             existingDirectMap: DirectMap,
             syncFence: SessionFence?,
-        ): MatrixDirectSyncSnapshot = overviewSnapshot
+            onEncryptedRoomsObserved: ((Set<String>) -> Unit)?,
+        ): MatrixDirectSyncSnapshot {
+            if (overviewSnapshot.encryptedRoomIds.isNotEmpty()) {
+                onEncryptedRoomsObserved?.invoke(overviewSnapshot.encryptedRoomIds)
+            }
+            return overviewSnapshot
+        }
     }
 
     // ── B5: Attachment Preview, Retry, DM roomId Upload & Cancel ──────────

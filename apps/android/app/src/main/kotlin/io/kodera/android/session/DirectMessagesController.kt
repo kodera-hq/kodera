@@ -95,7 +95,16 @@ class DirectMessagesController internal constructor(
         workerExecutor.execute {
             if (!isActive) return@execute
             val result = runCatching {
-                transport.syncDirectOverview(since = since, existingDirectMap = currentMap, syncFence = fence)
+                transport.syncDirectOverview(
+                    since = since,
+                    existingDirectMap = currentMap,
+                    syncFence = fence,
+                    onEncryptedRoomsObserved = { observedEncrypted ->
+                        mainExecutor.execute {
+                            observedEncrypted.forEach(::markRoomProtected)
+                        }
+                    },
+                )
             }
             mainExecutor.execute {
                 if (!isActive) return@execute

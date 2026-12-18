@@ -1151,8 +1151,21 @@ class ChannelConversationController internal constructor(
                         completedRefs.add(uploaded)
                         remaining.removeAt(0)
                     }
+                    // Atomically close upload-cancellation eligibility BEFORE calling Matrix sendMessage(),
+                    // preventing cancelInFlightUpload() from removing an optimistic row while sendMessage() delivers it.
+                    val regBeforeSend = synchronized(lock) {
+                        if (transactionId in cancelledUploadTransactions) {
+                            uploadFence.invalidate()
+                        }
+                        uploadFence.checkActive()
+                        if (inFlightUploadFences[transactionId]?.first === uploadFence) {
+                            inFlightUploadFences.remove(transactionId)?.second
+                        } else {
+                            null
+                        }
+                    }
+                    fence.unregisterCancellation(regBeforeSend)
                     fence.checkActive()
-                    uploadFence.checkActive()
                     activeTransport.sendMessage(
                         roomId = currentRoom,
                         transactionId = transactionId,

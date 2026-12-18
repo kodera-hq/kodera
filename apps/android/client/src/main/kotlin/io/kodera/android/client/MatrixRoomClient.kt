@@ -474,6 +474,7 @@ interface ChannelConversationTransport {
         since: String?,
         existingDirectMap: DirectMap,
         syncFence: SessionFence? = null,
+        onEncryptedRoomsObserved: ((Set<String>) -> Unit)? = null,
     ): MatrixDirectSyncSnapshot = throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
     fun backfillRoomPage(roomId: String, fromToken: String, toToken: String?, limit: Int): MatrixTimelinePage =
         MatrixTimelinePage(backfillRoomMessages(roomId, fromToken, limit), null)
@@ -894,6 +895,7 @@ class MatrixRoomClient private constructor(
         existingDirectMap: DirectMap = emptyMap(),
         extraFence: SessionFence? = null,
         beforeDispatch: (() -> Unit)? = null,
+        onEncryptedRoomsObserved: ((Set<String>) -> Unit)? = null,
     ): MatrixDirectSyncSnapshot = synchronized(syncLock) {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (runCatching { MatrixUserId.parse(ownUserId) }.isFailure) {
@@ -933,7 +935,8 @@ class MatrixRoomClient private constructor(
         val activeDirectRoomIds = directRoomPeers.keys
             .filter { it !in leftRooms }
 
-        val joined = LinkedHashMap<String, JsonValue>()
+        val summariesByRoom = LinkedHashMap<String, DirectSummary>()
+        val encryptedRoomIds = HashSet<String>()
         for (roomBatch in activeDirectRoomIds.chunked(DIRECT_OVERVIEW_ROOM_BATCH_SIZE)) {
             fence.checkActive()
             extraFence?.checkActive()
@@ -949,74 +952,70 @@ class MatrixRoomClient private constructor(
             )
             val roomsObj = (roomsRoot["rooms"] as? JsonValue.ObjectValue)?.fields
             val batchJoined = (roomsObj?.get("join") as? JsonValue.ObjectValue)?.fields.orEmpty()
-            joined.putAll(batchJoined)
-        }
-
-        val summaries = ArrayList<DirectSummary>()
-        val encryptedRoomIds = HashSet<String>()
-        for ((roomKey, roomVal) in joined) {
-            if (!DirectConversations.isMatrixRoomId(roomKey)) continue
-            val peersFromDirect = directRoomPeers[roomKey] ?: continue
-            val roomObj = (roomVal as? JsonValue.ObjectValue)?.fields ?: continue
-            val stateEvents = ((roomObj["state"] as? JsonValue.ObjectValue)?.fields?.get("events") as? JsonValue.ArrayValue)?.values.orEmpty()
-            val timelineEvents = ((roomObj["timeline"] as? JsonValue.ObjectValue)?.fields?.get("events") as? JsonValue.ArrayValue)?.values.orEmpty()
-            var explicitName: String? = null
-            var isEncrypted = false
-            val displayNames = LinkedHashMap<String, String>()
-            val avatars = LinkedHashMap<String, String>()
-            for (raw in stateEvents + timelineEvents) {
-                val obj = (raw as? JsonValue.ObjectValue)?.fields ?: continue
-                val type = (obj["type"] as? JsonValue.StringValue)?.value ?: continue
-                val content = (obj["content"] as? JsonValue.ObjectValue)?.fields ?: continue
-                when (type) {
-                    "m.room.encryption", "io.kodera.room.confidential", "io.kodera.room.security", "m.room.encrypted" -> {
-                        isEncrypted = true
-                    }
-                    "m.room.name" -> {
-                        val candidate = (content["name"] as? JsonValue.StringValue)?.value?.trim()
-                        if (!candidate.isNullOrEmpty()) explicitName = candidate
-                    }
-                    "m.room.member" -> {
-                        val stateKey = (obj["state_key"] as? JsonValue.StringValue)?.value ?: continue
-                        val display = (content["displayname"] as? JsonValue.StringValue)?.value?.trim()
-                        if (!display.isNullOrEmpty()) displayNames[stateKey] = display
-                        val avatar = (content["avatar_url"] as? JsonValue.StringValue)?.value?.trim()
-                        if (!avatar.isNullOrEmpty() && avatar.startsWith("mxc://")) avatars[stateKey] = avatar
+            val batchEncrypted = HashSet<String>()
+            for ((roomKey, roomVal) in batchJoined) {
+                if (!DirectConversations.isMatrixRoomId(roomKey)) continue
+                val peersFromDirect = directRoomPeers[roomKey] ?: continue
+                val roomObj = (roomVal as? JsonValue.ObjectValue)?.fields ?: continue
+                val stateEvents = ((roomObj["state"] as? JsonValue.ObjectValue)?.fields?.get("events") as? JsonValue.ArrayValue)?.values.orEmpty()
+                val timelineEvents = ((roomObj["timeline"] as? JsonValue.ObjectValue)?.fields?.get("events") as? JsonValue.ArrayValue)?.values.orEmpty()
+                var explicitName: String? = null
+                var isEncrypted = false
+                val displayNames = LinkedHashMap<String, String>()
+                val avatars = LinkedHashMap<String, String>()
+                for (raw in stateEvents + timelineEvents) {
+                    val obj = (raw as? JsonValue.ObjectValue)?.fields ?: continue
+                    val type = (obj["type"] as? JsonValue.StringValue)?.value ?: continue
+                    val content = (obj["content"] as? JsonValue.ObjectValue)?.fields ?: continue
+                    when (type) {
+                        "m.room.encryption", "io.kodera.room.confidential", "io.kodera.room.security", "m.room.encrypted" -> {
+                            isEncrypted = true
+                        }
+                        "m.room.name" -> {
+                            val candidate = (content["name"] as? JsonValue.StringValue)?.value?.trim()
+                            if (!candidate.isNullOrEmpty()) explicitName = candidate
+                        }
+                        "m.room.member" -> {
+                            val stateKey = (obj["state_key"] as? JsonValue.StringValue)?.value ?: continue
+                            val display = (content["displayname"] as? JsonValue.StringValue)?.value?.trim()
+                            if (!display.isNullOrEmpty()) displayNames[stateKey] = display
+                            val avatar = (content["avatar_url"] as? JsonValue.StringValue)?.value?.trim()
+                            if (!avatar.isNullOrEmpty() && avatar.startsWith("mxc://")) avatars[stateKey] = avatar
+                        }
                     }
                 }
-            }
-            if (isEncrypted) {
-                encryptedRoomIds.add(roomKey)
-                synchronized(securityLock) {
-                    val state = security.getOrPut(securityKey(homeserverOrigin, roomKey)) { RoomSecurity(false) }
-                    state.blocked = true
+                if (isEncrypted) {
+                    encryptedRoomIds.add(roomKey)
+                    batchEncrypted.add(roomKey)
+                    synchronized(securityLock) {
+                        val state = security.getOrPut(securityKey(homeserverOrigin, roomKey)) { RoomSecurity(false) }
+                        state.blocked = true
+                    }
                 }
-            }
-            val displayTitle = explicitName ?: peersFromDirect.joinToString(", ") { peerId ->
-                displayNames[peerId] ?: peerId.removePrefix("@").substringBefore(":")
-            }
-            val unread = try {
-                ((roomObj["unread_notifications"] as? JsonValue.ObjectValue)?.fields
-                    ?.get("notification_count")?.integerValue()?.toInt() ?: 0).coerceAtLeast(0)
-            } catch (_: Exception) {
-                0
-            }
-            val lastMessage = if (isEncrypted) {
-                null
-            } else {
-                timelineEvents.mapNotNull(::decodeTimelineEvent).lastOrNull {
-                    it.type == "m.room.message" && !it.isRedactedUnsigned
+                val displayTitle = explicitName ?: peersFromDirect.joinToString(", ") { peerId ->
+                    displayNames[peerId] ?: peerId.removePrefix("@").substringBefore(":")
                 }
-            }
-            val lastPreview = when {
-                isEncrypted || lastMessage == null -> null
-                !lastMessage.body.isNullOrBlank() -> lastMessage.body.trim().take(140)
-                lastMessage.attachments.isNotEmpty() -> lastMessage.attachments.first().filename
-                else -> null
-            }
-            val singleAvatar = if (peersFromDirect.size == 1) avatars[peersFromDirect[0]] else null
-            summaries.add(
-                DirectSummary(
+                val unread = try {
+                    ((roomObj["unread_notifications"] as? JsonValue.ObjectValue)?.fields
+                        ?.get("notification_count")?.integerValue()?.toInt() ?: 0).coerceAtLeast(0)
+                } catch (_: Exception) {
+                    0
+                }
+                val lastMessage = if (isEncrypted) {
+                    null
+                } else {
+                    timelineEvents.mapNotNull(::decodeTimelineEvent).lastOrNull {
+                        it.type == "m.room.message" && !it.isRedactedUnsigned
+                    }
+                }
+                val lastPreview = when {
+                    isEncrypted || lastMessage == null -> null
+                    !lastMessage.body.isNullOrBlank() -> lastMessage.body.trim().take(140)
+                    lastMessage.attachments.isNotEmpty() -> lastMessage.attachments.first().filename
+                    else -> null
+                }
+                val singleAvatar = if (peersFromDirect.size == 1) avatars[peersFromDirect[0]] else null
+                summariesByRoom[roomKey] = DirectSummary(
                     roomId = roomKey,
                     userIds = peersFromDirect,
                     name = displayTitle,
@@ -1025,13 +1024,16 @@ class MatrixRoomClient private constructor(
                     lastPreview = lastPreview,
                     lastTimestampMs = lastMessage?.originServerTs,
                 )
-            )
+            }
+            if (batchEncrypted.isNotEmpty()) {
+                onEncryptedRoomsObserved?.invoke(batchEncrypted.toSet())
+            }
         }
         MatrixDirectSyncSnapshot(
             nextBatch = nextBatch,
             directMap = parsedDirectMap,
             pendingInvites = pendingInvites,
-            joinedDirects = summaries.sortedByDescending { it.lastTimestampMs ?: 0L },
+            joinedDirects = summariesByRoom.values.sortedByDescending { it.lastTimestampMs ?: 0L },
             leftRoomIds = leftRooms,
             encryptedRoomIds = encryptedRoomIds.toSet(),
         )
@@ -4636,6 +4638,7 @@ class MatrixChannelConversationTransport private constructor(
         since: String?,
         existingDirectMap: DirectMap,
         syncFence: SessionFence?,
+        onEncryptedRoomsObserved: ((Set<String>) -> Unit)?,
     ): MatrixDirectSyncSnapshot = withAuthenticatedRetry(syncFence) { origin, token, activeSyncFence, guard ->
         roomClient.syncDirectOverview(
             homeserverOrigin = origin,
@@ -4645,6 +4648,7 @@ class MatrixChannelConversationTransport private constructor(
             existingDirectMap = existingDirectMap,
             extraFence = activeSyncFence,
             beforeDispatch = guard,
+            onEncryptedRoomsObserved = onEncryptedRoomsObserved,
         )
     }
 }
