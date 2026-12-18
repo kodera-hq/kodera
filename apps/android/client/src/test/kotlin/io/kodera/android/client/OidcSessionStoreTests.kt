@@ -755,4 +755,130 @@ class OidcSessionStoreTests {
         assertFalse("Unconfirmed rollback fences beta in hasStoredGrant", service.hasStoredGrant(issuerBeta))
         assertNull("Unconfirmed rollback fences beta in switchIssuerAccepted", service.switchIssuerAccepted(issuerBeta))
     }
+
+    @Test fun switchIssuerResolvesSubjectOffLockRestoresPreviousActivePointerAndPreservesExemptedRetiringOwner() {
+        // (a) Concurrent hasStoredGrant() must NOT block while authenticatedSubject() is suspended during switch!
+        run {
+            val store = InMemoryOidcSessionStore()
+            val subEntered = CountDownLatch(1)
+            val releaseSub = CountDownLatch(1)
+            var pauseBetaSub = false
+            val backend = object : AuthorizationBackend {
+                override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                    StoredGrant(issuer.issuer, "grant-${issuer.realm}")
+                override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) = FreshToken("tok", grant)
+                override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+                override fun authenticatedSubject(grant: StoredGrant): String {
+                    if (pauseBetaSub && grant.issuer == issuerBeta) {
+                        pauseBetaSub = false
+                        subEntered.countDown()
+                        assertTrue(releaseSub.await(5, TimeUnit.SECONDS))
+                    }
+                    return "sub-${grant.state}"
+                }
+            }
+            val service = KoderaSignInService(config, store, backend)
+            service.signInAccepted(issuerBeta)
+            service.signInAccepted(issuerCommunity)
+            pauseBetaSub = true
+            val switchedRef = AtomicReference<AcceptedOwner?>(null)
+            val tSwitch = Thread { switchedRef.set(service.switchIssuerAccepted(issuerBeta)) }
+            tSwitch.start()
+            assertTrue(subEntered.await(5, TimeUnit.SECONDS))
+            // While switch is suspended inside authenticatedSubject(), hasStoredGrant() acquires lock and must NOT block!
+            val readerDone = CountDownLatch(1)
+            val hasGrant = AtomicReference<Boolean?>(null)
+            val tReader = Thread {
+                hasGrant.set(service.hasStoredGrant(issuerCommunity))
+                readerDone.countDown()
+            }
+            tReader.start()
+            assertTrue("hasStoredGrant must not block on authenticatedSubject()", readerDone.await(2, TimeUnit.SECONDS))
+            assertEquals(true, hasGrant.get())
+            releaseSub.countDown()
+            tSwitch.join(5_000)
+            tReader.join(5_000)
+            assertEquals(issuerBeta, switchedRef.get()?.session?.issuer)
+        }
+
+        // (b) Rejected post-persist shouldCommit() restores BOTH previous activeIssuer AND activeOrganisationId!
+        run {
+            val store = InMemoryOidcSessionStore()
+            val service = KoderaSignInService(config, store, FakeBackend())
+            service.signInAccepted(issuerBeta)
+            val originalOwner = service.signInAccepted(issuerCommunity)
+            val orgId = "11111111-1111-4111-8111-111111111111"
+            store.saveKnownSpaces(store.loadKnownSpaces().copy(activeIssuer = issuerCommunity, activeOrganisationId = orgId))
+            // First 3 shouldCommit checks pass (Phase 1, Phase 3 entry, Phase 3 pre-setActiveIssuer);
+            // 4th check (post-setActiveIssuer) returns false -> must restore complete previous active pointer!
+            var calls = 0
+            val rejected = service.switchIssuerAccepted(issuerBeta) {
+                calls++
+                calls < 4
+            }
+            assertNull("Rejected post-persist switch must return null", rejected)
+            assertEquals("Previous activeIssuer restored", issuerCommunity, store.loadKnownSpaces().activeIssuer)
+            assertEquals("Previous activeOrganisationId restored", orgId, store.loadKnownSpaces().activeOrganisationId)
+            assertEquals("Original owner remains active and unretired", originalOwner, service.captureAcceptedOwner())
+            assertFalse(originalOwner.isRetired)
+        }
+
+        // (c) beginGlobalSignOut(originalOwner) racing post-setActiveIssuer preserves originalOwner unretired!
+        run {
+            val delegate = InMemoryOidcSessionStore()
+            val originalRef = AtomicReference<AcceptedOwner?>(null)
+            val serviceRef = AtomicReference<KoderaSignInService?>(null)
+            var fireSignOutOnSetActive = false
+            val store = object : OidcSessionStore by delegate {
+                override fun setActiveIssuer(issuer: String?) {
+                    delegate.setActiveIssuer(issuer)
+                    if (fireSignOutOnSetActive && issuer == issuerBeta) {
+                        fireSignOutOnSetActive = false
+                        serviceRef.get()?.beginGlobalSignOut(originalRef.get())
+                    }
+                }
+            }
+            val service = KoderaSignInService(config, store, FakeBackend())
+            serviceRef.set(service)
+            service.signInAccepted(issuerBeta)
+            val originalOwner = service.signInAccepted(issuerCommunity)
+            originalRef.set(originalOwner)
+            val orgId = "22222222-2222-4222-8222-222222222222"
+            delegate.saveKnownSpaces(delegate.loadKnownSpaces().copy(activeIssuer = issuerCommunity, activeOrganisationId = orgId))
+
+            fireSignOutOnSetActive = true
+            assertNull(service.switchIssuerAccepted(issuerBeta))
+            assertFalse("Exempted retiringOwner must remain unretired", originalOwner.isRetired)
+            assertEquals(originalOwner, service.captureAcceptedOwner())
+            assertEquals(issuerCommunity, delegate.loadKnownSpaces().activeIssuer)
+            assertEquals(orgId, delegate.loadKnownSpaces().activeOrganisationId)
+        }
+
+        // (d) retryPendingRetireIssuer NEVER wipes a freshly reauthenticated live grant!
+        run {
+            val delegate = InMemoryOidcSessionStore()
+            var failBetaWipe = true
+            val store = object : OidcSessionStore by delegate {
+                override fun wipe(issuer: String) {
+                    if (failBetaWipe && issuer == issuerBeta) {
+                        throw TokenStoreException("transient", isTransient = true)
+                    }
+                    delegate.wipe(issuer)
+                }
+            }
+            val service = KoderaSignInService(config, store, FakeBackend())
+            service.signInAccepted(issuerCommunity)
+            service.signInAccepted(issuerBeta)
+            assertFalse(service.signOutIssuer(issuerBeta))
+            assertFalse(service.retryPendingRetireIssuer(issuerBeta))
+
+            // Storage recovers -> fresh sign-in reauthenticates Beta!
+            failBetaWipe = false
+            val freshBeta = service.signInAccepted(issuerBeta)
+            assertTrue("retryPendingRetireIssuer is a safe no-op after fresh reauth", service.retryPendingRetireIssuer(issuerBeta))
+            assertEquals("Freshly reauthenticated Beta stays active", freshBeta, service.captureAcceptedOwner())
+            assertFalse(freshBeta.isRetired)
+            assertTrue("Fresh Beta grant stays stored", delegate.hasStoredGrant(issuerBeta))
+        }
+    }
 }

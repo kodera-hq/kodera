@@ -562,12 +562,17 @@ class SessionController internal constructor(
         false
     }
 
-    /** Dedicated issuers whose OIDC grant deletion failed and still owe a retry from signed-in shell. */
-    private val pendingFailedIssuerCleanups = linkedSetOf<String>()
+    /** Dedicated issuers whose OIDC grant deletion failed and still owe a retry via `retryPendingRetireIssuer`. */
+    private val pendingFailedIssuerOidcCleanups = linkedSetOf<String>()
+    /** Dedicated issuers whose Matrix KDV2 vault retirement failed (canonicalIssuer -> orgIds). */
+    private val pendingFailedIssuerVaultCleanups = LinkedHashMap<String, MutableSet<String>>()
     private var preferredOrganisationExplicit = false
 
+    private fun hasPendingFailedIssuerCleanups(): Boolean =
+        pendingFailedIssuerOidcCleanups.isNotEmpty() || pendingFailedIssuerVaultCleanups.isNotEmpty()
+
     private fun publishSignOutFinishing(complete: Boolean) {
-        signOutFinishing = !complete || pendingWorkspaceSignOuts.isNotEmpty() || pendingFailedIssuerCleanups.isNotEmpty()
+        signOutFinishing = !complete || pendingWorkspaceSignOuts.isNotEmpty() || hasPendingFailedIssuerCleanups()
     }
 
     fun retrySignOuts() {
@@ -581,31 +586,61 @@ class SessionController internal constructor(
             return
         }
         val signedOut = phase == SessionPhase.SignedOut
-        val failedIssuersToRetry = pendingFailedIssuerCleanups.toList()
-        if (signedOut && !signOutFinishing && effectiveMarkerState() == MarkerState.ABSENT && failedIssuersToRetry.isEmpty()) return
-        if (!signedOut && signOutIntents == null && failedIssuersToRetry.isEmpty()) return
+        val failedOidcIssuers = pendingFailedIssuerOidcCleanups.toList()
+        val failedVaultEntries = pendingFailedIssuerVaultCleanups.mapValues { it.value.toList() }
+        val hasDedicatedRetries = failedOidcIssuers.isNotEmpty() || failedVaultEntries.isNotEmpty()
+        if (signedOut && !signOutFinishing && effectiveMarkerState() == MarkerState.ABSENT && !hasDedicatedRetries) return
+        if (!signedOut && signOutIntents == null && !hasDedicatedRetries) return
         signOutRetryRunning = true
         val svc = service
-        workers.execute {
+        // Serialize dedicated issuer cleanup retries on spaceTransitionQueue against replacement sign-in!
+        val executor: Executor = if (hasDedicatedRetries) spaceTransitionQueue else workers
+        executor.execute {
             val recovery = if (signedOut) recoverInterruptedSignOut() else null
-            val retriedIssuersSucceeded = ArrayList<String>()
-            var issuerRetryComplete = true
-            for (failedIssuer in failedIssuersToRetry) {
-                if (svc?.signOutIssuer(failedIssuer) == true) {
-                    retriedIssuersSucceeded += failedIssuer
+            val retriedOidcSucceeded = ArrayList<String>()
+            var oidcRetryComplete = true
+            for (failedIssuer in failedOidcIssuers) {
+                if (svc?.retryPendingRetireIssuer(failedIssuer) == true) {
+                    retriedOidcSucceeded += failedIssuer
                 } else {
-                    issuerRetryComplete = false
+                    oidcRetryComplete = false
+                }
+            }
+            val retriedVaultSucceeded = ArrayList<String>()
+            var vaultRetryComplete = true
+            val vault = rustSessionVault
+            for ((failedIssuer, orgIds) in failedVaultEntries) {
+                val activeLiveCanon = svc?.captureAcceptedOwner()?.takeUnless { it.isRetired }
+                    ?.session?.issuer?.let(::canonicalIssuerOf)
+                if (activeLiveCanon == failedIssuer) {
+                    // Freshly reauthenticated on this issuer: do NOT wipe its live vault!
+                    retriedVaultSucceeded += failedIssuer
+                    continue
+                }
+                val wiped = if (vault != null) {
+                    runCatching {
+                        vault.retireAndWipe(failedIssuer, orgIds, synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
+                        true
+                    }.getOrDefault(false)
+                } else true
+                if (wiped) {
+                    retriedVaultSucceeded += failedIssuer
+                } else {
+                    vaultRetryComplete = false
                 }
             }
             val replayComplete = if (signOutIntents != null || signedOut) {
                 recovery?.complete ?: replaySignOuts(grantDefinitelyAbsent = signedOut)
             } else true
-            val complete = replayComplete && issuerRetryComplete
+            val complete = replayComplete && oidcRetryComplete && vaultRetryComplete
             main.execute {
                 signOutRetryRunning = false
                 if (closed || fullSignOutRunning) return@execute
-                pendingFailedIssuerCleanups.removeAll(retriedIssuersSucceeded)
-                val allIssuersCleaned = pendingFailedIssuerCleanups.isEmpty()
+                pendingFailedIssuerOidcCleanups.removeAll(retriedOidcSucceeded)
+                for (cleanedVaultIssuer in retriedVaultSucceeded) {
+                    pendingFailedIssuerVaultCleanups.remove(cleanedVaultIssuer)
+                }
+                val allIssuersCleaned = !hasPendingFailedIssuerCleanups()
                 if (recovery?.localComplete == false || !allIssuersCleaned) {
                     notice = R.string.session_not_wiped
                     if (!signedOut && !allIssuersCleaned) {
@@ -1249,6 +1284,14 @@ class SessionController internal constructor(
                         teardownActiveSpaceBeforeEnter()
                         val canonical = canonicalIssuerOf(accepted.session.issuer)
                         if (canonical != null) {
+                            // Fresh reauthentication supersedes any earlier pending cleanup retry for this issuer!
+                            pendingFailedIssuerOidcCleanups.remove(canonical)
+                            pendingFailedIssuerVaultCleanups.remove(canonical)
+                            if (!hasPendingFailedIssuerCleanups()) {
+                                if (workspaceSignOutNotice == R.string.session_not_wiped) workspaceSignOutNotice = null
+                                if (notice == R.string.session_not_wiped) notice = null
+                                publishSignOutFinishing(true)
+                            }
                             if (organisationId != null) {
                                 signedOutSpaceKeys.remove("$canonical|$organisationId")
                             }
@@ -1730,6 +1773,14 @@ class SessionController internal constructor(
                     if (signInTicket !== ticket) return@completion
                     signInTicket = null
                     outcome.onSuccess {
+                        canonicalIssuerOf(it.session.issuer)?.let { canon ->
+                            pendingFailedIssuerOidcCleanups.remove(canon)
+                            pendingFailedIssuerVaultCleanups.remove(canon)
+                            if (!hasPendingFailedIssuerCleanups()) {
+                                if (workspaceSignOutNotice == R.string.session_not_wiped) workspaceSignOutNotice = null
+                                publishSignOutFinishing(true)
+                            }
+                        }
                         if (!enter(it, refreshFirst = false) && !closed && phase == SessionPhase.SigningIn) leaveEndedSession()
                     }.onFailure { error ->
                         val failure = (error as SignInException).failure
@@ -1956,7 +2007,7 @@ class SessionController internal constructor(
                 if (shared) workspaceSignOutNotice = R.string.workspace_sign_out_shared
                 if (!oidcRetired) {
                     if (retireDedicatedIssuer && sealed && !shared) {
-                        pendingFailedIssuerCleanups += issuerCanonical
+                        pendingFailedIssuerOidcCleanups += issuerCanonical
                     }
                     notice = R.string.session_not_wiped
                     workspaceSignOutNotice = R.string.session_not_wiped
@@ -2084,14 +2135,15 @@ class SessionController internal constructor(
                     }
                     return@execute
                 }
-                var cleanupOk = true
+                var vaultCleanupOk = true
+                var oidcCleanupOk = true
                 val vault = rustSessionVault
                 if (vault != null) {
                     val deviceId = synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }
                     if (!issuerStillOccupied) {
                         runCatching {
                             vault.retireAndWipe(target.issuer, listOf(target.organisationId), deviceId) {}
-                        }.onFailure { cleanupOk = false }
+                        }.onFailure { vaultCleanupOk = false }
                     } else if (domain != null) {
                         // Always retire the target workspace's Matrix KDV2 slot using the TARGET issuer's
                         // own subject (never another issuer's subject) or direct server-scoped removal!
@@ -2126,27 +2178,30 @@ class SessionController internal constructor(
                                         binding,
                                         sealSignOut = sealSlot?.let { s -> { inst, rec -> s(inst, account, rec) } },
                                     ) { true }
-                                }.onFailure { cleanupOk = false }
+                                }.onFailure { vaultCleanupOk = false }
                             } else {
                                 runCatching {
                                     vault.removeSessionsForServer(target.issuer, server, target.organisationId, deviceId, sealSlot)
-                                }.onFailure { cleanupOk = false }
+                                }.onFailure { vaultCleanupOk = false }
                             }
                         } else {
                             runCatching {
                                 vault.removeSessionsForServer(target.issuer, server, target.organisationId, deviceId, sealSlot)
-                            }.onFailure { cleanupOk = false }
+                            }.onFailure { vaultCleanupOk = false }
                         }
                     }
                 }
                 if (!issuerStillOccupied) {
-                    if (!ownerService.signOutIssuer(target.issuer)) cleanupOk = false
+                    if (!ownerService.signOutIssuer(target.issuer)) oidcCleanupOk = false
                 }
                 main.execute {
                     pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
-                    if (!closed && !cleanupOk) {
-                        if (!issuerStillOccupied) {
-                            pendingFailedIssuerCleanups += targetCanonical
+                    if (!closed && (!vaultCleanupOk || !oidcCleanupOk)) {
+                        if (!issuerStillOccupied && !oidcCleanupOk) {
+                            pendingFailedIssuerOidcCleanups += targetCanonical
+                        }
+                        if (!issuerStillOccupied && !vaultCleanupOk) {
+                            pendingFailedIssuerVaultCleanups.getOrPut(targetCanonical) { LinkedHashSet() }.add(target.organisationId)
                         }
                         notice = R.string.session_not_wiped
                         workspaceSignOutNotice = R.string.session_not_wiped
@@ -2216,11 +2271,13 @@ class SessionController internal constructor(
                 }
                 return@execute
             }
-            var ok = true
+            var vaultOk = true
+            var oidcOk = true
             runCatching {
                 rustSessionVault?.retireAndWipe(owner.session.issuer, listOf(organisationId), synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
-            }.onFailure { ok = false }
-            if (!ownerService.signOutIssuer(owner.session.issuer)) ok = false
+            }.onFailure { vaultOk = false }
+            if (!ownerService.signOutIssuer(owner.session.issuer)) oidcOk = false
+            val ok = vaultOk && oidcOk
             val fallback = selectHealthySiblingFallback(
                 ownerService = ownerService,
                 candidates = snapshotSpaces,
@@ -2230,8 +2287,9 @@ class SessionController internal constructor(
             main.execute {
                 pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
                 if (closed || globalSignOutGeneration.get() != signOutGen) return@execute
+                if (!oidcOk) pendingFailedIssuerOidcCleanups += issuerCanonical
+                if (!vaultOk) pendingFailedIssuerVaultCleanups.getOrPut(issuerCanonical) { LinkedHashSet() }.add(organisationId)
                 if (!ok) {
-                    pendingFailedIssuerCleanups += issuerCanonical
                     notice = R.string.session_not_wiped
                     workspaceSignOutNotice = R.string.session_not_wiped
                     publishSignOutFinishing(false)
@@ -2283,7 +2341,7 @@ class SessionController internal constructor(
             teardownActiveSpaceBeforeEnter()
             persistKnownSpacesAsync(knownSpaces, nextCanon, fallbackCandidate.organisationId, originEpoch)
             if (enter(switchedOwner, refreshFirst = false)) {
-                if (preserveNotWipedNotice || pendingFailedIssuerCleanups.isNotEmpty()) {
+                if (preserveNotWipedNotice || hasPendingFailedIssuerCleanups()) {
                     notice = R.string.session_not_wiped
                     workspaceSignOutNotice = R.string.session_not_wiped
                     publishSignOutFinishing(false)
@@ -2713,7 +2771,8 @@ class SessionController internal constructor(
         if (retiredKeys.isNotEmpty()) retiredSpaceSaveKeys = (retiredSpaceSaveKeys + retiredKeys).distinct().takeLast(64)
         knownSpaces = emptyList()
         signedOutSpaceKeys.clear()
-        pendingFailedIssuerCleanups.clear()
+        pendingFailedIssuerOidcCleanups.clear()
+        pendingFailedIssuerVaultCleanups.clear()
         preferredOrganisationExplicit = false
         directoryHydrationBlocked = false
         directoryPersistenceError = false
@@ -3287,7 +3346,7 @@ class SessionController internal constructor(
                         if ((previous != null && previous.id != organisation?.id) ||
                             activeMemberProfile?.id?.let { it != outcome.profile.id } == true) {
                             workspace = WorkspaceViewState.Hidden
-                            if (pendingFailedIssuerCleanups.isEmpty()) workspaceSignOutNotice = null
+                            if (!hasPendingFailedIssuerCleanups()) workspaceSignOutNotice = null
                             rotateSessionFence()
                             closeChannel()
                         }
@@ -4373,6 +4432,10 @@ class SessionController internal constructor(
     ) {
         requireMain()
         if (closed || requestingAccountDeletion || phase !is SessionPhase.SignedIn || member !is MemberState.Loaded) return
+        if (voiceCallTeardownUnresolved || voiceCallTeardownInProgress) {
+            spaceReauthNotice = R.string.voice_call_error_unavailable
+            return
+        }
         val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return
         if (snapshot.organisationId != organisationId || snapshot.state != WorkspaceState.INITIALISED ||
             snapshot.setup.state != WorkspaceSetupState.READY) return
@@ -4813,6 +4876,13 @@ class SessionController internal constructor(
         val existingBarrier = voiceCallTeardownBarrier
         if (existingBarrier != null && !existingBarrier.isDone) {
             if (onComplete != null) awaitVoiceCallTeardown(onComplete)
+            return
+        }
+        if (voiceCallTeardownUnresolved) {
+            // A previous media teardown already failed (or threw/rejected) and has not been
+            // confirmed clean: never overwrite or clear the unresolved obligation with a new barrier!
+            spaceReauthNotice = R.string.voice_call_error_unavailable
+            onComplete?.invoke(false)
             return
         }
         val session = voiceCallSession
@@ -5935,7 +6005,7 @@ class SessionController internal constructor(
         if (clearExchangeAccounts) {
             pendingWorkspaceSignOuts.clear()
             runningWorkspaceSignOuts.clear()
-            if (pendingFailedIssuerCleanups.isEmpty()) {
+            if (!hasPendingFailedIssuerCleanups()) {
                 workspaceSignOutNotice = null
             }
             // Never while a transport is between the comparison of its locked accounts and its committed seal.
@@ -6601,7 +6671,8 @@ class SessionController internal constructor(
         voiceCallTeardownUnresolved = false
         directoryHydrationBlocked = false
         directoryHydrated = false
-        pendingFailedIssuerCleanups.clear()
+        pendingFailedIssuerOidcCleanups.clear()
+        pendingFailedIssuerVaultCleanups.clear()
         preferredOrganisationExplicit = false
         globalSignOutGeneration.incrementAndGet()
         spaceTransitionSeq.incrementAndGet()

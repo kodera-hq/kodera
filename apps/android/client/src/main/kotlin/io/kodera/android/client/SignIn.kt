@@ -228,6 +228,11 @@ interface SignInService : AccessTokenProvider {
     fun hasStoredGrant(issuer: String): Boolean = false
     /** Retires and wipes only [issuer]'s OIDC grant without touching sibling stored issuers. */
     fun signOutIssuer(issuer: String): Boolean = false
+    /**
+     * Retries wiping [issuer] ONLY when it is still queued in `pendingRetireIssuers` from an
+     * earlier failed sign-out. Never touches a freshly reauthenticated live owner or grant.
+     */
+    fun retryPendingRetireIssuer(issuer: String): Boolean = true
     /** Wipes every stored issuer grant, key, and local space directory, revoking stored grants. */
     fun signOutAll() { signOut() }
     /**

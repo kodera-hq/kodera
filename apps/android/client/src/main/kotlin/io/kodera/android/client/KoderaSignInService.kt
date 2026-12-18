@@ -78,6 +78,8 @@ class KoderaSignInService private constructor(
      * pending authorizations and refreshes fail closed without blocking the main thread on [lock].
      */
     private val globalRetirementGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    /** Owner explicitly exempted by [beginGlobalSignOut] so it can finish its own sign-out revocations. */
+    @Volatile private var retiringGlobalOwner: AcceptedOwner? = null
     private val ended = CopyOnWriteArrayList<(SessionEnded) -> Unit>()
     // Refreshes run one at a time: Keycloak rotates refresh tokens, so two concurrent refreshes from
     // the same grant would see the second refused and sign the member out.
@@ -161,10 +163,11 @@ class KoderaSignInService private constructor(
     override fun currentGlobalRetirementGeneration(): Long = globalRetirementGeneration.get()
 
     override fun beginGlobalSignOut(retiringOwner: AcceptedOwner?) {
-        // Strictly lock-free Dekker barrier: bump retirement generation first, then retire any
-        // published owner other than [retiringOwner] so concurrent publishers either observe the
-        // bumped generation before/after volatile publish or see candidateOwner.isRetired and
-        // immediately roll back, while [retiringOwner] can still finish its own sign-out revocations!
+        // Strictly lock-free Dekker barrier: record exempted retiringOwner, bump retirement
+        // generation, then retire any published owner other than [retiringOwner] so concurrent
+        // publishers either observe the bumped generation before/after volatile publish or see
+        // candidateOwner.isRetired and immediately roll back without retiring [retiringOwner]!
+        retiringGlobalOwner = retiringOwner
         globalRetirementGeneration.incrementAndGet()
         val current = acceptedOwner
         if (current != null && current !== retiringOwner) {
@@ -536,8 +539,45 @@ class KoderaSignInService private constructor(
         val targetAdmitted = try { configuration.admit(issuer) } catch (_: SignInException) { return null }
         val targetCanonical = canonicalIssuerOrNull(targetAdmitted.issuer) ?: return null
         val startedGlobalRetirement = globalRetirementGeneration.get()
-        // Serialize with in-flight refresh (strict lock order: refreshing -> lock) so a rotated
-        // Keycloak refresh token for the outgoing issuer is persisted before owner retirement.
+
+        // Phase 1: Load candidate grant under [lock] and release ALL monitors BEFORE calling
+        // backend.authenticatedSubject() so concurrent readers like hasStoredGrant() never block!
+        val candidateGrant: StoredGrant = synchronized(lock) {
+            if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
+                return null
+            }
+            retryPendingRetireIssuersLocked(multi)
+            if (targetCanonical in pendingRetireIssuers) {
+                return null
+            }
+            val currentOwner = acceptedOwner
+            val currentCanonical = canonicalIssuerOrNull(admitted?.issuer)
+            if (currentOwner != null && !currentOwner.isRetired && currentCanonical == targetCanonical) {
+                return currentOwner
+            }
+            val data = try {
+                multi.load(targetCanonical)
+            } catch (error: TokenStoreException) {
+                if (!error.isTransient) runCatching { multi.wipe(targetCanonical) }
+                return null
+            } ?: return null
+            val envelope = decodeEnvelope(data)
+            val envelopeCanonical = canonicalIssuerOrNull(envelope?.first)
+            val restored = if (envelope != null && envelopeCanonical == targetCanonical) {
+                try { configuration.admit(envelope.first) } catch (_: SignInException) { null }
+            } else null
+            if (envelope == null || restored == null) {
+                runCatching { multi.wipe(targetCanonical) }
+                return null
+            }
+            StoredGrant(envelope.first, envelope.second)
+        }
+
+        // Phase 2 (no locks held): Resolve authenticated subject off-monitor.
+        val resolvedSub = runCatching { backend.authenticatedSubject(candidateGrant) }.getOrNull()
+
+        // Phase 3: Serialize commit with in-flight refresh (strict lock order: refreshing -> lock)
+        // and revalidate candidate grant, retirement generation, and shouldCommit() atomically.
         return refreshing.withLock {
             synchronized(lock) {
                 if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
@@ -555,7 +595,6 @@ class KoderaSignInService private constructor(
                 val data = try {
                     multi.load(targetCanonical)
                 } catch (error: TokenStoreException) {
-                    // Fail closed on corrupted/tampered entry for this issuer only; preserve on transient I/O.
                     if (!error.isTransient) runCatching { multi.wipe(targetCanonical) }
                     return@synchronized null
                 } ?: return@synchronized null
@@ -569,10 +608,23 @@ class KoderaSignInService private constructor(
                     return@synchronized null
                 }
                 val restoredGrant = StoredGrant(envelope.first, envelope.second)
-                // Resolve subject BEFORE active-issuer pointer mutation and final retirement check.
-                val resolvedSub = runCatching { backend.authenticatedSubject(restoredGrant) }.getOrNull()
+                if (restoredGrant != candidateGrant) {
+                    return@synchronized null
+                }
                 if (globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                     return@synchronized null
+                }
+                // Snapshot complete previous active pointer (issuer + organisationId) BEFORE mutating.
+                val previousLoad = try { multi.loadKnownSpacesChecked() } catch (_: TokenStoreException) { null }
+                val previousDir = (previousLoad as? KnownSpaceDirectoryLoad.Loaded)?.directory
+                fun restorePreviousActivePointerLocked() {
+                    if (previousDir != null) {
+                        try {
+                            multi.restoreActivePointer(previousDir.activeIssuer, previousDir.activeOrganisationId)
+                        } catch (_: TokenStoreException) {
+                            pendingRetireIssuers += targetCanonical
+                        }
+                    }
                 }
                 try {
                     multi.setActiveIssuer(targetCanonical)
@@ -580,6 +632,7 @@ class KoderaSignInService private constructor(
                     return@synchronized null
                 }
                 if (globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
+                    restorePreviousActivePointerLocked()
                     return@synchronized null
                 }
                 val nextGen = generation + 1
@@ -588,10 +641,16 @@ class KoderaSignInService private constructor(
                 // Post-publish Dekker check: never expose an active owner if global sign-out raced publish!
                 if (candidateOwner.isRetired || globalRetirementGeneration.get() != startedGlobalRetirement) {
                     candidateOwner.retire()
-                    if (acceptedOwner === candidateOwner) acceptedOwner = null
-                    currentOwner?.retire()
-                    grant = null
-                    admitted = null
+                    restorePreviousActivePointerLocked()
+                    if (currentOwner != null && currentOwner === retiringGlobalOwner) {
+                        // Preserve exempted retiringGlobalOwner unretired so its sign-out worker can finish!
+                        if (acceptedOwner === candidateOwner) acceptedOwner = currentOwner
+                    } else {
+                        if (acceptedOwner === candidateOwner) acceptedOwner = null
+                        currentOwner?.retire()
+                        grant = null
+                        admitted = null
+                    }
                     return@synchronized null
                 }
                 currentOwner?.retire()
@@ -701,6 +760,30 @@ class KoderaSignInService private constructor(
         return wiped
     }
 
+    override fun retryPendingRetireIssuer(issuer: String): Boolean {
+        val multi = multiIssuerStore ?: return true
+        val targetCanonical = canonicalIssuerOrNull(issuer) ?: return true
+        return refreshing.withLock {
+            synchronized(lock) {
+                if (targetCanonical !in pendingRetireIssuers) {
+                    // Already cleaned up or replaced by a fresh reauthenticated grant: NEVER wipe live grant!
+                    return@synchronized true
+                }
+                if (canonicalIssuerOrNull(admitted?.issuer) == targetCanonical && acceptedOwner?.isRetired == false) {
+                    pendingRetireIssuers.remove(targetCanonical)
+                    return@synchronized true
+                }
+                try {
+                    multi.wipe(targetCanonical)
+                    pendingRetireIssuers.remove(targetCanonical)
+                    true
+                } catch (_: TokenStoreException) {
+                    false
+                }
+            }
+        }
+    }
+
     override fun signOutAll() {
         signOutAllStrict()
     }
@@ -711,6 +794,7 @@ class KoderaSignInService private constructor(
             signOut()
             return !synchronized(lock) { leftover }
         }
+        retiringGlobalOwner = null
         globalRetirementGeneration.incrementAndGet()
         val toCancel: SignInAttempt? = synchronized(lock) {
             signOutTarget = generation

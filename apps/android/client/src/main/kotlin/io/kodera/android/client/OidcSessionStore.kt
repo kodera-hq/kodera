@@ -256,6 +256,15 @@ interface OidcSessionStore {
     /** Updates the active-issuer pointer without altering stored grants. */
     fun setActiveIssuer(issuer: String?)
 
+    /**
+     * Atomically restores both [activeIssuer] and [activeOrganisationId] (used to roll back a
+     * cancelled/superseded issuer switch without losing the previous issuer's active organisation).
+     */
+    fun restoreActivePointer(activeIssuer: String?, activeOrganisationId: String?) {
+        val current = loadKnownSpaces()
+        saveKnownSpaces(current.copy(activeIssuer = activeIssuer, activeOrganisationId = activeOrganisationId))
+    }
+
     /** Loads the non-authoritative local space directory (never throws on absent file). */
     fun loadKnownSpaces(): KnownSpaceDirectory
 
@@ -380,6 +389,17 @@ class InMemoryOidcSessionStore(
             directory = directory.copy(
                 activeIssuer = canonical,
                 activeOrganisationId = nextActiveOrgId,
+                knownIssuers = if (canonical != null) directory.knownIssuers + canonical else directory.knownIssuers,
+            )
+        }
+    }
+
+    override fun restoreActivePointer(activeIssuer: String?, activeOrganisationId: String?) {
+        synchronized(lock) {
+            val canonical = activeIssuer?.let { OidcIssuerKey.canonicalize(it, loopback) }
+            directory = directory.copy(
+                activeIssuer = canonical,
+                activeOrganisationId = activeOrganisationId,
                 knownIssuers = if (canonical != null) directory.knownIssuers + canonical else directory.knownIssuers,
             )
         }
@@ -815,6 +835,16 @@ class EncryptedMultiIssuerOidcStore(
             val nextIssuers = if (canonical != null) current.knownIssuers + canonical else current.knownIssuers
             if (current.activeIssuer == canonical && current.activeOrganisationId == nextActiveOrgId && current.knownIssuers == nextIssuers) return
             saveKnownSpacesLocked(current.copy(activeIssuer = canonical, activeOrganisationId = nextActiveOrgId, knownIssuers = nextIssuers))
+        }
+    }
+
+    override fun restoreActivePointer(activeIssuer: String?, activeOrganisationId: String?) {
+        synchronized(lock) {
+            val canonical = activeIssuer?.let { OidcIssuerKey.canonicalize(it, loopback) }
+            val current = loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
+            val nextIssuers = if (canonical != null) current.knownIssuers + canonical else current.knownIssuers
+            if (current.activeIssuer == canonical && current.activeOrganisationId == activeOrganisationId && current.knownIssuers == nextIssuers) return
+            saveKnownSpacesLocked(current.copy(activeIssuer = canonical, activeOrganisationId = activeOrganisationId, knownIssuers = nextIssuers))
         }
     }
 

@@ -2760,4 +2760,223 @@ class MultiSpaceControllerTests {
             root.deleteRecursively()
         }
     }
+
+    @Test fun reauthenticateBeforeCleanupRetryNeverDeletesFreshSessionAndVaultCleanupIsTrackedIndependently() {
+        val delegate = InMemoryOidcSessionStore()
+        var failBetaOidcWipe = false
+        val store = object : OidcSessionStore by delegate {
+            override fun wipe(issuer: String) {
+                if (failBetaOidcWipe && issuer == issuerBeta) {
+                    throw io.kodera.android.client.TokenStoreException("transient oidc wipe failure", isTransient = true)
+                }
+                delegate.wipe(issuer)
+            }
+        }
+        val root = Files.createTempDirectory("kodera-reauth-vault-retry").toFile()
+        val sessionDir = SessionStorage.sessionDirectory(root)
+        val betaVaultName = RustSessionVault.accountName(issuerBeta)
+        val vaultKeys = HashMap<String, SoftwareKeys>()
+        var failBetaVaultDestroy = false
+        val flakyBetaVaultKey = object : SessionKeys {
+            private val backing = SoftwareKeys()
+            override fun existing() = backing.existing()
+            override fun getOrCreate() = backing.getOrCreate()
+            override fun destroy() {
+                if (failBetaVaultDestroy) throw java.security.GeneralSecurityException("vault keystore locked")
+                backing.destroy()
+            }
+        }
+        val vault = RustSessionVault(
+            directory = SessionStorage.vaultV2Directory(root),
+            issuerKeys = { name -> if (name == betaVaultName) flakyBetaVaultKey else vaultKeys.getOrPut(name) { SoftwareKeys() } },
+            legacyFile = SessionStorage.rustVaultFile(root),
+            legacyKeys = SoftwareKeys(),
+            sync = {},
+        )
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, TestBackend())
+        val immediate = Executor { it.run() }
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediate,
+            onMainThread = { true },
+            workers = immediate,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            rustSessionVault = vault,
+            sessionStateDir = sessionDir,
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+
+            // Seed a Beta vault entry so Beta vault retirement actually exercises key destruction!
+            val bBeta = SessionVaultBinding(issuerBeta, VaultAccount("beta-corp.kodera.test", "@a:beta-corp.kodera.test"), orgBeta.id, "dev-1")
+            val sBeta = PersistedMatrixSession(url(ConnectionPolicy.HTTPS, "beta-corp.kodera.test"), "beta-corp.kodera.test", "@a:beta-corp.kodera.test", "KDR2", "tok-b", null)
+            assertTrue(vault.sealIfActive(sBeta.encodeVaultBytes(), bBeta) { true })
+
+            // Part A (R6-03): Fail BOTH Beta OIDC wipe AND Beta vault destroy during dedicated sign-out.
+            failBetaOidcWipe = true
+            failBetaVaultDestroy = true
+            controller.signOutWorkspace(orgBeta.id, issuerBeta)
+            assertEquals(issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
+            assertTrue(controller.signOutFinishing)
+            assertEquals(io.kodera.android.R.string.session_not_wiped, controller.workspaceSignOutNotice)
+
+            // OIDC storage recovers while vault destroy STILL fails -> retrySignOuts() wipes OIDC
+            // but MUST keep warning + signOutFinishing visible because vault cleanup is still pending!
+            failBetaOidcWipe = false
+            controller.retrySignOuts()
+            assertFalse("Beta OIDC grant wiped on first retry", delegate.hasStoredGrant(issuerBeta))
+            assertTrue("signOutFinishing stays true while vault cleanup still pending", controller.signOutFinishing)
+            assertEquals(io.kodera.android.R.string.session_not_wiped, controller.workspaceSignOutNotice)
+
+            // Vault keystore recovers -> 2nd retrySignOuts() wipes Beta vault and clears warning!
+            failBetaVaultDestroy = false
+            controller.retrySignOuts()
+            assertFalse("signOutFinishing cleared once BOTH OIDC and vault retries succeed", controller.signOutFinishing)
+            assertNull("workspaceSignOutNotice cleared once BOTH succeed", controller.workspaceSignOutNotice)
+            assertNull("notice cleared once BOTH succeed", controller.notice)
+
+            // Part B (R6-02): Reauthenticate Beta BEFORE tapping Retry -> retrySignOuts() MUST NEVER
+            // delete or sign out the freshly reauthenticated Beta session!
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+            failBetaOidcWipe = true
+            controller.signOutWorkspace(orgBeta.id, issuerBeta)
+            assertEquals(issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
+            assertTrue(controller.signOutFinishing)
+
+            failBetaOidcWipe = false
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+            val freshBetaOwner = checkNotNull(service.captureAcceptedOwner())
+            assertEquals(issuerBeta, freshBetaOwner.session.issuer)
+            controller.retrySignOuts()
+            assertEquals("Freshly reauthenticated Beta remains active after stale retry", issuerBeta, (controller.phase as SessionPhase.SignedIn).session.issuer)
+            assertEquals(freshBetaOwner, service.captureAcceptedOwner())
+            assertFalse(freshBetaOwner.isRetired)
+            assertTrue("Fresh Beta grant remains stored", delegate.hasStoredGrant(issuerBeta))
+        } finally {
+            controller.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun failedVoiceTeardownBlocksNewCallAndKeepsWorkspaceSwitchGuarded() {
+        val store = InMemoryOidcSessionStore()
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, TestBackend())
+        val immediate = Executor { it.run() }
+
+        var connectCalls = 0
+        val throwingMediaEngine = object : VoiceMediaEngine {
+            override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult {
+                connectCalls++
+                return VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+            }
+            override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+            override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+            override fun disconnect(handle: Any) {
+                throw IllegalStateException("room disconnect stuck")
+            }
+        }
+        val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+        val mainTasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+        val mainArrived = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+        val mainExec = Executor {
+            mainTasks.add(it)
+            mainArrived.get()?.countDown()
+        }
+        fun drainMain() {
+            while (true) {
+                val next = mainTasks.poll() ?: break
+                next.run()
+            }
+        }
+        fun awaitMainCondition(description: String, condition: () -> Boolean) {
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                mainArrived.set(latch)
+                drainMain()
+                if (condition()) {
+                    mainArrived.set(null)
+                    return
+                }
+                val remaining = (deadline - System.nanoTime()).coerceAtLeast(1L)
+                latch.await(remaining, java.util.concurrent.TimeUnit.NANOSECONDS)
+            }
+            mainArrived.set(null)
+            org.junit.Assert.fail("Timed out waiting for $description")
+        }
+        val testMainThread = Thread.currentThread()
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = mainExec,
+            onMainThread = { Thread.currentThread() === testMainThread },
+            workers = immediate,
+            fetchMember = {
+                val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
+                val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+            },
+            fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+            voiceMediaEngine = throwingMediaEngine,
+            voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            drainMain()
+            controller.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+            drainMain()
+            controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+            drainMain()
+            val commSpace = controller.knownSpaces.first { it.organisationId == orgCommunity.id }
+            val betaSpace = controller.knownSpaces.first { it.organisationId == orgBeta.id }
+            controller.requestSwitchSpace(commSpace)
+            drainMain()
+
+            controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+            awaitMainCondition("initial voice call connected") {
+                controller.voiceCallSnapshot.isActive && controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+            }
+            assertEquals(1, connectCalls)
+
+            // Trigger LeaveCallGuard switch -> disconnect throws -> teardown is UNRESOLVED!
+            controller.requestSwitchSpace(betaSpace)
+            assertNotNull(controller.pendingSpaceSwitchConfirmation)
+            controller.confirmLeaveCallAndSwitchSpace()
+            awaitMainCondition("failed teardown surfaced") {
+                controller.spaceReauthNotice == io.kodera.android.R.string.voice_call_error_unavailable
+            }
+            assertEquals("Stay on Community after failed disconnect", issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
+
+            // R6-04: Attempt to enter a NEW voice call while teardown is unresolved -> MUST be blocked fail-closed!
+            controller.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+            drainMain()
+            assertEquals("New voice call MUST NOT connect while teardown is unresolved", 1, connectCalls)
+            assertFalse(controller.voiceCallSnapshot.isActive)
+
+            // Attempting explicit leaveVoiceChannel() and another requestSwitchSpace(betaSpace) MUST NOT clear unresolved guard!
+            controller.leaveVoiceChannel()
+            drainMain()
+            controller.requestSwitchSpace(betaSpace)
+            drainMain()
+            assertEquals("Workspace switch stays blocked while prior teardown is unresolved", issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
+        } finally {
+            controller.close()
+        }
+    }
 }
