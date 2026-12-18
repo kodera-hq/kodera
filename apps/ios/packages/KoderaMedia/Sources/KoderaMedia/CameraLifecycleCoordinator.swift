@@ -266,14 +266,11 @@ internal final class CameraLifecycleCoordinator {
         room: any CameraDriverRoom,
         onCleanupComplete: (@MainActor () -> Void)? = nil
     ) {
-        // Suppress audio & disconnect transport IMMEDIATELY before any handle guard or camera queue!
-        room.suppressAudioNonBlocking()
-        let disconnectTask = Task { @MainActor in
-            await room.disconnectRoom()
-        }
-
         let wasActive = (activeHandle == handle)
         if wasActive {
+            // Only cut process-wide audio capture for the active call; stale/detached room moves
+            // still disconnect immediately without cutting a replacement call's live audio!
+            room.suppressAudioNonBlocking()
             desiredCameraEnabled = false
             isFlipInFlight = false
             isPausedForHold = false
@@ -283,6 +280,11 @@ internal final class CameraLifecycleCoordinator {
             activeRoom = nil
             // Emit immediately so session revokes authorization before any await!
             onEvent?(.roomMovedUnexpectedly)
+        }
+
+        // Disconnect transport IMMEDIATELY before any camera queue op (even for detached handles)!
+        let disconnectTask = Task { @MainActor in
+            await room.disconnectRoom()
         }
 
         // Independently stop/verify any live or late camera tracks on the serialized camera queue.

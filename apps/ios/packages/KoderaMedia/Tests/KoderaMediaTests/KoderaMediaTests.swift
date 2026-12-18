@@ -299,7 +299,8 @@ final class KoderaMediaTests: XCTestCase {
         XCTAssertEqual(room.publishCallCount, 0)
         XCTAssertTrue(cleanupCompleted)
 
-        // Even if activeHandle was already detached, handleRoomMoved MUST still disconnect & suppress audio!
+        // Even if activeHandle was already detached, handleRoomMoved MUST still disconnect immediately
+        // WITHOUT cutting process-wide audio for a replacement active call!
         let detachedRoom = FakeCameraDriverRoom()
         var detachedDiscCont: CheckedContinuation<Void, Never>?
         detachedRoom.onDisconnect = {
@@ -310,7 +311,7 @@ final class KoderaMediaTests: XCTestCase {
             detachedDiscCont = cont
             coordinator.handleRoomMoved(handle: UUID(), room: detachedRoom)
         }
-        XCTAssertEqual(detachedRoom.suppressAudioCallCount, 1)
+        XCTAssertEqual(detachedRoom.suppressAudioCallCount, 0, "Detached stale room move must not cut a replacement call's audio")
         XCTAssertEqual(detachedRoom.disconnectCallCount, 1)
 
         // Case B: room move while held + unverified track -> emits .cameraShutdownFailed (NOT discarded!)
@@ -465,6 +466,28 @@ final class KoderaMediaTests: XCTestCase {
         await engine.disconnect()
         try await engine.setMicrophoneEnabled(false)
         XCTAssertFalse(engine.hasPendingMicIntentForTesting)
+    }
+
+    @MainActor
+    func testRetiringAudioSuppressionTokensFenceReentrantTeardown() async {
+        let engine = LiveKitMediaEngine()
+        XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 0)
+
+        let tokenA = engine.beginRetiringAudioSuppressionTokenForTesting()
+        let tokenB = engine.beginRetiringAudioSuppressionTokenForTesting()
+        XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 2)
+
+        // Reentrant idle disconnect MUST NOT clear active retiring tokens from another in-flight disconnect!
+        await engine.disconnect()
+        XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 2)
+
+        // Idempotent release of tokenA keeps tokenB fenced until tokenB also finishes.
+        engine.endRetiringAudioSuppressionTokenForTesting(tokenA)
+        engine.endRetiringAudioSuppressionTokenForTesting(tokenA)
+        XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 1)
+
+        engine.endRetiringAudioSuppressionTokenForTesting(tokenB)
+        XCTAssertEqual(engine.activeRetiringAudioSuppressionCountForTesting, 0)
     }
 
     @MainActor

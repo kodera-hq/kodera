@@ -721,7 +721,7 @@ public final class VoiceCallSession: VoiceCallObservable {
         }
 
         if phase.isActive {
-            let teardownOwned = await teardownCall(
+            let outcome = await teardownCall(
                 endReason: .localEnded,
                 preserveMutedChoice: true,
                 finalPhase: .idle,
@@ -729,7 +729,14 @@ public final class VoiceCallSession: VoiceCallObservable {
             )
             // If another teardown (e.g. Leave or account boundary) superseded this room switch,
             // do NOT advance generation or resurrect a connection to the new target!
-            guard teardownOwned, !Task.isCancelled else { return }
+            guard outcome.owned, !Task.isCancelled else { return }
+            // If the previous room's camera stop could not be verified, fail closed instead of
+            // clearing conservative camera state & `videoProblem` and connecting to the new target!
+            guard outcome.cameraStopVerified else {
+                phase = .ended
+                videoProblem = .cameraUnavailable
+                return
+            }
         }
 
         generation &+= 1
@@ -773,9 +780,9 @@ public final class VoiceCallSession: VoiceCallObservable {
     /// Cleanly disconnects when the member signs out, switches workspace/organisation, or session ends.
     public func disconnectForAccountBoundary() async {
         preferredMuted = false
-        let completed = await teardownCall(endReason: .localEnded, preserveMutedChoice: false, finalPhase: .idle, error: nil)
+        let outcome = await teardownCall(endReason: .localEnded, preserveMutedChoice: false, finalPhase: .idle, error: nil)
         // Handle-bound: only clear target/error if no newer call superseded this boundary teardown.
-        guard completed else { return }
+        guard outcome.owned else { return }
         target = nil
         errorBanner = nil
     }
@@ -1205,6 +1212,9 @@ public final class VoiceCallSession: VoiceCallObservable {
         let opVersion = cameraOpVersion
         desiredCameraOn = false
         isFlippingCamera = false
+        // If terminal teardown (e.g. room switch or leave) is already shutting down the call,
+        // do NOT launch a duplicate shutdownCameraVerified on the detached handle!
+        guard !isTearingDown else { return }
 
         // Prioritize verified camera shutdown BEFORE subscription reconciliation.
         if lastAppliedCameraOn || cameraState != .off {
@@ -1365,7 +1375,7 @@ public final class VoiceCallSession: VoiceCallObservable {
                 finalPhase: .ended,
                 error: .unavailable
             )
-            if completed {
+            if completed.owned {
                 videoProblem = .cameraUnavailable
             }
         } else if let handle {
@@ -1747,13 +1757,18 @@ public final class VoiceCallSession: VoiceCallObservable {
         }
     }
 
+    private struct TeardownOutcome {
+        let owned: Bool
+        let cameraStopVerified: Bool
+    }
+
     @discardableResult
     private func teardownCall(
         endReason: VoiceSystemEndReason,
         preserveMutedChoice: Bool,
         finalPhase: VoiceCallPhase,
         error: VoiceCallFailure?
-    ) async -> Bool {
+    ) async -> TeardownOutcome {
         // Establish terminal generation-bound teardown state SYNCHRONOUSLY BEFORE the first await
         // so late `.disconnected(.connectionLost)` or engine events during teardown can NEVER schedule a reconnect!
         generation &+= 1
@@ -1811,7 +1826,9 @@ public final class VoiceCallSession: VoiceCallObservable {
         }
 
         // Handle-bound teardown: if a newer call started while disconnecting, never clobber its state.
-        guard generation == teardownOwner else { return false }
+        guard generation == teardownOwner else {
+            return TeardownOutcome(owned: false, cameraStopVerified: cameraStoppedVerified)
+        }
 
         let cameraShutdownUnverified = !cameraStoppedVerified || observedCameraShutdownFailureDuringTeardown
         observedCameraShutdownFailureDuringTeardown = false
@@ -1841,7 +1858,7 @@ public final class VoiceCallSession: VoiceCallObservable {
         }
         errorBanner = error
         phase = finalPhase
-        return true
+        return TeardownOutcome(owned: true, cameraStopVerified: !cameraShutdownUnverified)
     }
 
     private func handleEngineEvent(_ event: VoiceMediaEngineEvent) {
@@ -2152,13 +2169,27 @@ public final class VoiceCallSession: VoiceCallObservable {
     }
 
     private func handleSystemAction(_ action: VoiceSystemCallAction) {
-        // Fence CallKit audio/hold/mute callbacks while terminal teardown is in flight so a
-        // CallKit deactivation during room-switch teardown can never run failClosedCameraShutdown
-        // on a detached handle or abort a replacement connection.
+        // Fence CallKit audio/hold callbacks while terminal teardown is in flight so a CallKit
+        // deactivation during room-switch teardown can never run failClosedCameraShutdown on a
+        // detached handle or abort a replacement connection. Still allow `.endCall` (to cancel an
+        // in-flight room switch!) and `.setMuted` (recording durable mute preference only).
         if isTearingDown {
-            if case let .routeChanged(current, available) = action {
+            switch action {
+            case let .routeChanged(current, available):
                 audioRoute = current
                 availableRoutes = available
+            case .endCall:
+                Task { @MainActor [weak self] in
+                    await self?.leave()
+                }
+            case let .setMuted(muted):
+                if !(isListenOnly || authoritativeListenOnly) || muted {
+                    preferredMuted = muted
+                    isMuted = muted
+                }
+            case .setHeld, .audioSessionActivated, .audioSessionDeactivated,
+                 .audioInterruptionBegan, .audioInterruptionEnded:
+                break
             }
             return
         }
