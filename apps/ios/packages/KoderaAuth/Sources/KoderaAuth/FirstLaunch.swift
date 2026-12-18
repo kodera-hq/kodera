@@ -13,7 +13,8 @@ public enum FirstLaunch {
     public static func wipeIfNewInstall(
         store: any TokenStore,
         issuerStore: (any MultiIssuerTokenStore)? = nil,
-        defaults: UserDefaults
+        defaults: UserDefaults,
+        extraWipes: [() throws -> Void] = []
     ) throws(TokenStoreFailure) {
         guard !defaults.bool(forKey: markerKey) else { return }
         if let issuerStore {
@@ -25,9 +26,21 @@ public enum FirstLaunch {
         } else if let keychain = store as? KeychainTokenStore,
                   keychain.service == "io.kodera.app.session",
                   keychain.account == "core" {
-            try KeychainTokenStore.wipeService(KeychainMultiIssuerTokenStore.service)
+            try KeychainTokenStore.wipeService(
+                KeychainMultiIssuerTokenStore.service,
+                accessGroup: keychain.accessGroup
+            )
         }
         try store.wipe()
+        for wipe in extraWipes {
+            do {
+                try wipe()
+            } catch let failure as TokenStoreFailure {
+                throw failure
+            } catch {
+                throw .keychain(errSecInternalError)
+            }
+        }
         defaults.set(true, forKey: markerKey)
     }
 

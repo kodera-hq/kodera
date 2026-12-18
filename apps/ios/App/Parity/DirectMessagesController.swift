@@ -19,6 +19,7 @@ final class DirectMessagesController: ObservableObject {
     @Published private(set) var knownRoster: [MatrixDirectoryUser] = []
     @Published private(set) var directoryResults: [MatrixDirectoryUser] = []
     @Published private(set) var isRefreshing = false
+    @Published private(set) var hasLoadedOnce = false
     @Published private(set) var isSearchingDirectory = false
     @Published private(set) var isMutating = false
     @Published private(set) var errorKey: String?
@@ -68,6 +69,7 @@ final class DirectMessagesController: ObservableObject {
         knownRoster = []
         directoryResults = []
         isRefreshing = false
+        hasLoadedOnce = false
         isSearchingDirectory = false
         isMutating = false
         errorKey = nil
@@ -194,6 +196,7 @@ final class DirectMessagesController: ObservableObject {
                 } else {
                     self.chunkSinceByKey.removeAll()
                 }
+                self.hasLoadedOnce = true
                 onDirectRoomsChanged?(organisationId, self.confirmedJoinedDirectRoomIds, accumulatedLeftRooms)
             } catch {
                 guard self.generation == currentGen, self.activeSyncTaskId == taskId, !Task.isCancelled else { return }

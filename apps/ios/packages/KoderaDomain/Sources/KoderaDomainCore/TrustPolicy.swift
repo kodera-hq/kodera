@@ -181,7 +181,7 @@ public enum TrustPolicy {
         }
     }
 
-    static func isVisibleASCII(_ value: String) -> Bool {
+    public static func isVisibleASCII(_ value: String) -> Bool {
         value.utf8.allSatisfy { $0 > 32 && $0 < 127 }
     }
 

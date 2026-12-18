@@ -2,6 +2,7 @@ import Foundation
 import KoderaAuth
 import KoderaClient
 import KoderaDomain
+import KoderaNotificationSession
 
 /// Lock-protected gate shared between `AppSessionModel` and `KoderaSignInService.switchIssuer(to:shouldCommit:)`
 /// so global sign-out / account deletion or a newer space transition synchronously vetoes stale commits.
@@ -110,8 +111,12 @@ extension AppSessionModel {
     func loadPendingFailedIssuerCleanups() {
         let oidc = Set(defaults.stringArray(forKey: Self.failedIssuerOidcCleanupsKey) ?? [])
         let vault = Set(defaults.stringArray(forKey: Self.failedIssuerVaultCleanupsKey) ?? [])
+        let notif = Set(defaults.stringArray(forKey: Self.failedIssuerNotificationCleanupsKey) ?? [])
+        let recordKeys = Set(defaults.stringArray(forKey: Self.failedRecordKeyNotificationCleanupsKey) ?? [])
         pendingFailedIssuerOidcCleanups = oidc
         pendingFailedIssuerVaultCleanups = vault
+        pendingFailedIssuerNotificationCleanups = notif
+        pendingFailedRecordKeyNotificationCleanups = recordKeys
     }
 
     func savePendingFailedIssuerCleanups() {
@@ -124,6 +129,16 @@ extension AppSessionModel {
             defaults.removeObject(forKey: Self.failedIssuerVaultCleanupsKey)
         } else {
             defaults.set(pendingFailedIssuerVaultCleanups.sorted(), forKey: Self.failedIssuerVaultCleanupsKey)
+        }
+        if pendingFailedIssuerNotificationCleanups.isEmpty {
+            defaults.removeObject(forKey: Self.failedIssuerNotificationCleanupsKey)
+        } else {
+            defaults.set(pendingFailedIssuerNotificationCleanups.sorted(), forKey: Self.failedIssuerNotificationCleanupsKey)
+        }
+        if pendingFailedRecordKeyNotificationCleanups.isEmpty {
+            defaults.removeObject(forKey: Self.failedRecordKeyNotificationCleanupsKey)
+        } else {
+            defaults.set(pendingFailedRecordKeyNotificationCleanups.sorted(), forKey: Self.failedRecordKeyNotificationCleanupsKey)
         }
     }
 
@@ -406,6 +421,7 @@ extension AppSessionModel {
 
     func cancelLeaveCallSwitch() {
         pendingLeaveCallSwitch = nil
+        pendingPushTap = nil
     }
 
     private func canCommitSpaceTransition(
@@ -467,8 +483,29 @@ extension AppSessionModel {
         // Explicit user switch clears any prior local sign-out tombstone for this workspace.
         clearWorkspaceTombstone(organisationId: space.organisationId, issuer: targetCanonical)
 
-        // Same-issuer workspace switch: clear all workspace-bound state synchronously, then switch org.
+        // Same-issuer workspace switch: retire outgoing Matrix pusher without rotating Core device UUID,
+        // clear all workspace-bound state synchronously, then switch org.
         if targetCanonical == currentCanonical {
+            let outgoingOrg = loadedOrganisationIdForMultiSpace
+            let outgoingOrigin = activeMatrixSession?.homeserverOrigin
+            let outgoingSubject = vaultSubject
+            if outgoingOrg != space.organisationId {
+                await pushCoordinator.retireMatrixOwnershipForWorkspace(
+                    issuer: currentCanonical,
+                    organisationId: outgoingOrg,
+                    homeserverOrigin: outgoingOrigin,
+                    subject: outgoingSubject
+                )
+            }
+            guard canCommitSpaceTransition(
+                initiatingSession: initiatingSession,
+                initiatingFence: initiatingFence,
+                transitionId: transitionId,
+                expectedGlobalGen: expectedGlobalGen
+            ) else {
+                pendingPushTap = nil
+                return
+            }
             clearIssuerBoundStateBeforeOwnerPublish(rotatingSignInFence: false, preservingPendingDeepLink: false)
             activeSpaceKey = KnownSpace.makeSpaceKey(canonicalIssuer: targetCanonical, organisationId: space.organisationId)
             knownSpaceDirectoryCache = knownSpaceDirectoryCache.updating(
@@ -482,7 +519,30 @@ extension AppSessionModel {
 
         // Cross-issuer space switch via MultiIssuerTokenStore + KoderaSignInService.
         guard let service, service.supportsMultiIssuer else {
+            pendingPushTap = nil
             pendingReauthSpace = space
+            return
+        }
+
+        // Pre-retirement Core DELETE + Matrix `kind: null` + IC-10 claim for outgoing issuer
+        // BEFORE switching OIDC owner; rollback reconciles & supersedes if the switch does not commit!
+        retiringIssuers.insert(currentCanonical)
+        _ = await pushCoordinator.retirePushForBoundary(
+            issuer: currentCanonical,
+            requester: core?.requester,
+            isGlobalBoundary: false,
+            hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
+        )
+
+        guard canCommitSpaceTransition(
+            initiatingSession: initiatingSession,
+            initiatingFence: initiatingFence,
+            transitionId: transitionId,
+            expectedGlobalGen: expectedGlobalGen
+        ) else {
+            retiringIssuers.remove(currentCanonical)
+            pendingPushTap = nil
+            pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
             return
         }
 
@@ -491,6 +551,7 @@ extension AppSessionModel {
         let outcome = await service.switchIssuer(to: targetCanonical) {
             commitGate.shouldCommit(transitionId: transitionId)
         }
+        retiringIssuers.remove(currentCanonical)
 
         switch outcome {
         case let .switched(newSession, resolvedSubject):
@@ -519,6 +580,7 @@ extension AppSessionModel {
             setPendingOrganisationSelection(id: space.organisationId, slug: space.slug)
             enterSession(newSession, subject: resolvedSubject)
         case .reauthRequired:
+            pendingPushTap = nil
             guard canCommitSpaceTransition(
                 initiatingSession: initiatingSession,
                 initiatingFence: initiatingFence,
@@ -532,7 +594,9 @@ extension AppSessionModel {
             knownSpaces = orderKnownSpaces(updatedSpaces, loopback: AppConfiguration.loopback)
             persistCurrentKnownSpaceDirectory(expectedBarrier: expectedBarrier)
             pendingReauthSpace = space.with(needsReauth: true)
+            pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
         case .transientStorageFailure:
+            pendingPushTap = nil
             guard canCommitSpaceTransition(
                 initiatingSession: initiatingSession,
                 initiatingFence: initiatingFence,
@@ -540,7 +604,9 @@ extension AppSessionModel {
                 expectedGlobalGen: expectedGlobalGen
             ) else { return }
             workspaceSignOutNotice = "signin.storage"
+            pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
         case .superseded:
+            pendingPushTap = nil
             // Race-superseded switch: do NOT mark valid spaces `needsReauth` or show re-auth sheet.
             break
         }
@@ -602,6 +668,25 @@ extension AppSessionModel {
                 return
             }
 
+            // Pre-retirement push teardown if switching to a different issuer; restored on cancel/failure!
+            let previousCanonical = self.canonicalIssuerKey(self.core?.session.issuer)
+            let targetCanonical = self.canonicalIssuerKey(issuer)
+            let didRetireOutgoingPush = (previousCanonical != nil && previousCanonical != targetCanonical)
+            if didRetireOutgoingPush, let previousCanonical {
+                self.retiringIssuers.insert(previousCanonical)
+                _ = await self.pushCoordinator.retirePushForBoundary(
+                    issuer: previousCanonical,
+                    requester: self.core?.requester,
+                    isGlobalBoundary: false,
+                    hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
+                )
+            }
+            defer {
+                if let previousCanonical {
+                    self.retiringIssuers.remove(previousCanonical)
+                }
+            }
+
             let result: Result<Session, SignInFailure>
             do throws(SignInFailure) {
                 let session = try await service.signIn(
@@ -655,6 +740,7 @@ extension AppSessionModel {
                 if let canonical = self.canonicalIssuerKey(newSession.issuer) {
                     self.pendingFailedIssuerOidcCleanups.remove(canonical)
                     self.pendingFailedIssuerVaultCleanups.remove(canonical)
+                    self.pendingFailedIssuerNotificationCleanups.remove(canonical)
                     self.savePendingFailedIssuerCleanups()
                     self.knownSpaceDirectoryCache = self.knownSpaceDirectoryCache.updating(
                         activeIssuer: .some(canonical),
@@ -674,7 +760,14 @@ extension AppSessionModel {
                 self.setPendingOrganisationSelection(id: organisationId, slug: organisationSlug)
                 self.enterSession(newSession, subject: subject)
             case let .failure(failure):
-                // Preserve active signed-in owner/workspace completely untouched on cancel or failure!
+                // Preserve active signed-in owner/workspace completely untouched on cancel or failure
+                // and restore push registration if pre-retired before the sign-in sheet!
+                if let previousCanonical {
+                    self.retiringIssuers.remove(previousCanonical)
+                }
+                if didRetireOutgoingPush {
+                    self.pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
+                }
                 switch failure {
                 case .cancelled:
                     self.addSpaceNoticeKey = "signin.cancelled"
@@ -763,6 +856,14 @@ extension AppSessionModel {
     /// confidential trust store are confirmed wiped.
     func recoverGlobalRetirement(marker: GlobalRetirementMarker, service: any SignInService) async -> Bool {
         switchCommitGate.beginGlobalRetirement()
+        let initialClaim = pushCoordinator.claimSharedNotificationSessionsForSignOut(issuer: nil)
+        let sharedCleared = await pushCoordinator.retirePushForBoundary(
+            issuer: nil,
+            requester: nil,
+            isGlobalBoundary: true,
+            initialClaimedSessions: initialClaim.claimed,
+            hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
+        )
         service.beginGlobalSignOut(retiringOwner: nil)
         knownSpaceDirectoryQueue?.raiseSignOutDeletionBarrier()
         await knownSpaceDirectoryQueue?.drainBarrier()
@@ -777,10 +878,13 @@ extension AppSessionModel {
             vaultOk = false
         }
 
-        // Fail-closed check: refuse to clear global retirement marker if ANY unmatched vault remains!
+        // Fail-closed check: refuse to clear global retirement marker if ANY vault, grant, or shared
+        // notification session record remains!
         let remainingVaults = (try? sessionVault.hasAnyStoredSessions()) ?? true
         let remainingGrants = issuerStore?.hasAnyStoredGrant() ?? false
-        if oidcWiped && vaultOk && !remainingVaults && !remainingGrants {
+        let remainingSharedNotifications = pushCoordinator.hasSurvivingSharedNotificationRecords()
+        if oidcWiped && vaultOk && initialClaim.ok && sharedCleared
+            && !remainingVaults && !remainingGrants && !remainingSharedNotifications {
             finalizeGlobalRetirementSuccess()
             return true
         }
@@ -789,8 +893,32 @@ extension AppSessionModel {
 
     /// Retries any independently tracked failed per-issuer OIDC and vault cleanups from scoped sign-outs.
     func retryPendingFailedIssuerCleanups() async {
-        guard let service else { return }
         let liveCanonical = canonicalIssuerKey(core?.session.issuer)
+        let liveRecordKey: String? = {
+            guard let liveCanonical, let liveSubject = vaultSubject,
+                  let liveOrigin = activeMatrixSession?.homeserverOrigin else { return nil }
+            return NotificationSessionRecord.makeRecordKey(
+                canonicalIssuer: liveCanonical,
+                subject: liveSubject,
+                homeserverOrigin: liveOrigin
+            )
+        }()
+
+        for recordKey in pendingFailedRecordKeyNotificationCleanups.sorted() {
+            if recordKey == liveRecordKey {
+                pendingFailedRecordKeyNotificationCleanups.remove(recordKey)
+                continue
+            }
+            let cleared = await pushCoordinator.retireNotificationRecordKey(recordKey)
+            if cleared {
+                pendingFailedRecordKeyNotificationCleanups.remove(recordKey)
+            }
+        }
+
+        guard let service else {
+            savePendingFailedIssuerCleanups()
+            return
+        }
 
         for issuer in pendingFailedIssuerOidcCleanups.sorted() {
             // `retryPendingRetireIssuer` ONLY wipes issuers still queued in `pendingRetireIssuers`
@@ -816,6 +944,22 @@ extension AppSessionModel {
                 pendingFailedIssuerVaultCleanups.remove(issuer)
             } catch {
                 // Keep tracked until vault cleanup succeeds.
+            }
+        }
+
+        for issuer in pendingFailedIssuerNotificationCleanups.sorted() {
+            if issuer == liveCanonical {
+                pendingFailedIssuerNotificationCleanups.remove(issuer)
+                continue
+            }
+            let cleared = await pushCoordinator.retirePushForBoundary(
+                issuer: issuer,
+                requester: nil,
+                isGlobalBoundary: false,
+                hasGrantForIssuer: Self.makeHasGrantCheck(service: service)
+            )
+            if cleared {
+                pendingFailedIssuerNotificationCleanups.remove(issuer)
             }
         }
 

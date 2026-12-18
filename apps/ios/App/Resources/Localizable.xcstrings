@@ -11841,6 +11841,40 @@
         }
       }
     },
+    "push.new_confidential_message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New confidential message"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nouveau message confidentiel"
+          }
+        }
+      }
+    },
+    "push.new_message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New message"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nouveau message"
+          }
+        }
+      }
+    },
     "split_view.empty_title": {
       "extractionState": "manual",
       "localizations": {

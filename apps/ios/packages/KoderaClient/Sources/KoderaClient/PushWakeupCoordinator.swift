@@ -108,7 +108,34 @@ public actor PushWakeupCoordinator {
         }
     }
 
-    /// Revokes this device's wakeup endpoint on explicit sign-out.
+    /// Registers this device's APNs subscription with Core `0.77.0` (`PUT /api/v1/push/subscriptions/{deviceId}`).
+    public func registerApnsSubscription(
+        deviceId: String,
+        payload: ApnsPushSubscriptionPayload
+    ) async throws(PushWakeupFailure) {
+        guard TrustPolicy.canonicalNonNilUUID(deviceId) else {
+            throw .invalidInput
+        }
+        let body = try payload.strictJSONData()
+        let path = Self.deviceWakeupPath(deviceId: deviceId)
+        let reply = await requester.put(path: path, jsonBody: body)
+        switch reply {
+        case let .answered(status, _):
+            guard status == 204 || status == 200 else {
+                if status == 429 { throw .rateLimited }
+                if (500...599).contains(status) { throw .serviceUnavailable }
+                throw .protocolViolation
+            }
+        case .forbidden: throw .forbidden
+        case .signedOut: throw .signedOut
+        case .signedOutNotWiped: throw .signedOutNotWiped
+        case .identityUnavailable: throw .identityUnavailable
+        case .tooLarge, .pathRefused, .redirected: throw .protocolViolation
+        case let .transport(reason): throw .transport(reason)
+        }
+    }
+
+    /// Revokes this device's wakeup endpoint on explicit sign-out (`DELETE /api/v1/push/subscriptions/{deviceId}`).
     public func revokeOnSignOut(deviceId: String) async throws(PushWakeupFailure) {
         guard TrustPolicy.canonicalNonNilUUID(deviceId) else {
             throw .invalidInput
@@ -117,7 +144,7 @@ public actor PushWakeupCoordinator {
         let reply = await requester.delete(path: path)
         switch reply {
         case let .answered(status, _):
-            guard status == 204 || status == 200 || status == 404 else {
+            guard status == 204 || status == 200 || status == 404 || status == 410 else {
                 if status == 429 { throw .rateLimited }
                 if (500...599).contains(status) { throw .serviceUnavailable }
                 throw .protocolViolation
@@ -301,25 +328,80 @@ public struct MatrixPusherRegistration: Equatable, Sendable {
     public let appName: String
     public let deviceName: String
     public let language: String
+    public let organisationId: String?
 
-    public init(pushKey: String, gateway: URL, appId: String, appName: String, deviceName: String, language: String) {
+    public init(
+        pushKey: String,
+        gateway: URL,
+        appId: String,
+        appName: String,
+        deviceName: String,
+        language: String,
+        organisationId: String? = nil
+    ) {
         self.pushKey = pushKey
         self.gateway = gateway
         self.appId = appId
         self.appName = appName
         self.deviceName = deviceName
         self.language = language
+        self.organisationId = organisationId
     }
 
-    func requestBody() throws(MatrixClientFailure) -> Data {
-        guard !pushKey.isEmpty, pushKey.utf8.count <= 512,
+    public func requestBody(loopback: LoopbackPolicy = .refuse) throws(MatrixClientFailure) -> Data {
+        guard !pushKey.isEmpty,
+              pushKey.utf8.count <= ApnsPushSubscriptionPayload.maxMatrixPushkeyBytes,
+              pushKey.utf8.allSatisfy({ $0 >= 0x20 && $0 < 0x7F }),
+              ApnsPushSubscriptionPayload.isValidMatrixAppId(appId),
               let url = URLComponents(url: gateway, resolvingAgainstBaseURL: false),
-              url.scheme == "https", let host = url.host, TrustPolicy.validDNSName(host),
-              url.user == nil, url.password == nil, url.fragment == nil else { throw .invalidInput }
+              url.user == nil, url.password == nil, url.fragment == nil,
+              let scheme = url.scheme?.lowercased(), let host = url.host else { throw .invalidInput }
+        let validGateway: Bool
+        if scheme == "https" {
+            validGateway = TrustPolicy.validDNSName(host.lowercased())
+        } else if scheme == "http", loopback == .admitForDevelopment,
+                  let port = url.port, (1...65_535).contains(port),
+                  (host.lowercased() == "localhost" || host == "127.0.0.1") {
+            validGateway = true
+        } else {
+            validGateway = false
+        }
+        guard validGateway else { throw .invalidInput }
+
+        var dataPayload: [String: String] = [
+            "url": gateway.absoluteString,
+            "format": "event_id_only",
+        ]
+        if let organisationId {
+            let normalizedOrg = organisationId.lowercased()
+            guard TrustPolicy.canonicalNonNilUUID(normalizedOrg) else { throw .invalidInput }
+            dataPayload["organisation_id"] = normalizedOrg
+        }
         let body: [String: Any] = [
-            "pushkey": pushKey, "kind": "http", "app_id": appId, "app_display_name": appName,
-            "device_display_name": deviceName, "lang": language, "append": false,
-            "data": ["url": gateway.absoluteString, "format": "event_id_only"],
+            "pushkey": pushKey,
+            "kind": "http",
+            "app_id": appId,
+            "app_display_name": appName,
+            "device_display_name": deviceName,
+            "lang": language,
+            "append": false,
+            "data": dataPayload,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]) else {
+            throw .invalidInput
+        }
+        return data
+    }
+
+    public static func deleteBody(pushKey: String, appId: String) throws(MatrixClientFailure) -> Data {
+        guard !pushKey.isEmpty,
+              pushKey.utf8.count <= ApnsPushSubscriptionPayload.maxMatrixPushkeyBytes,
+              pushKey.utf8.allSatisfy({ $0 >= 0x20 && $0 < 0x7F }),
+              ApnsPushSubscriptionPayload.isValidMatrixAppId(appId) else { throw .invalidInput }
+        let body: [String: Any] = [
+            "pushkey": pushKey,
+            "app_id": appId,
+            "kind": NSNull(),
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]) else {
             throw .invalidInput

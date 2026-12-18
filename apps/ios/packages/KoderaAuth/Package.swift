@@ -15,6 +15,7 @@ let package = Package(
         .target(name: "KoderaAuth", dependencies: [
             .product(name: "AppAuth", package: "AppAuth-iOS"),
             "KoderaDomain",
+            .product(name: "KoderaDomainCore", package: "KoderaDomain"),
             "KoderaClient",
         ]),
         .testTarget(name: "KoderaAuthTests", dependencies: ["KoderaAuth"]),

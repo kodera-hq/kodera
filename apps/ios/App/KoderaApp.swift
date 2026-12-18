@@ -1,16 +1,107 @@
 import BackgroundTasks
 import KoderaClient
+import KoderaNotificationSession
 import Network
 import SwiftUI
 import UIKit
+import UserNotifications
 
 enum RootAppearance {
     static let colorScheme: ColorScheme = .dark
 }
 
+@MainActor
+final class KoderaAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    private weak var session: AppSessionModel?
+    private var bufferedApnsHexToken: String?
+    private var bufferedTapTarget: PushTapTarget?
+
+    func attach(session: AppSessionModel) {
+        self.session = session
+        if let token = bufferedApnsHexToken {
+            bufferedApnsHexToken = nil
+            session.handleApnsDeviceToken(token)
+        }
+        if let tap = bufferedTapTarget {
+            bufferedTapTarget = nil
+            session.handleValidatedPushTap(tap)
+        }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        let hex = ApnsPushSubscriptionPayload.hexToken(from: deviceToken)
+        if let session {
+            session.handleApnsDeviceToken(hex)
+        } else {
+            bufferedApnsHexToken = hex
+        }
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        // Silent fail-closed: push remains inactive without logging PII or token state.
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        guard let payload = Dec3ApnsPayloadParser.parse(userInfo: userInfo),
+              payload.isBackgroundWakeup,
+              let session else {
+            completionHandler(.noData)
+            return
+        }
+        Task { @MainActor in
+            let fetched = await session.handleSilentPushBackgroundWakeup()
+            completionHandler(fetched ? .newData : .noData)
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        guard let target = PushTapTarget.parse(userInfo: notification.request.content.userInfo) else {
+            return [.banner, .sound, .badge]
+        }
+        return await MainActor.run {
+            guard let session, session.shouldSuppressForegroundNotification(for: target) else {
+                return [.banner, .sound, .badge]
+            }
+            return []
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        guard let target = PushTapTarget.parse(userInfo: response.notification.request.content.userInfo) else {
+            return
+        }
+        await MainActor.run {
+            if let session {
+                session.handleValidatedPushTap(target)
+            } else {
+                bufferedTapTarget = target
+            }
+        }
+    }
+}
+
 @main
 @MainActor
 struct KoderaApp: App {
+    @UIApplicationDelegateAdaptor(KoderaAppDelegate.self) private var appDelegate
     @StateObject private var session: AppSessionModel
 
     init() {
@@ -35,6 +126,7 @@ struct KoderaApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(session: session)
+                .onAppear { appDelegate.attach(session: session) }
                 .onOpenURL { url in session.router.handleIncomingURL(url) }
                 .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
                     if let url = activity.webpageURL { session.router.handleIncomingURL(url) }

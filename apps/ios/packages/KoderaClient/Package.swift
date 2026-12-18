@@ -7,7 +7,10 @@ let package = Package(
     products: [.library(name: "KoderaClient", targets: ["KoderaClient"])],
     dependencies: [.package(path: "../KoderaDomain")],
     targets: [
-        .target(name: "KoderaClient", dependencies: ["KoderaDomain"]),
+        .target(name: "KoderaClient", dependencies: [
+            "KoderaDomain",
+            .product(name: "KoderaDomainCore", package: "KoderaDomain"),
+        ]),
         .testTarget(name: "KoderaClientTests", dependencies: ["KoderaClient"], resources: [.copy("Fixtures")]),
     ]
 )
