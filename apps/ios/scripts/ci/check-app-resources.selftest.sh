@@ -589,13 +589,30 @@ run() {
   if _out="$(python3 "$check" "$work" "$@" 2>&1)"; then _status=0; else _status=$?; fi
 }
 
+# Probe APFS copy-on-write cloning once so repeated scratch copies stay fast
+# while preserving independent writable files for every mutation case.
+cp_tree() {
+  cp -R "$@"
+}
+if [ "$(uname -s)" = "Darwin" ]; then
+  _cow_probe_src="$scratch/.cow-src"
+  _cow_probe_dst="$scratch/.cow-dst"
+  printf 'x' > "$_cow_probe_src"
+  if cp -c "$_cow_probe_src" "$_cow_probe_dst" 2>/dev/null; then
+    cp_tree() {
+      cp -c -R "$@"
+    }
+  fi
+  rm -f "$_cow_probe_src" "$_cow_probe_dst"
+fi
+
 fresh() {
   cp "$here/jargon-allowlist.json" "$work/scripts/ci/jargon-allowlist.json"
   if [ -d "$work/App" ]; then rm -r -- "$work/App"; fi
   if [ -d "$work/Config" ]; then rm -r -- "$work/Config"; fi
   if [ -d "$work/AppTests" ]; then rm -r -- "$work/AppTests"; fi
-  cp -R "$root/App" "$work/App"
-  cp -R "$root/AppTests" "$work/AppTests"
+  cp_tree "$root/App" "$work/App"
+  cp_tree "$root/AppTests" "$work/AppTests"
   mkdir "$work/Config"
   # Tracked files only: a developer's untracked Local.xcconfig is not under test.
   cp "$root/Config/Kodera.xcconfig" "$root/Config/Local.xcconfig.example" "$root/Config/ExportOptions.plist" "$work/Config/"
@@ -609,7 +626,7 @@ fresh() {
     name="$(basename "$package")"
     mkdir -p "$work/packages/$name"
     cp "$package/Package.swift" "$work/packages/$name/"
-    cp -R "$package/Sources" "$work/packages/$name/Sources"
+    cp_tree "$package/Sources" "$work/packages/$name/Sources"
   done
 }
 

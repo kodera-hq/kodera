@@ -1741,8 +1741,11 @@ final class MobileParityAppTests: XCTestCase {
         gate.releaseTenant()
 
         // Both workspace sync AND DM refresh must complete cleanly with zero deadlock and a single exchange.
-        for _ in 0..<100 {
-            if model.workspaceMessages == .synced && model.directMessagesController.summaries.count == 1 {
+        for _ in 0..<250 {
+            if model.workspaceMessages == .synced
+                && model.directMessagesController.summaries.count == 1
+                && model.directMessagesController.summaries.first?.lastMessageExcerpt == "no deadlock"
+            {
                 break
             }
             try await Task.sleep(for: .milliseconds(20))
