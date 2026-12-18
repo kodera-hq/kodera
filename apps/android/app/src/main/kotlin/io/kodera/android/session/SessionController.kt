@@ -773,6 +773,12 @@ class SessionController internal constructor(
      * persisted shared-realm tombstones can never be flattened or bypassed.
      */
     private var directoryHydrationBlocked = false
+    /**
+     * True once `known-spaces.bin` has been checked without transient failure in the current
+     * authenticated lifecycle. Reset on full sign-out/close so interactive sign-in after a failed
+     * cold restore always hydrates persisted tombstones before automatic `/me` org selection.
+     */
+    private var directoryHydrated = false
     fun dismissDirectoryPersistenceError() {
         requireMain()
         directoryPersistenceError = false
@@ -1595,6 +1601,11 @@ class SessionController internal constructor(
             main.execute {
                 if (closed || phase != SessionPhase.Restoring) return@execute
                 started = false
+                if (service?.supportsMultiIssuer == true && oidcStore != null) {
+                    directoryHydrationBlocked = true
+                    directoryHydrated = false
+                    directoryPersistenceError = true
+                }
                 phase = SessionPhase.SignedOut
                 notice = R.string.session_not_wiped
                 finishBackgroundMaintenance()
@@ -1615,9 +1626,11 @@ class SessionController internal constructor(
                 // Never flatten tombstones or allow automatic /me selection to resurrect a retired
                 // workspace while known-spaces.bin is transiently unreadable.
                 directoryHydrationBlocked = true
+                directoryHydrated = false
                 directoryPersistenceError = true
             } else {
                 directoryHydrationBlocked = false
+                directoryHydrated = true
                 directoryPersistenceError = false
                 signedOutSpaceKeys.clear()
                 signedOutSpaceKeys.addAll(hydratedTombstones)
@@ -1804,7 +1817,7 @@ class SessionController internal constructor(
             ).toSet()
         val retireDedicatedIssuer = multiIssuer && otherSpacesOnSameIssuer.isEmpty()
 
-        val subject = owner.authenticatedSubject()
+        val subject = owner.cachedAuthenticatedSubject() ?: owner.authenticatedSubject()
         val vault = rustSessionVault
         val intents = signOutIntents
         val domain = deployment.coreApiOrigin?.let { MatrixRoomClient.deriveMatrixDomain(it, DevelopmentBuild.loopback) }
@@ -1884,16 +1897,20 @@ class SessionController internal constructor(
                 service?.signOutIssuer(owner.session.issuer) == true
             } else true
             val complete = replayed && oidcRetired
-            // Select fallback space off-main from the main-captured snapshot (strictly scoped by
-            // issuer — never exclude a sibling on another issuer that happens to share an orgId).
-            val fallbackCandidate = if (retireDedicatedIssuer && sealed && !shared && oidcRetired) {
-                spacesSnapshot.firstOrNull { candidate ->
-                    val candCanon = candidate.canonicalIssuerOrNull(issuerLoopback)
-                    candCanon != null && candCanon != issuerCanonical &&
-                        !candidate.needsReauth &&
-                        service?.hasStoredGrant(candidate.issuer) == true
-                }
-            } else null
+            // Select and activate the first healthy sibling issuer off-main (skipping corrupt/missing
+            // siblings). Even when disk deletion returned false, signOutIssuer() already retired and
+            // cleared the service's active owner, so we MUST reconcile away from the retired owner!
+            val fallback = if (retireDedicatedIssuer && sealed && !shared) {
+                val svc = service
+                if (svc != null) {
+                    selectHealthySiblingFallback(
+                        ownerService = svc,
+                        candidates = spacesSnapshot,
+                        excludedIssuerCanonical = issuerCanonical,
+                        shouldCommit = { !closed && globalSignOutGeneration.get() == signOutGen && !fullSignOutRunning },
+                    )
+                } else SiblingFallbackResult()
+            } else SiblingFallbackResult()
             main.execute {
                 pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
                 if (closed) return@execute
@@ -1903,9 +1920,15 @@ class SessionController internal constructor(
                 if (!oidcRetired) notice = R.string.session_not_wiped
                 publishSignOutFinishing(complete)
                 if (globalSignOutGeneration.get() != signOutGen) return@execute
-                if (retireDedicatedIssuer && sealed && !shared && oidcRetired) {
+                if (retireDedicatedIssuer && sealed && !shared) {
                     recordRetiredSpaceSaveKey(issuerCanonical, organisationId)
-                    finishDedicatedSpaceSignOutOnMain(owner, issuerCanonical, fallbackCandidate, originEpoch)
+                    finishDedicatedSpaceSignOutOnMain(
+                        retiredOwner = owner,
+                        issuerCanonical = issuerCanonical,
+                        fallback = fallback,
+                        originEpoch = originEpoch,
+                        preserveNotWipedNotice = !oidcRetired,
+                    )
                 } else if (multiIssuer && sealed && !shared) {
                     val key = "$issuerCanonical|$organisationId"
                     signedOutSpaceKeys += key
@@ -1920,6 +1943,8 @@ class SessionController internal constructor(
                     } else {
                         persistKnownSpacesAsync(remaining, activeSpaceIssuer, activeMemberOrganisation?.id, originEpoch)
                     }
+                } else {
+                    reconcileControllerWithServiceOwnerOnMain()
                 }
             }
         } } catch (error: Exception) {
@@ -2006,75 +2031,127 @@ class SessionController internal constructor(
         }
         val domain = deployment.coreApiOrigin?.let { MatrixRoomClient.deriveMatrixDomain(it, DevelopmentBuild.loopback) }
         val intents = signOutIntents
-        spaceTransitionQueue.execute {
-            if (closed || globalSignOutGeneration.get() != signOutGen || fullSignOutRunning) return@execute
-            var cleanupOk = true
-            val vault = rustSessionVault
-            if (vault != null) {
-                val deviceId = synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }
-                if (!issuerStillOccupied) {
-                    runCatching {
-                        vault.retireAndWipe(target.issuer, listOf(target.organisationId), deviceId) {}
-                    }.onFailure { cleanupOk = false }
-                } else if (domain != null) {
-                    // Always retire the target workspace's Matrix KDV2 slot using the TARGET issuer's
-                    // own subject (never another issuer's subject) or direct server-scoped removal!
-                    val targetSubject = ownerService.storedSubjectForIssuer(target.issuer)
-                    val rememberedSlug = targetSubject?.let { sub ->
-                        matrixSessionExchange.client?.store?.let { store ->
-                            runCatching {
-                                store.readTenant(
-                                    store.beginSession(target.issuer, sub),
-                                    exchangeTenantKey(target.issuer, sub, target.organisationId),
-                                )
-                            }.getOrNull()
-                        }
-                    } ?: target.slug
-                    val server = "$rememberedSlug.$domain"
-                    val sealSlot: ((String, VaultAccount, MatrixSessionRecord) -> Unit)? = intents?.let { store ->
-                        { installation, account, record ->
-                            val endpoint = advertisedSignOut["${target.issuer}\n${account.serverName}"]
-                                ?.takeIf { matrixSessionExchange.isEnabled && installation.isNotEmpty() && record.deviceId.startsWith("KDR") }
-                                ?.takeIf { signOutOriginMatches(it, account.serverName, record.homeserverOrigin) }
-                            val sub = account.userId.removePrefix("@").removeSuffix(":${account.serverName}")
-                            store.seal(SignOutIntent(target.issuer, sub, record.homeserverOrigin, account.serverName,
-                                endpoint, installation.takeIf { endpoint != null }, record.accessToken))
-                        }
+        pendingSpaceTransitionCallbacks++
+        try {
+            spaceTransitionQueue.execute {
+                if (closed || globalSignOutGeneration.get() != signOutGen || fullSignOutRunning) {
+                    main.execute {
+                        pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
+                        reconcileControllerWithServiceOwnerOnMain()
                     }
-                    if (targetSubject != null && deviceId != null) {
-                        val account = runCatching { VaultAccount(server, "@$targetSubject:$server") }.getOrNull()
-                        if (account != null) {
-                            val binding = SessionVaultBinding(target.issuer, account, target.organisationId, deviceId)
-                            runCatching {
-                                vault.removeSessionIfActive(
-                                    binding,
-                                    sealSignOut = sealSlot?.let { s -> { inst, rec -> s(inst, account, rec) } },
-                                ) { true }
-                            }.onFailure { cleanupOk = false }
+                    return@execute
+                }
+                var cleanupOk = true
+                val vault = rustSessionVault
+                if (vault != null) {
+                    val deviceId = synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }
+                    if (!issuerStillOccupied) {
+                        runCatching {
+                            vault.retireAndWipe(target.issuer, listOf(target.organisationId), deviceId) {}
+                        }.onFailure { cleanupOk = false }
+                    } else if (domain != null) {
+                        // Always retire the target workspace's Matrix KDV2 slot using the TARGET issuer's
+                        // own subject (never another issuer's subject) or direct server-scoped removal!
+                        val targetSubject = ownerService.storedSubjectForIssuer(target.issuer)
+                        val rememberedSlug = targetSubject?.let { sub ->
+                            matrixSessionExchange.client?.store?.let { store ->
+                                runCatching {
+                                    store.readTenant(
+                                        store.beginSession(target.issuer, sub),
+                                        exchangeTenantKey(target.issuer, sub, target.organisationId),
+                                    )
+                                }.getOrNull()
+                            }
+                        } ?: target.slug
+                        val server = "$rememberedSlug.$domain"
+                        val sealSlot: ((String, VaultAccount, MatrixSessionRecord) -> Unit)? = intents?.let { store ->
+                            { installation, account, record ->
+                                val endpoint = advertisedSignOut["${target.issuer}\n${account.serverName}"]
+                                    ?.takeIf { matrixSessionExchange.isEnabled && installation.isNotEmpty() && record.deviceId.startsWith("KDR") }
+                                    ?.takeIf { signOutOriginMatches(it, account.serverName, record.homeserverOrigin) }
+                                val sub = account.userId.removePrefix("@").removeSuffix(":${account.serverName}")
+                                store.seal(SignOutIntent(target.issuer, sub, record.homeserverOrigin, account.serverName,
+                                    endpoint, installation.takeIf { endpoint != null }, record.accessToken))
+                            }
+                        }
+                        if (targetSubject != null && deviceId != null) {
+                            val account = runCatching { VaultAccount(server, "@$targetSubject:$server") }.getOrNull()
+                            if (account != null) {
+                                val binding = SessionVaultBinding(target.issuer, account, target.organisationId, deviceId)
+                                runCatching {
+                                    vault.removeSessionIfActive(
+                                        binding,
+                                        sealSignOut = sealSlot?.let { s -> { inst, rec -> s(inst, account, rec) } },
+                                    ) { true }
+                                }.onFailure { cleanupOk = false }
+                            } else {
+                                runCatching {
+                                    vault.removeSessionsForServer(target.issuer, server, target.organisationId, deviceId, sealSlot)
+                                }.onFailure { cleanupOk = false }
+                            }
                         } else {
                             runCatching {
                                 vault.removeSessionsForServer(target.issuer, server, target.organisationId, deviceId, sealSlot)
                             }.onFailure { cleanupOk = false }
                         }
-                    } else {
-                        runCatching {
-                            vault.removeSessionsForServer(target.issuer, server, target.organisationId, deviceId, sealSlot)
-                        }.onFailure { cleanupOk = false }
                     }
                 }
-            }
-            if (!issuerStillOccupied) {
-                if (!ownerService.signOutIssuer(target.issuer)) cleanupOk = false
-            }
-            if (!cleanupOk) {
+                if (!issuerStillOccupied) {
+                    if (!ownerService.signOutIssuer(target.issuer)) cleanupOk = false
+                }
                 main.execute {
-                    if (!closed) {
+                    pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
+                    if (!closed && !cleanupOk) {
                         notice = R.string.session_not_wiped
                         publishSignOutFinishing(false)
                     }
+                    reconcileControllerWithServiceOwnerOnMain()
                 }
             }
+        } catch (error: Exception) {
+            pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
+            throw error
         }
+    }
+
+    private data class SiblingFallbackResult(
+        val candidate: KnownSpace? = null,
+        val switchedOwner: AcceptedOwner? = null,
+        val failedIssuers: List<String> = emptyList(),
+    )
+
+    private fun selectHealthySiblingFallback(
+        ownerService: SignInService,
+        candidates: List<KnownSpace>,
+        excludedIssuerCanonical: String,
+        shouldCommit: () -> Boolean,
+    ): SiblingFallbackResult {
+        val distinctCandidates = candidates
+            .filter { candidate ->
+                val candCanon = candidate.canonicalIssuerOrNull(issuerLoopback)
+                candCanon != null && candCanon != excludedIssuerCanonical && !candidate.needsReauth
+            }
+            .distinctBy { it.canonicalIssuerOrNull(issuerLoopback) }
+        val failedIssuers = ArrayList<String>()
+        for (candidate in distinctCandidates) {
+            val candCanon = candidate.canonicalIssuerOrNull(issuerLoopback) ?: continue
+            if (!ownerService.hasStoredGrant(candidate.issuer)) {
+                failedIssuers += candCanon
+                continue
+            }
+            val attemptOwner = if (shouldCommit()) {
+                ownerService.switchIssuerAccepted(candidate.issuer, shouldCommit)
+            } else null
+            if (attemptOwner != null) {
+                return SiblingFallbackResult(
+                    candidate = candidate,
+                    switchedOwner = attemptOwner,
+                    failedIssuers = failedIssuers,
+                )
+            }
+            failedIssuers += candCanon
+        }
+        return SiblingFallbackResult(failedIssuers = failedIssuers)
     }
 
     private fun retireDedicatedSpaceWithoutIntents(owner: AcceptedOwner, organisationId: String, issuerCanonical: String) {
@@ -2086,7 +2163,10 @@ class SessionController internal constructor(
         pendingSpaceTransitionCallbacks++
         spaceTransitionQueue.execute {
             if (closed || globalSignOutGeneration.get() != signOutGen || fullSignOutRunning) {
-                main.execute { pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0) }
+                main.execute {
+                    pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
+                    reconcileControllerWithServiceOwnerOnMain()
+                }
                 return@execute
             }
             var ok = true
@@ -2094,14 +2174,12 @@ class SessionController internal constructor(
                 rustSessionVault?.retireAndWipe(owner.session.issuer, listOf(organisationId), synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
             }.onFailure { ok = false }
             if (!ownerService.signOutIssuer(owner.session.issuer)) ok = false
-            val fallbackCandidate = if (ok) {
-                snapshotSpaces.firstOrNull { candidate ->
-                    val candCanon = candidate.canonicalIssuerOrNull(issuerLoopback)
-                    candCanon != null && candCanon != issuerCanonical &&
-                        !candidate.needsReauth &&
-                        ownerService.hasStoredGrant(candidate.issuer)
-                }
-            } else null
+            val fallback = selectHealthySiblingFallback(
+                ownerService = ownerService,
+                candidates = snapshotSpaces,
+                excludedIssuerCanonical = issuerCanonical,
+                shouldCommit = { !closed && globalSignOutGeneration.get() == signOutGen && !fullSignOutRunning },
+            )
             main.execute {
                 pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
                 if (closed || globalSignOutGeneration.get() != signOutGen) return@execute
@@ -2110,7 +2188,13 @@ class SessionController internal constructor(
                     publishSignOutFinishing(false)
                 }
                 recordRetiredSpaceSaveKey(issuerCanonical, organisationId)
-                finishDedicatedSpaceSignOutOnMain(owner, issuerCanonical, fallbackCandidate, originEpoch)
+                finishDedicatedSpaceSignOutOnMain(
+                    retiredOwner = owner,
+                    issuerCanonical = issuerCanonical,
+                    fallback = fallback,
+                    originEpoch = originEpoch,
+                    preserveNotWipedNotice = !ok,
+                )
             }
         }
     }
@@ -2118,8 +2202,9 @@ class SessionController internal constructor(
     private fun finishDedicatedSpaceSignOutOnMain(
         retiredOwner: AcceptedOwner,
         issuerCanonical: String,
-        fallbackCandidate: KnownSpace?,
+        fallback: SiblingFallbackResult,
         originEpoch: Long,
+        preserveNotWipedNotice: Boolean = false,
     ) {
         // Composite-key isolation: retiring a dedicated issuer removes ONLY spaces on that exact
         // issuer, NEVER a sibling space on another issuer that happens to share an organisationId.
@@ -2129,20 +2214,31 @@ class SessionController internal constructor(
             }
         )
         knownSpaces = remaining
+        for (failedIssuer in fallback.failedIssuers) {
+            updateKnownSpacesForIssuerReauth(failedIssuer, needsReauth = true, expectedEpoch = originEpoch)
+        }
         if (generation !== retiredOwner && generation != null) {
-            persistKnownSpacesAsync(remaining, activeSpaceIssuer, activeMemberOrganisation?.id, originEpoch)
+            persistKnownSpacesAsync(knownSpaces, activeSpaceIssuer, activeMemberOrganisation?.id, originEpoch)
+            reconcileControllerWithServiceOwnerOnMain()
             return
         }
-        if (fallbackCandidate != null && remaining.any {
-                runCatching { it.spaceKey == fallbackCandidate.spaceKey }.getOrDefault(false)
-            }) {
+        val fallbackCandidate = fallback.candidate
+        val switchedOwner = fallback.switchedOwner
+        if (fallbackCandidate != null && switchedOwner != null && !switchedOwner.isRetired &&
+            knownSpaces.any { runCatching { it.spaceKey == fallbackCandidate.spaceKey }.getOrDefault(false) }
+        ) {
             val nextCanon = fallbackCandidate.canonicalIssuerOrNull(issuerLoopback)
-            persistKnownSpacesAsync(remaining, nextCanon, fallbackCandidate.organisationId, originEpoch)
-            executeSwitchSpace(fallbackCandidate)
-            return
+            preferredOrganisationId = fallbackCandidate.organisationId
+            preferredOrganisationSlug = fallbackCandidate.slug
+            teardownActiveSpaceBeforeEnter()
+            persistKnownSpacesAsync(knownSpaces, nextCanon, fallbackCandidate.organisationId, originEpoch)
+            if (enter(switchedOwner, refreshFirst = false)) {
+                if (preserveNotWipedNotice) notice = R.string.session_not_wiped
+                return
+            }
         }
-        // No remaining stored space: transition cleanly to the signed-out shell.
-        persistKnownSpacesAsync(remaining, null, null, originEpoch)
+        // No remaining healthy stored space: transition cleanly to the signed-out shell.
+        persistKnownSpacesAsync(knownSpaces, null, null, originEpoch)
         synchronized(vaultStateLock) {
             generation = null
             rotateSessionFence()
@@ -2158,7 +2254,7 @@ class SessionController internal constructor(
         authenticatedSessionEpoch++
         phase = SessionPhase.SignedOut
         member = MemberState.Loading
-        if (notice != R.string.session_not_wiped) notice = null
+        notice = if (preserveNotWipedNotice || notice == R.string.session_not_wiped) R.string.session_not_wiped else null
     }
 
     private fun signOutOriginMatches(endpoint: String, server: String, origin: String): Boolean =
@@ -2198,16 +2294,27 @@ class SessionController internal constructor(
                                     if (phase is SessionPhase.SignedIn && (generation === owner || generation == null)) {
                                         // A marker/storage refusal must never leave a deleted account usable.
                                         val svc = service
+                                        val fallbackLegacyOwners = LinkedHashMap<String, MutableSet<String>>()
+                                        for (space in knownSpaces) {
+                                            fallbackLegacyOwners.getOrPut(space.organisationId) { LinkedHashSet() }.add(space.issuer)
+                                        }
+                                        for (org in activeMemberProfile?.organisations.orEmpty()) {
+                                            fallbackLegacyOwners.getOrPut(org.id) { LinkedHashSet() }.add(owner.session.issuer)
+                                        }
+                                        listOfNotNull(activeMemberOrganisation?.id, preferredOrganisationId, activeVaultOrganisationId).forEach { orgId ->
+                                            fallbackLegacyOwners.getOrPut(orgId) { LinkedHashSet() }.add(owner.session.issuer)
+                                        }
                                         globalSignOutGeneration.incrementAndGet()
                                         spaceTransitionSeq.incrementAndGet()
                                         authenticatedSessionEpoch++
                                         svc?.beginGlobalSignOut()
-                                        synchronized(directoryBarrierLock) { directoryEpoch.incrementAndGet() }
+                                        directoryEpoch.incrementAndGet()
+                                        directoryHydrated = false
                                         if (svc?.supportsMultiIssuer == true) {
                                             synchronized(vaultStateLock) {
                                                 grantRemovalPending = true
                                                 globalWipeFailed = true
-                                                markVaultUnwipedLocked(emptyList(), null)
+                                                markVaultUnwipedLocked(fallbackLegacyOwners.keys.toList(), null, fallbackLegacyOwners)
                                             }
                                             knownSpaces = emptyList()
                                             signedOutSpaceKeys.clear()
@@ -2217,6 +2324,7 @@ class SessionController internal constructor(
                                         try {
                                             workers.execute {
                                                 runCatching { svc?.cancelRunningAuthorization() }
+                                                synchronized(directoryBarrierLock) { /* Drain any in-flight pre-signout directory write off-main. */ }
                                                 if (svc?.supportsMultiIssuer == true) {
                                                     runCatching { wipeVaultBlocking(clearPushDeviceId = true) }
                                                     runCatching { svc.signOutAllStrict() }
@@ -2506,20 +2614,20 @@ class SessionController internal constructor(
         val owner = generation ?: return
         val matrixToLogout = activeMatrixTransport
         val retainedMatrixSession = activeMatrixSession
-        // Read-only: signing out never mints a local device ID.
-        val logoutAccount = if (retainedMatrixSession == null) vaultAccount(activeMemberOrganisation, owner) else null
+        // Read-only & lock-free on main thread: never acquire KoderaSignInService.lock on UI thread.
+        val subjectAtSignOut = owner.cachedAuthenticatedSubject()
+        val logoutAccount = if (retainedMatrixSession == null) vaultAccountForSubject(activeMemberOrganisation, subjectAtSignOut) else null
         val issuerAtSignOut = owner.session.issuer
         val multiIssuer = service?.supportsMultiIssuer == true
-        val subjectAtSignOut = owner.authenticatedSubject()
-        val legacyOrgIssuers = LinkedHashMap<String, String>()
+        val legacyOrgIssuers = LinkedHashMap<String, MutableSet<String>>()
         for (space in knownSpaces) {
-            legacyOrgIssuers[space.organisationId] = space.issuer
+            legacyOrgIssuers.getOrPut(space.organisationId) { LinkedHashSet() }.add(space.issuer)
         }
         for (org in activeMemberProfile?.organisations.orEmpty()) {
-            legacyOrgIssuers.putIfAbsent(org.id, issuerAtSignOut)
+            legacyOrgIssuers.getOrPut(org.id) { LinkedHashSet() }.add(issuerAtSignOut)
         }
         listOfNotNull(activeMemberOrganisation?.id, preferredOrganisationId, activeVaultOrganisationId).forEach { orgId ->
-            legacyOrgIssuers.putIfAbsent(orgId, issuerAtSignOut)
+            legacyOrgIssuers.getOrPut(orgId) { LinkedHashSet() }.add(issuerAtSignOut)
         }
         val legacyOrganisations = legacyOrgIssuers.keys.toList()
         // Multi-issuer full sign-out persists a durable GLOBAL retirement marker (issuer = null)
@@ -2527,19 +2635,20 @@ class SessionController internal constructor(
         if (multiIssuer) {
             if (!synchronized(vaultStateLock) {
                 grantRemovalPending = true
-                markVaultUnwipedLocked(legacyOrganisations, null)
+                markVaultUnwipedLocked(legacyOrganisations, null, legacyOrgIssuers)
             }) { notice = R.string.session_not_wiped; return }
         } else if (signOutIntents != null && !synchronized(vaultStateLock) {
             grantRemovalPending = true
             markVaultUnwipedLocked(legacyOrganisations, issuerAtSignOut)
         }) { notice = R.string.session_not_wiped; return }
-        // Fence pending authorizations, queued space transitions, and directory writes BEFORE
-        // transitioning to SignedOut so nothing can resurrect a session or known-spaces.bin.
+        // Fence pending authorizations, queued space transitions, and directory writes lock-free
+        // BEFORE transitioning to SignedOut so nothing can resurrect a session or known-spaces.bin.
         globalSignOutGeneration.incrementAndGet()
         spaceTransitionSeq.incrementAndGet()
         authenticatedSessionEpoch++
         service?.beginGlobalSignOut()
-        synchronized(directoryBarrierLock) { directoryEpoch.incrementAndGet() }
+        directoryEpoch.incrementAndGet()
+        directoryHydrated = false
         spaceSwitchTicket = Any()
         val issuersToReserve = if (multiIssuer) {
             (knownSpaces.map { it.issuer } + issuerAtSignOut).distinct()
@@ -2668,7 +2777,7 @@ class SessionController internal constructor(
                                 record.homeserverOrigin, account.serverName, endpoint, installation.takeIf { endpoint != null }, record.accessToken))
                         }
                         // An admission in flight may have no stored token yet. Its old installation still needs revocation.
-                        val subject = subjectAtSignOut
+                        val subject = subjectAtSignOut ?: owner.authenticatedSubject()
                         if (subject != null) for (admission in intents.admissions(issuerAtSignOut).filter { it.subject == subject }) {
                             intents.seal(admission)
                             intents.forgetAdmission(admission)
@@ -2698,6 +2807,8 @@ class SessionController internal constructor(
             val coreOrigin = deployment.coreApiOrigin
             workers.execute {
                 runCatching { service?.cancelRunningAuthorization() }
+                // Drain any in-flight pre-signout directory write OFF the main thread before wiping.
+                synchronized(directoryBarrierLock) { }
                 val revokeDevice = {
                     if (pushDeviceId != null && coreOrigin != null) {
                         val tempRequester = try {
@@ -3019,6 +3130,11 @@ class SessionController internal constructor(
         core = coreClients(accepted)
         phase = SessionPhase.SignedIn(accepted.session)
         ensureProductionInviteController()
+        // Require checked directory hydration on interactive sign-in whenever known-spaces.bin has
+        // not yet been hydrated cleanly (e.g. after a transient cold-restore storage failure).
+        if (service?.supportsMultiIssuer == true && oidcStore != null && !directoryHydrated) {
+            directoryHydrationBlocked = true
+        }
         // Whatever the last attempt left (an interrupted step included) no longer applies.
         notice = null
         loadMember(refreshFirst)
@@ -3050,6 +3166,7 @@ class SessionController internal constructor(
                 loading = false
                 if (directoryRetry is KnownSpaceDirectoryLoad.TransientFailure) {
                     directoryHydrationBlocked = true
+                    directoryHydrated = false
                     directoryPersistenceError = true
                     workspace = WorkspaceViewState.Unavailable(R.string.signin_storage, shellPresentation(member, workspace))
                     finishBackgroundMaintenance()
@@ -3057,6 +3174,7 @@ class SessionController internal constructor(
                 }
                 if (retryDirectoryHydration) {
                     directoryHydrationBlocked = false
+                    directoryHydrated = true
                     directoryPersistenceError = false
                     if (directoryRetry is KnownSpaceDirectoryLoad.Loaded) {
                         signedOutSpaceKeys.clear()
@@ -4241,7 +4359,9 @@ class SessionController internal constructor(
 
     fun leaveVoiceChannelForCall(callId: String) {
         requireMain()
-        voiceCallSession?.leaveCall(callId)
+        startVoiceCallTeardownBarrier(clearSessionContext = false) { session, done ->
+            session.leaveCallAsync(callId, done)
+        }
     }
 
     fun setVoiceCameraEnabled(enabled: Boolean) {
@@ -4329,7 +4449,9 @@ class SessionController internal constructor(
 
     fun leaveVoiceChannel() {
         requireMain()
-        voiceCallSession?.leave()
+        startVoiceCallTeardownBarrier(clearSessionContext = false) { session, done ->
+            session.leaveAsync(done)
+        }
     }
 
     fun dismissVoiceEndedNotice() {
@@ -4605,21 +4727,40 @@ class SessionController internal constructor(
      * subsequent switch until real media cleanup completes cleanly.
      */
     private fun disconnectVoiceCallWithBarrier(onComplete: (Boolean) -> Unit) {
-        activeVoiceGrantContext = null
-        runCatching { voiceRoomAccessClient?.close() }
-        voiceRoomAccessClient = null
+        startVoiceCallTeardownBarrier(clearSessionContext = true, onComplete = onComplete) { session, done ->
+            session.disconnectForSessionEndAsync(done)
+            true
+        }
+    }
+
+    /**
+     * Shared async teardown barrier used by `LeaveCallGuard` switches, explicit [leaveVoiceChannel],
+     * and PiP [leaveVoiceChannelForCall] so tapping Leave and immediately switching workspaces still
+     * awaits real camera/LiveKit/Telecom teardown completion.
+     */
+    private fun startVoiceCallTeardownBarrier(
+        clearSessionContext: Boolean,
+        onComplete: ((Boolean) -> Unit)? = null,
+        startTeardown: (VoiceCallSession, (Boolean) -> Unit) -> Boolean,
+    ) {
+        if (clearSessionContext) {
+            activeVoiceGrantContext = null
+            runCatching { voiceRoomAccessClient?.close() }
+            voiceRoomAccessClient = null
+        }
         val existingBarrier = voiceCallTeardownBarrier
         if (existingBarrier != null && !existingBarrier.isDone) {
-            awaitVoiceCallTeardown(onComplete)
+            if (onComplete != null) awaitVoiceCallTeardown(onComplete)
             return
         }
         val session = voiceCallSession
         if (session == null) {
-            voiceCallTeardownInProgress = false
-            voiceCallTeardownUnresolved = false
+            voiceCallTeardownInProgress = voiceCallTeardownUnresolved
             voiceCallTeardownBarrier = null
-            voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
-            onComplete(true)
+            if (clearSessionContext) {
+                voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
+            }
+            onComplete?.invoke(!voiceCallTeardownUnresolved)
             return
         }
         val barrier = CompletableFuture<Boolean>()
@@ -4641,7 +4782,7 @@ class SessionController internal constructor(
                                     if (!closed && voiceCallTeardownBarrier === barrier && !barrier.isDone) {
                                         voiceCallTeardownUnresolved = true
                                         spaceReauthNotice = R.string.voice_call_error_unavailable
-                                        onComplete(false)
+                                        onComplete?.invoke(false)
                                     }
                                 }
                             }
@@ -4671,24 +4812,44 @@ class SessionController internal constructor(
                     if (latest.seq >= voiceCallAppliedSeq) {
                         voiceCallAppliedSeq = latest.seq
                     }
-                    voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
+                    voiceCallSnapshot = if (clearSessionContext) {
+                        VoiceCallSnapshot(seq = voiceCallAppliedSeq)
+                    } else {
+                        latest
+                    }
                     if (!closed) {
                         if (!ok) spaceReauthNotice = R.string.voice_call_error_unavailable
                         if (callerSettled.compareAndSet(false, true)) {
-                            onComplete(ok)
+                            onComplete?.invoke(ok)
                         }
                     }
                 }
             }
         }
-        session.disconnectForSessionEndAsync { completedCleanly ->
+        val started = startTeardown(session) { completedCleanly ->
             barrier.complete(completedCleanly)
+        }
+        if (!started && !barrier.isDone) {
+            voiceCallTeardownTimeout?.cancel()
+            voiceCallTeardownTimeout = null
+            if (voiceCallTeardownBarrier === barrier) {
+                voiceCallTeardownBarrier = null
+                voiceCallTeardownInProgress = voiceCallTeardownUnresolved
+            }
+            if (callerSettled.compareAndSet(false, true)) {
+                onComplete?.invoke(!voiceCallTeardownUnresolved)
+            }
+            return
         }
         val latest = session.snapshot()
         if (latest.seq >= voiceCallAppliedSeq) {
             voiceCallAppliedSeq = latest.seq
         }
-        voiceCallSnapshot = VoiceCallSnapshot(seq = voiceCallAppliedSeq)
+        voiceCallSnapshot = if (clearSessionContext) {
+            VoiceCallSnapshot(seq = voiceCallAppliedSeq)
+        } else {
+            latest
+        }
     }
 
     private fun awaitVoiceCallTeardown(onComplete: (Boolean) -> Unit) {
@@ -4946,7 +5107,7 @@ class SessionController internal constructor(
         val parent = activeSessionFence
         val organisations = activeMemberProfile?.organisations.orEmpty()
             .filter { !resumed || it.id != activeMemberOrganisation?.id }
-        val subject = owner.authenticatedSubject()
+        val subject = owner.cachedAuthenticatedSubject() ?: owner.authenticatedSubject()
         val domain = deployment.coreApiOrigin?.let { MatrixRoomClient.deriveMatrixDomain(it, DevelopmentBuild.loopback) }
         workers.execute {
             try {
@@ -5206,7 +5367,7 @@ class SessionController internal constructor(
         // The session, not the conversation: an access that ends after its channel closed is still purged.
         val sessionActive = { !owner.isRetired && generation === owner }
         val store = client.store
-        val subject = owner.authenticatedSubject()
+        val subject = owner.cachedAuthenticatedSubject() ?: owner.authenticatedSubject()
         val tenantKey = exchangeTenantKey(issuer, subject, org.id)
         // Taken on a worker, at first use: it throws [MatrixExchangeStorageException] while an ended session's
         // exchange state is still owed its removal, so nothing of that session is read or written meanwhile.
@@ -5215,7 +5376,7 @@ class SessionController internal constructor(
             resolve = resolve@{
                 val tenant = (fetchTenant(CoreTenantClient(requester), org.id) as? TenantResolution.Tenant)?.tenant
                     ?: return@resolve null
-                val subject = owner.authenticatedSubject() ?: return@resolve null
+                val subject = owner.cachedAuthenticatedSubject() ?: owner.authenticatedSubject() ?: return@resolve null
                 val serverName = tenant.serverName(matrixDomain)
                 val account = try { VaultAccount(serverName, "@$subject:$serverName") } catch (_: VaultV2Failure) { return@resolve null }
                 val binding = SessionVaultBinding(issuer, account, org.id, deviceId)
@@ -5440,7 +5601,7 @@ class SessionController internal constructor(
     /** The exchange store's realm session of [owner]: one per accepted owner, begun on its first use. */
     private fun exchangeScopeFor(owner: AcceptedOwner): MatrixExchangeScope? {
         val store = matrixSessionExchange.client?.store ?: return null
-        val subject = owner.authenticatedSubject() ?: return null
+        val subject = owner.cachedAuthenticatedSubject() ?: owner.authenticatedSubject() ?: return null
         synchronized(vaultStateLock) {
             exchangeScope?.takeIf { it.first === owner && it.second.subject == subject }?.let { return it.second }
             if (owner.isRetired || generation !== owner) return null
@@ -5739,12 +5900,15 @@ class SessionController internal constructor(
      * [owner]'s Matrix account in [organisation], `@{subject}:{slug}.{matrix domain}`: the slot in its
      * issuer's entry. Touches no file: a sign-out uses it to name the session it logs out.
      */
-    private fun vaultAccount(organisation: MemberOrganisation?, owner: AcceptedOwner?): VaultAccount? {
-        val subject = owner?.authenticatedSubject() ?: return null
+    private fun vaultAccount(organisation: MemberOrganisation?, owner: AcceptedOwner?): VaultAccount? =
+        vaultAccountForSubject(organisation, owner?.cachedAuthenticatedSubject() ?: owner?.authenticatedSubject())
+
+    private fun vaultAccountForSubject(organisation: MemberOrganisation?, subject: String?): VaultAccount? {
+        val sub = subject ?: return null
         val org = organisation ?: return null
         val domain = deployment.coreApiOrigin?.let { MatrixRoomClient.deriveMatrixDomain(it, DevelopmentBuild.loopback) } ?: return null
         val server = "${org.slug.lowercase()}.${domain.lowercase()}"
-        return try { VaultAccount(server, "@$subject:$server") } catch (_: VaultV2Failure) { null }
+        return try { VaultAccount(server, "@$sub:$server") } catch (_: VaultV2Failure) { null }
     }
 
     /**
@@ -5759,7 +5923,7 @@ class SessionController internal constructor(
         sealSignOut: ((String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
         sealSignOutForIssuer: ((String, String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
         finalizeSealSignOut: (() -> Unit)? = null,
-        legacyOrganisationIssuers: Map<String, String> = emptyMap(),
+        legacyOrganisationIssuers: Map<String, Set<String>> = emptyMap(),
     ): VaultRetirement? {
         val vault = rustSessionVault ?: return null
         return vault.beginRetirement(
@@ -5809,7 +5973,7 @@ class SessionController internal constructor(
             if (dir != null) {
                 val scopes = try {
                     if (java.nio.file.Files.notExists(SessionStorage.unwipedMarkerFile(dir).toPath())) emptyMap()
-                    else readRecoveryMarkerLocked()
+                    else readRecoveryMarkerLocked().scopes
                 } catch (_: TokenStoreException) {
                     return@synchronized false
                 } catch (_: SecurityException) {
@@ -5838,7 +6002,7 @@ class SessionController internal constructor(
 
     private fun pruneRecoveryMarkerLocked(drained: List<VaultRetirement>): Boolean {
         val dir = sessionStateDir ?: return true
-        val scopes = try {
+        val marker = try {
             if (java.nio.file.Files.notExists(SessionStorage.unwipedMarkerFile(dir).toPath())) return true
             readRecoveryMarkerLocked()
         } catch (_: TokenStoreException) {
@@ -5846,11 +6010,11 @@ class SessionController internal constructor(
         } catch (_: SecurityException) {
             return false
         }
-        if (scopes.containsKey(null)) return true
+        if (marker.scopes.containsKey(null)) return true
         val pendingIssuers = pendingMarkerRetirements.mapTo(HashSet()) { it.issuer }
         val completedIssuers = drained.map { it.issuer }.filterNot { it in pendingIssuers }
-        val remaining = scopes - completedIssuers
-        return remaining == scopes || writeRecoveryMarkerLocked(remaining)
+        val remaining = marker.scopes - completedIssuers
+        return remaining == marker.scopes || writeRecoveryMarkerLocked(RecoveryMarker(remaining))
     }
 
     /**
@@ -5950,36 +6114,80 @@ class SessionController internal constructor(
         }
     }
 
-    private fun markVaultUnwipedLocked(legacyOrganisations: List<String> = emptyList(), issuer: String? = null): Boolean {
+    private data class RecoveryMarker(
+        val scopes: Map<String?, List<String>>,
+        val globalLegacyOwners: Map<String, Set<String>> = emptyMap(),
+    )
+
+    private fun markVaultUnwipedLocked(
+        legacyOrganisations: List<String> = emptyList(),
+        issuer: String? = null,
+        legacyOrgOwners: Map<String, Set<String>> = emptyMap(),
+    ): Boolean {
         vaultNotWiped = true
         val dir = sessionStateDir ?: return true
         return runCatching {
             val marker = SessionStorage.unwipedMarkerFile(dir)
-            val existing = if (java.nio.file.Files.notExists(marker.toPath())) emptyMap() else readRecoveryMarkerLocked()
-            val scopes: Map<String?, List<String>> = when {
-                existing.containsKey(null) ->
-                    mapOf(null to (existing[null].orEmpty() + legacyOrganisations).distinct())
-                // Global retirement (issuer == null) ALWAYS escalates and overwrites any pre-existing
-                // scoped v2/v3 marker while preserving all accumulated legacy organisation IDs.
-                issuer == null ->
-                    mapOf(null to (existing.values.flatten() + legacyOrganisations).distinct())
+            val existing = if (java.nio.file.Files.notExists(marker.toPath())) RecoveryMarker(emptyMap()) else readRecoveryMarkerLocked()
+            val updated: RecoveryMarker = when {
+                existing.scopes.containsKey(null) || issuer == null -> {
+                    val mergedOwners = LinkedHashMap<String, MutableSet<String>>()
+                    for ((orgId, owners) in existing.globalLegacyOwners) {
+                        mergedOwners.getOrPut(orgId) { LinkedHashSet() }.addAll(owners)
+                    }
+                    // When escalating from scoped v2/v3 to global "1", preserve every scoped (orgId -> issuer) owner!
+                    for ((scopedIssuer, orgIds) in existing.scopes) {
+                        if (scopedIssuer != null) {
+                            for (orgId in orgIds) {
+                                mergedOwners.getOrPut(orgId) { LinkedHashSet() }.add(scopedIssuer)
+                            }
+                        }
+                    }
+                    for ((orgId, owners) in legacyOrgOwners) {
+                        mergedOwners.getOrPut(orgId) { LinkedHashSet() }.addAll(owners)
+                    }
+                    val mergedOrgs = (existing.scopes.values.flatten() + legacyOrganisations + mergedOwners.keys).distinct()
+                    RecoveryMarker(mapOf(null to mergedOrgs), mergedOwners)
+                }
                 else ->
-                    existing + (issuer to (existing[issuer].orEmpty() + legacyOrganisations).distinct())
+                    RecoveryMarker(existing.scopes + (issuer to (existing.scopes[issuer].orEmpty() + legacyOrganisations).distinct()))
             }
-            writeRecoveryMarkerLocked(scopes)
+            writeRecoveryMarkerLocked(updated)
         }.getOrDefault(false)
     }
 
     /** Callers hold [vaultStateLock]. */
-    private fun writeRecoveryMarkerLocked(scopes: Map<String?, List<String>>): Boolean {
+    private fun writeRecoveryMarkerLocked(markerData: RecoveryMarker): Boolean {
         val dir = sessionStateDir ?: return true
+        val scopes = markerData.scopes
         return runCatching {
             dir.mkdirs()
             val marker = SessionStorage.unwipedMarkerFile(dir)
             val content = when {
+                scopes.size == 1 && scopes.containsKey(null) -> {
+                    val organisations = scopes[null].orEmpty()
+                    val lines = ArrayList<String>()
+                    lines += "1"
+                    val emitted = LinkedHashSet<String>()
+                    for ((orgId, owners) in markerData.globalLegacyOwners) {
+                        if (!TrustPolicy.canonicalNonNilUUID(orgId)) continue
+                        for (ownerIssuer in owners) {
+                            if (ownerIssuer.isNotBlank()) {
+                                lines += "$orgId\t$ownerIssuer"
+                                emitted += orgId
+                            }
+                        }
+                    }
+                    for (orgId in organisations) {
+                        if (orgId !in emitted && TrustPolicy.canonicalNonNilUUID(orgId)) {
+                            lines += orgId
+                        }
+                    }
+                    lines.joinToString("\n")
+                }
                 scopes.size == 1 -> {
                     val (scope, organisations) = scopes.entries.single()
-                    (if (scope == null) listOf("1") + organisations else listOf("v2", scope) + organisations).joinToString("\n")
+                    (listOf("v2", checkNotNull(scope)) + organisations).joinToString("\n")
                 }
                 // One tab-separated issuer and its legacy organisation IDs per line.
                 else -> (listOf("v3") + scopes.map { (scope, organisations) ->
@@ -6047,7 +6255,7 @@ class SessionController internal constructor(
                 } else {
                     if (pendingMarkerRetirements.isNotEmpty() && !settleDrainedRetirementsLocked(vault))
                         return@synchronized false
-                    val recovery: Map<String?, List<String>>
+                    val recovery: RecoveryMarker
                     val legacyDeviceId: String?
                     try {
                         recovery = readRecoveryMarkerLocked()
@@ -6056,8 +6264,8 @@ class SessionController internal constructor(
                         vaultNotWiped = true
                         return@synchronized false
                     }
-                    globalWipe = recovery.containsKey(null)
-                    for ((issuer, organisations) in recovery) {
+                    globalWipe = recovery.scopes.containsKey(null)
+                    for ((issuer, organisations) in recovery.scopes) {
                         signOutIntents?.let { intents -> for (admission in intents.admissions(issuer)) {
                             intents.seal(admission)
                             intents.forgetAdmission(admission)
@@ -6066,7 +6274,13 @@ class SessionController internal constructor(
                         for (pending in pendingMarkerRetirements.filter { it.issuer == issuer }) {
                             vault.retire(pending, legacyDeviceId)
                         }
-                        vault.retireAndWipe(issuer, organisations, legacyDeviceId) { retiringFence?.invalidate() }
+                        vault.retireAndWipe(
+                            issuer = issuer,
+                            legacyOrganisationIds = organisations,
+                            legacyDeviceId = legacyDeviceId,
+                            legacyOrganisationIssuers = if (issuer == null) recovery.globalLegacyOwners else emptyMap(),
+                            requireLegacySeal = (issuer == null && signOutIntents != null),
+                        ) { retiringFence?.invalidate() }
                     }
                 }
             } catch (_: TokenStoreException) {
@@ -6112,7 +6326,7 @@ class SessionController internal constructor(
             if (retirement != null && identifiersCleared) pendingMarkerRetirements += retirement
             else if (globalWipe) globalWipeFailed = true
             if (retirement != null) {
-                markVaultUnwipedLocked(retirement.legacyOrganisationIds, retirement.issuer)
+                markVaultUnwipedLocked(retirement.legacyOrganisationIds, retirement.issuer, retirement.legacyOrganisationIssuers)
             } else if (globalWipe) {
                 markVaultUnwipedLocked(emptyList(), null)
             } else {
@@ -6124,7 +6338,7 @@ class SessionController internal constructor(
     }
 
     /** Callers hold [vaultStateLock]. A read failure leaves the recovery metadata intact. */
-    private fun readRecoveryMarkerLocked(): Map<String?, List<String>> {
+    private fun readRecoveryMarkerLocked(): RecoveryMarker {
         val dir = sessionStateDir ?: throw TokenStoreException("sign-out marker unavailable")
         val lines = try {
             java.nio.file.Files.readAllLines(SessionStorage.unwipedMarkerFile(dir).toPath())
@@ -6139,12 +6353,27 @@ class SessionController internal constructor(
             return issuer to fields.drop(1).filter(TrustPolicy::canonicalNonNilUUID)
         }
         return when (lines.firstOrNull()) {
-            "1" -> mapOf(null to lines.drop(1).filter(TrustPolicy::canonicalNonNilUUID))
-            "v2" -> mapOf(scope(lines.drop(1)))
+            "1" -> {
+                val orgs = LinkedHashSet<String>()
+                val owners = LinkedHashMap<String, MutableSet<String>>()
+                for (raw in lines.drop(1)) {
+                    val parts = raw.split('\t')
+                    val orgId = parts.firstOrNull()?.takeIf(TrustPolicy::canonicalNonNilUUID) ?: continue
+                    orgs += orgId
+                    val ownerIssuer = parts.getOrNull(1)?.takeIf(String::isNotBlank)
+                    if (ownerIssuer != null) {
+                        owners.getOrPut(orgId) { LinkedHashSet() }.add(ownerIssuer)
+                    }
+                }
+                RecoveryMarker(mapOf(null to orgs.toList()), owners)
+            }
+            "v2" -> RecoveryMarker(mapOf(scope(lines.drop(1))))
             // A header alone holds the marker until the disk grant has been removed.
-            "v3" -> lines.drop(1).associate { scope(it.split('\t')) }
-                .takeIf { it.size == lines.size - 1 }
-                ?: throw TokenStoreException("invalid sign-out marker scopes")
+            "v3" -> RecoveryMarker(
+                lines.drop(1).associate { scope(it.split('\t')) }
+                    .takeIf { it.size == lines.size - 1 }
+                    ?: throw TokenStoreException("invalid sign-out marker scopes")
+            )
             else -> throw TokenStoreException("invalid sign-out marker")
         }
     }
@@ -6166,7 +6395,7 @@ class SessionController internal constructor(
         // can distinguish a permanently keyless .bin left over from a crash mid-wipe (proceed to
         // global cleanup without permanent lockout) from a transient Keystore outage (retry later).
         val initialScopes = synchronized(vaultStateLock) {
-            try { readRecoveryMarkerLocked() } catch (_: TokenStoreException) { return SignOutRecovery(false) }
+            try { readRecoveryMarkerLocked().scopes } catch (_: TokenStoreException) { return SignOutRecovery(false) }
         }
         val isGlobalMarker = initialScopes.containsKey(null)
         val detached = pendingSignOutOwners.keys.firstOrNull { !it.isRetired }
@@ -6181,7 +6410,7 @@ class SessionController internal constructor(
         }
         val isGlobalRecovery: Boolean
         val preserveActiveSession = synchronized(vaultStateLock) {
-            val scopes = try { readRecoveryMarkerLocked() } catch (_: TokenStoreException) { return SignOutRecovery(false) }
+            val scopes = try { readRecoveryMarkerLocked().scopes } catch (_: TokenStoreException) { return SignOutRecovery(false) }
             isGlobalRecovery = scopes.containsKey(null)
             val grantRetired = detached != null || isGlobalRecovery || scopes.isEmpty() ||
                 (accepted != null && scopes.containsKey(accepted.session.issuer))
@@ -6307,9 +6536,10 @@ class SessionController internal constructor(
         voiceCallTeardownInProgress = false
         voiceCallTeardownUnresolved = false
         directoryHydrationBlocked = false
+        directoryHydrated = false
         globalSignOutGeneration.incrementAndGet()
         spaceTransitionSeq.incrementAndGet()
-        synchronized(directoryBarrierLock) { directoryEpoch.incrementAndGet() }
+        directoryEpoch.incrementAndGet()
         spaceSwitchTicket = Any()
         pendingSpaceSwitchConfirmation = null
         pendingSpaceReauth = null

@@ -67,11 +67,21 @@ data class Session(val issuer: String, val realm: String)
  * An accepted grant lifetime, issued atomically by its concrete sign-in service. Equal public
  * sessions are not equal owners. No token is exposed; retirement is permanent, including failed wipes.
  */
-class AcceptedOwner internal constructor(val session: Session, internal val service: KoderaSignInService,
-    internal val generation: Long) {
+class AcceptedOwner internal constructor(
+    val session: Session,
+    internal val service: KoderaSignInService,
+    internal val generation: Long,
+    initialSubject: String? = null,
+) {
     @Volatile var isRetired: Boolean = false
         private set
-    internal fun retire() { isRetired = true }
+    @Volatile internal var cachedSubject: String? = initialSubject
+    internal fun retire() {
+        isRetired = true
+        cachedSubject = null
+    }
+    /** Lock-free cached OIDC `sub` identity for main-thread callers (never acquires service locks). */
+    fun cachedAuthenticatedSubject(): String? = if (isRetired) null else cachedSubject
     /** Launch's forced refresh, scoped to this exact owner. Call off the main thread. */
     fun refresh() { service.accessTokenFor(this, true) }
     /**

@@ -289,10 +289,11 @@ class RustSessionVault(
         sealSignOut: ((String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
         sealSignOutForIssuer: ((String, String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
         finalizeSealSignOut: (() -> Unit)? = null,
-        legacyOrganisationIssuers: Map<String, String> = emptyMap(),
+        legacyOrganisationIssuers: Map<String, Set<String>> = emptyMap(),
         beforeWipe: () -> Unit = {},
     ): VaultRetirement = VaultRetirement(issuer, legacyOrganisationIds.toList(), logoutAccount?.takeIf { issuer != null },
-        beforeWipe, sealSignOut, sealSignOutForIssuer, finalizeSealSignOut, legacyOrganisationIssuers).also { retirement ->
+        beforeWipe, sealSignOut, sealSignOutForIssuer, finalizeSealSignOut, legacyOrganisationIssuers,
+        requireLegacySeal = sealSignOutForIssuer != null).also { retirement ->
             synchronized(pending) { pending += retirement }
         }
 
@@ -325,9 +326,22 @@ class RustSessionVault(
         legacyOrganisationIds: Collection<String> = emptyList(),
         legacyDeviceId: String? = null,
         legacyIssuer: String? = issuer,
+        legacyOrganisationIssuers: Map<String, Set<String>> = emptyMap(),
+        requireLegacySeal: Boolean = false,
         beforeWipe: () -> Unit = {},
     ): Unit = synchronized(GATE) {
-        run(VaultRetirement(issuer, legacyOrganisationIds.toList(), null, beforeWipe), legacyDeviceId, legacyIssuer)
+        run(
+            VaultRetirement(
+                issuer = issuer,
+                legacyOrganisationIds = legacyOrganisationIds.toList(),
+                logoutAccount = null,
+                beforeWipe = beforeWipe,
+                legacyOrganisationIssuers = legacyOrganisationIssuers,
+                requireLegacySeal = requireLegacySeal,
+            ),
+            legacyDeviceId,
+            legacyIssuer,
+        )
     }
 
     /**
@@ -405,14 +419,17 @@ class RustSessionVault(
                         try {
                             val session = PersistedMatrixSession.decodeVaultBytes(plaintext)
                             val account = VaultAccount(session.serverName, session.userId)
-                            val owningIssuer = retirement.legacyOrganisationIssuers[org]
-                                ?: legacyIssuer
-                                ?: session.homeserverOrigin
-                            retirement.sealSignOutForIssuer.invoke(
-                                owningIssuer,
-                                "",
-                                listOf(account to MatrixSessionRecord.fromKdv1PersistedSessionJson(plaintext, account, now())),
-                            )
+                            val record = MatrixSessionRecord.fromKdv1PersistedSessionJson(plaintext, account, now())
+                            val owners = retirement.legacyOrganisationIssuers[org].orEmpty()
+                            if (owners.isNotEmpty()) {
+                                for (owningIssuer in owners) {
+                                    retirement.sealSignOutForIssuer.invoke(owningIssuer, "", listOf(account to record))
+                                }
+                            } else if (legacyIssuer != null) {
+                                retirement.sealSignOutForIssuer.invoke(legacyIssuer, "", listOf(account to record))
+                            } else {
+                                throw TokenStoreException("legacy session owner unknown", isTransient = true)
+                            }
                         } finally { plaintext.fill(0) }
                         matchedLegacy = true
                         break
@@ -463,20 +480,40 @@ class RustSessionVault(
             }
         }
         // Marker recovery also snapshots the separately bound legacy item before destruction.
-        if (retirement.sealSignOut == null && retirement.sealSignOutForIssuer == null && sealBeforeWipe != null && legacyDeviceId != null) {
+        if (retirement.sealSignOut == null && retirement.sealSignOutForIssuer == null && sealBeforeWipe != null) {
             val legacy = read(legacyFile)
             val key = legacy?.let { keystore { legacyKeys.existing() } }
-            if (legacy != null && key != null) for (org in retirement.legacyOrganisationIds) {
-                val plaintext = try { Kdv2SessionVaultCodec.openV1Checked(legacy, org, legacyDeviceId, key) }
-                catch (_: VaultV2Failure) { continue }
-                catch (_: VaultKeyOperationException) { throw TokenStoreException("sign-out key unavailable") }
-                try {
-                    val session = PersistedMatrixSession.decodeVaultBytes(plaintext)
-                    val account = VaultAccount(session.serverName, session.userId)
-                    sealBeforeWipe.invoke(legacyIssuer ?: session.homeserverOrigin, "", listOf(account to
-                        MatrixSessionRecord.fromKdv1PersistedSessionJson(plaintext, account, now())))
-                } finally { plaintext.fill(0) }
-                break
+            if (legacy != null && key != null) {
+                var matchedLegacy = false
+                if (legacyDeviceId != null) {
+                    for (org in retirement.legacyOrganisationIds) {
+                        val plaintext = try { Kdv2SessionVaultCodec.openV1Checked(legacy, org, legacyDeviceId, key) }
+                        catch (_: VaultV2Failure) { continue }
+                        catch (_: VaultKeyOperationException) { throw TokenStoreException("sign-out key unavailable") }
+                        try {
+                            val session = PersistedMatrixSession.decodeVaultBytes(plaintext)
+                            val account = VaultAccount(session.serverName, session.userId)
+                            val record = MatrixSessionRecord.fromKdv1PersistedSessionJson(plaintext, account, now())
+                            val owners = retirement.legacyOrganisationIssuers[org].orEmpty()
+                            if (owners.isNotEmpty()) {
+                                for (owningIssuer in owners) {
+                                    sealBeforeWipe.invoke(owningIssuer, "", listOf(account to record))
+                                }
+                            } else if (legacyIssuer != null) {
+                                sealBeforeWipe.invoke(legacyIssuer, "", listOf(account to record))
+                            } else if (retirement.requireLegacySeal) {
+                                throw TokenStoreException("legacy session owner unknown", isTransient = true)
+                            } else {
+                                sealBeforeWipe.invoke(session.homeserverOrigin, "", listOf(account to record))
+                            }
+                        } finally { plaintext.fill(0) }
+                        matchedLegacy = true
+                        break
+                    }
+                }
+                if (!matchedLegacy && retirement.requireLegacySeal && isLikelyKdv1Frame(legacy)) {
+                    throw TokenStoreException("legacy session vault unsealed", isTransient = true)
+                }
             }
         }
         for (name in names) wiped = retireEntry(name) and wiped
@@ -889,7 +926,8 @@ class VaultRetirement internal constructor(
     internal val sealSignOut: ((String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
     internal val sealSignOutForIssuer: ((String, String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
     internal val finalizeSealSignOut: (() -> Unit)? = null,
-    internal val legacyOrganisationIssuers: Map<String, String> = emptyMap(),
+    val legacyOrganisationIssuers: Map<String, Set<String>> = emptyMap(),
+    internal val requireLegacySeal: Boolean = false,
 ) {
     @Volatile internal var done: Boolean = false
     internal var signOutSealed = false

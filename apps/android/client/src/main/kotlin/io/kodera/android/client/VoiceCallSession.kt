@@ -549,12 +549,38 @@ class VoiceCallSession private constructor(
 
     /** Call-scoped leave used by Picture-in-Picture actions so stale intents cannot end a newer call. */
     fun leaveCall(callId: String) {
-        val matches = synchronized(lock) {
-            !closed && activeCallId == callId && (snapshot.isActive || snapshot.phase == VoiceSessionPhase.ENDED)
+        leaveCallAsync(callId, onComplete = null)
+    }
+
+    /**
+     * Call-scoped leave with completion callback matching [leaveAsync]. Returns `true` when [callId]
+     * matched the active call and teardown was started (callback will be invoked); `false` when no
+     * matching active call existed.
+     */
+    fun leaveCallAsync(callId: String, onComplete: ((Boolean) -> Unit)?): Boolean {
+        val prevCallId: String?
+        val prevHandle: Any?
+        synchronized(lock) {
+            if (closed || activeCallId != callId || (!snapshot.isActive && snapshot.phase != VoiceSessionPhase.ENDED)) {
+                return false
+            }
+            cancelPendingReconnectLocked()
+            generation += 1
+            connectionEpoch += 1
+            localMuted = false
+            held = false
+            desiredCameraOn = false
+            desiredCameraFacing = VoiceCameraFacing.FRONT
+            lastAppliedCameraOn = false
+            cameraIntentGeneration += 1
+            prevCallId = activeCallId
+            prevHandle = activeMediaHandle
+            activeCallId = null
+            activeMediaHandle = null
+            publishLocked(VoiceCallSnapshot())
         }
-        if (matches) {
-            leave()
-        }
+        teardownHandleAsync(prevCallId, prevHandle, onComplete)
+        return true
     }
 
     /**
@@ -943,10 +969,19 @@ class VoiceCallSession private constructor(
 
     /** Explicit member leave; disconnects cleanly and forgets mute choice. */
     fun leave() {
+        leaveAsync(onComplete = null)
+    }
+
+    /**
+     * Explicit member leave that invokes [onComplete] ONLY AFTER Telecom/FGS end AND serial
+     * [mediaExecutor] camera shutdown + room disconnect have completed.
+     * Returns `true` when a live/ended call was left (and [onComplete] will fire), `false` if already IDLE.
+     */
+    fun leaveAsync(onComplete: ((Boolean) -> Unit)?): Boolean {
         val prevCallId: String?
         val prevHandle: Any?
         synchronized(lock) {
-            if (!snapshot.isActive && snapshot.phase != VoiceSessionPhase.ENDED) return
+            if (!snapshot.isActive && snapshot.phase != VoiceSessionPhase.ENDED) return false
             cancelPendingReconnectLocked()
             generation += 1
             connectionEpoch += 1
@@ -962,7 +997,8 @@ class VoiceCallSession private constructor(
             activeMediaHandle = null
             publishLocked(VoiceCallSnapshot())
         }
-        teardownHandleAsync(prevCallId, prevHandle)
+        teardownHandleAsync(prevCallId, prevHandle, onComplete)
+        return true
     }
 
     /** Called on sign-out, workspace sign-out, organisation switch, or session expiry. */

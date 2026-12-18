@@ -425,4 +425,177 @@ class OidcSessionStoreTests {
         assertFalse("Beta grant removed from backing store on retry", delegate.hasStoredGrant(issuerBeta))
         assertTrue("Sibling community grant remains intact", delegate.hasStoredGrant(issuerCommunity))
     }
+
+    @Test fun globalSignOutDuringPausedStorageOpsRollsBackAndFencesAllThreeInterleavings() {
+        // (a) beginGlobalSignOut during paused pendingRetireIssuers wipe inside signInAccepted
+        run {
+            val delegate = InMemoryOidcSessionStore()
+            var failFirstBetaWipe = true
+            val wipeEntered = CountDownLatch(1)
+            val releaseWipe = CountDownLatch(1)
+            var pauseNextWipe = false
+            val gatedStore = object : OidcSessionStore by delegate {
+                override fun wipe(issuer: String) {
+                    if (failFirstBetaWipe && issuer == issuerBeta) {
+                        failFirstBetaWipe = false
+                        throw TokenStoreException("transient wipe failure", isTransient = true)
+                    }
+                    if (pauseNextWipe && issuer == issuerBeta) {
+                        pauseNextWipe = false
+                        wipeEntered.countDown()
+                        assertTrue(releaseWipe.await(5, TimeUnit.SECONDS))
+                    }
+                    delegate.wipe(issuer)
+                }
+            }
+            val service = KoderaSignInService(config, gatedStore, FakeBackend())
+            service.signInAccepted(issuerCommunity)
+            service.signInAccepted(issuerBeta)
+            assertFalse(service.signOutIssuer(issuerBeta)) // beta is now in pendingRetireIssuers
+            pauseNextWipe = true
+            val failure = AtomicReference<SignInFailure?>(null)
+            val tSignIn = Thread {
+                try {
+                    service.signInAccepted(issuerBeta)
+                } catch (error: SignInException) {
+                    failure.set(error.failure)
+                }
+            }
+            tSignIn.start()
+            assertTrue(wipeEntered.await(5, TimeUnit.SECONDS))
+            service.beginGlobalSignOut()
+            releaseWipe.countDown()
+            tSignIn.join(5_000)
+            assertEquals(SignInFailure.CANCELLED, failure.get())
+            assertFalse("Beta must not be saved when global sign-out raced pending wipe", delegate.hasStoredGrant(issuerBeta))
+        }
+
+        // (b) beginGlobalSignOut during paused saveAndActivate of B inside signInAccepted
+        run {
+            val delegate = InMemoryOidcSessionStore()
+            val saveEntered = CountDownLatch(1)
+            val releaseSave = CountDownLatch(1)
+            var pauseBetaSave = false
+            val gatedStore = object : OidcSessionStore by delegate {
+                override fun saveAndActivate(issuer: String, data: ByteArray) {
+                    delegate.saveAndActivate(issuer, data)
+                    if (pauseBetaSave && issuer == issuerBeta) {
+                        pauseBetaSave = false
+                        saveEntered.countDown()
+                        assertTrue(releaseSave.await(5, TimeUnit.SECONDS))
+                    }
+                }
+            }
+            val service = KoderaSignInService(config, gatedStore, FakeBackend())
+            service.signInAccepted(issuerCommunity)
+            pauseBetaSave = true
+            val failure = AtomicReference<SignInFailure?>(null)
+            val tSignIn = Thread {
+                try {
+                    service.signInAccepted(issuerBeta)
+                } catch (error: SignInException) {
+                    failure.set(error.failure)
+                }
+            }
+            tSignIn.start()
+            assertTrue(saveEntered.await(5, TimeUnit.SECONDS))
+            service.beginGlobalSignOut()
+            releaseSave.countDown()
+            tSignIn.join(5_000)
+            assertEquals(SignInFailure.CANCELLED, failure.get())
+            assertFalse("Just-written B grant must be rolled back on racing global sign-out", delegate.hasStoredGrant(issuerBeta))
+            assertNull("Retired B must never become active owner", service.captureAcceptedOwner()?.takeIf { it.session.issuer == issuerBeta })
+        }
+
+        // (c) beginGlobalSignOut during paused rotated grant persistence inside refreshLocked
+        run {
+            val delegate = InMemoryOidcSessionStore()
+            val saveEntered = CountDownLatch(1)
+            val releaseSave = CountDownLatch(1)
+            var pauseRotatedSave = false
+            val gatedStore = object : OidcSessionStore by delegate {
+                override fun save(issuer: String, data: ByteArray) {
+                    delegate.save(issuer, data)
+                    if (pauseRotatedSave && issuer == issuerCommunity) {
+                        pauseRotatedSave = false
+                        saveEntered.countDown()
+                        assertTrue(releaseSave.await(5, TimeUnit.SECONDS))
+                    }
+                }
+            }
+            val backend = object : AuthorizationBackend {
+                override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                    StoredGrant(issuer.issuer, "v1")
+                override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) =
+                    FreshToken("tok-v2", StoredGrant(grant.issuer, "v2"))
+                override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+            }
+            val service = KoderaSignInService(config, gatedStore, backend)
+            val owner = service.signInAccepted(issuerCommunity)
+            pauseRotatedSave = true
+            val failure = AtomicReference<AccessTokenFailure?>(null)
+            val tRefresh = Thread {
+                try {
+                    owner.refresh()
+                } catch (error: AccessTokenException) {
+                    failure.set(error.failure)
+                }
+            }
+            tRefresh.start()
+            assertTrue(saveEntered.await(5, TimeUnit.SECONDS))
+            service.beginGlobalSignOut()
+            releaseSave.countDown()
+            tRefresh.join(5_000)
+            assertEquals(AccessTokenFailure.SIGNED_OUT, failure.get())
+            assertFalse("Rotated grant must be rolled back on racing global sign-out", delegate.hasStoredGrant(issuerCommunity))
+        }
+    }
+
+    @Test fun saveAndActivateFailureRollsBackSameIssuerAndBrandNewIssuer() {
+        val delegate = InMemoryOidcSessionStore()
+        var failDirectorySave = false
+        val store = object : OidcSessionStore by delegate {
+            override fun saveAndActivate(issuer: String, data: ByteArray) {
+                val prior = delegate.load(issuer)
+                delegate.save(issuer, data)
+                if (failDirectorySave) {
+                    if (prior != null) delegate.save(issuer, prior) else delegate.wipe(issuer)
+                    throw TokenStoreException("directory write failed", isTransient = true)
+                }
+                delegate.setActiveIssuer(issuer)
+            }
+        }
+        var authCounter = 0
+        val backend = object : AuthorizationBackend {
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                StoredGrant(issuer.issuer, "id-${++authCounter}")
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) = FreshToken("tok-${grant.state}", grant)
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+        }
+        val service = KoderaSignInService(config, store, backend)
+        val firstOwner = service.signInAccepted(issuerCommunity)
+        val originalBytes = checkNotNull(delegate.load(issuerCommunity))
+
+        // (a) Same-issuer replacement fails during active-pointer publish -> Identity 1 grant MUST remain intact!
+        failDirectorySave = true
+        try {
+            service.signInAccepted(issuerCommunity)
+            fail("Expected STORAGE failure")
+        } catch (error: SignInException) {
+            assertEquals(SignInFailure.STORAGE, error.failure)
+        }
+        org.junit.Assert.assertArrayEquals("Identity 1 bytes preserved on failed same-issuer replacement", originalBytes, delegate.load(issuerCommunity))
+        assertEquals(firstOwner, service.captureAcceptedOwner())
+
+        // (b) Additional sign-in to brand-new issuer B fails during active-pointer publish -> B must NOT be left eligible!
+        try {
+            service.signInAccepted(issuerBeta)
+            fail("Expected STORAGE failure")
+        } catch (error: SignInException) {
+            assertEquals(SignInFailure.STORAGE, error.failure)
+        }
+        assertFalse("Brand-new issuer B rolled back on saveAndActivate failure", delegate.hasStoredGrant(issuerBeta))
+        assertNull("Brand-new issuer B ineligible for switch", service.switchIssuerAccepted(issuerBeta))
+        assertEquals(firstOwner, service.captureAcceptedOwner())
+    }
 }

@@ -48,7 +48,7 @@ class KoderaSignInService private constructor(
     override val supportsMultiIssuer: Boolean get() = multiIssuerStore != null
     override val oidcStore: OidcSessionStore? get() = multiIssuerStore
 
-    private var acceptedOwner: AcceptedOwner? = null
+    @Volatile private var acceptedOwner: AcceptedOwner? = null
     private var signOutDetachedOwner: AcceptedOwner? = null
     private val lock = Any()
     @Volatile private var grant: StoredGrant? = null
@@ -133,7 +133,7 @@ class KoderaSignInService private constructor(
 
     override fun signIn(issuer: String): Session = signInAccepted(issuer).session
 
-    override fun captureAcceptedOwner(): AcceptedOwner? = synchronized(lock) { acceptedOwner }
+    override fun captureAcceptedOwner(): AcceptedOwner? = acceptedOwner
 
     override fun signInAccepted(issuer: String): AcceptedOwner = signInAccepted(issuer, null)
 
@@ -214,6 +214,9 @@ class KoderaSignInService private constructor(
                 overtakeSameIssuerSignOutIfNeeded(admitted.issuer)?.send()
                 synchronized(lock) {
                     retryPendingRetireIssuersLocked(multi)
+                    if (globalRetirementGeneration.get() != startedGlobalRetirement) {
+                        throw SignInException(SignInFailure.CANCELLED)
+                    }
                     if (admittedCanonical != null && admittedCanonical in pendingRetireIssuers) {
                         throw SignInException(SignInFailure.STORAGE)
                     }
@@ -246,12 +249,25 @@ class KoderaSignInService private constructor(
                             throw SignInException(SignInFailure.CANCELLED)
                         }
                         retryPendingRetireIssuersLocked(multi)
+                        if (globalRetirementGeneration.get() != startedGlobalRetirement) {
+                            throw SignInException(SignInFailure.CANCELLED)
+                        }
                         if (admittedCanonical != null && admittedCanonical in pendingRetireIssuers) {
                             return@synchronized null
                         }
                         try {
-                            persist(grant)
-                            multi.setActiveIssuer(admitted.issuer)
+                            persistAndActivate(grant)
+                            if (globalRetirementGeneration.get() != startedGlobalRetirement) {
+                                // Global sign-out began while storage commit was in flight: immediately
+                                // wipe the just-written grant and fence it in pendingRetireIssuers if wipe fails!
+                                try {
+                                    multi.wipe(admitted.issuer)
+                                    if (admittedCanonical != null) pendingRetireIssuers.remove(admittedCanonical)
+                                } catch (_: TokenStoreException) {
+                                    if (admittedCanonical != null) pendingRetireIssuers += admittedCanonical
+                                }
+                                throw SignInException(SignInFailure.CANCELLED)
+                            }
                             attemptStored = true
                             // Retire prior in-memory owner without wiping its stored per-issuer grant
                             // and WITHOUT clearing unrelated pendingRetireIssuers.
@@ -261,7 +277,8 @@ class KoderaSignInService private constructor(
                             generation++
                             this.grant = grant
                             this.admitted = admitted
-                            AcceptedOwner(Session(admitted.issuer, admitted.realm), this, generation).also { acceptedOwner = it }
+                            val resolvedSub = runCatching { backend.authenticatedSubject(grant) }.getOrNull()
+                            AcceptedOwner(Session(admitted.issuer, admitted.realm), this, generation, resolvedSub).also { acceptedOwner = it }
                         } catch (_: TokenStoreException) {
                             // Do not disturb any already-held sibling issuer on storage error.
                             null
@@ -277,11 +294,16 @@ class KoderaSignInService private constructor(
                     generation++
                     try {
                         persist(grant)
+                        if (globalRetirementGeneration.get() != startedGlobalRetirement) {
+                            wipeLocal(SessionEndCause.EXPLICIT_SIGN_OUT)
+                            throw SignInException(SignInFailure.CANCELLED)
+                        }
                         attemptStored = true
                         this.grant = grant
                         this.admitted = admitted
                         leftover = false // the stored copy is now this session's
-                        AcceptedOwner(Session(admitted.issuer, admitted.realm), this, generation).also { acceptedOwner = it }
+                        val resolvedSub = runCatching { backend.authenticatedSubject(grant) }.getOrNull()
+                        AcceptedOwner(Session(admitted.issuer, admitted.realm), this, generation, resolvedSub).also { acceptedOwner = it }
                     } catch (_: TokenStoreException) {
                         // Nothing was held, so no session ends here.
                         wipeLocal(SessionEndCause.OTHER)
@@ -439,9 +461,11 @@ class KoderaSignInService private constructor(
                 runCatching { multi.wipe(candidateIssuer) }
                 return null
             }
-            grant = StoredGrant(envelope.first, envelope.second)
+            val restoredGrant = StoredGrant(envelope.first, envelope.second)
+            grant = restoredGrant
             admitted = restored
-            return AcceptedOwner(Session(restored.issuer, restored.realm), this, generation).also { acceptedOwner = it }
+            val resolvedSub = runCatching { backend.authenticatedSubject(restoredGrant) }.getOrNull()
+            return AcceptedOwner(Session(restored.issuer, restored.realm), this, generation, resolvedSub).also { acceptedOwner = it }
         }
         if (leftover) {
             wipeLocal(SessionEndCause.UNUSABLE_STORED_COPY, endingStoredCopy = true)
@@ -462,9 +486,11 @@ class KoderaSignInService private constructor(
             // Unreadable, or for an issuer this build no longer admits: never used, so wiped.
             wipeLocal(SessionEndCause.UNUSABLE_STORED_COPY, endingStoredCopy = true); return null
         }
-        grant = StoredGrant(envelope.first, envelope.second)
+        val restoredGrant = StoredGrant(envelope.first, envelope.second)
+        grant = restoredGrant
         admitted = restored
-        return AcceptedOwner(Session(restored.issuer, restored.realm), this, generation).also { acceptedOwner = it }
+        val resolvedSub = runCatching { backend.authenticatedSubject(restoredGrant) }.getOrNull()
+        return AcceptedOwner(Session(restored.issuer, restored.realm), this, generation, resolvedSub).also { acceptedOwner = it }
     }
 
     override fun switchIssuerAccepted(issuer: String): AcceptedOwner? =
@@ -519,10 +545,12 @@ class KoderaSignInService private constructor(
                 signOutDetachedOwner = null
                 recoveryRevokedOwner = null
                 generation++
-                grant = StoredGrant(envelope.first, envelope.second)
+                val restoredGrant = StoredGrant(envelope.first, envelope.second)
+                grant = restoredGrant
                 admitted = restored
                 // Do NOT clear pendingRetireIssuers when activating a sibling issuer!
-                AcceptedOwner(Session(restored.issuer, restored.realm), this, generation).also { acceptedOwner = it }
+                val resolvedSub = runCatching { backend.authenticatedSubject(restoredGrant) }.getOrNull()
+                AcceptedOwner(Session(restored.issuer, restored.realm), this, generation, resolvedSub).also { acceptedOwner = it }
             }
         }
     }
@@ -740,7 +768,26 @@ class KoderaSignInService private constructor(
                 wipeLocal(SessionEndCause.OTHER)
                 throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
             }
+            if (globalRetirementGeneration.get() != startedGlobalRetirement) {
+                // Global sign-out began while rotated grant write was in flight: wipe immediately so
+                // the rotated grant cannot survive as eligible for restore!
+                fresh.takeIdToken()
+                val multi = multiIssuerStore
+                val currentCanon = canonicalIssuerOrNull(fresh.grant.issuer)
+                if (multi != null) {
+                    try {
+                        multi.wipe(fresh.grant.issuer)
+                        if (currentCanon != null) pendingRetireIssuers.remove(currentCanon)
+                    } catch (_: TokenStoreException) {
+                        if (currentCanon != null) pendingRetireIssuers += currentCanon
+                    }
+                } else {
+                    try { checkNotNull(store).wipe() } catch (_: TokenStoreException) { leftover = true }
+                }
+                throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
+            }
             grant = fresh.grant
+            owner.cachedSubject = runCatching { backend.authenticatedSubject(fresh.grant) }.getOrNull() ?: owner.cachedSubject
             return OwnerRefresh(AccessToken(fresh.accessToken, started), fresh, owner)
         }
     }
@@ -846,14 +893,24 @@ class KoderaSignInService private constructor(
     }
 
     private fun persist(grant: StoredGrant) {
+        val bytes = encodeEnvelope(grant)
+        val multi = multiIssuerStore
+        if (multi != null) multi.save(grant.issuer, bytes) else checkNotNull(store).save(bytes)
+    }
+
+    private fun persistAndActivate(grant: StoredGrant) {
+        val bytes = encodeEnvelope(grant)
+        val multi = checkNotNull(multiIssuerStore)
+        multi.saveAndActivate(grant.issuer, bytes)
+    }
+
+    private fun encodeEnvelope(grant: StoredGrant): ByteArray {
         val envelope = JsonObject().apply {
             addProperty("version", 1)
             addProperty("issuer", grant.issuer)
             addProperty("state", grant.state)
         }
-        val bytes = envelope.toString().toByteArray(Charsets.UTF_8)
-        val multi = multiIssuerStore
-        if (multi != null) multi.save(grant.issuer, bytes) else checkNotNull(store).save(bytes)
+        return envelope.toString().toByteArray(Charsets.UTF_8)
     }
 
     private fun decodeEnvelope(data: ByteArray): Pair<String, String>? = try {

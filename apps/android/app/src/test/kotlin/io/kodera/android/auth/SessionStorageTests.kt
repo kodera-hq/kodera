@@ -687,4 +687,95 @@ class SessionStorageTests {
         }
     }
 
+    @Test fun encryptedMultiIssuerSaveAndActivateRollsBackOnDirectoryFailure() {
+        val root = Files.createTempDirectory("kodera-save-activate-rollback").toFile()
+        try {
+            val issuerA = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/community")
+            val issuerB = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/beta-sa")
+            val knownBacking = SoftwareKeyRing()
+            var failKnownWrite = false
+            val flakyKnownKeys = object : SessionKeys {
+                override fun existing() = knownBacking.existing()
+                override fun getOrCreate() = if (failKnownWrite) throw java.security.GeneralSecurityException("keystore busy") else knownBacking.getOrCreate()
+                override fun destroy() = knownBacking.destroy()
+            }
+            val keyRings = HashMap<String, SoftwareKeyRing>()
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { h -> keyRings.getOrPut(h) { SoftwareKeyRing() } },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = flakyKnownKeys,
+            )
+            val id1Payload = """{"version":1,"issuer":"$issuerA","state":"identity-1"}""".toByteArray()
+            val id2Payload = """{"version":1,"issuer":"$issuerA","state":"identity-2"}""".toByteArray()
+            val betaPayload = """{"version":1,"issuer":"$issuerB","state":"beta-1"}""".toByteArray()
+            store.saveAndActivate(issuerA, id1Payload)
+            assertArrayEquals(id1Payload, store.load(issuerA))
+
+            // 1. Overwrite existing issuer A while directory write fails -> MUST roll back to identity-1!
+            failKnownWrite = true
+            try {
+                store.saveAndActivate(issuerA, id2Payload)
+                fail("saveAndActivate must fail when directory update fails")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+            }
+            assertArrayEquals("Identity 1 restored after failed active-pointer commit", id1Payload, store.load(issuerA))
+
+            // 2. Save brand-new issuer B while directory write fails -> MUST remove B's .bin!
+            try {
+                store.saveAndActivate(issuerB, betaPayload)
+                fail("saveAndActivate must fail when directory update fails")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+            }
+            assertFalse("Brand-new issuer B must not persist on failed saveAndActivate", store.hasStoredGrant(issuerB))
+            val hashB = OidcIssuerKey.sha256Hex(issuerB)
+            assertFalse("Brand-new issuer B .bin deleted on rollback", File(SessionStorage.oidcIssuersDirectory(root), "$hashB.bin").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun ebadfDirectorySyncFailureIsNotSwallowedOnMarkerDurability() {
+        val root = Files.createTempDirectory("kodera-ebadf-marker").toFile()
+        try {
+            val issuerA = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/community")
+            val hashA = OidcIssuerKey.sha256Hex(issuerA)
+            val backingA = SoftwareKeyRing()
+            var failDestroy = false
+            var throwEbadf = false
+            val flakyKeyA = object : SessionKeys {
+                override fun existing() = backingA.existing()
+                override fun getOrCreate() = backingA.getOrCreate()
+                override fun destroy() {
+                    if (failDestroy) throw java.security.GeneralSecurityException("keystore locked")
+                    backingA.destroy()
+                }
+            }
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { h -> if (h == hashA) flakyKeyA else SoftwareKeyRing() },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = SoftwareKeyRing(),
+                syncDir = { if (throwEbadf) throw java.io.IOException("Bad file descriptor") },
+            )
+            store.save(issuerA, """{"version":1,"issuer":"$issuerA","state":"secret"}""".toByteArray())
+            val binA = File(SessionStorage.oidcIssuersDirectory(root), "$hashA.bin")
+            assertTrue(binA.isFile)
+
+            failDestroy = true
+            throwEbadf = true
+            try {
+                store.wipeAll()
+                fail("EBADF on directory fsync must NEVER be swallowed as unsupported")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+            }
+            assertTrue("Original .bin retained when EBADF prevented durable marker fsync", binA.isFile)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
 }

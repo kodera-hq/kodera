@@ -169,7 +169,7 @@ class LiveKitMediaEngine(
             activeHandle.also { activeHandle = handle }
         }
         if (previousHandle != null) {
-            releaseHandle(previousHandle)
+            runCatching { releaseHandle(previousHandle) }
         }
 
         // Attach event collector & network policy monitor AFTER handle is fully initialized (no lateinit race).
@@ -360,18 +360,22 @@ class LiveKitMediaEngine(
 
     private fun releaseHandle(handle: ConnectionHandle) {
         if (!handle.released.compareAndSet(false, true)) return
-        runCatching { handle.policyMonitor?.close() }
+        val policyMonitor = handle.policyMonitor
         handle.policyMonitor = null
-        handle.eventJob?.cancel()
+        val eventJob = handle.eventJob
         handle.eventJob = null
-        clearBindingsIfOwned(handle)
-        runCatching {
-            runBlocking(Dispatchers.IO) {
-                stopAndUnpublishLocalCamera(handle)
-            }
-        }
-        runCatching { handle.room.disconnect() }
-        runCatching { handle.room.release() }
+        teardownRoomConnection(
+            closePolicy = { policyMonitor?.close() },
+            cancelEvents = { eventJob?.cancel() },
+            clearBindings = { clearBindingsIfOwned(handle) },
+            stopCamera = {
+                runBlocking(Dispatchers.IO) {
+                    stopAndUnpublishLocalCamera(handle)
+                }
+            },
+            disconnectRoom = { handle.room.disconnect() },
+            releaseRoom = { handle.room.release() },
+        )
     }
 
     private fun clearBindingsIfOwned(handle: ConnectionHandle) {
@@ -813,6 +817,30 @@ class LiveKitMediaEngine(
                 cursor = cursor.cause
             }
             return VoiceCameraException(VoiceVideoProblem.CAMERA_UNAVAILABLE, failure)
+        }
+
+        internal fun teardownRoomConnection(
+            closePolicy: () -> Unit,
+            cancelEvents: () -> Unit,
+            clearBindings: () -> Unit,
+            stopCamera: () -> Boolean,
+            disconnectRoom: () -> Unit,
+            releaseRoom: () -> Unit,
+        ) {
+            var firstFailure: Throwable? = null
+            fun recordFailure(error: Throwable) {
+                if (firstFailure == null) firstFailure = error
+            }
+            runCatching { closePolicy() }.onFailure(::recordFailure)
+            runCatching { cancelEvents() }.onFailure(::recordFailure)
+            runCatching { clearBindings() }.onFailure(::recordFailure)
+            val cameraStopped = runCatching { stopCamera() }.onFailure(::recordFailure).getOrDefault(false)
+            if (!cameraStopped && firstFailure == null) {
+                recordFailure(IllegalStateException("local camera shutdown unverified"))
+            }
+            runCatching { disconnectRoom() }.onFailure(::recordFailure)
+            runCatching { releaseRoom() }.onFailure(::recordFailure)
+            firstFailure?.let { throw it }
         }
 
         internal fun mapDisconnectReason(reason: DisconnectReason): VoiceMediaDisconnectReason = when (reason) {

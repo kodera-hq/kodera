@@ -220,6 +220,24 @@ interface OidcSessionStore {
     /** Atomically saves [data] bound to [issuer] with AAD committing to the canonical issuer. */
     fun save(issuer: String, data: ByteArray)
 
+    /**
+     * Transactionally saves [data] for [issuer] and updates the active-issuer pointer to [issuer].
+     * If updating the active-issuer pointer fails, rolls back [issuer]'s stored grant to its exact
+     * previous state (or removes it if newly created) so failed sign-ins never replace an existing
+     * identity or leave an unactivated issuer eligible for switching.
+     */
+    fun saveAndActivate(issuer: String, data: ByteArray) {
+        val previous = runCatching { load(issuer) }.getOrNull()
+        save(issuer, data)
+        try {
+            setActiveIssuer(issuer)
+        } catch (error: TokenStoreException) {
+            if (previous != null) runCatching { save(issuer, previous) }
+            else runCatching { wipe(issuer) }
+            throw error
+        }
+    }
+
     /** Destroys only [issuer]'s stored grant and key without touching any other issuer. */
     fun wipe(issuer: String)
 
@@ -308,6 +326,22 @@ class InMemoryOidcSessionStore(
             val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
             grants[canonical] = data.copyOf()
             directory = directory.copy(knownIssuers = directory.knownIssuers + canonical)
+        }
+    }
+
+    override fun saveAndActivate(issuer: String, data: ByteArray) {
+        synchronized(lock) {
+            val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
+            val previousGrant = grants[canonical]?.copyOf()
+            val previousDirectory = directory
+            save(canonical, data)
+            try {
+                setActiveIssuer(canonical)
+            } catch (error: TokenStoreException) {
+                if (previousGrant != null) grants[canonical] = previousGrant else grants.remove(canonical)
+                directory = previousDirectory
+                throw error
+            }
         }
     }
 
@@ -490,6 +524,45 @@ class EncryptedMultiIssuerOidcStore(
             }
             if (canonical !in current.knownIssuers) {
                 runCatching { saveKnownSpacesLocked(current.copy(knownIssuers = current.knownIssuers + canonical)) }
+            }
+        }
+    }
+
+    override fun saveAndActivate(issuer: String, data: ByteArray) {
+        synchronized(lock) {
+            val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
+            val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
+            val target = File(oidcIssuersDirectory, "$hash.bin")
+            // Fail before touching the grant file if known-spaces.bin is transiently unreadable.
+            val currentDir = loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
+            val previousCiphertext = if (target.isFile) {
+                try { target.readBytes() } catch (_: IOException) {
+                    throw TokenStoreException("unreadable", isTransient = true)
+                }
+            } else null
+            saveCanonicalLocked(canonical, data)
+            try {
+                val nextDir = currentDir.copy(
+                    activeIssuer = canonical,
+                    knownIssuers = currentDir.knownIssuers + canonical,
+                )
+                saveKnownSpacesLocked(nextDir)
+            } catch (error: TokenStoreException) {
+                // Roll back the just-written grant so failed sign-in never replaces Identity 1 or
+                // leaves an unactivated issuer eligible for switch/restore!
+                if (previousCiphertext != null) {
+                    runCatching { writeRawAtomicLocked(target, previousCiphertext) }
+                } else {
+                    val keyDestroyed = runCatching { issuerKeys(hash).destroy(); true }.getOrDefault(false)
+                    val markerDurable = if (!keyDestroyed) {
+                        recordKeyRetireMarkerLocked(File(oidcIssuersDirectory, "$hash.key-retire"))
+                    } else false
+                    if (keyDestroyed || markerDurable) {
+                        runCatching { target.delete() }
+                    }
+                    if (oidcIssuersDirectory.exists()) runCatching { syncDir(oidcIssuersDirectory) }
+                }
+                throw error
             }
         }
     }
@@ -842,13 +915,18 @@ class EncryptedMultiIssuerOidcStore(
         }
         if (sealed.size > MAX_BYTES) throw TokenStoreException("too large", isTransient = false)
         val parent = file.parentFile ?: throw TokenStoreException("unwritable", isTransient = true)
+        writeRawAtomicLocked(file, sealed)
+    }
+
+    private fun writeRawAtomicLocked(file: File, bytes: ByteArray) {
+        val parent = file.parentFile ?: throw TokenStoreException("unwritable", isTransient = true)
         val pending = File(parent, file.name + ".pending")
         try {
             if (!parent.exists() && !parent.mkdirs()) throw IOException("mkdirs")
             restrictDirectoryOwnerOnly(parent)
             FileOutputStream(pending).use { out ->
                 restrictFileOwnerOnly(pending)
-                out.write(sealed)
+                out.write(bytes)
                 out.flush()
                 out.fd.sync()
             }
@@ -1083,8 +1161,9 @@ private fun fsyncDirectory(directory: File) {
         FileChannel.open(directory.toPath(), StandardOpenOption.READ).use { it.force(true) }
     } catch (error: IOException) {
         val message = error.message.orEmpty().lowercase(Locale.ROOT)
-        // Distinguish unsupported directory fsync from genuine storage/persistence failures (ENOSPC/EIO).
-        if ("invalid argument" in message || "operation not supported" in message || "bad file descriptor" in message) {
+        // Only tolerate genuine unsupported-fsync errors (EINVAL / EOPNOTSUPP / EROFS).
+        // Never swallow EBADF ("bad file descriptor") or genuine persistence/IO errors.
+        if ("invalid argument" in message || "operation not supported" in message || "read-only file system" in message) {
             return
         }
         throw error
