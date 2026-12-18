@@ -400,7 +400,7 @@ public enum ConfidentialRoomFailure: Error, Equatable, Sendable {
         case .notReady: .notReady
         case .rekeyRequired: .rekeyRequired
         case .channelMismatch: .channelMismatch
-        case .storage: .storage
+        case .storage, .selfRevokedWipeFailed: .storage
         case .invalidInput, .protocolViolation, .authorityInvalidated: .generic
         case .relayDisabled, .serviceUnavailable, .signedOut, .signedOutNotWiped, .terminal:
             nil
@@ -537,6 +537,20 @@ public enum ConfidentialDeviceActionResult: Equatable, Sendable {
     /// UI MUST still wipe in-memory decrypted messages, close the screen, and display the preserved failure.
     case selfRevokedWithWipeFailure(ConfidentialRoomFailure)
     case failed(ConfidentialRoomFailure, snapshot: ConfidentialConversationSnapshot?)
+
+    /// Maps a `ConfidentialRelayCoordinator.revokeDevice` error into the exact UI action outcome,
+    /// preserving `.selfRevokedWithWipeFailure(.storage)` when local vault/trust teardown failed
+    /// after server-side self-revocation.
+    public static func fromRevokeError(
+        _ error: ConfidentialCoordinatorError
+    ) -> ConfidentialDeviceActionResult {
+        switch error {
+        case .selfRevokedWipeFailed:
+            return .selfRevokedWithWipeFailure(.storage)
+        default:
+            return .failed(ConfidentialRoomFailure.from(error) ?? .generic, snapshot: nil)
+        }
+    }
 }
 
 /// Immutable UI snapshot produced by a `ConfidentialConversationController`.

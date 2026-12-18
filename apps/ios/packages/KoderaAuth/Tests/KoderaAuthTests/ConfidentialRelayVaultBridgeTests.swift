@@ -970,9 +970,9 @@ final class ConfidentialRelayVaultBridgeTests: XCTestCase {
 
         do {
             _ = try await coordinator.revokeDevice(targetDeviceId: deviceID)
-            XCTFail("Self-revoke MUST throw .storage when custody teardown fails")
+            XCTFail("Self-revoke MUST throw .selfRevokedWipeFailed when custody teardown fails")
         } catch let error as ConfidentialCoordinatorError {
-            XCTAssertEqual(error, .storage)
+            XCTAssertEqual(error, .selfRevokedWipeFailed)
         }
 
         // Coordinator remains permanently locked.
@@ -1038,12 +1038,12 @@ final class ConfidentialRelayVaultBridgeTests: XCTestCase {
             XCTAssertEqual(error, .storage)
         }
 
-        // 3. Self-revoke without custody/onSelfDeviceRevoked MUST fail loudly with .storage and lock coordinator!
+        // 3. Self-revoke without custody/onSelfDeviceRevoked MUST fail loudly with .selfRevokedWipeFailed and lock coordinator!
         do {
             _ = try await coordinator.revokeDevice(targetDeviceId: deviceID)
-            XCTFail("Self-revoke without custody must fail loudly with .storage")
+            XCTFail("Self-revoke without custody must fail loudly with .selfRevokedWipeFailed")
         } catch let error as ConfidentialCoordinatorError {
-            XCTAssertEqual(error, .storage)
+            XCTAssertEqual(error, .selfRevokedWipeFailed)
         }
         do {
             _ = try await coordinator.sync()

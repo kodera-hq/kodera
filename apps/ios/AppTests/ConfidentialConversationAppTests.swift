@@ -1786,6 +1786,187 @@ final class ConfidentialConversationAppTests: XCTestCase {
         await recoveredSession.stopForTeardown()
     }
 
+    func testRealCoordinatorSelfRevokeWipeFailureTranslatesToSelfRevokedWithWipeFailureAndPreservesBanner() async throws {
+        struct FailingWipeError: Error {}
+        let signer = CryptoKitEd25519RelaySigner()
+        let relay = RealCoordinatorRevokeStubRelay(
+            roomId: roomId,
+            channelId: channelId,
+            ownDeviceId: ownDeviceId,
+            signingKey: signer.publicKey
+        )
+        let engine = RealCoordinatorRevokeStubEngine(
+            orgId: orgId,
+            memberId: "11111111-2222-4333-8444-555555555555",
+            roomId: roomId,
+            deviceId: ownDeviceId,
+            signer: signer
+        )
+        let coordinator = ConfidentialRelayCoordinator(
+            organisationId: orgId,
+            membershipId: "11111111-2222-4333-8444-555555555555",
+            roomId: roomId,
+            channelId: channelId,
+            deviceId: ownDeviceId,
+            signingKeyBase64: signer.publicKey.base64EncodedString(),
+            relay: relay,
+            engine: engine,
+            featureGate: enabledDebugGate,
+            trustStore: InMemoryConfidentialTrustStore(),
+            onSelfDeviceRevoked: { throw FailingWipeError() }
+        )
+        let controller = RealCoordinatorRevokeAdapter(
+            coordinator: coordinator,
+            roomId: roomId,
+            ownDeviceId: ownDeviceId,
+            peerDeviceId: peerDeviceId
+        )
+        let model = ConfidentialConversationModel(
+            scope: try confidentialScope(),
+            featureGate: enabledDebugGate,
+            controller: controller
+        )
+        await model.load()
+        XCTAssertEqual(model.items.count, 1)
+
+        let outcome = await model.revokeDevice(targetDeviceId: ownDeviceId)
+        XCTAssertEqual(outcome, .selfRevokedWithWipeFailure(.storage))
+        XCTAssertEqual(model.surfaceState, .deviceSetupRequired)
+        XCTAssertTrue(model.items.isEmpty, "Real coordinator self-revoke wipe failure MUST wipe plaintext")
+        XCTAssertTrue(model.fence.isInvalidated)
+        XCTAssertEqual(model.deviceActionFailure, .storage, "Storage failure banner MUST stay preserved")
+
+        // Real coordinator remains permanently locked after failed teardown.
+        do {
+            _ = try await coordinator.sync()
+            XCTFail("Real coordinator must remain locked after self-revoke wipe failure")
+        } catch let error as ConfidentialCoordinatorError {
+            XCTAssertEqual(error, .authorityInvalidated)
+        }
+    }
+
+    func testWorkspaceSignOutRecordsDurableTrustWipeRetryWhenTrustWipeFails() async throws {
+        struct WorkspaceWipeError: Error {}
+        final class WipeSwitch: @unchecked Sendable {
+            let lock = NSLock()
+            var shouldFail = true
+            var calls = 0
+        }
+        let wipeSwitch = WipeSwitch()
+
+        let defaultsSuite = "io.kodera.tests.confidential.ws-signout.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))
+        defaults.set(true, forKey: FirstLaunch.markerKey)
+        defaults.set(true, forKey: "io.kodera.app.session.vault_installed")
+        defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+
+        let memberJSON = """
+        {
+          "id": "11111111-2222-4333-8444-555555555555",
+          "email": "alice@example.org",
+          "display_name": "Alice",
+          "organisations": [
+            { "organisation": { "id": "\(orgId)", "slug": "org-1", "name": "Org 1", "realm": "community" }, "role": "org_owner", "state": "active" },
+            { "organisation": { "id": "\(secondOrgId)", "slug": "org-2", "name": "Org 2", "realm": "community" }, "role": "member", "state": "active" }
+          ]
+        }
+        """
+        ConfidentialMeURLProtocol.setMemberBody(Data(memberJSON.utf8))
+        defer { ConfidentialMeURLProtocol.setMemberBody(nil) }
+
+        let channel = WorkspaceChannel(
+            id: channelId, kind: .text, name: "secret-ops", templateKey: nil,
+            topic: "", lifecycle: .active, roomState: .ready, isConfidential: true
+        )
+        let workspaceBox = ConfidentialWorkspaceBox(snapshot: WorkspaceSnapshot(
+            organisationId: orgId, state: .initialised,
+            setup: WorkspaceSetup(state: .ready, reason: nil),
+            canInitialise: false, id: "ws-1", categories: [], uncategorisedChannels: [channel]
+        ))
+
+        let service = ConfidentialStubSignInService(
+            session: Session(issuer: "https://auth.kodera.io/realms/community", realm: "community")
+        )
+        let config = AppConfiguration.read(
+            { key in
+                switch key {
+                case "KoderaCoreOrigin": "https://core.kodera.test"
+                case "KoderaIssuerOrigins": "https://auth.kodera.io"
+                case "KoderaClientID": "kodera-ios"
+                default: ""
+                }
+            },
+            loopback: .refuse,
+            admitsDevelopmentIssuer: false
+        )
+        let targetSecondOrgId = self.secondOrgId
+        let session = AppSessionModel(
+            configuration: config,
+            service: service,
+            store: InMemoryTokenStore(),
+            defaults: defaults,
+            channels: OrganisationChannelsLoader(),
+            requesterFactory: { origin, policy, tokenService in
+                try CoreRequester(
+                    coreApiOrigin: origin,
+                    loopback: policy,
+                    tokens: tokenService,
+                    protocolClass: ConfidentialMeURLProtocol.self,
+                    timeout: 5
+                )
+            },
+            fetchWorkspace: { requestedOrg in
+                if requestedOrg == targetSecondOrgId {
+                    return .loaded(
+                        WorkspaceSnapshot(
+                            organisationId: targetSecondOrgId,
+                            state: .initialised,
+                            setup: WorkspaceSetup(state: .ready, reason: nil),
+                            canInitialise: false,
+                            id: "ws-2",
+                            categories: [],
+                            uncategorisedChannels: []
+                        )
+                    )
+                }
+                return .loaded(await workspaceBox.current())
+            },
+            matrixSessionExchange: .init(isEnabled: false, interactiveFallbackAvailable: false),
+            confidentialFeatureGate: enabledDebugGate,
+            confidentialTrustStoreWipe: {
+                let fail = wipeSwitch.lock.withLock {
+                    wipeSwitch.calls += 1
+                    return wipeSwitch.shouldFail
+                }
+                if fail { throw WorkspaceWipeError() }
+            }
+        )
+        session.setForeground(true)
+        await session.start()
+        try await waitUntil {
+            if case .loaded = session.workspace { return true }
+            return false
+        }
+
+        // Trigger workspace sign-out while trust-store wipe fails -> durable retry marker MUST be saved.
+        session.signOutWorkspace()
+        try await waitUntil {
+            wipeSwitch.lock.withLock { wipeSwitch.calls >= 1 }
+                && defaults.bool(forKey: "io.kodera.app.session.confidential_trust_unwiped")
+        }
+        XCTAssertTrue(defaults.bool(forKey: "io.kodera.app.session.confidential_trust_unwiped"))
+        XCTAssertTrue(session.signOutFinishing)
+
+        // Once trust storage recovers, retrySignOut clears the durable retry marker cleanly.
+        wipeSwitch.lock.withLock { wipeSwitch.shouldFail = false }
+        session.retrySignOut()
+        try await waitUntil {
+            !defaults.bool(forKey: "io.kodera.app.session.confidential_trust_unwiped")
+        }
+        XCTAssertFalse(defaults.bool(forKey: "io.kodera.app.session.confidential_trust_unwiped"))
+        await session.stopForTeardown()
+    }
+
     private func makeLoadedSession(
         workspaceBox: ConfidentialWorkspaceBox,
         controller: (any ConfidentialConversationController)? = nil,
@@ -2183,8 +2364,18 @@ private final class ConfidentialMeURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        let body = Self.registry.lock.withLock { Self.registry.memberBody }
-        guard let url = request.url, let body,
+        let memberBody = Self.registry.lock.withLock { Self.registry.memberBody }
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let body: Data?
+        if url.path.hasSuffix("/tenants") {
+            body = Data("{\"data\":[],\"has_more\":false}".utf8)
+        } else {
+            body = memberBody
+        }
+        guard let body,
               let response = HTTPURLResponse(
                   url: url,
                   statusCode: 200,
@@ -2285,6 +2476,162 @@ private actor SerializedDeviceActionController: ConfidentialConversationControll
         eventLog.append("rekey:start")
         eventLog.append("rekey:end")
         return .succeeded(snapshot: initial, trustSnapshot: nil)
+    }
+
+    func close() async {}
+}
+
+private actor RealCoordinatorRevokeStubRelay: ConfidentialRelayTransport {
+    let roomId: String
+    let channelId: String
+    let ownDeviceId: String
+    let signingKey: Data
+
+    init(roomId: String, channelId: String, ownDeviceId: String, signingKey: Data) {
+        self.roomId = roomId
+        self.channelId = channelId
+        self.ownDeviceId = ownDeviceId
+        self.signingKey = signingKey
+    }
+
+    func discoverRoom(organisationId: String, roomId: String, deviceId: String) async throws(ConfidentialRelayError) -> ConfidentialRoomDiscovery {
+        ConfidentialRoomDiscovery(
+            roomId: self.roomId, channelId: channelId, epoch: 1, algorithm: .openMLS,
+            rekeyRequired: false, deviceIds: [ownDeviceId], commitSequence: 1,
+            commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+            verificationBundles: []
+        )
+    }
+
+    func listEnvelopes(organisationId: String, roomId: String, deviceId: String, after: UInt64) async throws(ConfidentialRelayError) -> ConfidentialEnvelopePage {
+        ConfidentialEnvelopePage(
+            roomId: self.roomId, epoch: 1, rekeyRequired: false, hasMore: false, nextAfter: 1,
+            devices: [ConfidentialRosterEntry(deviceId: ownDeviceId, publicKey: signingKey, signingKeyBase64: signingKey.base64EncodedString())],
+            envelopes: []
+        )
+    }
+
+    func commitEpoch(organisationId: String, roomId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialEpochCommitted {
+        throw .transport(.other)
+    }
+
+    func claimKeyPackage(organisationId: String, roomId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialKeyPackageClaim {
+        throw .transport(.other)
+    }
+
+    func retireRoomDevice(organisationId: String, roomId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialRetiredDevice {
+        throw .transport(.other)
+    }
+
+    func revokeDevice(organisationId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialRevokedDevice {
+        ConfidentialRevokedDevice(deviceId: ownDeviceId, revoked: true)
+    }
+
+    func publishVerificationBundle(organisationId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialPublishedVerificationBundle {
+        throw .transport(.other)
+    }
+
+    func readOperation(organisationId: String, roomId: String, operationId: String, operation: ConfidentialRecordedOperationName, signedBody: Data) async throws(ConfidentialRelayError) -> ConfidentialOperationOutcome {
+        .unknown(operation: operation.kind, requestEpoch: 1)
+    }
+
+    func sendApplication(organisationId: String, roomId: String, signedBody: Data, idempotencyKey: String) async throws(ConfidentialRelayError) -> ConfidentialEnvelopeAccepted {
+        throw .transport(.other)
+    }
+}
+
+private actor RealCoordinatorRevokeStubEngine: ConfidentialRoomEngine {
+    let orgId: String
+    let memberId: String
+    let roomId: String
+    let deviceId: String
+    let signer: CryptoKitEd25519RelaySigner
+
+    init(orgId: String, memberId: String, roomId: String, deviceId: String, signer: CryptoKitEd25519RelaySigner) {
+        self.orgId = orgId
+        self.memberId = memberId
+        self.roomId = roomId
+        self.deviceId = deviceId
+        self.signer = signer
+    }
+
+    func readStopMark(roomId: String) async throws -> ConfidentialRoomTerminalStop? { nil }
+    func sealStop(roomId: String, stop: ConfidentialRoomTerminalStop) async throws {}
+    func restore(roomId: String, roster: [ConfidentialRosterEntry]) async throws -> ConfidentialRestoreResult {
+        .state(epoch: 1, pendingCommit: nil, confirmedSequence: 1)
+    }
+    func create(roomId: String) async throws -> UInt64 { 0 }
+    func join(roomId: String, welcome: ConfidentialRelayEnvelope, roster: [ConfidentialRosterEntry]) async throws -> Result<UInt64, ConfidentialCoordinatorError> { .success(1) }
+    func ingest(roomId: String, envelope: ConfidentialRelayEnvelope, roster: [ConfidentialRosterEntry]) async throws -> ConfidentialIngestResult { .ingested(newEpoch: nil) }
+    func confirm(roomId: String, pendingCommitId: String, sequence: UInt64) async throws -> UInt64 { 2 }
+    func abort(roomId: String, pendingCommitId: String, roster: [ConfidentialRosterEntry]) async throws -> UInt64 { 1 }
+    func signClaim(roomId: String, targetDeviceId: String, epoch: UInt64) async throws -> Data { Data("{}".utf8) }
+    func stageAdd(roomId: String, claim: ConfidentialKeyPackageClaim, roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit {
+        ConfidentialPendingCommit(id: UUID().uuidString.lowercased(), commitRequestBody: Data("{}".utf8))
+    }
+    func stageRemove(roomId: String, targetDeviceIds: [String], roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit {
+        ConfidentialPendingCommit(id: UUID().uuidString.lowercased(), commitRequestBody: Data("{}".utf8))
+    }
+    func stageRotate(roomId: String, roster: [ConfidentialRosterEntry]) async throws -> ConfidentialPendingCommit {
+        ConfidentialPendingCommit(id: UUID().uuidString.lowercased(), commitRequestBody: Data("{}".utf8))
+    }
+    func signRevokeDevice(targetDeviceId: String) async throws -> Data {
+        try ConfidentialRelayStatementBuilder.sign(
+            statement: .revokeDevice(deviceId: deviceId, targetDeviceId: targetDeviceId),
+            organisationId: orgId,
+            membershipId: memberId,
+            signer: signer
+        ).body
+    }
+    func signRetireRoomDevice(roomId: String, targetDeviceId: String, epoch: UInt64) async throws -> Data { Data("{}".utf8) }
+    func prepareVerificationBundle(revision: UInt64) async throws -> Data { Data("{}".utf8) }
+}
+
+private actor RealCoordinatorRevokeAdapter: ConfidentialConversationController {
+    let coordinator: ConfidentialRelayCoordinator
+    let roomId: String
+    let ownDeviceId: String
+    let peerDeviceId: String
+
+    init(coordinator: ConfidentialRelayCoordinator, roomId: String, ownDeviceId: String, peerDeviceId: String) {
+        self.coordinator = coordinator
+        self.roomId = roomId
+        self.ownDeviceId = ownDeviceId
+        self.peerDeviceId = peerDeviceId
+    }
+
+    func loadInitialState() async -> ConfidentialConversationSnapshot {
+        _ = try? await coordinator.sync()
+        return ConfidentialConversationSnapshot(
+            surfaceState: .ready(verification: .verified, rekeyRequired: false),
+            epoch: 1,
+            roomId: roomId,
+            ownDeviceId: ownDeviceId,
+            items: [
+                ConfidentialTimelineItem(
+                    id: "real-msg-1", sequence: 1, senderDeviceId: peerDeviceId,
+                    isOwn: false, state: .delivered, text: "End-to-end confidential secret"
+                ),
+            ]
+        )
+    }
+
+    func retry() async -> ConfidentialConversationSnapshot { await loadInitialState() }
+    func unlockDevice() async -> ConfidentialConversationSnapshot { await loadInitialState() }
+    func createRoom() async -> ConfidentialConversationSnapshot { await loadInitialState() }
+    func sendMessage(text: String, attachments: [ConfidentialSealedAttachment]) async -> ConfidentialConversationSnapshot { await loadInitialState() }
+
+    func revokeDevice(targetDeviceId: String) async -> ConfidentialDeviceActionResult {
+        do {
+            _ = try await coordinator.revokeDevice(targetDeviceId: targetDeviceId)
+            return targetDeviceId == ownDeviceId
+                ? .selfRevoked
+                : .succeeded(snapshot: await loadInitialState(), trustSnapshot: nil)
+        } catch let error as ConfidentialCoordinatorError {
+            return ConfidentialDeviceActionResult.fromRevokeError(error)
+        } catch {
+            return .failed(.storage, snapshot: nil)
+        }
     }
 
     func close() async {}

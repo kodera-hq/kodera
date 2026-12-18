@@ -272,50 +272,82 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         }
     }
 
-    /// Opens `url` as an `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` descriptor,
-    /// creating it if missing, and applies `fchmod(0o700)` + backup exclusion + iOS file protection on the open descriptor.
+    /// Opens `url` component-by-component using strictly descriptor-anchored `openat` / `mkdirat` /
+    /// `fstat` / `fchmod` / `fsetxattr` / `F_SETPROTECTIONCLASS` calls (`O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`).
+    /// Eliminates every `lstat -> mkdir -> path` TOCTOU window and refuses symlinks at any level.
     private static func openOrCreateDirectoryFD(_ url: URL) throws -> Int32 {
         guard url.isFileURL else { throw ConfidentialTrustStoreError.invalidInput }
-        let parent = url.deletingLastPathComponent()
-        var parentInfo = stat()
-        if lstat(parent.path, &parentInfo) == 0 {
-            guard (parentInfo.st_mode & S_IFMT) == S_IFDIR else {
-                throw ConfidentialTrustStoreError.storage
-            }
-        } else if errno == ENOENT {
-            do {
-                try FileManager.default.createDirectory(
-                    at: parent,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
-            } catch {
-                throw ConfidentialTrustStoreError.storage
-            }
-        } else {
-            throw ConfidentialTrustStoreError.storage
+        // Canonicalize only the well-known macOS/Simulator system symlink prefixes (`/var`, `/tmp`)
+        // without resolving arbitrary user-controlled symlinks.
+        var path = url.standardizedFileURL.path
+        if path == "/var" || path.hasPrefix("/var/") {
+            path = "/private" + path
+        } else if path == "/tmp" || path.hasPrefix("/tmp/") {
+            path = "/private" + path
         }
+        guard path.hasPrefix("/") else { throw ConfidentialTrustStoreError.invalidInput }
+        let components = path.split(separator: "/").map(String.init)
+        guard !components.isEmpty else { throw ConfidentialTrustStoreError.invalidInput }
 
-        // Create target directory atomically if absent (EEXIST is fine).
-        if mkdir(url.path, 0o700) != 0 && errno != EEXIST {
-            throw ConfidentialTrustStoreError.storage
+        var curFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard curFD >= 0 else { throw ConfidentialTrustStoreError.storage }
+
+        for (index, component) in components.enumerated() {
+            guard !component.isEmpty, component != ".", component != ".." else {
+                _ = close(curFD)
+                throw ConfidentialTrustStoreError.invalidInput
+            }
+            let isTarget = (index == components.count - 1)
+            var nextFD = openat(curFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 {
+                guard errno == ENOENT else {
+                    _ = close(curFD)
+                    throw ConfidentialTrustStoreError.storage
+                }
+                if mkdirat(curFD, component, 0o700) != 0 && errno != EEXIST {
+                    _ = close(curFD)
+                    throw ConfidentialTrustStoreError.storage
+                }
+                nextFD = openat(curFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard nextFD >= 0 else {
+                    _ = close(curFD)
+                    throw ConfidentialTrustStoreError.storage
+                }
+                var createdStat = stat()
+                guard fstat(nextFD, &createdStat) == 0,
+                      (createdStat.st_mode & S_IFMT) == S_IFDIR,
+                      fchmod(nextFD, 0o700) == 0 else {
+                    _ = close(nextFD)
+                    _ = close(curFD)
+                    throw ConfidentialTrustStoreError.storage
+                }
+            } else {
+                var existingStat = stat()
+                guard fstat(nextFD, &existingStat) == 0,
+                      (existingStat.st_mode & S_IFMT) == S_IFDIR else {
+                    _ = close(nextFD)
+                    _ = close(curFD)
+                    throw ConfidentialTrustStoreError.storage
+                }
+            }
+            _ = close(curFD)
+            curFD = nextFD
+
+            if isTarget {
+                guard fchmod(curFD, 0o700) == 0 else {
+                    _ = close(curFD)
+                    throw ConfidentialTrustStoreError.storage
+                }
+                do {
+                    try applyFileProtectionFD(curFD)
+                    try excludeFromBackupFD(curFD)
+                } catch {
+                    _ = close(curFD)
+                    throw error
+                }
+            }
         }
-        let dirFD = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard dirFD >= 0 else {
-            throw ConfidentialTrustStoreError.storage
-        }
-        guard fchmod(dirFD, 0o700) == 0 else {
-            _ = close(dirFD)
-            throw ConfidentialTrustStoreError.storage
-        }
-        do {
-            try applyFileProtection(url)
-            try excludeFromBackup(url)
-        } catch {
-            _ = close(dirFD)
-            throw error
-        }
-        return dirFD
+        return curFD
     }
 
     private static func listDirectoryEntriesFD(_ dirFD: Int32) throws -> [String] {
@@ -328,7 +360,14 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         defer { _ = closedir(dirPtr) }
         rewinddir(dirPtr)
         var names: [String] = []
-        while let entry = readdir(dirPtr) {
+        while true {
+            errno = 0
+            guard let entry = readdir(dirPtr) else {
+                if errno != 0 {
+                    throw ConfidentialTrustStoreError.storage
+                }
+                break
+            }
             let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cStr in
                     String(cString: cStr)
@@ -344,7 +383,9 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         let lockFD = openat(dirFD, lockFilename, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard lockFD >= 0 else { throw ConfidentialTrustStoreError.storage }
         defer { _ = close(lockFD) }
-        _ = fchmod(lockFD, 0o600)
+        guard fchmod(lockFD, 0o600) == 0 else { throw ConfidentialTrustStoreError.storage }
+        try excludeFromBackupFD(lockFD)
+        try applyFileProtectionFD(lockFD)
         while flock(lockFD, LOCK_EX) != 0 {
             guard errno == EINTR else { throw ConfidentialTrustStoreError.storage }
         }
@@ -371,28 +412,39 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         }
     }
 
-    private static func applyFileProtection(_ url: URL) throws {
-        #if os(iOS)
-        do {
-            try FileManager.default.setAttributes(
-                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                ofItemAtPath: url.path
-            )
-        } catch {
+    /// Binary plist encoding of `"com.apple.backupd"` used by Apple's `NSURLIsExcludedFromBackupKey`.
+    private static let backupExcludeXattrName = "com.apple.metadata:com_apple_backup_excludeItem"
+    private static let backupExcludePlistBytes: Data = {
+        (try? PropertyListSerialization.data(
+            fromPropertyList: "com.apple.backupd",
+            format: .binary,
+            options: 0
+        )) ?? Data()
+    }()
+
+    /// Applies `FileProtectionType.completeUntilFirstUserAuthentication` (`PROTECTION_CLASS_C = 3`)
+    /// directly on the open file descriptor on iOS (zero path lookup).
+    private static func applyFileProtectionFD(_ fd: Int32) throws {
+        #if os(iOS) && !targetEnvironment(simulator)
+        // Class C: Complete Until First User Authentication (matching NSFileProtectionCompleteUntilFirstUserAuthentication).
+        let classC: Int32 = 3
+        guard fcntl(fd, F_SETPROTECTIONCLASS, classC) == 0 else {
             throw ConfidentialTrustStoreError.storage
         }
         #else
-        _ = url
+        _ = fd
         #endif
     }
 
-    private static func excludeFromBackup(_ url: URL) throws {
-        var mutable = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        do {
-            try mutable.setResourceValues(values)
-        } catch {
+    /// Sets `isExcludedFromBackup` directly on the open file descriptor via `fsetxattr` (zero path lookup).
+    private static func excludeFromBackupFD(_ fd: Int32) throws {
+        guard !backupExcludePlistBytes.isEmpty else {
+            throw ConfidentialTrustStoreError.storage
+        }
+        let status = backupExcludePlistBytes.withUnsafeBytes { raw in
+            fsetxattr(fd, backupExcludeXattrName, raw.baseAddress, raw.count, 0, 0)
+        }
+        guard status == 0 else {
             throw ConfidentialTrustStoreError.storage
         }
     }
@@ -420,9 +472,8 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
         }
         defer { _ = flock(lockFD, LOCK_UN) }
 
-        let lockURL = directory.appendingPathComponent(Self.lockFilename)
-        try Self.excludeFromBackup(lockURL)
-        try Self.applyFileProtection(lockURL)
+        try Self.excludeFromBackupFD(lockFD)
+        try Self.applyFileProtectionFD(lockFD)
 
         if !allowAfterInvalidation { try checkAuthority() }
         var manifest = try readManifest(dirFD: dirFD)
@@ -514,9 +565,8 @@ public actor FileConfidentialTrustStore: ConfidentialTrustStore {
                 offset += n
             }
         }
-        let tempURL = directory.appendingPathComponent(tempName)
-        try Self.applyFileProtection(tempURL)
-        try Self.excludeFromBackup(tempURL)
+        try Self.applyFileProtectionFD(fd)
+        try Self.excludeFromBackupFD(fd)
         try Self.syncFD(fd)
         if !allowAfterInvalidation { try checkAuthority() }
         guard renameat(dirFD, tempName, dirFD, Self.pinsFilename) == 0 else {

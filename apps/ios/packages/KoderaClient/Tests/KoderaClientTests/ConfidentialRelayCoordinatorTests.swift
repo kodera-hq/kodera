@@ -1922,6 +1922,14 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             await relay.setListHandler { [roomID] _ in
                 ConfidentialEnvelopePage(roomId: roomID, epoch: 2, rekeyRequired: true, hasMore: false, nextAfter: 5, devices: [ownEntry], envelopes: [])
             }
+            await relay.setDiscoverHandler { [roomID, channelID, deviceID] in
+                ConfidentialRoomDiscovery(
+                    roomId: roomID, channelId: channelID, epoch: 2, algorithm: .openMLS,
+                    rekeyRequired: true, deviceIds: [deviceID], commitSequence: 5,
+                    commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                    verificationBundles: []
+                )
+            }
             do {
                 try await coordinator.rekeyRoom()
                 XCTFail("rekeyRoom must fail closed when local MLS membership evidence is nil")
@@ -2020,6 +2028,15 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
                     hasMore: false, nextAfter: s.0 == 2 ? 5 : 6, devices: [ownEntry], envelopes: []
                 )
             }
+            await relay.setDiscoverHandler { [roomID, channelID, deviceID, box] in
+                let s = box.lock.withLock { (box.epoch, box.rekey) }
+                return ConfidentialRoomDiscovery(
+                    roomId: roomID, channelId: channelID, epoch: s.0, algorithm: .openMLS,
+                    rekeyRequired: s.1, deviceIds: [deviceID], commitSequence: 5,
+                    commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                    verificationBundles: []
+                )
+            }
             let expectedDigest = SHA256.hash(data: Data(repeating: 0xCC, count: 32)).map { String(format: "%02x", $0) }.joined()
             await relay.setCommitHandler { [envID1, deviceID, box] _, _ in
                 box.lock.withLock { box.epoch = 3; box.rekey = false }
@@ -2085,9 +2102,13 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             }
             do {
                 _ = try await coordinator.revokeDevice(targetDeviceId: deviceID)
-                XCTFail("Self-revoke without teardown capability must fail loudly with .storage")
+                XCTFail("Self-revoke without teardown capability must fail loudly with .selfRevokedWipeFailed")
             } catch let error as ConfidentialCoordinatorError {
-                XCTAssertEqual(error, .storage)
+                XCTAssertEqual(error, .selfRevokedWipeFailed)
+                XCTAssertEqual(
+                    ConfidentialDeviceActionResult.fromRevokeError(error),
+                    .selfRevokedWithWipeFailure(.storage)
+                )
             }
             do {
                 _ = try await coordinator.sync()
@@ -2097,7 +2118,7 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             }
         }
 
-        // 3. Teardown callback throws -> NEVER report success; keep coordinator locked and throw .storage!
+        // 3. Teardown callback throws -> NEVER report success; keep coordinator locked and throw .selfRevokedWipeFailed!
         do {
             let trustStore = InMemoryConfidentialTrustStore()
             let (coordinator, relay, _, _, _) = makeFixture(
@@ -2110,9 +2131,13 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
 
             do {
                 _ = try await coordinator.revokeDevice(targetDeviceId: deviceID)
-                XCTFail("Self-revoke must throw .storage when teardown fails")
+                XCTFail("Self-revoke must throw .selfRevokedWipeFailed when teardown fails")
             } catch let error as ConfidentialCoordinatorError {
-                XCTAssertEqual(error, .storage)
+                XCTAssertEqual(error, .selfRevokedWipeFailed)
+                XCTAssertEqual(
+                    ConfidentialDeviceActionResult.fromRevokeError(error),
+                    .selfRevokedWithWipeFailure(.storage)
+                )
             }
             // Coordinator MUST remain locked even after teardown failure.
             do {
@@ -2344,6 +2369,69 @@ final class ConfidentialRelayCoordinatorTests: XCTestCase {
             XCTFail("Expected .unauthorised on HTTP 401")
         } catch let error as ConfidentialCoordinatorError {
             XCTAssertEqual(error, .unauthorised)
+        }
+    }
+
+    func testDiscoveryNeverClearsExistingRekeyRequiredFlag() async throws {
+        let (coordinator, relay, engine, _, signer) = makeFixture()
+        let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
+        await engine.setEpoch(2)
+        // Server feed sets rekeyRequired = true (without local retireParticipant call).
+        await relay.setListHandler { [roomID] _ in
+            ConfidentialEnvelopePage(
+                roomId: roomID, epoch: 2, rekeyRequired: true,
+                hasMore: false, nextAfter: 5, devices: [ownEntry], envelopes: []
+            )
+        }
+        _ = try await coordinator.sync()
+        var snap = await coordinator.snapshot
+        XCTAssertTrue(snap.rekeyRequired)
+
+        // Discovery returns rekeyRequired = false -> MUST NOT clear existing rekeyRequired!
+        await relay.setDiscoverHandler { [roomID, channelID, deviceID] in
+            ConfidentialRoomDiscovery(
+                roomId: roomID, channelId: channelID, epoch: 2, algorithm: .openMLS,
+                rekeyRequired: false, deviceIds: [deviceID], commitSequence: 5,
+                commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                verificationBundles: []
+            )
+        }
+        let refreshed = try await coordinator.refreshDeviceTrust()
+        XCTAssertTrue(refreshed.rekeyRequired, "Discovery must never clear an existing rekeyRequired flag")
+        snap = await coordinator.snapshot
+        XCTAssertTrue(snap.rekeyRequired, "Coordinator rekeyRequired must remain true after discovery")
+    }
+
+    func testRekeyRoomRejectsMismatchedDiscoveryEpochBeforeStaging() async throws {
+        for badDiscoveryEpoch in [UInt64(1), UInt64(3)] {
+            let (coordinator, relay, engine, _, signer) = makeFixture()
+            let ownEntry = rosterEntry(deviceID, key: signer.publicKey)
+            await engine.setEpoch(2)
+            await engine.setGroupDeviceIds([deviceID])
+            await relay.setListHandler { [roomID] _ in
+                ConfidentialEnvelopePage(
+                    roomId: roomID, epoch: 2, rekeyRequired: true,
+                    hasMore: false, nextAfter: 5, devices: [ownEntry], envelopes: []
+                )
+            }
+            await relay.setDiscoverHandler { [roomID, channelID, deviceID] in
+                ConfidentialRoomDiscovery(
+                    roomId: roomID, channelId: channelID, epoch: badDiscoveryEpoch, algorithm: .openMLS,
+                    rekeyRequired: true, deviceIds: [deviceID], commitSequence: 5,
+                    commitDigest: String(repeating: "a", count: 64), acceptedAt: "2026-12-17T12:00:00Z",
+                    verificationBundles: []
+                )
+            }
+            do {
+                try await coordinator.rekeyRoom()
+                XCTFail("rekeyRoom must reject discovery.epoch (\(badDiscoveryEpoch)) != head (2) with .conflict")
+            } catch let error as ConfidentialCoordinatorError {
+                XCTAssertEqual(error, .conflict)
+            }
+            let removes = await engine.removeTargets
+            let rotates = await engine.rotateCount
+            XCTAssertTrue(removes.isEmpty, "Must not stageRemove when discovery.epoch != head")
+            XCTAssertEqual(rotates, 0, "Must not stageRotate when discovery.epoch != head")
         }
     }
     #endif

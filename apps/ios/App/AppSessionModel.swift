@@ -623,6 +623,15 @@ final class AppSessionModel: ObservableObject {
                 channels.completeAuthentication(context, failed: true, notWiped: true) {}
                 return
             }
+        } else if defaults.bool(forKey: Self.trustStoreUnwipedDefaultsKey) {
+            do {
+                try confidentialTrustStoreWipe()
+                defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+            } catch {
+                // Keep pending marker durable across relaunches without disturbing other workspaces' sessions.
+                defaults.set(true, forKey: Self.trustStoreUnwipedDefaultsKey)
+                updateSignOutFinishing()
+            }
         } else if (isNewInstall && !defaults.bool(forKey: Self.vaultInstalledDefaultsKey))
                     || defaults.bool(forKey: Self.reinstallVaultWipePendingKey) {
             // A reinstall's leftover vault, or one whose wipe failed before. A first-launch marker cleared only
@@ -1738,6 +1747,7 @@ final class AppSessionModel: ObservableObject {
 
     private func updateSignOutFinishing() {
         signOutFinishing = vaultUnwiped || defaults.string(forKey: Self.explicitRetirementKey) != nil
+            || defaults.bool(forKey: Self.trustStoreUnwipedDefaultsKey)
             || ((try? sessionVault.hasPendingLocalRetirement()) != false)
             || ((try? sessionVault.pendingSignOuts().isEmpty) != true)
     }
@@ -1800,6 +1810,11 @@ final class AppSessionModel: ObservableObject {
                     try retryVaultWipe()
                     vaultUnwiped = false
                     defaults.removeObject(forKey: AppSessionModel.vaultUnwipedDefaultsKey)
+                } catch { return }
+            } else if defaults.bool(forKey: AppSessionModel.trustStoreUnwipedDefaultsKey) {
+                do {
+                    try confidentialTrustStoreWipe()
+                    defaults.removeObject(forKey: AppSessionModel.trustStoreUnwipedDefaultsKey)
                 } catch { return }
             }
             do { try sessionVault.finishPendingWorkspaceRetirements() } catch { return }
@@ -1898,7 +1913,13 @@ final class AppSessionModel: ObservableObject {
                 try sessionVault.retireSessions(issuer: binding.issuer, workspace: binding, legacy: binding) {
                     retired.invalidate()
                 }
-                try confidentialTrustStoreWipe()
+                do {
+                    try confidentialTrustStoreWipe()
+                    defaults.removeObject(forKey: Self.trustStoreUnwipedDefaultsKey)
+                } catch {
+                    defaults.set(true, forKey: Self.trustStoreUnwipedDefaultsKey)
+                    throw error
+                }
             } catch {
                 updateSignOutFinishing()
                 workspaceSignOutNotice = "session.workspace_sign_out_retry"

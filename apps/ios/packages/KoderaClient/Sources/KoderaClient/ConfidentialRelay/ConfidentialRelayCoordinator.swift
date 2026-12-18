@@ -32,6 +32,9 @@ public enum ConfidentialCoordinatorError: Error, Equatable, Sendable {
     case protocolViolation
     case signedOut
     case signedOutNotWiped
+    /// Server accepted self-device revocation and coordinator is permanently locked,
+    /// but local vault/custody/trust teardown failed.
+    case selfRevokedWipeFailed
     case terminal(ConfidentialRoomTerminalStop)
 }
 
@@ -825,6 +828,9 @@ public actor ConfidentialRelayCoordinator {
                     throw ConfidentialCoordinatorError.notReady
                 }
                 let discovery = try await fetchBoundDiscovery()
+                guard discovery.epoch == head else {
+                    throw ConfidentialCoordinatorError.conflict
+                }
                 guard let mlsMembers = await engine.currentGroupDeviceIds(roomId: roomId),
                       mlsMembers.contains(deviceId) else {
                     throw ConfidentialCoordinatorError.notReady
@@ -935,16 +941,16 @@ public actor ConfidentialRelayCoordinator {
                         wipeFailed = true
                     }
                     if wipeFailed {
-                        phase = .error(.storage)
-                        throw ConfidentialCoordinatorError.storage
+                        phase = .error(.selfRevokedWipeFailed)
+                        throw ConfidentialCoordinatorError.selfRevokedWipeFailed
                     }
                 }
                 lastRetryAfterSeconds = nil
                 return revoked
             } catch is CancellationError {
                 if selfRevokedLocked {
-                    phase = .error(.authorityInvalidated)
-                    throw ConfidentialCoordinatorError.storage
+                    phase = .error(.selfRevokedWipeFailed)
+                    throw ConfidentialCoordinatorError.selfRevokedWipeFailed
                 }
                 opened = false
                 cursor = durableCursor
@@ -1052,7 +1058,7 @@ public actor ConfidentialRelayCoordinator {
                 try await checkPersistenceBeforeOperation()
                 try await honourObligation()
                 let discovery = try await fetchBoundDiscovery()
-                updateRekeyState(serverRekeyRequired: discovery.rekeyRequired)
+                mergeDiscoveryRekeyState(serverRekeyRequired: discovery.rekeyRequired)
                 return try await buildTrustSnapshot(using: discovery)
             } catch is CancellationError {
                 opened = false
@@ -1087,7 +1093,7 @@ public actor ConfidentialRelayCoordinator {
                 try await checkPersistenceBeforeOperation()
                 try await honourObligation()
                 let discovery = try await fetchBoundDiscovery()
-                updateRekeyState(serverRekeyRequired: discovery.rekeyRequired)
+                mergeDiscoveryRekeyState(serverRekeyRequired: discovery.rekeyRequired)
 
                 // Fail closed if discovery epoch does not match the authoritative local MLS epoch.
                 guard opened,
@@ -1160,7 +1166,7 @@ public actor ConfidentialRelayCoordinator {
                     throw ConfidentialCoordinatorError.storage
                 }
                 let discovery = try await fetchBoundDiscovery()
-                updateRekeyState(serverRekeyRequired: discovery.rekeyRequired)
+                mergeDiscoveryRekeyState(serverRekeyRequired: discovery.rekeyRequired)
                 return try await buildTrustSnapshot(using: discovery)
             } catch is CancellationError {
                 opened = false
@@ -2093,6 +2099,19 @@ public actor ConfidentialRelayCoordinator {
         } else {
             rekeyRequired = serverRekeyRequired
         }
+    }
+
+    /// Applies `discovery.rekeyRequired` monotonically: discovery may latch `rekeyRequired = true`,
+    /// but MUST NEVER clear an existing `rekeyRequired == true` flag without a local MLS epoch
+    /// advance processed through `drain()`.
+    private func mergeDiscoveryRekeyState(serverRekeyRequired: Bool) {
+        let heldByRetire: Bool
+        if let pinned = rekeyPinnedAtEpoch {
+            heldByRetire = (localEpoch.map { $0 <= pinned } ?? true)
+        } else {
+            heldByRetire = false
+        }
+        rekeyRequired = rekeyRequired || serverRekeyRequired || heldByRetire
     }
 
     private func fetchBoundDiscovery() async throws -> ConfidentialRoomDiscovery {
