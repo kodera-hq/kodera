@@ -98,6 +98,8 @@ internal fun ChannelListScreen(
     isChannelConfidentialOrQuarantined: (WorkspaceChannel, String) -> Boolean = { channel, _ ->
         channel.isConfidential == true
     },
+    onInviteWorkspace: (() -> Unit)? = null,
+    onOpenWorkspaceSearch: (() -> Unit)? = null,
 ) {
     val snapshot = when (workspace) {
         is WorkspaceViewState.Loaded -> workspace
@@ -177,6 +179,14 @@ internal fun ChannelListScreen(
                     onQueryChange = { searchQuery = it },
                     modifier = Modifier.focusRequester(focusRequester),
                 )
+                if (onOpenWorkspaceSearch != null) {
+                    KButton(
+                        label = stringResource(R.string.search_workspace_action),
+                        onClick = onOpenWorkspaceSearch,
+                        modifier = Modifier.padding(bottom = KoderaTokens.Space.s1),
+                        fullWidth = true,
+                    )
+                }
                 LaunchedEffect(focusRequester) {
                     if (!didAutoFocus) {
                         didAutoFocus = true
@@ -319,6 +329,8 @@ internal fun ChannelListScreen(
             onOpenProximity = onOpenProximity,
             onSignOutWorkspace = onSignOutWorkspace,
             onDismiss = { sheet = null },
+            onInviteWorkspace = onInviteWorkspace?.takeIf { snapshot?.effectiveCanInvite == true },
+            onOpenWorkspaceSearch = onOpenWorkspaceSearch,
         )
         ChannelListSheet.ConfidentialCallsRefused -> ConfidentialCallsRefusedSheet(onDismiss = { sheet = null })
         null -> Unit

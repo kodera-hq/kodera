@@ -22,7 +22,10 @@ fun isArrivalsChannelName(name: String, templateKey: String? = null): Boolean =
 
 data class WorkspaceChannel(val id: String, val kind: ChannelKind, val name: String,
     val templateKey: String?, val topic: String, val lifecycle: WorkspaceChannelLifecycle,
-    val roomState: ChannelRoomState, val isConfidential: Boolean? = null, val canInvite: Boolean? = null)
+    val roomState: ChannelRoomState, val isConfidential: Boolean? = null, val canInvite: Boolean? = null) {
+    /** Fail-closed per-channel invite permission computed by Core. */
+    val effectiveCanInvite: Boolean get() = canInvite == true
+}
 
 data class WorkspaceCategory(val id: String, val name: String, val templateKey: String?,
     val channels: List<WorkspaceChannel>)
@@ -32,7 +35,19 @@ data class WorkspaceSnapshot(val organisationId: String, val state: WorkspaceSta
     val setup: WorkspaceSetup, val canInitialise: Boolean, val id: String?,
     val categories: List<WorkspaceCategory>, val uncategorisedChannels: List<WorkspaceChannel>,
     val canInvite: Boolean? = null, val canCreateChannel: Boolean? = null,
-    val canManageWorkspace: Boolean? = null)
+    val canManageWorkspace: Boolean? = null,
+    val allowMemberChannelCreation: Boolean = false,
+    val allowMemberInvites: Boolean = false,
+    val allowLinkPreviews: Boolean = false,
+    val defaultUiMode: String? = null,
+    val defaultChannelId: String? = null,
+    val displayName: String? = null,
+    val logoUrl: String? = null) {
+    /** Fail-closed workspace capability projections computed by Core. */
+    val effectiveCanInvite: Boolean get() = canInvite == true
+    val effectiveCanCreateChannel: Boolean get() = canCreateChannel == true
+    val effectiveCanManageWorkspace: Boolean get() = canManageWorkspace == true
+}
 
 sealed interface WorkspaceFailure {
     data object ProtocolViolation : WorkspaceFailure
@@ -106,6 +121,13 @@ class CoreWorkspaceClient(private val requester: CoreRequester) {
             val canInvite = optionalBoolean(root, "can_invite")
             val canCreateChannel = optionalBoolean(root, "can_create_channel")
             val canManageWorkspace = optionalBoolean(root, "can_manage_workspace")
+            val allowMemberChannelCreation = optionalBoolean(root, "allow_member_channel_creation") ?: false
+            val allowMemberInvites = optionalBoolean(root, "allow_member_invites") ?: false
+            val allowLinkPreviews = optionalBoolean(root, "allow_link_previews") ?: false
+            val defaultUiMode = optionalBoundedString(root, "default_ui_mode", 32)
+            val defaultChannelId = optionalNullableUuid(root, "default_channel_id")
+            val displayName = optionalBoundedString(root, "display_name", 200)
+            val logoUrl = optionalBoundedString(root, "logo_url", 2048)
             val id = root.getValue("id").let { if (it == JsonValue.NullValue) null else uuid(it) }
             val storedCategories = root.getValue("categories").arrayValue().map(::category)
             val storedUncategorised = root.getValue("uncategorised_channels").arrayValue().map(::channel)
@@ -120,7 +142,9 @@ class CoreWorkspaceClient(private val requester: CoreRequester) {
             if (canInitialise && setup.state != WorkspaceSetupState.READY) refused()
             return WorkspaceSnapshot(returnedOrganisation, state, setup, canInitialise, id,
                 immutableCopy(categories), immutableCopy(uncategorised),
-                canInvite, canCreateChannel, canManageWorkspace)
+                canInvite, canCreateChannel, canManageWorkspace,
+                allowMemberChannelCreation, allowMemberInvites, allowLinkPreviews,
+                defaultUiMode, defaultChannelId, displayName, logoUrl)
         }
 
         private fun setup(value: JsonValue): WorkspaceSetup {
@@ -191,6 +215,20 @@ class CoreWorkspaceClient(private val requester: CoreRequester) {
         private fun optionalBoolean(value: Map<String, JsonValue>, key: String): Boolean? {
             val entry = value[key] ?: return null
             return (entry as? JsonValue.BooleanValue)?.value ?: refused()
+        }
+
+        private fun optionalBoundedString(value: Map<String, JsonValue>, key: String, maxScalars: Int): String? {
+            val entry = value[key] ?: return null
+            if (entry == JsonValue.NullValue) return null
+            val text = (entry as? JsonValue.StringValue)?.value ?: refused()
+            if (text.scalarCount() > maxScalars) refused()
+            return text
+        }
+
+        private fun optionalNullableUuid(value: Map<String, JsonValue>, key: String): String? {
+            val entry = value[key] ?: return null
+            if (entry == JsonValue.NullValue) return null
+            return uuid(entry)
         }
 
         private fun fields(value: Map<String, JsonValue>, vararg names: String) {

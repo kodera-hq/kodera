@@ -43,7 +43,10 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="app.kodera.io" android:pathPattern="/.*/workspace/.*" />
+                <data android:scheme="https" android:host="app.kodera.io" android:path="/join" />
                 <data android:scheme="https" android:host="app.kodera.io" android:pathPrefix="/join/" />
+                <data android:scheme="https" android:host="app.kodera.io" android:pathPrefix="/invite/" />
+                <data android:scheme="https" android:host="app.kodera.io" android:pathPrefix="/invitations/accept/" />
             </intent-filter>
         </activity>
         <activity android:name="net.openid.appauth.RedirectUriReceiverActivity" android:exported="true">

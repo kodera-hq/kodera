@@ -230,7 +230,10 @@ SSO_RECEIVER = "net.openid.appauth.RedirectUriReceiverActivity"
 APP_LINK_DATA = frozenset({frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("path", "/espace/callback/android")})})
 WORKSPACE_LINK_DATA = frozenset({
     frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("pathPattern", "/.*/workspace/.*")}),
+    frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("path", "/join")}),
     frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("pathPrefix", "/join/")}),
+    frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("pathPrefix", "/invite/")}),
+    frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("pathPrefix", "/invitations/accept/")}),
 })
 VIEW_ACTIONS = {"android.intent.action.VIEW"}
 VIEW_CATEGORIES = {"android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"}
@@ -999,7 +1002,8 @@ def verified_workspace_filter(intent_filter):
     return (intent_filter is not None and intent_filter.attrib == {ANDROID + "autoVerify": "true"}
             and len(intent_filter.findall("action")) == 1
             and len(intent_filter.findall("category")) == 2
-            and len(intent_filter.findall("data")) == 2 and len(list(intent_filter)) == 5
+            and len(intent_filter.findall("data")) == len(WORKSPACE_LINK_DATA)
+            and len(list(intent_filter)) == 3 + len(WORKSPACE_LINK_DATA)
             and all(set(child.attrib) == {ANDROID + "name"}
                     for child in list(intent_filter) if child.tag in ("action", "category"))
             and filter_parts(intent_filter) == (VIEW_ACTIONS, VIEW_CATEGORIES, WORKSPACE_LINK_DATA))

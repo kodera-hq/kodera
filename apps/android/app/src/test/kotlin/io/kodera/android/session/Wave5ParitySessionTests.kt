@@ -125,9 +125,13 @@ class Wave5ParitySessionTests {
     }
 
     @Test
-    fun signedInShellOffersChannelsProximityAndProfileTabsInIosOrder() {
-        assertEquals(listOf(WorkspaceTab.CHANNELS, WorkspaceTab.PROXIMITY, WorkspaceTab.PROFILE), WorkspaceTab.entries.toList())
+    fun signedInShellOffersChannelsMessagesProximityAndProfileTabsInIosOrder() {
+        assertEquals(
+            listOf(WorkspaceTab.CHANNELS, WorkspaceTab.MESSAGES, WorkspaceTab.PROXIMITY, WorkspaceTab.PROFILE),
+            WorkspaceTab.entries.toList(),
+        )
         assertEquals(R.string.workspace_tab_channels, WorkspaceTab.CHANNELS.label)
+        assertEquals(R.string.workspace_tab_messages, WorkspaceTab.MESSAGES.label)
         assertEquals(R.string.workspace_tab_proximity, WorkspaceTab.PROXIMITY.label)
         assertEquals(R.string.workspace_tab_profile, WorkspaceTab.PROFILE.label)
         // The #proximity quick card on the Channels tab says whether presence is on, and whether peers are near.
@@ -1384,6 +1388,172 @@ class Wave5ParitySessionTests {
             assertFalse(conversation.isSyncing)
             assertEquals(1, transport.bootstrapRequests)
             assertEquals(R.string.conversation_signin_return_failed, conversation.timelineErrorRes)
+        } finally {
+            controller.close()
+            workers.shutdownNow()
+        }
+    }
+
+    @Test
+    fun explicitSignOutResetsParityControllersCachedMessagesAndPendingInviteAcrossAccounts() {
+        val mainQueue = LinkedBlockingQueue<Runnable>()
+        val testThread = Thread.currentThread()
+        val workers = Executors.newSingleThreadExecutor()
+        fun drainUntil(label: String, timeoutMs: Long = 5_000L, predicate: () -> Boolean) {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            while (!predicate() && System.nanoTime() < deadline) {
+                mainQueue.poll(10, TimeUnit.MILLISECONDS)?.run()
+            }
+            while (true) (mainQueue.poll() ?: break).run()
+            assertTrue("Timed out waiting for: $label", predicate())
+        }
+        val client = "test-client"
+        val configuration = SignInConfiguration(
+            client,
+            setOf(url(ConnectionPolicy.HTTPS, "auth.kodera.test")),
+            LoopbackPolicy.REFUSE,
+        )
+        val subjectRef = AtomicReference("account-a")
+        val backend = object : AuthorizationBackend {
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                StoredGrant(issuer.issuer, "grant-${subjectRef.get()}", subjectRef.get())
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) =
+                FreshToken("tok-${grant.subject}", grant)
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) {}
+        }
+        val chId = "22222222-2222-4222-8222-222222222222"
+        val channel = WorkspaceChannel(
+            id = chId, kind = ChannelKind.TEXT, name = "general", templateKey = "general", topic = "General",
+            lifecycle = WorkspaceChannelLifecycle.ACTIVE, roomState = ChannelRoomState.READY, isConfidential = false,
+        )
+        val snapshot = WorkspaceSnapshot(
+            orgA, WorkspaceState.INITIALISED, WorkspaceSetup(WorkspaceSetupState.READY, null),
+            false, "99999999-9999-4999-8999-999999999999", emptyList(), listOf(channel),
+        )
+        val workspaceAnswer = AtomicReference<WorkspaceOutcome>(WorkspaceOutcome.Loaded(snapshot))
+        val profile = MemberProfile(orgA, "member@kodera.test", "Member", listOf(
+            MemberOrganisation(orgA, "atelier", "Atelier", "atelier", "org_owner", "active"),
+        ))
+        val dmRoomId = "!dm_keep_open:atelier.kodera.test"
+        val fakeTransport = object : ChannelConversationTransport {
+            override val ownUserId: String = "@account-a:atelier.kodera.test"
+            override fun bootstrapRoom(organisationId: String, channelId: String) = BootstrappedMatrixRoom(
+                roomId = "!ch_room:atelier.kodera.test",
+                initialBatch = MatrixSyncBatch(
+                    nextBatch = "b1",
+                    roomEvents = mapOf(
+                        "!ch_room:atelier.kodera.test" to listOf(
+                            MatrixRawTimelineEvent(
+                                type = "m.room.message",
+                                eventId = "\$secret_from_account_a",
+                                sender = "@alice:atelier.kodera.test",
+                                originServerTs = 1_000L,
+                                msgtype = "m.text",
+                                body = "Account A confidential note",
+                            ),
+                        ),
+                    ),
+                    plaintextAllowedRooms = setOf("!ch_room:atelier.kodera.test"),
+                ),
+            )
+            override fun bootstrapDirectRoom(organisationId: String, roomId: String, syncFence: io.kodera.android.client.SessionFence?) =
+                BootstrappedMatrixRoom(
+                    roomId = roomId,
+                    initialBatch = MatrixSyncBatch(
+                        nextBatch = "b_dm",
+                        roomEvents = mapOf(
+                            roomId to listOf(
+                                MatrixRawTimelineEvent(
+                                    type = "m.room.message",
+                                    eventId = "\$dm_msg_1",
+                                    sender = "@alice:atelier.kodera.test",
+                                    originServerTs = 2_000L,
+                                    msgtype = "m.text",
+                                    body = "Direct note",
+                                ),
+                            ),
+                        ),
+                        plaintextAllowedRooms = setOf(roomId),
+                    ),
+                )
+            override fun syncRoom(roomId: String, since: String?) = MatrixSyncBatch("b2", emptyMap(), plaintextAllowedRooms = setOf(roomId))
+            override fun sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?, attachments: List<AttachmentMetadataRef>) = "\$s"
+            override fun editMessage(roomId: String, transactionId: String, targetEventId: String, newBody: String) = "\$e"
+            override fun redactEvent(roomId: String, transactionId: String, targetEventId: String) = "\$r"
+            override fun sendReaction(roomId: String, transactionId: String, targetEventId: String, emojiKey: String) = "\$x"
+            override fun uploadAttachment(organisationId: String, channelId: String, payload: AttachmentUploadPayload) =
+                AttachmentMetadataRef.create(wakeupUuidOne, payload.filename, payload.contentType, payload.sizeBytes)
+        }
+        val controller = SessionController(
+            deployment = Deployment(null, configuration, url(ConnectionPolicy.HTTPS, "api.kodera.test"), null),
+            backend = null,
+            service = KoderaSignInService(configuration, InMemoryTokenStore(), backend),
+            main = Executor { mainQueue.add(it) },
+            onMainThread = { Thread.currentThread() === testThread }, workers = workers,
+            fetchMember = { MeOutcome.Member(profile) }, fetchWorkspace = { _, _ -> workspaceAnswer.get() },
+            conversationTransportFactory = { _, _, _, _, _, _ -> fakeTransport },
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            drainUntil("signed out") { controller.phase == SessionPhase.SignedOut }
+            controller.signIn(url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/atelier"))
+            drainUntil("account A workspace loaded") { controller.workspace is WorkspaceViewState.Loaded }
+
+            // Populate Account A's DM controller, cached search messages, and pending invite secret.
+            val dmControllerA = checkNotNull(controller.directMessagesController)
+            val dmSummary = io.kodera.android.domain.DirectSummary(dmRoomId, listOf("@alice:atelier.kodera.test"), "Alice")
+            dmControllerA.seedForTest(listOf(dmSummary))
+            controller.offerPendingInvite(io.kodera.android.app.DeepLinkTarget.WorkspaceInvite("ACCOUNT_A_SECRET"))
+            controller.openChannel(channel, orgA)
+            controller.activeConversation!!.bootstrap()
+            drainUntil("channel messages cached") { controller.cachedSearchMessages.containsKey("$orgA:$chId") }
+
+            // P1-5: Turning the channel confidential on workspace refresh immediately evicts cached search messages.
+            val confidentialChannel = channel.copy(isConfidential = true)
+            workspaceAnswer.set(WorkspaceOutcome.Loaded(snapshot.copy(uncategorisedChannels = listOf(confidentialChannel))))
+            controller.retryWorkspace()
+            drainUntil("confidential channel search cache evicted") {
+                !controller.cachedSearchMessages.containsKey("$orgA:$chId") &&
+                    !controller.isScopePlaintextSearchAllowed("$orgA:$chId", true)
+            }
+
+            // P1-5: Active DM stays open across a workspace refresh even though its Matrix roomId isn't a Core channel UUID.
+            workspaceAnswer.set(WorkspaceOutcome.Loaded(snapshot))
+            controller.retryWorkspace()
+            drainUntil("workspace reloaded") { controller.workspace is WorkspaceViewState.Loaded }
+            controller.openDirectRoom(dmSummary, orgA)
+            controller.activeConversation!!.bootstrap()
+            drainUntil("dm messages cached") { controller.cachedSearchMessages.containsKey("$orgA:dm:$dmRoomId") }
+            controller.retryWorkspace()
+            drainUntil("workspace refreshed while DM open") { controller.workspace is WorkspaceViewState.Loaded }
+            assertEquals(dmRoomId, controller.activeConversation?.scope?.directRoomId)
+
+            // Fix 2: Switching organisation recreates a fresh, active productionInviteController.
+            val inviteBeforeSwitch = checkNotNull(controller.productionInviteController)
+            assertTrue(inviteBeforeSwitch.isActive)
+            controller.selectOrganisation(organisationId = orgA)
+            drainUntil("workspace reloaded after selectOrganisation") { controller.workspace is WorkspaceViewState.Loaded }
+            val inviteAfterSwitch = checkNotNull(controller.productionInviteController)
+            assertFalse(inviteBeforeSwitch.isActive)
+            assertTrue(inviteAfterSwitch.isActive)
+
+            // P0: Explicit sign-out MUST wipe ALL parity controllers, cached messages, and pending invite secrets.
+            controller.signOut()
+            drainUntil("signed out after Account A") { controller.phase == SessionPhase.SignedOut }
+            assertNull(controller.directMessagesController)
+            assertNull(controller.productionInviteController)
+            assertNull(controller.pendingInviteTarget)
+            assertTrue(controller.cachedSearchMessages.isEmpty())
+            assertTrue(dmControllerA.directs.isEmpty())
+
+            // Re-sign in as Account B on the exact same organisation -> ZERO leakage from Account A!
+            subjectRef.set("account-b")
+            controller.signIn(url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/atelier"))
+            drainUntil("account B workspace loaded") { controller.workspace is WorkspaceViewState.Loaded }
+            assertNull(controller.pendingInviteTarget)
+            assertTrue(controller.cachedSearchMessages.isEmpty())
+            assertTrue(checkNotNull(controller.directMessagesController).directs.isEmpty())
         } finally {
             controller.close()
             workers.shutdownNow()

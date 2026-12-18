@@ -495,6 +495,7 @@ enum class AttachmentMimeType(val wireValue: String) {
     OCTET_STREAM("application/octet-stream");
 
     val isAudio: Boolean get() = this in setOf(OGG_AUDIO, WEBM_AUDIO, MP4_AUDIO)
+    val isRasterImage: Boolean get() = this in setOf(JPEG, PNG, WEBP, GIF)
 
     companion object {
         fun fromWire(raw: String): AttachmentMimeType? =

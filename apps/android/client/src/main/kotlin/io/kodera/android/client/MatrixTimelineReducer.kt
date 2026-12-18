@@ -190,6 +190,17 @@ class MatrixTimelineReducer(ownUserId: String) {
         return true
     }
 
+    /** Removes an unsent optimistic row cancelled by the user while sending or failed; delivered rows are untouched. */
+    fun removeCancelledOptimisticSend(transactionId: String): Boolean {
+        val key = keyByTransactionId[transactionId] ?: return false
+        val index = entries.indexOfFirst { it.key == key && it.deliveryStatus != MatrixDeliveryStatus.SENT }
+        if (index < 0) return false
+        entries.removeAt(index)
+        keyByTransactionId.remove(transactionId)
+        originalBodyByKey.remove(key)
+        return true
+    }
+
     fun markOptimisticRetrying(transactionId: String) {
         val uiKey = keyByTransactionId[transactionId] ?: return
         val idx = entries.indexOfFirst { it.key == uiKey }
