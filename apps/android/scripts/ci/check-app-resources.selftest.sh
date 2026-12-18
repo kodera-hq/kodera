@@ -1182,13 +1182,13 @@ expect_refusal "an unapproved round launcher icon reference" 1 'AndroidManifest.
 fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET"/></manifest>\n' > "$work/$M/AndroidManifest.xml"
 expect_refusal "a manifest with no application element" 12 'AndroidManifest.xml does not set android:allowBackup="false"'
 
-fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.CAMERA"/><application'
+fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/><application'
 expect_refusal "an extra permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
 
 fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" tools:node="remove"/><application'
 expect_refusal "an unreviewed tools:node=remove permission" 1 'AndroidManifest.xml declares unreviewed tools:node="remove" permission (android.permission.ACCESS_FINE_LOCATION)'
 
-fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission-sdk-23 android:name="android.permission.CAMERA"/><application'
+fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission-sdk-23 android:name="android.permission.ACCESS_FINE_LOCATION"/><application'
 expect_refusal "an extra API 23+ permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
 
 fresh; replace $M/AndroidManifest.xml 'android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"' 'android:name="android.permission.BLUETOOTH_SCAN"'
@@ -1762,9 +1762,9 @@ if printf '%s\n' "$_out" | grep -q '::error'; then fail "--merged: a finding on 
 [ "$_status" -eq 0 ] || fail "--merged: the fixture passed but exited $_status"
 cases=$((cases + 1)); printf '  ok  --merged: the fixture passes\n'
 
-merged_fresh; replace $F '<application' '<uses-permission android:name="android.permission.CAMERA" /><application'
+merged_fresh; replace $F '<application' '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" /><application'
 expect_merged_refusal "a permission a dependency added" 1 \
-  "merged manifest asks for android.permission.CAMERA, outside the allowlist"
+  "merged manifest asks for android.permission.ACCESS_FINE_LOCATION, outside the allowlist"
 
 merged_fresh; replace $F '<application' '<uses-permission-sdk-23 android:name="android.permission.READ_CONTACTS" /><application'
 expect_merged_refusal "an API 23+ permission a dependency added" 1 \
@@ -2007,8 +2007,8 @@ fresh; replace $M/AndroidManifest.xml 'android.permission.BIND_TELECOM_CONNECTIO
 expect_refusal "a call service with a weaker binder permission" 2 "AndroidManifest.xml exports a service"
 fresh; replace $M/AndroidManifest.xml 'android.telecom.ConnectionService' 'android.intent.action.VIEW'
 expect_refusal "a call service accepting another intent" 1 "Call service must carry only the Telecom binder action"
-fresh; replace $M/AndroidManifest.xml 'phoneCall|microphone' 'location'
-expect_refusal "a call service with unrelated foreground ownership" 1 "Call service must declare exactly phoneCall|microphone"
+fresh; replace $M/AndroidManifest.xml 'phoneCall|microphone|camera' 'location'
+expect_refusal "a call service with unrelated foreground ownership" 1 "Call service must declare exactly phoneCall|microphone|camera"
 
 # The native action receiver cannot be opened to arbitrary applications.
 fresh; replace $M/AndroidManifest.xml 'android:name=".calls.NativeCallActionReceiver" android:exported="false"' 'android:name=".calls.NativeCallActionReceiver" android:exported="true"'
@@ -2016,15 +2016,15 @@ expect_refusal "an exported call action receiver" 1 "AndroidManifest.xml exports
 
 call_merged() {
   merged_fresh
-  replace $F '</application>' '<service android:name="io.kodera.android.calls.KoderaConnectionService" android:exported="true" android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE" android:foregroundServiceType="phoneCall|microphone"><intent-filter><action android:name="android.telecom.ConnectionService" /></intent-filter></service></application>'
+  replace $F '</application>' '<service android:name="io.kodera.android.calls.KoderaConnectionService" android:exported="true" android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE" android:foregroundServiceType="phoneCall|microphone|camera"><intent-filter><action android:name="android.telecom.ConnectionService" /></intent-filter></service></application>'
 }
 call_merged; run_merged
 [ "$_status" -eq 0 ] || fail "the approved merged call service was refused: $_out"
 cases=$((cases + 1)); printf '  ok  --merged: approved native call service\n'
 call_merged; replace $F 'android.permission.BIND_TELECOM_CONNECTION_SERVICE' 'android.permission.INTERNET'
 expect_merged_refusal "a call service without its system binder permission" 1 "merged manifest exports io.kodera.android.calls.KoderaConnectionService without requiring android.permission.BIND_TELECOM_CONNECTION_SERVICE"
-call_merged; replace $F 'phoneCall|microphone' 'location'
-expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
+call_merged; replace $F 'phoneCall|microphone|camera' 'location'
+expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone|camera"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
 expected_cases=262

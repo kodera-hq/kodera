@@ -19,7 +19,8 @@ internal enum class KIconName {
     Back, Close, ChevronRight, ChevronDown, More, Settings, Search, Info, Refresh,
     Hash, Lock, Speaker, AroundMe, Chat, Person, PersonPlus,
     Add, Send, Reply, React, Copy, Edit, Trash,
-    Mic, MicOff, Headphones, PhoneEnd, Check, Warning;
+    Mic, MicOff, Headphones, PhoneEnd, Check, Warning,
+    Video, VideoOff, CameraFlip, Pin;
 
     internal val imageVector: ImageVector by lazy { buildIconVector(this) }
 }
@@ -109,4 +110,11 @@ private val KIconName.outline: String
             "M3 12q9-8 18 0l0.5 3q0.2 1-1 1h-3q-1 0-1.3-1l-0.7-2q-3.5-1.5-7 0l-0.7 2q-0.3 1-1.3 1h-3q-1.2 0-1-1Z"
         KIconName.Check -> "M4.5 12l5 5 10-10"
         KIconName.Warning -> "M10.5 4.5q1.5-2.5 3 0L21 17q1.5 3-1.5 3h-15Q1.5 20 3 17Z M12 9v4 M12 16.5h0.1"
+        KIconName.Video -> "M3.5 7.5q0-2 2-2h8q2 0 2 2v9q0 2-2 2h-8q-2 0-2-2Z M15.5 10l5-3v10l-5-3"
+        KIconName.VideoOff ->
+            "M3.5 8.5v8q0 2 2 2h8q1.2 0 1.8-0.8 M15.5 11.5v-4q0-2-2-2h-5 M15.5 10l5-3v10l-3.5-2.1 M3 3l18 18"
+        KIconName.CameraFlip ->
+            "M4 8.5q0-2 2-2h2l1.2-1.8h5.6L16 6.5h2q2 0 2 2v9q0 2-2 2H6q-2 0-2-2Z " +
+                "M9.5 12.5a3 3 0 0 1 5-1.5 M14.5 13.5a3 3 0 0 1-5 1.5"
+        KIconName.Pin -> "M9 4h6l-1 5 3 3v1.5H7V12l3-3Z M12 13.5V21"
     }

@@ -2854,9 +2854,37 @@ class SessionController internal constructor(
         )
     }
 
+    internal val liveKitMediaEngine: LiveKitMediaEngine?
+        get() = voiceMediaEngine as? LiveKitMediaEngine
+
     fun toggleVoiceMute() {
         requireMain()
         voiceCallSession?.toggleMute()
+    }
+
+    fun setVoiceCameraEnabled(enabled: Boolean) {
+        requireMain()
+        voiceCallSession?.setCameraEnabled(enabled)
+    }
+
+    fun reportVoiceCameraDenied() {
+        requireMain()
+        voiceCallSession?.reportCameraPermissionDenied()
+    }
+
+    fun flipVoiceCamera() {
+        requireMain()
+        voiceCallSession?.flipCamera()
+    }
+
+    fun pinCallVideo(feedKey: String?) {
+        requireMain()
+        voiceCallSession?.setPinnedVideo(feedKey)
+    }
+
+    fun setVoiceVideoSubscriptionsPaused(paused: Boolean) {
+        requireMain()
+        voiceCallSession?.setVideoSubscriptionsPaused(paused)
     }
 
     fun setVoiceAudioRoute(route: VoiceAudioRoute) {
@@ -2887,6 +2915,8 @@ class SessionController internal constructor(
             workerExecutor = workers,
         )
         voiceCallSession = session
+        VoiceRoomTelecomBridge.pipToggleMuteHandler = { main.execute { if (!closed) toggleVoiceMute() } }
+        VoiceRoomTelecomBridge.pipLeaveHandler = { main.execute { if (!closed) leaveVoiceChannel() } }
         voiceCallObserver = session.observe {
             val publishLatest = {
                 if (!closed && voiceCallSession === session) {
@@ -4635,6 +4665,8 @@ class SessionController internal constructor(
         }
         detached.forEach { accepted -> workers.execute { accepted.signOut() } }
         // Close voice call session cleanly before shutting down Core/background resources.
+        VoiceRoomTelecomBridge.pipToggleMuteHandler = null
+        VoiceRoomTelecomBridge.pipLeaveHandler = null
         activeVoiceGrantContext = null
         runCatching { voiceCallObserver?.close() }
         voiceCallObserver = null

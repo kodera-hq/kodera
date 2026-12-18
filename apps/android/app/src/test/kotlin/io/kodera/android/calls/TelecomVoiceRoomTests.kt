@@ -1,7 +1,9 @@
 package io.kodera.android.calls
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
@@ -9,6 +11,7 @@ import android.telecom.CallAudioState
 import android.telecom.Connection
 import android.telecom.ConnectionRequest
 import android.telecom.PhoneAccountHandle
+import android.telecom.VideoProfile
 import io.kodera.android.client.AuthenticatedNativeCall
 import io.kodera.android.client.LiveKitWebRTCSession
 import io.kodera.android.client.NativeCallCoordinator
@@ -312,5 +315,152 @@ class TelecomVoiceRoomTests {
         assertEquals(VoiceAudioRoute.EARPIECE, KoderaVoiceRoomConnection.routeFromLegacyInt(CallAudioState.ROUTE_EARPIECE))
         assertEquals(VoiceAudioRoute.BLUETOOTH, KoderaVoiceRoomConnection.routeFromLegacyInt(CallAudioState.ROUTE_BLUETOOTH))
         assertEquals(VoiceAudioRoute.WIRED_HEADSET, KoderaVoiceRoomConnection.routeFromLegacyInt(CallAudioState.ROUTE_WIRED_HEADSET))
+    }
+
+    @Test
+    fun android14CameraFgsGatingRequiresGrantedPermissionAndUpdatesConnectionVideoState() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = Shadows.shadowOf(app)
+        shadowApp.grantPermissions(Manifest.permission.RECORD_AUDIO)
+        shadowApp.denyPermissions(Manifest.permission.CAMERA)
+
+        // Pure FGS bitmask truth table for API 34+
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            VoiceRoomTelecomBridge.computeForegroundServiceTypes(
+                hasMicPermission = true,
+                hasCameraPermission = false,
+                videoActive = true,
+            ),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+            VoiceRoomTelecomBridge.computeForegroundServiceTypes(
+                hasMicPermission = true,
+                hasCameraPermission = true,
+                videoActive = true,
+            ),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            VoiceRoomTelecomBridge.computeForegroundServiceTypes(
+                hasMicPermission = true,
+                hasCameraPermission = true,
+                videoActive = false,
+            ),
+        )
+
+        val bridge = VoiceRoomTelecomBridge(app)
+        bridge.startOutgoingVoiceRoomCall(
+            callId = "voice-call-camera-fgs",
+            channelName = "Video Standup",
+            onHeld = {},
+            onUnhold = {},
+            onMuteFromSystem = {},
+            onRouteChanged = { _, _ -> },
+            onEndedFromSystem = {},
+        )
+
+        val service = Robolectric.setupService(KoderaConnectionService::class.java)
+        val account = PhoneAccountHandle(ComponentName(app, KoderaConnectionService::class.java), "voice-rooms")
+        val extras = Bundle().apply {
+            putString(NativeTelecomRuntime.CALL_ID, "voice-call-camera-fgs")
+            putBoolean(KoderaConnectionService.EXTRA_VOICE_ROOM, true)
+        }
+        val request = ConnectionRequest(account, Uri.fromParts("tel", "kodera-voice", null), extras)
+        val connection = service.onCreateOutgoingConnection(account, request) as KoderaVoiceRoomConnection
+        assertEquals(VideoProfile.STATE_AUDIO_ONLY, connection.videoState)
+
+        // Initial FGS starts with PHONE_CALL | MICROPHONE ONLY (never CAMERA)
+        val startIntent = Intent(app, KoderaConnectionService::class.java)
+            .putExtra(NativeTelecomRuntime.CALL_ID, "voice-call-camera-fgs")
+            .putExtra(KoderaConnectionService.EXTRA_VOICE_ROOM, true)
+        service.onStartCommand(startIntent, 0, 1)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            bridge.lastForegroundServiceType,
+        )
+
+        // Ungranted CAMERA permission: turning video active MUST NOT add FOREGROUND_SERVICE_TYPE_CAMERA!
+        bridge.setVoiceRoomVideoActive("voice-call-camera-fgs", true)
+        assertEquals(VideoProfile.STATE_BIDIRECTIONAL, connection.videoState)
+        assertEquals(
+            "API 34+ must never pass FOREGROUND_SERVICE_TYPE_CAMERA when CAMERA permission is not granted",
+            0,
+            bridge.lastForegroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+        )
+
+        // Granted CAMERA permission: turning video active adds FOREGROUND_SERVICE_TYPE_CAMERA
+        shadowApp.grantPermissions(Manifest.permission.CAMERA)
+        bridge.setVoiceRoomVideoActive("voice-call-camera-fgs", true)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+            bridge.lastForegroundServiceType,
+        )
+
+        // Turning video off reverts FGS back to PHONE_CALL | MICROPHONE and Telecom back to STATE_AUDIO_ONLY
+        bridge.setVoiceRoomVideoActive("voice-call-camera-fgs", false)
+        assertEquals(VideoProfile.STATE_AUDIO_ONLY, connection.videoState)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            bridge.lastForegroundServiceType,
+        )
+
+        bridge.endVoiceRoomCall("voice-call-camera-fgs")
+    }
+
+    @Test
+    fun pipBroadcastActionsValidateActiveCallIdBeforeInvokingHandlers() {
+        val app = RuntimeEnvironment.getApplication()
+        val bridge = VoiceRoomTelecomBridge(app)
+        var pipMuteCount = 0
+        var pipLeaveCount = 0
+        VoiceRoomTelecomBridge.pipToggleMuteHandler = { pipMuteCount++ }
+        VoiceRoomTelecomBridge.pipLeaveHandler = { pipLeaveCount++ }
+        try {
+            bridge.startOutgoingVoiceRoomCall(
+                callId = "pip-call-1",
+                channelName = "Demo",
+                onHeld = {},
+                onUnhold = {},
+                onMuteFromSystem = {},
+                onRouteChanged = { _, _ -> },
+                onEndedFromSystem = {},
+            )
+            val receiver = NativeCallActionReceiver()
+
+            // Mismatched call ID is ignored
+            receiver.onReceive(
+                app,
+                Intent(app, NativeCallActionReceiver::class.java)
+                    .setAction(VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE)
+                    .putExtra(NativeTelecomRuntime.CALL_ID, "stale-call-id"),
+            )
+            assertEquals(0, pipMuteCount)
+
+            // Matching call ID invokes Mute and Leave handlers cleanly
+            receiver.onReceive(
+                app,
+                Intent(app, NativeCallActionReceiver::class.java)
+                    .setAction(VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE)
+                    .putExtra(NativeTelecomRuntime.CALL_ID, "pip-call-1"),
+            )
+            receiver.onReceive(
+                app,
+                Intent(app, NativeCallActionReceiver::class.java)
+                    .setAction(VoiceRoomTelecomBridge.ACTION_PIP_LEAVE)
+                    .putExtra(NativeTelecomRuntime.CALL_ID, "pip-call-1"),
+            )
+            assertEquals(1, pipMuteCount)
+            assertEquals(1, pipLeaveCount)
+            bridge.endVoiceRoomCall("pip-call-1")
+        } finally {
+            VoiceRoomTelecomBridge.pipToggleMuteHandler = null
+            VoiceRoomTelecomBridge.pipLeaveHandler = null
+        }
     }
 }

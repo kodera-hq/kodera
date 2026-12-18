@@ -323,6 +323,7 @@ class VoiceRoomTelecomBridge(
         var markedActive: Boolean = false,
         var telecomHeld: Boolean = false,
         var telecomRequested: Boolean = false,
+        var videoActive: Boolean = false,
     )
 
     private val lock = Any()
@@ -330,6 +331,8 @@ class VoiceRoomTelecomBridge(
     private var activeConnection: KoderaVoiceRoomConnection? = null
     private var foregroundService: Service? = null
     private var accountRegistered = false
+    @Volatile internal var lastForegroundServiceType: Int = 0
+        private set
 
     private val focusRequest: AudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
         .setAudioAttributes(
@@ -481,6 +484,25 @@ class VoiceRoomTelecomBridge(
         }
     }
 
+    override fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean) {
+        onMain {
+            val channelName: String
+            val connection: KoderaVoiceRoomConnection?
+            val service: Service?
+            synchronized(lock) {
+                val entry = activeCall?.takeIf { it.callId == callId } ?: return@onMain
+                entry.videoActive = videoActive
+                channelName = entry.channelName
+                connection = activeConnection
+                service = foregroundService
+            }
+            connection?.applyVideoActive(videoActive)
+            if (service != null) {
+                applyForegroundServiceTypes(service, callId, channelName, videoActive)
+            }
+        }
+    }
+
     override fun endVoiceRoomCall(callId: String) {
         onMain {
             val conn: KoderaVoiceRoomConnection?
@@ -493,6 +515,7 @@ class VoiceRoomTelecomBridge(
                 fg = foregroundService
                 foregroundService = null
             }
+            lastForegroundServiceType = 0
             conn?.apply {
                 setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
                 destroy()
@@ -501,6 +524,10 @@ class VoiceRoomTelecomBridge(
             releaseVoiceAudioFocus()
             KoderaConnectionService.releaseForegroundIfIdle(fg)
         }
+    }
+
+    internal fun isVoiceRoomVideoActive(callId: String): Boolean = synchronized(lock) {
+        activeCall?.takeIf { it.callId == callId }?.videoActive == true
     }
 
     internal fun attachOutgoingConnection(callId: String, connection: KoderaVoiceRoomConnection): VoiceRoomAttachState {
@@ -532,24 +559,40 @@ class VoiceRoomTelecomBridge(
             return
         }
         try {
-            ensureNotificationChannel()
-            val notification = ongoingNotification(callId, active.channelName)
-            if (Build.VERSION.SDK_INT >= 30) {
-                val hasMic = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                    PackageManager.PERMISSION_GRANTED
-                val types = if (hasMic) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-                }
-                service.startForeground(callId.hashCode(), notification, types)
-            } else {
-                service.startForeground(callId.hashCode(), notification)
-            }
+            applyForegroundServiceTypes(service, callId, active.channelName, active.videoActive)
             synchronized(lock) { foregroundService = service }
         } catch (_: Exception) {
             startMinimalForeground(service, callId)
             KoderaConnectionService.releaseForegroundIfIdle(service)
+        }
+    }
+
+    private fun applyForegroundServiceTypes(
+        service: Service,
+        callId: String,
+        channelName: String,
+        videoActive: Boolean,
+    ) {
+        ensureNotificationChannel()
+        val notification = ongoingNotification(callId, channelName)
+        if (Build.VERSION.SDK_INT >= 30) {
+            val hasMic = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            val hasCamera = appContext.checkSelfPermission(Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            val types = computeForegroundServiceTypes(
+                hasMicPermission = hasMic,
+                hasCameraPermission = hasCamera,
+                videoActive = videoActive,
+            )
+            runCatching {
+                service.startForeground(callId.hashCode(), notification, types)
+                lastForegroundServiceType = types
+            }
+        } else {
+            runCatching {
+                service.startForeground(callId.hashCode(), notification)
+            }
         }
     }
 
@@ -732,12 +775,43 @@ class VoiceRoomTelecomBridge(
 
     companion object {
         internal val current = AtomicReference<VoiceRoomTelecomBridge?>()
+        internal const val ACTION_PIP_TOGGLE_MUTE = "io.kodera.android.calls.PIP_TOGGLE_MUTE"
+        internal const val ACTION_PIP_LEAVE = "io.kodera.android.calls.PIP_LEAVE"
         private const val VOICE_ROOM_ACCOUNT_ID = "voice-rooms"
         private const val CHANNEL = "voice-room-calls"
+
+        @Volatile internal var pipToggleMuteHandler: (() -> Unit)? = null
+        @Volatile internal var pipLeaveHandler: (() -> Unit)? = null
+
+        internal fun currentCallId(): String? = current.get()?.let { bridge ->
+            synchronized(bridge.lock) { bridge.activeCall?.callId }
+        }
 
         internal fun hasActiveCall(): Boolean = current.get()?.let { bridge ->
             synchronized(bridge.lock) { bridge.activeCall != null }
         } == true
+
+        /**
+         * Android 14+ (API 34+) FGS invariant:
+         * - Initial call ownership uses `PHONE_CALL` (plus `MICROPHONE` only when `RECORD_AUDIO` is granted).
+         * - `FOREGROUND_SERVICE_TYPE_CAMERA` is included ONLY when `videoActive == true` AND runtime
+         *   `Manifest.permission.CAMERA` is actually granted; passing `CAMERA` without granted permission
+         *   throws `SecurityException` on API 34+.
+         */
+        internal fun computeForegroundServiceTypes(
+            hasMicPermission: Boolean,
+            hasCameraPermission: Boolean,
+            videoActive: Boolean,
+        ): Int {
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            if (hasMicPermission) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (videoActive && hasCameraPermission) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            return types
+        }
 
         /**
          * Satisfies Android's `startForegroundService()` -> `startForeground()` contract even if
@@ -769,6 +843,24 @@ class VoiceRoomTelecomBridge(
 /** Explicit immutable PendingIntents are the only external route to this non-exported receiver. */
 class NativeCallActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        when (intent.action) {
+            VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE -> {
+                val expectedId = VoiceRoomTelecomBridge.currentCallId()
+                val incomingId = intent.getStringExtra(NativeTelecomRuntime.CALL_ID)
+                if (expectedId == null || incomingId == expectedId) {
+                    VoiceRoomTelecomBridge.pipToggleMuteHandler?.invoke()
+                }
+                return
+            }
+            VoiceRoomTelecomBridge.ACTION_PIP_LEAVE -> {
+                val expectedId = VoiceRoomTelecomBridge.currentCallId()
+                val incomingId = intent.getStringExtra(NativeTelecomRuntime.CALL_ID)
+                if (expectedId == null || incomingId == expectedId) {
+                    VoiceRoomTelecomBridge.pipLeaveHandler?.invoke()
+                }
+                return
+            }
+        }
         val id = intent.getStringExtra(NativeTelecomRuntime.CALL_ID) ?: return
         if (intent.action == "end" && VoiceRoomTelecomBridge.current.get()?.endFromNotification(id) == true) {
             return

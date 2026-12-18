@@ -123,6 +123,7 @@ import io.kodera.android.ui.screens.InviteSheet
 import io.kodera.android.ui.screens.VoiceCallBar
 import io.kodera.android.ui.screens.VoiceCallEndedBanner
 import io.kodera.android.ui.screens.VoiceCallSheet
+import io.kodera.android.ui.screens.VoiceVideoSurfaceRenderer
 import io.kodera.android.ui.screens.WorkspaceSearchSheet
 import io.kodera.android.ui.screens.YouScreen
 import io.kodera.android.ui.screens.nextVoiceAudioRoute
@@ -177,6 +178,11 @@ fun SignedInScreen(
     voiceCall: VoiceCallSnapshot = VoiceCallSnapshot(),
     onEnterVoiceChannel: ((WorkspaceChannel, String) -> Unit)? = null,
     onToggleVoiceMute: () -> Unit = {},
+    onToggleVoiceCamera: () -> Unit = {},
+    onFlipVoiceCamera: () -> Unit = {},
+    onPinCallVideo: (String?) -> Unit = {},
+    voiceVideoSurface: VoiceVideoSurfaceRenderer? = null,
+    expandVoiceSheetRequest: Int = 0,
     onSelectVoiceAudioRoute: (VoiceAudioRoute) -> Unit = {},
     onLeaveVoiceChannel: () -> Unit = {},
     onDismissVoiceEndedNotice: () -> Unit = {},
@@ -259,6 +265,11 @@ fun SignedInScreen(
     LaunchedEffect(voiceCall.isActive) {
         if (!voiceCall.isActive) voiceSheetOpen = false
     }
+    LaunchedEffect(expandVoiceSheetRequest) {
+        if (expandVoiceSheetRequest > 0 && voiceCall.isActive) {
+            voiceSheetOpen = true
+        }
+    }
     if (voiceSheetOpen && voiceCall.isActive) {
         VoiceCallSheet(
             snapshot = voiceCall,
@@ -266,6 +277,10 @@ fun SignedInScreen(
             onSelectAudioRoute = onSelectVoiceAudioRoute,
             onLeave = onLeaveVoiceChannel,
             onDismiss = { voiceSheetOpen = false },
+            onToggleCamera = onToggleVoiceCamera,
+            onFlipCamera = onFlipVoiceCamera,
+            onPinVideo = onPinCallVideo,
+            videoSurface = voiceVideoSurface,
         )
     }
     Column(Modifier.fillMaxSize()) {

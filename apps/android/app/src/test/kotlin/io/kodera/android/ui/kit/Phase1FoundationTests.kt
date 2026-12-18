@@ -159,7 +159,7 @@ class Phase1FoundationTests {
         val iconNames = (
             "Back Close ChevronRight ChevronDown More Settings Search Info Refresh " +
                 "Hash Lock Speaker AroundMe Chat Person PersonPlus Add Send Reply React Copy Edit Trash " +
-                "Mic MicOff Headphones PhoneEnd Check Warning"
+                "Mic MicOff Headphones PhoneEnd Check Warning Video VideoOff CameraFlip Pin"
             ).split(" ")
         assertEquals(iconNames, KIconName.entries.map { it.name })
         assertEquals(

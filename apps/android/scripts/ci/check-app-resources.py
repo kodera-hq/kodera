@@ -126,9 +126,9 @@ ALLOWED_PERMISSIONS = ["android.permission.INTERNET", "android.permission.BLUETO
     "android.permission.RECORD_AUDIO", "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.MODIFY_AUDIO_SETTINGS", "android.permission.POST_NOTIFICATIONS",
     "android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
-    "android.permission.FOREGROUND_SERVICE_MICROPHONE"]
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE", "android.permission.CAMERA",
+    "android.permission.FOREGROUND_SERVICE_CAMERA"]
 ALLOWED_MANIFEST_PERMISSION_REMOVALS = {
-    "android.permission.CAMERA",
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
     "android.permission.BLUETOOTH",
 }
@@ -707,9 +707,6 @@ def findings(root):
     for removal in removed_permissions:
         name = removal.get(ANDROID + "name")
         allowed_attrs = {ANDROID + "name", TOOLS + "node"}
-        if (name == "android.permission.CAMERA"
-                and removal.get(TOOLS + "ignore") == "PermissionImpliesUnsupportedChromeOsHardware"):
-            allowed_attrs.add(TOOLS + "ignore")
         if name not in ALLOWED_MANIFEST_PERMISSION_REMOVALS or set(removal.attrib) != allowed_attrs:
             errors.append(f"AndroidManifest.xml declares unreviewed tools:node=\"remove\" permission ({name})")
     for declaration in manifest.findall("uses-permission"):
@@ -762,8 +759,8 @@ def findings(root):
 
     services = list(manifest.iter("service"))
     call_services = [c for c in services if c.get(ANDROID + "name") == ".calls.KoderaConnectionService"]
-    if len(call_services) != 1 or call_services[0].get(ANDROID + "foregroundServiceType") != "phoneCall|microphone":
-        errors.append("Call service must declare exactly phoneCall|microphone foreground ownership")
+    if len(call_services) != 1 or call_services[0].get(ANDROID + "foregroundServiceType") != "phoneCall|microphone|camera":
+        errors.append("Call service must declare exactly phoneCall|microphone|camera foreground ownership")
     errors += backup_findings(main)
     errors += launcher_icon_findings(main)
     errors += network_findings(src)
@@ -1073,8 +1070,8 @@ def merged_findings(path, release=False):
             errors.append(f"merged manifest exports {component.tag} {name}, outside the allowlist")
             continue
         tag, permission, allowed = exported_allowlist[name]
-        if name == CALL_SERVICE and component.get(ANDROID + "foregroundServiceType") != "phoneCall|microphone":
-            errors.append("merged call service must declare exactly phoneCall|microphone foreground ownership")
+        if name == CALL_SERVICE and component.get(ANDROID + "foregroundServiceType") != "phoneCall|microphone|camera":
+            errors.append("merged call service must declare exactly phoneCall|microphone|camera foreground ownership")
         if component.tag != tag:
             errors.append(f"merged manifest exports {name} as <{component.tag}>, not <{tag}>")
         if component.get(ANDROID + "targetActivity") is not None:

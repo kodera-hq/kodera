@@ -604,11 +604,173 @@ class VoiceCallSessionTests {
         session.close()
     }
 
+    @Test
+    fun cameraStartsOffAndIsNeverCarriedAcrossRooms() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget(id = "ch-1", name = "Room 1"))
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceCameraFacing.FRONT, session.snapshot().cameraFacing)
+        assertFalse(media.cameraEnabled)
+
+        // Enable camera in Room 1
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+        assertTrue(media.cameraEnabled)
+        assertEquals(listOf(true), bridge.videoActiveUpdates)
+
+        // Flip to back camera
+        session.flipCamera()
+        assertEquals(VoiceCameraFacing.BACK, session.snapshot().cameraFacing)
+        assertEquals(VoiceCameraFacing.BACK, media.cameraFacing)
+
+        // Switch to Room 2: camera MUST reset to OFF and front lens, and old handle camera stopped!
+        session.join(ordinaryTarget(id = "ch-2", name = "Room 2"))
+        assertEquals(VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceCameraFacing.FRONT, session.snapshot().cameraFacing)
+        assertFalse("Camera must NEVER carry across rooms", media.cameraEnabled)
+        assertTrue("Old room camera capture must stop on room switch", media.cameraDisableCalls >= 1)
+        assertFalse(bridge.videoActiveUpdates.last())
+
+        // Leave also stops camera cleanly
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+        session.leave()
+        assertEquals(VoiceSessionPhase.IDLE, session.snapshot().phase)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertFalse(media.cameraEnabled)
+        session.close()
+    }
+
+    @Test
+    fun listenOnlyRefusesCameraAndRevokingPublishPermissionStopsActiveCamera() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        var listenOnly = true
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = listenOnly)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        // Listen-only grant refuses camera enable fail-closed
+        session.join(ordinaryTarget(id = "ch-ro", name = "Town Hall"))
+        assertTrue(session.snapshot().isListenOnly)
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertFalse(media.cameraEnabled)
+
+        // Join writable room, enable camera, then server revokes canPublish mid-call
+        listenOnly = false
+        session.join(ordinaryTarget(id = "ch-rw", name = "Team"))
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+        assertTrue(media.cameraEnabled)
+
+        media.callbacks?.onPublishPermissionChanged(canPublish = false)
+        assertTrue(session.snapshot().isListenOnly)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertFalse("Revoking publish rights must stop camera capture immediately", media.cameraEnabled)
+        assertFalse(bridge.videoActiveUpdates.last())
+        session.close()
+    }
+
+    @Test
+    fun videoFeedSortingSpotlightAndPinningMatchWebContract() {
+        val media = FakeVoiceMediaEngine()
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget())
+        val localCam = VoiceVideoFeed("k-local", "@alice:team.kodera.io", VoiceVideoSource.CAMERA, isLocal = true, isMirrored = true)
+        val remoteCamB = VoiceVideoFeed("k-bob", "@bob:team.kodera.io", VoiceVideoSource.CAMERA, isLocal = false, isMirrored = false)
+        val remoteCamC = VoiceVideoFeed("k-carol", "@carol:team.kodera.io", VoiceVideoSource.CAMERA, isLocal = false, isMirrored = false)
+        val remoteScreen = VoiceVideoFeed("k-screen", "@bob:team.kodera.io", VoiceVideoSource.SCREEN_SHARE, isLocal = false, isMirrored = false)
+
+        // Feed sort order: shared screens first -> remote cameras -> local camera last
+        media.callbacks?.onVideoFeedsChanged(listOf(localCam, remoteCamC, remoteScreen, remoteCamB))
+        assertEquals(
+            listOf("k-screen", "k-bob", "k-carol", "k-local"),
+            session.snapshot().videos.map { it.key },
+        )
+        assertTrue(session.snapshot().hasActiveRemoteVideo)
+        // Spotlight defaults to first shared screen when nothing is pinned
+        assertEquals("k-screen", session.snapshot().spotlightFeed?.key)
+
+        // Pinning another feed overrides spotlight
+        session.setPinnedVideo("k-carol")
+        assertEquals("k-carol", session.snapshot().spotlightFeed?.key)
+
+        // Removing pinned feed clears pinnedVideoKey and falls back to shared screen
+        media.callbacks?.onVideoFeedsChanged(listOf(localCam, remoteScreen, remoteCamB))
+        assertNull(session.snapshot().pinnedVideoKey)
+        assertEquals("k-screen", session.snapshot().spotlightFeed?.key)
+
+        // Removing shared screen returns to grid mode (spotlight == null)
+        media.callbacks?.onVideoFeedsChanged(listOf(localCam, remoteCamB))
+        assertNull(session.snapshot().spotlightFeed)
+        session.close()
+    }
+
+    @Test
+    fun cameraErrorsAndVideoSubscriptionPauseAreHandledCleanly() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget())
+
+        // Permission denied surfaces CAMERA_DENIED banner without crashing
+        session.reportCameraPermissionDenied()
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceVideoProblem.CAMERA_DENIED, session.snapshot().videoProblem)
+
+        // Hardware CAMERA_IN_USE reverts camera to OFF and downgrades Telecom video state
+        media.cameraException = VoiceCameraException(VoiceVideoProblem.CAMERA_IN_USE)
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceVideoProblem.CAMERA_IN_USE, session.snapshot().videoProblem)
+        assertFalse(bridge.videoActiveUpdates.last())
+
+        // Video subscription pause/resume forwards to media engine
+        session.setVideoSubscriptionsPaused(true)
+        assertTrue(media.videoSubscriptionsPaused)
+        session.setVideoSubscriptionsPaused(false)
+        assertFalse(media.videoSubscriptionsPaused)
+        session.close()
+    }
+
     private class FakeVoiceMediaEngine : VoiceMediaEngine {
         var connectCalls = 0
         var disconnectCalls = 0
         var micEnabled = false
         var pausedRemoteAudio = false
+        var cameraEnabled = false
+        var cameraFacing = VoiceCameraFacing.FRONT
+        var cameraDisableCalls = 0
+        var videoSubscriptionsPaused = false
+        var cameraException: VoiceCameraException? = null
         var callbacks: VoiceMediaCallbacks? = null
         var lastHandle: Any? = null
         val activeHandles = LinkedHashSet<Any>()
@@ -630,6 +792,8 @@ class VoiceCallSessionTests {
             activeHandles += handle
             micEnabled = false
             pausedRemoteAudio = false
+            cameraEnabled = false
+            cameraFacing = VoiceCameraFacing.FRONT
             this.callbacks = callbacks
             onBeforeConnectReturn?.invoke()
             return VoiceMediaConnectResult(handle = handle, microphonePublished = false)
@@ -649,12 +813,37 @@ class VoiceCallSessionTests {
             pausedRemoteAudio = paused
         }
 
+        override fun setCameraEnabled(handle: Any, enabled: Boolean, facing: VoiceCameraFacing): Boolean {
+            if (!activeHandles.contains(handle)) return !enabled
+            if (!enabled) {
+                cameraDisableCalls++
+                cameraEnabled = false
+                return true
+            }
+            cameraException?.let { throw it }
+            cameraFacing = facing
+            cameraEnabled = true
+            return true
+        }
+
+        override fun flipCamera(handle: Any): Boolean {
+            if (!activeHandles.contains(handle) || !cameraEnabled) return false
+            cameraFacing = if (cameraFacing == VoiceCameraFacing.FRONT) VoiceCameraFacing.BACK else VoiceCameraFacing.FRONT
+            return true
+        }
+
+        override fun setVideoSubscriptionsPaused(handle: Any, paused: Boolean) {
+            if (!activeHandles.contains(handle)) return
+            videoSubscriptionsPaused = paused
+        }
+
         override fun disconnect(handle: Any) {
             if (!activeHandles.remove(handle)) return
             disconnectCalls++
             if (lastHandle === handle) {
                 micEnabled = false
                 pausedRemoteAudio = false
+                cameraEnabled = false
             }
         }
     }
@@ -664,6 +853,7 @@ class VoiceCallSessionTests {
         val activeCalls = mutableListOf<String>()
         val endedCalls = mutableListOf<String>()
         val requestedRoutes = mutableListOf<VoiceAudioRoute>()
+        val videoActiveUpdates = mutableListOf<Boolean>()
         var lastOnHeld: (() -> Unit)? = null
         var lastOnUnhold: (() -> Unit)? = null
         var lastOnRouteChanged: ((VoiceAudioRoute, Set<VoiceAudioRoute>) -> Unit)? = null
@@ -692,6 +882,10 @@ class VoiceCallSessionTests {
 
         override fun setVoiceRoomAudioRoute(callId: String, route: VoiceAudioRoute) {
             requestedRoutes += route
+        }
+
+        override fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean) {
+            videoActiveUpdates += videoActive
         }
 
         override fun endVoiceRoomCall(callId: String) {

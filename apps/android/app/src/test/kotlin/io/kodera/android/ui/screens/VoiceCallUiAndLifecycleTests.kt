@@ -1,8 +1,10 @@
 package io.kodera.android.ui.screens
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -15,8 +17,13 @@ import io.kodera.android.R
 import io.kodera.android.client.VoiceAudioRoute
 import io.kodera.android.client.VoiceCallSnapshot
 import io.kodera.android.client.VoiceCallTarget
+import io.kodera.android.client.VoiceCameraFacing
+import io.kodera.android.client.VoiceCameraState
 import io.kodera.android.client.VoiceParticipant
 import io.kodera.android.client.VoiceSessionPhase
+import io.kodera.android.client.VoiceVideoFeed
+import io.kodera.android.client.VoiceVideoProblem
+import io.kodera.android.client.VoiceVideoSource
 import io.kodera.android.client.WorkspaceChannel
 import io.kodera.android.client.WorkspaceChannelLifecycle
 import io.kodera.android.client.WorkspaceSetup
@@ -143,5 +150,91 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
         compose.onNodeWithText(text(R.string.voice_call_leave)).performClick()
         compose.runOnIdle { assertEquals(1, leaveCalls) }
         compose.onNodeWithTag("voice-call-bar").assertDoesNotExist()
+    }
+
+    @Test
+    fun videoStageRendersGridSpotlightCameraControlsAndUnmirroredPipOverlay() {
+        val localCam = VoiceVideoFeed("k-local", "@alice:team.kodera.io", VoiceVideoSource.CAMERA, isLocal = true, isMirrored = true)
+        val remoteCam = VoiceVideoFeed("k-bob", "@bob:team.kodera.io", VoiceVideoSource.CAMERA, isLocal = false, isMirrored = false)
+        val remoteScreen = VoiceVideoFeed("k-screen", "@bob:team.kodera.io", VoiceVideoSource.SCREEN_SHARE, isLocal = false, isMirrored = false)
+
+        var cameraToggles = 0
+        var flipCalls = 0
+        var pinnedKey: String? = null
+        val renderedMirroredStates = mutableMapOf<String, Boolean>()
+        var showPip by mutableStateOf(false)
+        var snapshot by mutableStateOf(
+            VoiceCallSnapshot(
+                phase = VoiceSessionPhase.CONNECTED,
+                target = VoiceCallTarget("org-1", "ch-1", "Design Sync", "!room:team.kodera.io"),
+                participants = listOf(
+                    VoiceParticipant("@alice:team.kodera.io", "Alice", isLocal = true),
+                    VoiceParticipant("@bob:team.kodera.io", "Bob", isLocal = false, isSpeaking = true),
+                ),
+                activeSpeakers = setOf("@bob:team.kodera.io"),
+                videos = listOf(remoteScreen, remoteCam, localCam),
+                cameraState = VoiceCameraState.ON,
+                cameraFacing = VoiceCameraFacing.FRONT,
+                videoProblem = VoiceVideoProblem.CAMERA_DENIED,
+            )
+        )
+
+        compose.setContent {
+            KoderaTheme {
+                val renderer: VoiceVideoSurfaceRenderer = { feed, isPiP, modifier ->
+                    renderedMirroredStates["${feed.key}:$isPiP"] = !isPiP && feed.isMirrored
+                    Box(modifier = modifier.testTag("surface-${feed.key}-${if (isPiP) "pip" else "stage"}"))
+                }
+                if (showPip) {
+                    VoiceCallPipOverlay(snapshot = snapshot, videoSurface = renderer)
+                } else {
+                    VoiceCallSheet(
+                        snapshot = snapshot,
+                        onToggleMute = {},
+                        onSelectAudioRoute = {},
+                        onLeave = {},
+                        onDismiss = {},
+                        onToggleCamera = { cameraToggles++ },
+                        onFlipCamera = { flipCalls++ },
+                        onPinVideo = { key ->
+                            pinnedKey = key
+                            snapshot = snapshot.copy(pinnedVideoKey = key)
+                        },
+                        videoSurface = renderer,
+                    )
+                }
+            }
+        }
+
+        // Video stage shows shared screen in spotlight automatically, plus video problem banner & camera controls
+        compose.onNodeWithTag("video-stage").assertIsDisplayed()
+        compose.onNodeWithTag("video-spotlight-k-screen").assertIsDisplayed()
+        compose.onNodeWithTag("voice-video-problem-banner").assertIsDisplayed()
+        compose.onNodeWithTag("voice-sheet-camera-toggle").performClick()
+        compose.onNodeWithTag("voice-sheet-camera-flip").performClick()
+        compose.runOnIdle {
+            assertEquals(1, cameraToggles)
+            assertEquals(1, flipCalls)
+            assertEquals(true, renderedMirroredStates["k-local:false"])
+            assertEquals(false, renderedMirroredStates["k-screen:false"])
+        }
+
+        // Tap remote camera tile to pin it into spotlight
+        compose.onNodeWithTag("video-tile-k-bob").performClick()
+        compose.runOnIdle { assertEquals("k-bob", pinnedKey) }
+        compose.onNodeWithTag("video-spotlight-k-bob").assertIsDisplayed()
+
+        // Listen-only hides camera toggle & flip buttons
+        snapshot = snapshot.copy(isListenOnly = true, cameraState = VoiceCameraState.OFF)
+        compose.onNodeWithTag("voice-sheet-camera-toggle").assertDoesNotExist()
+        compose.onNodeWithTag("voice-sheet-camera-flip").assertDoesNotExist()
+
+        // PiP overlay renders un-mirrored remote video cleanly
+        showPip = true
+        compose.onNodeWithTag("voice-call-pip-overlay").assertIsDisplayed()
+        compose.onNodeWithTag("surface-k-bob-pip").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(false, renderedMirroredStates["k-bob:true"])
+        }
     }
 }
