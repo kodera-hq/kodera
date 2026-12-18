@@ -8,7 +8,11 @@ import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-class TokenStoreException(message: String, val isTransient: Boolean = false) : Exception(message)
+class TokenStoreException(
+    message: String,
+    val isTransient: Boolean = false,
+    val rollbackUnconfirmed: Boolean = false,
+) : Exception(message)
 
 /** Where the serialised grant lives between launches. Implementations never log its content. */
 interface TokenStore {

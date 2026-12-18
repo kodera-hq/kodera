@@ -214,9 +214,12 @@ interface SignInService : AccessTokenProvider {
     fun currentGlobalRetirementGeneration(): Long = 0L
     /**
      * Lock-free bump of the global sign-out fence (safe on the main thread) so any in-flight or
-     * queued authorization cannot persist or install a session after global sign-out starts.
+     * queued authorization, switch, or refresh cannot persist or install a session after global
+     * sign-out starts. When [retiringOwner] is provided (the live owner finishing its own push and
+     * logout revocations), that owner remains usable for its cleanup worker while any concurrently
+     * published racing owner is retired immediately.
      */
-    fun beginGlobalSignOut() {}
+    fun beginGlobalSignOut(retiringOwner: AcceptedOwner? = null) {}
     /** Cancels any unstored in-flight browser authorization attempt. Call off the main thread. */
     fun cancelRunningAuthorization() {}
     /** Resolves the authenticated OIDC `sub` bound to [issuer]'s stored grant, or null if absent. */

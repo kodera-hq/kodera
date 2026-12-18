@@ -562,8 +562,12 @@ class SessionController internal constructor(
         false
     }
 
+    /** Dedicated issuers whose OIDC grant deletion failed and still owe a retry from signed-in shell. */
+    private val pendingFailedIssuerCleanups = linkedSetOf<String>()
+    private var preferredOrganisationExplicit = false
+
     private fun publishSignOutFinishing(complete: Boolean) {
-        signOutFinishing = !complete || pendingWorkspaceSignOuts.isNotEmpty()
+        signOutFinishing = !complete || pendingWorkspaceSignOuts.isNotEmpty() || pendingFailedIssuerCleanups.isNotEmpty()
     }
 
     fun retrySignOuts() {
@@ -577,25 +581,48 @@ class SessionController internal constructor(
             return
         }
         val signedOut = phase == SessionPhase.SignedOut
-        if (signedOut && !signOutFinishing && effectiveMarkerState() == MarkerState.ABSENT) return
-        if (!signedOut && signOutIntents == null) return
+        val failedIssuersToRetry = pendingFailedIssuerCleanups.toList()
+        if (signedOut && !signOutFinishing && effectiveMarkerState() == MarkerState.ABSENT && failedIssuersToRetry.isEmpty()) return
+        if (!signedOut && signOutIntents == null && failedIssuersToRetry.isEmpty()) return
         signOutRetryRunning = true
+        val svc = service
         workers.execute {
             val recovery = if (signedOut) recoverInterruptedSignOut() else null
-            val complete = recovery?.complete ?: replaySignOuts(grantDefinitelyAbsent = signedOut)
+            val retriedIssuersSucceeded = ArrayList<String>()
+            var issuerRetryComplete = true
+            for (failedIssuer in failedIssuersToRetry) {
+                if (svc?.signOutIssuer(failedIssuer) == true) {
+                    retriedIssuersSucceeded += failedIssuer
+                } else {
+                    issuerRetryComplete = false
+                }
+            }
+            val replayComplete = if (signOutIntents != null || signedOut) {
+                recovery?.complete ?: replaySignOuts(grantDefinitelyAbsent = signedOut)
+            } else true
+            val complete = replayComplete && issuerRetryComplete
             main.execute {
                 signOutRetryRunning = false
                 if (closed || fullSignOutRunning) return@execute
-                if (recovery?.localComplete == false) notice = R.string.session_not_wiped
-                else if (signedOut && notice == R.string.session_not_wiped) notice = null
+                pendingFailedIssuerCleanups.removeAll(retriedIssuersSucceeded)
+                val allIssuersCleaned = pendingFailedIssuerCleanups.isEmpty()
+                if (recovery?.localComplete == false || !allIssuersCleaned) {
+                    notice = R.string.session_not_wiped
+                    if (!signedOut && !allIssuersCleaned) {
+                        workspaceSignOutNotice = R.string.session_not_wiped
+                    }
+                } else {
+                    if (notice == R.string.session_not_wiped) notice = null
+                    if (workspaceSignOutNotice == R.string.session_not_wiped) workspaceSignOutNotice = null
+                }
                 val wasFinishing = signOutFinishing
-                publishSignOutFinishing(complete)
+                publishSignOutFinishing(complete && allIssuersCleaned)
                 if (signedOut && recovery?.localComplete == true && recovery.preserveActiveSession &&
                     phase == SessionPhase.SignedOut && service != null) {
                     started = true
                     phase = SessionPhase.Restoring
                     workers.execute { restoreSession(service, recovery) }
-                } else if (complete && phase is SessionPhase.SignedIn && (wasFinishing ||
+                } else if (complete && allIssuersCleaned && phase is SessionPhase.SignedIn && (wasFinishing ||
                     (workspaceMessages as? WorkspaceMessagesState.Failed)?.reason?.let { it != MatrixClientError.ACCESS_ENDED } == true)) retryWorkspace()
             }
         }
@@ -875,6 +902,7 @@ class SessionController internal constructor(
                         if (organisationId != null) signedOutSpaceKeys.remove("$expectedIssuer|$organisationId")
                         preferredOrganisationId = organisationId
                         preferredOrganisationSlug = slug
+                        preferredOrganisationExplicit = true
                         snapshotActiveSpaceUnreadLocked()
                         teardownActiveSpaceBeforeEnter()
                         persistActiveSpacePointer(expectedIssuer, organisationId, originEpoch)
@@ -899,6 +927,7 @@ class SessionController internal constructor(
         voluntaryProximityController?.updateStatusNote("")
         preferredOrganisationId = organisationId
         preferredOrganisationSlug = slug
+        preferredOrganisationExplicit = true
         navigationFenceId = java.util.UUID.randomUUID().toString()
         if (changingOrg) {
             activeMatrixSession = null
@@ -1086,6 +1115,7 @@ class SessionController internal constructor(
                     } else {
                         preferredOrganisationId = target.organisationId
                         preferredOrganisationSlug = target.slug
+                        preferredOrganisationExplicit = true
                         teardownActiveSpaceBeforeEnter()
                         updateKnownSpacesForIssuerReauth(targetCanonical, needsReauth = false, expectedEpoch = originEpoch)
                         persistActiveSpacePointer(targetCanonical, target.organisationId, originEpoch)
@@ -1214,6 +1244,7 @@ class SessionController internal constructor(
                         spaceReauthNotice = null
                         preferredOrganisationId = organisationId
                         preferredOrganisationSlug = organisationSlug
+                        preferredOrganisationExplicit = organisationId != null || organisationSlug != null
                         snapshotActiveSpaceUnreadLocked()
                         teardownActiveSpaceBeforeEnter()
                         val canonical = canonicalIssuerOf(accepted.session.issuer)
@@ -1262,6 +1293,7 @@ class SessionController internal constructor(
                 }
                 preferredOrganisationId = matchingSpace?.organisationId
                 preferredOrganisationSlug = matchingSpace?.slug
+                preferredOrganisationExplicit = false
                 teardownActiveSpaceBeforeEnter()
                 enter(liveServiceOwner, refreshFirst = false)
             }
@@ -1640,10 +1672,12 @@ class SessionController internal constructor(
             }
             if (session != null && restoredDirectory != null && preferredOrganisationId == null) {
                 val restoredCanonical = canonicalIssuerOf(session.session.issuer)
+                val restoredOrgId = restoredDirectory.activeOrganisationId
                 if (restoredCanonical != null && restoredDirectory.activeIssuer == restoredCanonical &&
-                    restoredDirectory.activeOrganisationId != null
+                    restoredOrgId != null && "$restoredCanonical|$restoredOrgId" !in signedOutSpaceKeys
                 ) {
-                    preferredOrganisationId = restoredDirectory.activeOrganisationId
+                    preferredOrganisationId = restoredOrgId
+                    preferredOrganisationExplicit = false
                 }
             }
             publishSignOutFinishing(complete)
@@ -1663,6 +1697,7 @@ class SessionController internal constructor(
         pendingSignInCompletion = null
         preferredOrganisationId = organisationId
         preferredOrganisationSlug = organisationSlug
+        preferredOrganisationExplicit = organisationId != null || organisationSlug != null
         phase = SessionPhase.SigningIn
         notice = null
         stranded = false
@@ -1915,9 +1950,17 @@ class SessionController internal constructor(
                 pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
                 if (closed) return@execute
                 runningWorkspaceSignOuts.remove(targetSpaceKey)
-                if (sealed && oidcRetired) pendingWorkspaceSignOuts.remove(targetSpaceKey)
+                if (sealed && (oidcRetired || (retireDedicatedIssuer && !shared))) {
+                    pendingWorkspaceSignOuts.remove(targetSpaceKey)
+                }
                 if (shared) workspaceSignOutNotice = R.string.workspace_sign_out_shared
-                if (!oidcRetired) notice = R.string.session_not_wiped
+                if (!oidcRetired) {
+                    if (retireDedicatedIssuer && sealed && !shared) {
+                        pendingFailedIssuerCleanups += issuerCanonical
+                    }
+                    notice = R.string.session_not_wiped
+                    workspaceSignOutNotice = R.string.session_not_wiped
+                }
                 publishSignOutFinishing(complete)
                 if (globalSignOutGeneration.get() != signOutGen) return@execute
                 if (retireDedicatedIssuer && sealed && !shared) {
@@ -2102,7 +2145,11 @@ class SessionController internal constructor(
                 main.execute {
                     pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
                     if (!closed && !cleanupOk) {
+                        if (!issuerStillOccupied) {
+                            pendingFailedIssuerCleanups += targetCanonical
+                        }
                         notice = R.string.session_not_wiped
+                        workspaceSignOutNotice = R.string.session_not_wiped
                         publishSignOutFinishing(false)
                     }
                     reconcileControllerWithServiceOwnerOnMain()
@@ -2184,7 +2231,9 @@ class SessionController internal constructor(
                 pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
                 if (closed || globalSignOutGeneration.get() != signOutGen) return@execute
                 if (!ok) {
+                    pendingFailedIssuerCleanups += issuerCanonical
                     notice = R.string.session_not_wiped
+                    workspaceSignOutNotice = R.string.session_not_wiped
                     publishSignOutFinishing(false)
                 }
                 recordRetiredSpaceSaveKey(issuerCanonical, organisationId)
@@ -2230,10 +2279,15 @@ class SessionController internal constructor(
             val nextCanon = fallbackCandidate.canonicalIssuerOrNull(issuerLoopback)
             preferredOrganisationId = fallbackCandidate.organisationId
             preferredOrganisationSlug = fallbackCandidate.slug
+            preferredOrganisationExplicit = false
             teardownActiveSpaceBeforeEnter()
             persistKnownSpacesAsync(knownSpaces, nextCanon, fallbackCandidate.organisationId, originEpoch)
             if (enter(switchedOwner, refreshFirst = false)) {
-                if (preserveNotWipedNotice) notice = R.string.session_not_wiped
+                if (preserveNotWipedNotice || pendingFailedIssuerCleanups.isNotEmpty()) {
+                    notice = R.string.session_not_wiped
+                    workspaceSignOutNotice = R.string.session_not_wiped
+                    publishSignOutFinishing(false)
+                }
                 return
             }
         }
@@ -2646,7 +2700,7 @@ class SessionController internal constructor(
         globalSignOutGeneration.incrementAndGet()
         spaceTransitionSeq.incrementAndGet()
         authenticatedSessionEpoch++
-        service?.beginGlobalSignOut()
+        service?.beginGlobalSignOut(owner)
         directoryEpoch.incrementAndGet()
         directoryHydrated = false
         spaceSwitchTicket = Any()
@@ -2659,6 +2713,8 @@ class SessionController internal constructor(
         if (retiredKeys.isNotEmpty()) retiredSpaceSaveKeys = (retiredSpaceSaveKeys + retiredKeys).distinct().takeLast(64)
         knownSpaces = emptyList()
         signedOutSpaceKeys.clear()
+        pendingFailedIssuerCleanups.clear()
+        preferredOrganisationExplicit = false
         directoryHydrationBlocked = false
         directoryPersistenceError = false
         pendingSpaceSwitchConfirmation = null
@@ -3063,6 +3119,7 @@ class SessionController internal constructor(
                     if (switched != null && fallback != null && spaceTransitionSeq.get() == seq) {
                         preferredOrganisationId = fallback.organisationId
                         preferredOrganisationSlug = fallback.slug
+                        preferredOrganisationExplicit = false
                         val nextCanon = fallback.canonicalIssuerOrNull(issuerLoopback)
                         persistActiveSpacePointer(nextCanon, fallback.organisationId, originEpoch)
                         if (enter(switched, refreshFirst = false)) {
@@ -3184,10 +3241,12 @@ class SessionController internal constructor(
                         }
                         if (preferredOrganisationId == null) {
                             val restoredCanonical = canonicalIssuerOf(signedIn.session.issuer)
+                            val restoredOrgId = directoryRetry.directory.activeOrganisationId
                             if (restoredCanonical != null && directoryRetry.directory.activeIssuer == restoredCanonical &&
-                                directoryRetry.directory.activeOrganisationId != null
+                                restoredOrgId != null && "$restoredCanonical|$restoredOrgId" !in signedOutSpaceKeys
                             ) {
-                                preferredOrganisationId = directoryRetry.directory.activeOrganisationId
+                                preferredOrganisationId = restoredOrgId
+                                preferredOrganisationExplicit = false
                             }
                         }
                     }
@@ -3200,13 +3259,15 @@ class SessionController internal constructor(
                         val activeCanon = canonicalIssuerOf(signedIn.session.issuer)
                         // Exclude locally signed-out shared-realm tombstones BEFORE automatic /me
                         // organisation selection so a retired workspace can never be resurrected
-                        // unless the member explicitly re-selects or re-joins it.
+                        // by automatic/restored preferences; only explicit user action re-enters.
                         val eligibleOrganisations = if (activeCanon != null && signedOutSpaceKeys.isNotEmpty()) {
                             outcome.profile.organisations.filter { org ->
                                 val key = "$activeCanon|${org.id}"
                                 key !in signedOutSpaceKeys ||
-                                    preferredOrganisationId == org.id ||
-                                    (preferredOrganisationSlug != null && org.slug.equals(preferredOrganisationSlug, ignoreCase = true))
+                                    (preferredOrganisationExplicit && (
+                                        preferredOrganisationId == org.id ||
+                                        (preferredOrganisationSlug != null && org.slug.equals(preferredOrganisationSlug, ignoreCase = true))
+                                    ))
                             }
                         } else {
                             outcome.profile.organisations
@@ -3221,11 +3282,12 @@ class SessionController internal constructor(
                             preferredOrganisationId = preferredOrganisationId,
                             preferredSlug = preferredOrganisationSlug,
                         )
+                        preferredOrganisationExplicit = false
                         val previous = activeMemberOrganisation
                         if ((previous != null && previous.id != organisation?.id) ||
                             activeMemberProfile?.id?.let { it != outcome.profile.id } == true) {
                             workspace = WorkspaceViewState.Hidden
-                            workspaceSignOutNotice = null
+                            if (pendingFailedIssuerCleanups.isEmpty()) workspaceSignOutNotice = null
                             rotateSessionFence()
                             closeChannel()
                         }
@@ -5873,7 +5935,9 @@ class SessionController internal constructor(
         if (clearExchangeAccounts) {
             pendingWorkspaceSignOuts.clear()
             runningWorkspaceSignOuts.clear()
-            workspaceSignOutNotice = null
+            if (pendingFailedIssuerCleanups.isEmpty()) {
+                workspaceSignOutNotice = null
+            }
             // Never while a transport is between the comparison of its locked accounts and its committed seal.
             exchangeAccounts.tenantPublishLock.writeLock().withLock { synchronized(vaultStateLock) { exchangeAccounts.clear() } }
         }
@@ -6537,6 +6601,8 @@ class SessionController internal constructor(
         voiceCallTeardownUnresolved = false
         directoryHydrationBlocked = false
         directoryHydrated = false
+        pendingFailedIssuerCleanups.clear()
+        preferredOrganisationExplicit = false
         globalSignOutGeneration.incrementAndGet()
         spaceTransitionSeq.incrementAndGet()
         directoryEpoch.incrementAndGet()

@@ -778,4 +778,80 @@ class SessionStorageTests {
         }
     }
 
+    @Test fun saveAndActivatePostRenameFsyncFailureRollsBackExistingAndNewIssuerAndFlagsUnconfirmedRollback() {
+        val root = Files.createTempDirectory("kodera-post-rename-rollback").toFile()
+        try {
+            val issuerA = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/community")
+            val issuerB = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/beta-sa")
+            val hashB = OidcIssuerKey.sha256Hex(issuerB)
+            val keyRings = HashMap<String, SoftwareKeyRing>()
+            var failNextSyncCalls = 0
+            var alwaysFailSync = false
+            val store = EncryptedMultiIssuerOidcStore(
+                oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+                issuerKeys = { h -> keyRings.getOrPut(h) { SoftwareKeyRing() } },
+                knownSpacesFile = SessionStorage.knownSpacesFile(root),
+                knownSpacesKeys = SoftwareKeyRing(),
+                syncDir = {
+                    if (alwaysFailSync) throw java.io.IOException("disk offline")
+                    if (failNextSyncCalls > 0) {
+                        failNextSyncCalls--
+                        throw java.io.IOException("post-rename fsync failed")
+                    }
+                },
+            )
+            val id1 = """{"version":1,"issuer":"$issuerA","state":"id-1"}""".toByteArray()
+            val id2 = """{"version":1,"issuer":"$issuerA","state":"id-2"}""".toByteArray()
+            val betaPayload = """{"version":1,"issuer":"$issuerB","state":"beta-1"}""".toByteArray()
+            store.saveAndActivate(issuerA, id1)
+            store.saveKnownSpaces(
+                store.loadKnownSpaces().copy(
+                    activeIssuer = issuerA,
+                    activeOrganisationId = "11111111-1111-4111-8111-111111111111",
+                )
+            )
+
+            // 1. Existing issuer A: post-rename fsync fails during saveCanonicalLocked -> rollback restores id-1!
+            failNextSyncCalls = 1
+            try {
+                store.saveAndActivate(issuerA, id2)
+                fail("Expected post-rename fsync failure")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+                assertFalse("Rollback succeeded so rollbackUnconfirmed is false", error.rollbackUnconfirmed)
+            }
+            assertArrayEquals("Identity 1 restored after post-rename fsync failure", id1, store.load(issuerA))
+
+            // 2. Brand-new issuer B: post-rename fsync fails during saveCanonicalLocked -> rollback deletes B .bin!
+            failNextSyncCalls = 1
+            try {
+                store.saveAndActivate(issuerB, betaPayload)
+                fail("Expected post-rename fsync failure for new issuer")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+                assertFalse(error.rollbackUnconfirmed)
+            }
+            assertFalse("New issuer B removed after post-rename fsync failure", store.hasStoredGrant(issuerB))
+            assertFalse("New issuer B .bin unlinked", File(SessionStorage.oidcIssuersDirectory(root), "$hashB.bin").exists())
+            assertEquals("Active org preserved on unchanged issuer A", "11111111-1111-4111-8111-111111111111", store.loadKnownSpaces().activeOrganisationId)
+
+            // 3. When issuer changes cleanly via saveAndActivate(issuerB), activeOrganisationId MUST be cleared!
+            store.saveAndActivate(issuerB, betaPayload)
+            assertEquals(issuerB, store.activeIssuer())
+            assertNull("Changing activeIssuer clears previous issuer's activeOrganisationId", store.loadKnownSpaces().activeOrganisationId)
+
+            // 4. Permanent sync failure during both write AND rollback -> throws rollbackUnconfirmed = true!
+            alwaysFailSync = true
+            try {
+                store.saveAndActivate(issuerA, id2)
+                fail("Expected unconfirmed rollback exception")
+            } catch (error: TokenStoreException) {
+                assertTrue(error.isTransient)
+                assertTrue("Unconfirmed rollback MUST be surfaced explicitly", error.rollbackUnconfirmed)
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
 }

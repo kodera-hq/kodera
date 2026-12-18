@@ -598,4 +598,161 @@ class OidcSessionStoreTests {
         assertNull("Brand-new issuer B ineligible for switch", service.switchIssuerAccepted(issuerBeta))
         assertEquals(firstOwner, service.captureAcceptedOwner())
     }
+
+    @Test fun globalSignOutDuringAuthenticatedSubjectPublicationFencesSignInRefreshAndSwitch() {
+        // (a) beginGlobalSignOut during paused authenticatedSubject() in signInAccepted
+        run {
+            val store = InMemoryOidcSessionStore()
+            val subEntered = CountDownLatch(1)
+            val releaseSub = CountDownLatch(1)
+            var pauseNextSub = false
+            val backend = object : AuthorizationBackend {
+                override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                    StoredGrant(issuer.issuer, "grant-${issuer.realm}")
+                override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) = FreshToken("tok", grant)
+                override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+                override fun authenticatedSubject(grant: StoredGrant): String {
+                    if (pauseNextSub && grant.issuer == issuerBeta) {
+                        pauseNextSub = false
+                        subEntered.countDown()
+                        assertTrue(releaseSub.await(5, TimeUnit.SECONDS))
+                    }
+                    return "sub-${grant.state}"
+                }
+            }
+            val service = KoderaSignInService(config, store, backend)
+            service.signInAccepted(issuerCommunity)
+            pauseNextSub = true
+            val failure = AtomicReference<SignInFailure?>(null)
+            val t = Thread {
+                try {
+                    service.signInAccepted(issuerBeta)
+                } catch (error: SignInException) {
+                    failure.set(error.failure)
+                }
+            }
+            t.start()
+            assertTrue(subEntered.await(5, TimeUnit.SECONDS))
+            service.beginGlobalSignOut()
+            releaseSub.countDown()
+            t.join(5_000)
+            assertEquals(SignInFailure.CANCELLED, failure.get())
+            assertFalse("Beta grant must never persist after global sign-out raced authenticatedSubject", store.hasStoredGrant(issuerBeta))
+            assertNull("No live acceptedOwner may be published after global sign-out", service.captureAcceptedOwner()?.takeUnless { it.isRetired })
+        }
+
+        // (b) beginGlobalSignOut during paused authenticatedSubject() in refresh()
+        run {
+            val store = InMemoryOidcSessionStore()
+            val subEntered = CountDownLatch(1)
+            val releaseSub = CountDownLatch(1)
+            var pauseNextSub = false
+            val backend = object : AuthorizationBackend {
+                override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                    StoredGrant(issuer.issuer, "v1")
+                override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) =
+                    FreshToken("tok-v2", StoredGrant(grant.issuer, "v2"))
+                override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+                override fun authenticatedSubject(grant: StoredGrant): String {
+                    if (pauseNextSub && grant.state == "v2") {
+                        pauseNextSub = false
+                        subEntered.countDown()
+                        assertTrue(releaseSub.await(5, TimeUnit.SECONDS))
+                    }
+                    return "sub-${grant.state}"
+                }
+            }
+            val service = KoderaSignInService(config, store, backend)
+            val owner = service.signInAccepted(issuerCommunity)
+            val v1Bytes = checkNotNull(store.load(issuerCommunity))
+            pauseNextSub = true
+            val failure = AtomicReference<AccessTokenFailure?>(null)
+            val t = Thread {
+                try {
+                    owner.refresh()
+                } catch (error: AccessTokenException) {
+                    failure.set(error.failure)
+                }
+            }
+            t.start()
+            assertTrue(subEntered.await(5, TimeUnit.SECONDS))
+            service.beginGlobalSignOut()
+            releaseSub.countDown()
+            t.join(5_000)
+            assertEquals(AccessTokenFailure.SIGNED_OUT, failure.get())
+            org.junit.Assert.assertArrayEquals("Rotated v2 must not overwrite v1 after global sign-out", v1Bytes, store.load(issuerCommunity))
+        }
+
+        // (c) beginGlobalSignOut during paused authenticatedSubject() in switchIssuerAccepted()
+        run {
+            val store = InMemoryOidcSessionStore()
+            val subEntered = CountDownLatch(1)
+            val releaseSub = CountDownLatch(1)
+            var pauseNextSub = false
+            val backend = object : AuthorizationBackend {
+                override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                    StoredGrant(issuer.issuer, "grant-${issuer.realm}")
+                override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) = FreshToken("tok", grant)
+                override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) = Unit
+                override fun authenticatedSubject(grant: StoredGrant): String {
+                    if (pauseNextSub && grant.issuer == issuerBeta) {
+                        pauseNextSub = false
+                        subEntered.countDown()
+                        assertTrue(releaseSub.await(5, TimeUnit.SECONDS))
+                    }
+                    return "sub-${grant.state}"
+                }
+            }
+            val service = KoderaSignInService(config, store, backend)
+            service.signInAccepted(issuerBeta)
+            service.signInAccepted(issuerCommunity)
+            pauseNextSub = true
+            val switchedRef = AtomicReference<AcceptedOwner?>(null)
+            val t = Thread {
+                switchedRef.set(service.switchIssuerAccepted(issuerBeta))
+            }
+            t.start()
+            assertTrue(subEntered.await(5, TimeUnit.SECONDS))
+            service.beginGlobalSignOut()
+            releaseSub.countDown()
+            t.join(5_000)
+            assertNull("Switch must return null after global sign-out raced authenticatedSubject", switchedRef.get())
+            assertNull("No live acceptedOwner after global sign-out", service.captureAcceptedOwner()?.takeUnless { it.isRetired })
+            assertEquals("Active pointer must remain on original issuer", issuerCommunity, store.activeIssuer())
+        }
+    }
+
+    @Test fun unconfirmedRollbackFencesIssuerAndSetActiveIssuerClearsStaleActiveOrg() {
+        val delegate = InMemoryOidcSessionStore()
+        val store = object : OidcSessionStore by delegate {
+            override fun saveAndActivate(issuer: String, data: ByteArray) {
+                if (issuer == issuerBeta) {
+                    delegate.save(issuer, data)
+                    throw TokenStoreException("rollback failed", isTransient = true, rollbackUnconfirmed = true)
+                }
+                delegate.saveAndActivate(issuer, data)
+            }
+        }
+        val service = KoderaSignInService(config, store, FakeBackend())
+        service.signInAccepted(issuerCommunity)
+        delegate.saveKnownSpaces(
+            delegate.loadKnownSpaces().copy(
+                activeIssuer = issuerCommunity,
+                activeOrganisationId = "11111111-1111-4111-8111-111111111111",
+            )
+        )
+        // Switching activeIssuer via setActiveIssuer MUST clear activeOrganisationId!
+        delegate.setActiveIssuer(issuerBeta)
+        assertNull("setActiveIssuer to another issuer clears activeOrganisationId", delegate.loadKnownSpaces().activeOrganisationId)
+
+        // Unconfirmed rollback on beta MUST fence beta in pendingRetireIssuers (ineligible for switch/restore)!
+        try {
+            service.signInAccepted(issuerBeta)
+            fail("Expected STORAGE failure")
+        } catch (error: SignInException) {
+            assertEquals(SignInFailure.STORAGE, error.failure)
+        }
+        assertFalse("Unconfirmed rollback fences beta in hasStoredGrant", service.hasStoredGrant(issuerBeta))
+        assertNull("Unconfirmed rollback fences beta in switchIssuerAccepted", service.switchIssuerAccepted(issuerBeta))
+    }
 }

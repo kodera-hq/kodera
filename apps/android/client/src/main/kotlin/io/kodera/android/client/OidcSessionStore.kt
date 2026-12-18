@@ -376,8 +376,10 @@ class InMemoryOidcSessionStore(
     override fun setActiveIssuer(issuer: String?) {
         synchronized(lock) {
             val canonical = issuer?.let { OidcIssuerKey.canonicalize(it, loopback) }
+            val nextActiveOrgId = if (directory.activeIssuer == canonical) directory.activeOrganisationId else null
             directory = directory.copy(
                 activeIssuer = canonical,
+                activeOrganisationId = nextActiveOrgId,
                 knownIssuers = if (canonical != null) directory.knownIssuers + canonical else directory.knownIssuers,
             )
         }
@@ -533,6 +535,7 @@ class EncryptedMultiIssuerOidcStore(
             val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
             val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
             val target = File(oidcIssuersDirectory, "$hash.bin")
+            val pending = File(oidcIssuersDirectory, "$hash.bin.pending")
             // Fail before touching the grant file if known-spaces.bin is transiently unreadable.
             val currentDir = loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
             val previousCiphertext = if (target.isFile) {
@@ -540,27 +543,81 @@ class EncryptedMultiIssuerOidcStore(
                     throw TokenStoreException("unreadable", isTransient = true)
                 }
             } else null
-            saveCanonicalLocked(canonical, data)
+            val previousDirectoryBytes = if (knownSpacesFile.isFile) {
+                try { knownSpacesFile.readBytes() } catch (_: IOException) {
+                    throw TokenStoreException("unreadable", isTransient = true)
+                }
+            } else null
+            var directoryWriteAttempted = false
             try {
+                saveCanonicalLocked(canonical, data)
+                val nextActiveOrgId = if (currentDir.activeIssuer == canonical) currentDir.activeOrganisationId else null
                 val nextDir = currentDir.copy(
                     activeIssuer = canonical,
+                    activeOrganisationId = nextActiveOrgId,
                     knownIssuers = currentDir.knownIssuers + canonical,
                 )
+                directoryWriteAttempted = true
                 saveKnownSpacesLocked(nextDir)
             } catch (error: TokenStoreException) {
-                // Roll back the just-written grant so failed sign-in never replaces Identity 1 or
-                // leaves an unactivated issuer eligible for switch/restore!
+                // Roll back BOTH the grant file (including post-rename fsync/permission failures!)
+                // and known-spaces.bin so a failed sign-in never replaces Identity 1 or leaves a
+                // brand-new issuer eligible for switch/restore. Surface unconfirmed rollbacks explicitly!
+                var rollbackConfirmed = true
                 if (previousCiphertext != null) {
-                    runCatching { writeRawAtomicLocked(target, previousCiphertext) }
+                    try {
+                        writeRawAtomicLocked(target, previousCiphertext)
+                    } catch (_: TokenStoreException) {
+                        rollbackConfirmed = false
+                    }
                 } else {
-                    val keyDestroyed = runCatching { issuerKeys(hash).destroy(); true }.getOrDefault(false)
+                    val keyDestroyed = try {
+                        issuerKeys(hash).destroy()
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
                     val markerDurable = if (!keyDestroyed) {
                         recordKeyRetireMarkerLocked(File(oidcIssuersDirectory, "$hash.key-retire"))
                     } else false
                     if (keyDestroyed || markerDurable) {
-                        runCatching { target.delete() }
+                        val targetDeleted = deleteFileStrict(target)
+                        val pendingDeleted = deleteFileStrict(pending)
+                        val dirSynced = try {
+                            if (oidcIssuersDirectory.exists()) syncDir(oidcIssuersDirectory)
+                            true
+                        } catch (_: IOException) {
+                            false
+                        }
+                        if (!keyDestroyed || !targetDeleted || !pendingDeleted || !dirSynced) {
+                            rollbackConfirmed = false
+                        }
+                    } else {
+                        rollbackConfirmed = false
                     }
-                    if (oidcIssuersDirectory.exists()) runCatching { syncDir(oidcIssuersDirectory) }
+                }
+                if (directoryWriteAttempted) {
+                    if (previousDirectoryBytes != null) {
+                        try {
+                            writeRawAtomicLocked(knownSpacesFile, previousDirectoryBytes)
+                        } catch (_: TokenStoreException) {
+                            rollbackConfirmed = false
+                        }
+                    } else {
+                        val dirDeleted = deleteFileStrict(knownSpacesFile)
+                        val parentSynced = try {
+                            knownSpacesFile.parentFile?.takeIf { it.exists() }?.let { syncDir(it) }
+                            true
+                        } catch (_: IOException) {
+                            false
+                        }
+                        if (!dirDeleted || !parentSynced) {
+                            rollbackConfirmed = false
+                        }
+                    }
+                }
+                if (!rollbackConfirmed) {
+                    throw TokenStoreException("saveAndActivate rollback unconfirmed", isTransient = true, rollbackUnconfirmed = true)
                 }
                 throw error
             }
@@ -754,9 +811,10 @@ class EncryptedMultiIssuerOidcStore(
         synchronized(lock) {
             val canonical = issuer?.let { OidcIssuerKey.canonicalize(it, loopback) }
             val current = loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
+            val nextActiveOrgId = if (current.activeIssuer == canonical) current.activeOrganisationId else null
             val nextIssuers = if (canonical != null) current.knownIssuers + canonical else current.knownIssuers
-            if (current.activeIssuer == canonical && current.knownIssuers == nextIssuers) return
-            saveKnownSpacesLocked(current.copy(activeIssuer = canonical, knownIssuers = nextIssuers))
+            if (current.activeIssuer == canonical && current.activeOrganisationId == nextActiveOrgId && current.knownIssuers == nextIssuers) return
+            saveKnownSpacesLocked(current.copy(activeIssuer = canonical, activeOrganisationId = nextActiveOrgId, knownIssuers = nextIssuers))
         }
     }
 
@@ -916,6 +974,15 @@ class EncryptedMultiIssuerOidcStore(
         if (sealed.size > MAX_BYTES) throw TokenStoreException("too large", isTransient = false)
         val parent = file.parentFile ?: throw TokenStoreException("unwritable", isTransient = true)
         writeRawAtomicLocked(file, sealed)
+    }
+
+    private fun deleteFileStrict(file: File): Boolean = try {
+        Files.deleteIfExists(file.toPath())
+        true
+    } catch (_: IOException) {
+        false
+    } catch (_: SecurityException) {
+        false
     }
 
     private fun writeRawAtomicLocked(file: File, bytes: ByteArray) {

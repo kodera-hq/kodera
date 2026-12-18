@@ -367,6 +367,10 @@ class VoiceCallSession private constructor(
     private var snapshotSeq = 0L
     private var activeCallId: String? = null
     private var activeMediaHandle: Any? = null
+    /** Generations whose `mediaEngine.connect()` is currently running on the serial media executor. */
+    private val connectInFlightGenerations = HashSet<Long>()
+    /** Stale-generation connects whose post-connect disconnect/camera-off failed (fail closed). */
+    private val failedStaleConnectGenerations = HashSet<Long>()
 
     /** Desired user mute choice, tracked independently of connection phase. */
     private var localMuted = false
@@ -560,11 +564,15 @@ class VoiceCallSession private constructor(
     fun leaveCallAsync(callId: String, onComplete: ((Boolean) -> Unit)?): Boolean {
         val prevCallId: String?
         val prevHandle: Any?
+        val leftGen: Long
+        val hadInFlightConnect: Boolean
         synchronized(lock) {
             if (closed || activeCallId != callId || (!snapshot.isActive && snapshot.phase != VoiceSessionPhase.ENDED)) {
                 return false
             }
             cancelPendingReconnectLocked()
+            leftGen = generation
+            hadInFlightConnect = leftGen in connectInFlightGenerations
             generation += 1
             connectionEpoch += 1
             localMuted = false
@@ -579,7 +587,7 @@ class VoiceCallSession private constructor(
             activeMediaHandle = null
             publishLocked(VoiceCallSnapshot())
         }
-        teardownHandleAsync(prevCallId, prevHandle, onComplete)
+        teardownHandleAsync(prevCallId, prevHandle, leftGen, hadInFlightConnect, onComplete)
         return true
     }
 
@@ -980,9 +988,13 @@ class VoiceCallSession private constructor(
     fun leaveAsync(onComplete: ((Boolean) -> Unit)?): Boolean {
         val prevCallId: String?
         val prevHandle: Any?
+        val leftGen: Long
+        val hadInFlightConnect: Boolean
         synchronized(lock) {
             if (!snapshot.isActive && snapshot.phase != VoiceSessionPhase.ENDED) return false
             cancelPendingReconnectLocked()
+            leftGen = generation
+            hadInFlightConnect = leftGen in connectInFlightGenerations
             generation += 1
             connectionEpoch += 1
             localMuted = false
@@ -997,7 +1009,7 @@ class VoiceCallSession private constructor(
             activeMediaHandle = null
             publishLocked(VoiceCallSnapshot())
         }
-        teardownHandleAsync(prevCallId, prevHandle, onComplete)
+        teardownHandleAsync(prevCallId, prevHandle, leftGen, hadInFlightConnect, onComplete)
         return true
     }
 
@@ -1008,15 +1020,19 @@ class VoiceCallSession private constructor(
 
     /**
      * Tears down the active voice/video session and invokes [onComplete] ONLY AFTER Telecom/FGS
-     * end AND serial [mediaExecutor] camera shutdown + room disconnect have completed.
-     * Passes `true` when media teardown completed cleanly, or `false` (fail closed) if scheduling
-     * media teardown was rejected while a live handle existed.
+     * end AND serial [mediaExecutor] camera shutdown + room disconnect (including any in-flight
+     * connect cleanup!) have completed.
+     * Passes `true` when media teardown completed cleanly, or `false` (fail closed) on error or rejection.
      */
     fun disconnectForSessionEndAsync(onComplete: ((Boolean) -> Unit)?) {
         val prevCallId: String?
         val prevHandle: Any?
+        val leftGen: Long
+        val hadInFlightConnect: Boolean
         synchronized(lock) {
             cancelPendingReconnectLocked()
+            leftGen = generation
+            hadInFlightConnect = leftGen in connectInFlightGenerations
             generation += 1
             connectionEpoch += 1
             localMuted = false
@@ -1033,7 +1049,7 @@ class VoiceCallSession private constructor(
                 publishLocked(VoiceCallSnapshot())
             }
         }
-        teardownHandleAsync(prevCallId, prevHandle, onComplete)
+        teardownHandleAsync(prevCallId, prevHandle, leftGen, hadInFlightConnect, onComplete)
     }
 
     override fun close() {
@@ -1283,6 +1299,7 @@ class VoiceCallSession private constructor(
         // permission revocations delivered during connect() supersede the grant and are never overwritten.
         synchronized(lock) {
             if (closed || generation != gen || !snapshot.isActive) return
+            connectInFlightGenerations += gen
             authoritativeListenOnly = grant.listenOnly
             if (grant.listenOnly) {
                 desiredCameraOn = false
@@ -1301,36 +1318,54 @@ class VoiceCallSession private constructor(
 
         // P0 #1 & #2: Always connect with publishMicrophone = false; never capture mic audio
         // before state reconciliation runs on the serial media executor.
-        val connectResult = try {
-            mediaEngine.connect(grant, publishMicrophone = false, callbacks = callbacks)
-        } catch (_: Exception) {
-            if (!isCurrentGeneration(gen)) return
-            if (isReconnect) {
-                scheduleReconnectOrGiveUp(gen, callId, target, VoiceCallProblem.CONNECTION_LOST, null)
-            } else {
-                endWithProblem(gen, callId, target, VoiceCallProblem.CONNECTION_LOST, null)
+        val handle = try {
+            val connectResult = try {
+                mediaEngine.connect(grant, publishMicrophone = false, callbacks = callbacks)
+            } catch (_: Exception) {
+                if (!isCurrentGeneration(gen)) return
+                if (isReconnect) {
+                    scheduleReconnectOrGiveUp(gen, callId, target, VoiceCallProblem.CONNECTION_LOST, null)
+                } else {
+                    endWithProblem(gen, callId, target, VoiceCallProblem.CONNECTION_LOST, null)
+                }
+                return
             }
-            return
-        }
 
-        val handle = connectResult.handle
-        handleBox[0] = handle
+            val createdHandle = connectResult.handle
+            handleBox[0] = createdHandle
 
-        // Check if user left, switched rooms, or a terminal remote disconnect (REMOVED/ROOM_CLOSED/ELSEWHERE)
-        // incremented generation WHILE connect() was running!
-        val accepted = synchronized(lock) {
-            if (closed || generation != gen || !snapshot.isActive) {
-                false
-            } else {
-                connectionEpoch += 1
-                activeMediaHandle = handle
-                publishLocked(snapshot.copy(connectionEpoch = connectionEpoch))
-                true
+            // Check if user left, switched rooms, or a terminal remote disconnect (REMOVED/ROOM_CLOSED/ELSEWHERE)
+            // incremented generation WHILE connect() was running!
+            val accepted = synchronized(lock) {
+                if (closed || generation != gen || !snapshot.isActive) {
+                    false
+                } else {
+                    connectionEpoch += 1
+                    activeMediaHandle = createdHandle
+                    publishLocked(snapshot.copy(connectionEpoch = connectionEpoch))
+                    true
+                }
             }
-        }
-        if (!accepted) {
-            runCatching { mediaEngine.disconnect(handle) }
-            return
+            if (!accepted) {
+                val disconnectedCleanly = try {
+                    val cameraOffOk = try {
+                        mediaEngine.setCameraEnabled(createdHandle, false, VoiceCameraFacing.FRONT)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    mediaEngine.disconnect(createdHandle)
+                    cameraOffOk
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!disconnectedCleanly) {
+                    synchronized(lock) { failedStaleConnectGenerations += gen }
+                }
+                return
+            }
+            createdHandle
+        } finally {
+            synchronized(lock) { connectInFlightGenerations -= gen }
         }
 
         reconcileMediaState(
@@ -1870,7 +1905,13 @@ class VoiceCallSession private constructor(
         }
     }
 
-    private fun teardownHandleAsync(callId: String?, handle: Any?, onComplete: ((Boolean) -> Unit)? = null) {
+    private fun teardownHandleAsync(
+        callId: String?,
+        handle: Any?,
+        leftGeneration: Long? = null,
+        hadInFlightConnect: Boolean = false,
+        onComplete: ((Boolean) -> Unit)? = null,
+    ) {
         if (callId != null) {
             runCatching { systemBridge.setVoiceRoomVideoActive(callId, false) }
             runCatching { systemBridge.endVoiceRoomCall(callId) }
@@ -1893,6 +1934,12 @@ class VoiceCallSession private constructor(
                                 teardownSucceeded = false
                             }
                         }
+                        if (leftGeneration != null) {
+                            val staleConnectFailed = synchronized(lock) {
+                                failedStaleConnectGenerations.remove(leftGeneration)
+                            }
+                            if (staleConnectFailed) teardownSucceeded = false
+                        }
                     } finally {
                         onComplete?.let { cb -> runCatching { cb(teardownSucceeded) } }
                     }
@@ -1900,8 +1947,8 @@ class VoiceCallSession private constructor(
                 true
             }.getOrDefault(false)
             if (!submitted) {
-                // Fail closed when a live handle exists and media teardown could not be scheduled.
-                onComplete?.let { cb -> runCatching { cb(handle == null) } }
+                // Fail closed when a live handle or in-flight connect exists and teardown could not be scheduled.
+                onComplete?.let { cb -> runCatching { cb(handle == null && !hadInFlightConnect) } }
             }
         }
     }

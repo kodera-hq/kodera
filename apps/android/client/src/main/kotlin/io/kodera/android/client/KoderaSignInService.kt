@@ -160,9 +160,16 @@ class KoderaSignInService private constructor(
 
     override fun currentGlobalRetirementGeneration(): Long = globalRetirementGeneration.get()
 
-    override fun beginGlobalSignOut() {
-        // Strictly lock-free so callers on the main thread never block on storage I/O holding [lock].
+    override fun beginGlobalSignOut(retiringOwner: AcceptedOwner?) {
+        // Strictly lock-free Dekker barrier: bump retirement generation first, then retire any
+        // published owner other than [retiringOwner] so concurrent publishers either observe the
+        // bumped generation before/after volatile publish or see candidateOwner.isRetired and
+        // immediately roll back, while [retiringOwner] can still finish its own sign-out revocations!
         globalRetirementGeneration.incrementAndGet()
+        val current = acceptedOwner
+        if (current != null && current !== retiringOwner) {
+            current.retire()
+        }
     }
 
     override fun cancelRunningAuthorization() {
@@ -238,6 +245,9 @@ class KoderaSignInService private constructor(
             }
             // Dropped, never revoked: see the revocation policy above.
             if (grant.issuer != admitted.issuer) throw SignInException(SignInFailure.REFUSED)
+            // Resolve subject BEFORE entering the commit lock / persistence section so a slow or
+            // racing authenticatedSubject() call can NEVER bypass global retirement fencing.
+            val resolvedSub = runCatching { backend.authenticatedSubject(grant) }.getOrNull()
             val accepted = if (multi != null) {
                 // Serialize commit with any in-flight refresh on the previous issuer (strict lock
                 // order: refreshing -> lock) so a rotated Keycloak refresh token is persisted to
@@ -255,31 +265,49 @@ class KoderaSignInService private constructor(
                         if (admittedCanonical != null && admittedCanonical in pendingRetireIssuers) {
                             return@synchronized null
                         }
+                        fun rollbackRacedMultiWriteLocked() {
+                            try {
+                                multi.wipe(admitted.issuer)
+                                if (admittedCanonical != null) pendingRetireIssuers.remove(admittedCanonical)
+                            } catch (_: TokenStoreException) {
+                                if (admittedCanonical != null) pendingRetireIssuers += admittedCanonical
+                            }
+                        }
                         try {
                             persistAndActivate(grant)
                             if (globalRetirementGeneration.get() != startedGlobalRetirement) {
-                                // Global sign-out began while storage commit was in flight: immediately
-                                // wipe the just-written grant and fence it in pendingRetireIssuers if wipe fails!
-                                try {
-                                    multi.wipe(admitted.issuer)
-                                    if (admittedCanonical != null) pendingRetireIssuers.remove(admittedCanonical)
-                                } catch (_: TokenStoreException) {
-                                    if (admittedCanonical != null) pendingRetireIssuers += admittedCanonical
-                                }
+                                rollbackRacedMultiWriteLocked()
                                 throw SignInException(SignInFailure.CANCELLED)
                             }
-                            attemptStored = true
+                            val nextGen = generation + 1
+                            val candidateOwner = AcceptedOwner(Session(admitted.issuer, admitted.realm), this, nextGen, resolvedSub)
                             // Retire prior in-memory owner without wiping its stored per-issuer grant
                             // and WITHOUT clearing unrelated pendingRetireIssuers.
-                            acceptedOwner?.retire()
+                            val priorOwner = acceptedOwner
+                            acceptedOwner = candidateOwner
+                            // Post-publish Dekker check: if global sign-out raced right across publish,
+                            // immediately retire/unpublish candidateOwner and roll back the written grant!
+                            if (candidateOwner.isRetired || globalRetirementGeneration.get() != startedGlobalRetirement) {
+                                candidateOwner.retire()
+                                if (acceptedOwner === candidateOwner) acceptedOwner = null
+                                priorOwner?.retire()
+                                this.grant = null
+                                this.admitted = null
+                                rollbackRacedMultiWriteLocked()
+                                throw SignInException(SignInFailure.CANCELLED)
+                            }
+                            priorOwner?.retire()
+                            attemptStored = true
                             signOutDetachedOwner = null
                             recoveryRevokedOwner = null
-                            generation++
+                            generation = nextGen
                             this.grant = grant
                             this.admitted = admitted
-                            val resolvedSub = runCatching { backend.authenticatedSubject(grant) }.getOrNull()
-                            AcceptedOwner(Session(admitted.issuer, admitted.realm), this, generation, resolvedSub).also { acceptedOwner = it }
-                        } catch (_: TokenStoreException) {
+                            candidateOwner
+                        } catch (error: TokenStoreException) {
+                            if (error.rollbackUnconfirmed && admittedCanonical != null) {
+                                pendingRetireIssuers += admittedCanonical
+                            }
                             // Do not disturb any already-held sibling issuer on storage error.
                             null
                         }
@@ -298,12 +326,19 @@ class KoderaSignInService private constructor(
                             wipeLocal(SessionEndCause.EXPLICIT_SIGN_OUT)
                             throw SignInException(SignInFailure.CANCELLED)
                         }
+                        val candidateOwner = AcceptedOwner(Session(admitted.issuer, admitted.realm), this, generation, resolvedSub)
+                        acceptedOwner = candidateOwner
+                        if (candidateOwner.isRetired || globalRetirementGeneration.get() != startedGlobalRetirement) {
+                            candidateOwner.retire()
+                            if (acceptedOwner === candidateOwner) acceptedOwner = null
+                            wipeLocal(SessionEndCause.EXPLICIT_SIGN_OUT)
+                            throw SignInException(SignInFailure.CANCELLED)
+                        }
                         attemptStored = true
                         this.grant = grant
                         this.admitted = admitted
                         leftover = false // the stored copy is now this session's
-                        val resolvedSub = runCatching { backend.authenticatedSubject(grant) }.getOrNull()
-                        AcceptedOwner(Session(admitted.issuer, admitted.realm), this, generation, resolvedSub).also { acceptedOwner = it }
+                        candidateOwner
                     } catch (_: TokenStoreException) {
                         // Nothing was held, so no session ends here.
                         wipeLocal(SessionEndCause.OTHER)
@@ -533,6 +568,9 @@ class KoderaSignInService private constructor(
                     runCatching { multi.wipe(targetCanonical) }
                     return@synchronized null
                 }
+                val restoredGrant = StoredGrant(envelope.first, envelope.second)
+                // Resolve subject BEFORE active-issuer pointer mutation and final retirement check.
+                val resolvedSub = runCatching { backend.authenticatedSubject(restoredGrant) }.getOrNull()
                 if (globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                     return@synchronized null
                 }
@@ -541,16 +579,29 @@ class KoderaSignInService private constructor(
                 } catch (_: TokenStoreException) {
                     return@synchronized null
                 }
+                if (globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
+                    return@synchronized null
+                }
+                val nextGen = generation + 1
+                val candidateOwner = AcceptedOwner(Session(restored.issuer, restored.realm), this, nextGen, resolvedSub)
+                acceptedOwner = candidateOwner
+                // Post-publish Dekker check: never expose an active owner if global sign-out raced publish!
+                if (candidateOwner.isRetired || globalRetirementGeneration.get() != startedGlobalRetirement) {
+                    candidateOwner.retire()
+                    if (acceptedOwner === candidateOwner) acceptedOwner = null
+                    currentOwner?.retire()
+                    grant = null
+                    admitted = null
+                    return@synchronized null
+                }
                 currentOwner?.retire()
                 signOutDetachedOwner = null
                 recoveryRevokedOwner = null
-                generation++
-                val restoredGrant = StoredGrant(envelope.first, envelope.second)
+                generation = nextGen
                 grant = restoredGrant
                 admitted = restored
                 // Do NOT clear pendingRetireIssuers when activating a sibling issuer!
-                val resolvedSub = runCatching { backend.authenticatedSubject(restoredGrant) }.getOrNull()
-                AcceptedOwner(Session(restored.issuer, restored.realm), this, generation, resolvedSub).also { acceptedOwner = it }
+                candidateOwner
             }
         }
     }
@@ -754,8 +805,13 @@ class KoderaSignInService private constructor(
                 }
             }
         }
+        // Resolve subject BEFORE acquiring commit lock / persisting rotated grant so a slow or
+        // racing authenticatedSubject() call can NEVER slip past global retirement fencing.
+        val refreshedSub = if (fresh.grant != current) {
+            runCatching { backend.authenticatedSubject(fresh.grant) }.getOrNull()
+        } else null
         synchronized(lock) {
-            if (!owns(owner) || generation != started || globalRetirementGeneration.get() != startedGlobalRetirement) {
+            if (!owns(owner) || owner.isRetired || generation != started || globalRetirementGeneration.get() != startedGlobalRetirement) {
                 fresh.takeIdToken()
                 throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
             }
@@ -763,15 +819,7 @@ class KoderaSignInService private constructor(
                 fresh.takeIdToken()
                 return OwnerRefresh(AccessToken(fresh.accessToken, started), null, owner)
             }
-            try { if (signOutDetachedOwner !== owner) persist(fresh.grant) } catch (_: TokenStoreException) {
-                fresh.takeIdToken()
-                wipeLocal(SessionEndCause.OTHER)
-                throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
-            }
-            if (globalRetirementGeneration.get() != startedGlobalRetirement) {
-                // Global sign-out began while rotated grant write was in flight: wipe immediately so
-                // the rotated grant cannot survive as eligible for restore!
-                fresh.takeIdToken()
+            fun rollbackRacedRefreshWriteLocked() {
                 val multi = multiIssuerStore
                 val currentCanon = canonicalIssuerOrNull(fresh.grant.issuer)
                 if (multi != null) {
@@ -784,10 +832,29 @@ class KoderaSignInService private constructor(
                 } else {
                     try { checkNotNull(store).wipe() } catch (_: TokenStoreException) { leftover = true }
                 }
+            }
+            try { if (signOutDetachedOwner !== owner) persist(fresh.grant) } catch (_: TokenStoreException) {
+                fresh.takeIdToken()
+                wipeLocal(SessionEndCause.OTHER)
+                throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
+            }
+            if (owner.isRetired || globalRetirementGeneration.get() != startedGlobalRetirement) {
+                fresh.takeIdToken()
+                rollbackRacedRefreshWriteLocked()
                 throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
             }
             grant = fresh.grant
-            owner.cachedSubject = runCatching { backend.authenticatedSubject(fresh.grant) }.getOrNull() ?: owner.cachedSubject
+            if (refreshedSub != null) owner.cachedSubject = refreshedSub
+            // Post-publish Dekker re-check: if global sign-out raced across state update, roll back!
+            if (owner.isRetired || globalRetirementGeneration.get() != startedGlobalRetirement) {
+                fresh.takeIdToken()
+                owner.retire()
+                if (acceptedOwner === owner) acceptedOwner = null
+                grant = null
+                admitted = null
+                rollbackRacedRefreshWriteLocked()
+                throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
+            }
             return OwnerRefresh(AccessToken(fresh.accessToken, started), fresh, owner)
         }
     }

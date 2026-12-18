@@ -1294,4 +1294,69 @@ class VoiceCallSessionTests {
             endedCalls += callId
         }
     }
+
+    @Test
+    fun leaveAndSessionEndDuringInFlightConnectPropagateStaleDisconnectFailure() {
+        for (mode in listOf("EXPLICIT_LEAVE", "PIP_LEAVE_CALL", "SESSION_END")) {
+            val connectEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseConnect = java.util.concurrent.CountDownLatch(1)
+            val disconnectAttempted = java.util.concurrent.atomic.AtomicInteger(0)
+            val mediaEngine = object : VoiceMediaEngine {
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks): VoiceMediaConnectResult {
+                    connectEntered.countDown()
+                    assertTrue(releaseConnect.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    return VoiceMediaConnectResult(handle = Any(), microphonePublished = false)
+                }
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) {
+                    disconnectAttempted.incrementAndGet()
+                    throw IllegalStateException("stale connect disconnect boom")
+                }
+            }
+            val bridge = FakeVoiceBridge()
+            val grant = RoomGrant("wss://livekit.kodera.test", "lk-tok", listenOnly = false)
+            val session = VoiceCallSession(
+                grantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+                mediaEngine = mediaEngine,
+                systemBridge = bridge,
+                workerExecutor = java.util.concurrent.Executor { it.run() },
+                callIdGenerator = { "call-in-flight-$mode" },
+            )
+            try {
+                session.join(
+                    VoiceCallTarget(
+                        organisationId = "11111111-1111-4111-8111-111111111111",
+                        channelId = "vc-1",
+                        channelName = "Voice Room",
+                        matrixRoomId = "!room:kodera.test",
+                        isConfidential = false,
+                    )
+                )
+                assertTrue("connect() entered on media thread", connectEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                val outcomeLatch = java.util.concurrent.CountDownLatch(1)
+                val outcome = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
+                when (mode) {
+                    "EXPLICIT_LEAVE" -> assertTrue(session.leaveAsync { ok -> outcome.set(ok); outcomeLatch.countDown() })
+                    "PIP_LEAVE_CALL" -> assertTrue(
+                        session.leaveCallAsync("call-in-flight-$mode") { ok -> outcome.set(ok); outcomeLatch.countDown() }
+                    )
+                    "SESSION_END" -> session.disconnectForSessionEndAsync { ok -> outcome.set(ok); outcomeLatch.countDown() }
+                }
+                // Callback MUST NOT fire before in-flight connect() finishes and attempts disconnect!
+                assertEquals(1L, outcomeLatch.count)
+                releaseConnect.countDown()
+                assertTrue("Teardown callback fires after stale connect cleanup", outcomeLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(1, disconnectAttempted.get())
+                assertEquals(
+                    "Mode $mode MUST report false (fail closed) when stale connect disconnect throws",
+                    false,
+                    outcome.get(),
+                )
+            } finally {
+                releaseConnect.countDown()
+                session.close()
+            }
+        }
+    }
 }

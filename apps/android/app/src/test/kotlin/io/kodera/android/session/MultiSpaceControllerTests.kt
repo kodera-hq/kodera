@@ -2091,7 +2091,8 @@ class MultiSpaceControllerTests {
 
             // Inject transient wipe failure on Beta during dedicated signOutWorkspace:
             // service.signOutIssuer(issuerBeta) retires Beta's owner even though disk delete returns false.
-            // Controller MUST reconcile away from retired Beta to healthy Community while keeping session_not_wiped visible!
+            // Controller MUST reconcile away from retired Beta to healthy Community while keeping BOTH
+            // signOutFinishing banner AND workspaceSignOutNotice visible in the signed-in sibling shell!
             failBetaWipe = true
             controller.signOutWorkspace(orgBeta.id, issuerBeta)
             assertEquals(
@@ -2099,14 +2100,29 @@ class MultiSpaceControllerTests {
                 issuerCommunity,
                 (controller.phase as SessionPhase.SignedIn).session.issuer,
             )
+            assertTrue("Signed-in sibling shell shows signOutFinishing Retry banner", controller.signOutFinishing)
+            assertEquals(
+                "Signed-in sibling shell keeps workspaceSignOutNotice visible after entering sibling",
+                io.kodera.android.R.string.session_not_wiped,
+                controller.workspaceSignOutNotice,
+            )
             assertEquals(
                 "Failed deletion notice remains visible after sibling fallback",
                 io.kodera.android.R.string.session_not_wiped,
                 controller.notice,
             )
 
-            // Also verify inactive space sign-out tracks pendingSpaceTransitionCallbacks cleanly without desyncing active Community.
+            // R5-05: Once storage recovers, tapping Retry (retrySignOuts) from the signed-in sibling shell
+            // MUST re-invoke signOutIssuer(issuerBeta), wipe Beta's grant, and clear the warning!
             failBetaWipe = false
+            controller.retrySignOuts()
+            assertFalse("Beta grant wiped after Retry", delegate.hasStoredGrant(issuerBeta))
+            assertTrue("Active sibling Community grant intact after Retry", delegate.hasStoredGrant(issuerCommunity))
+            assertFalse("signOutFinishing cleared after Retry succeeds", controller.signOutFinishing)
+            assertNull("workspaceSignOutNotice cleared after Retry succeeds", controller.workspaceSignOutNotice)
+            assertNull("notice cleared after Retry succeeds", controller.notice)
+
+            // Also verify inactive space sign-out tracks pendingSpaceTransitionCallbacks cleanly without desyncing active Community.
             controller.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
             controller.requestSwitchSpace(controller.knownSpaces.first { it.organisationId == orgCommunity.id })
             assertEquals(issuerCommunity, (controller.phase as SessionPhase.SignedIn).session.issuer)
@@ -2362,12 +2378,13 @@ class MultiSpaceControllerTests {
             mainArrived.set(null)
             org.junit.Assert.fail("Timed out waiting for $description")
         }
+        val testMainThread = Thread.currentThread()
         val controller = SessionController(
             deployment = Deployment(null, config, coreOrigin, null, null),
             backend = null,
             service = service,
             main = mainExec,
-            onMainThread = { true },
+            onMainThread = { Thread.currentThread() === testMainThread },
             workers = immediate,
             fetchMember = {
                 val activeIssuer = service.captureAcceptedOwner()?.session?.issuer
@@ -2421,9 +2438,181 @@ class MultiSpaceControllerTests {
                 (controller.phase as? SessionPhase.SignedIn)?.session?.issuer == issuerBeta
             }
             assertEquals(1, disconnectCount.get())
+
+            // Part B: Real PiP leave (`leaveVoiceChannelForCall(callId)`) MUST also share the teardown barrier!
+            val pipDisconnectEntered = java.util.concurrent.CountDownLatch(1)
+            val allowPipDisconnect = java.util.concurrent.CountDownLatch(1)
+            val pipBridge = object : io.kodera.android.client.VoiceSystemCallBridge {
+                @Volatile var activeCallId: String? = null
+                override fun startOutgoingVoiceRoomCall(
+                    callId: String,
+                    channelName: String,
+                    onHeld: () -> Unit,
+                    onUnhold: () -> Unit,
+                    onMuteFromSystem: (Boolean) -> Unit,
+                    onRouteChanged: (io.kodera.android.client.VoiceAudioRoute, Set<io.kodera.android.client.VoiceAudioRoute>) -> Unit,
+                    onEndedFromSystem: () -> Unit,
+                    onFailedFromSystem: () -> Unit,
+                ) { activeCallId = callId }
+                override fun markVoiceRoomCallActive(callId: String) = Unit
+                override fun setVoiceRoomAudioRoute(callId: String, route: io.kodera.android.client.VoiceAudioRoute) = Unit
+                override fun endVoiceRoomCall(callId: String) = Unit
+            }
+            val pipMediaEngine = object : VoiceMediaEngine {
+                val disconnects = java.util.concurrent.atomic.AtomicInteger(0)
+                override fun connect(grant: RoomGrant, publishMicrophone: Boolean, callbacks: VoiceMediaCallbacks) =
+                    VoiceMediaConnectResult(handle = Any(), microphonePublished = true)
+                override fun setMicrophoneEnabled(handle: Any, enabled: Boolean): Boolean = true
+                override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+                override fun disconnect(handle: Any) {
+                    pipDisconnectEntered.countDown()
+                    allowPipDisconnect.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    disconnects.incrementAndGet()
+                }
+            }
+            val pipStore = InMemoryOidcSessionStore()
+            val pipService = KoderaSignInService(config, pipStore, TestBackend())
+            val pipController = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = pipService,
+                main = mainExec,
+                onMainThread = { Thread.currentThread() === testMainThread },
+                workers = immediate,
+                fetchMember = {
+                    val activeIssuer = pipService.captureAcceptedOwner()?.session?.issuer
+                    val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
+                    MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+                },
+                fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                voiceMediaEngine = pipMediaEngine,
+                voiceSystemCallBridge = pipBridge,
+                voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
+            )
+            try {
+                pipController.onForeground()
+                pipController.start()
+                drainMain()
+                pipController.signIn(issuerCommunity, orgCommunity.id, orgCommunity.slug)
+                drainMain()
+                pipController.signInAdditionalSpace(issuerBeta, orgBeta.id, orgBeta.slug)
+                drainMain()
+                val pComm = pipController.knownSpaces.first { it.organisationId == orgCommunity.id }
+                val pBeta = pipController.knownSpaces.first { it.organisationId == orgBeta.id }
+                pipController.requestSwitchSpace(pComm)
+                drainMain()
+                pipController.enterVoiceChannel(voiceChan, orgCommunity.id, microphoneDenied = false)
+                awaitMainCondition("PiP voice call connected") {
+                    pipController.voiceCallSnapshot.isActive && pipController.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED
+                }
+                val liveCallId = checkNotNull(pipBridge.activeCallId)
+                pipController.leaveVoiceChannelForCall(liveCallId)
+                assertTrue("PiP async disconnect started", pipDisconnectEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                pipController.requestSwitchSpace(pBeta)
+                drainMain()
+                assertEquals(
+                    "Target space waits for PiP leave media teardown barrier",
+                    issuerCommunity,
+                    (pipController.phase as SessionPhase.SignedIn).session.issuer,
+                )
+                assertEquals(0, pipMediaEngine.disconnects.get())
+                allowPipDisconnect.countDown()
+                awaitMainCondition("Beta activation after PiP leave teardown") {
+                    (pipController.phase as? SessionPhase.SignedIn)?.session?.issuer == issuerBeta
+                }
+                assertEquals(1, pipMediaEngine.disconnects.get())
+            } finally {
+                allowPipDisconnect.countDown()
+                pipController.close()
+            }
         } finally {
             allowDisconnectFinish.countDown()
             controller.close()
+        }
+    }
+
+    @Test fun duplicateOrgIdAcrossIssuersColdRecoveryNeverResurrectsTombstonedOrg() {
+        val sharedOrgId = "99999999-9999-4999-8999-999999999999"
+        val commDupOrg = MemberOrganisation(sharedOrgId, "comm-dup", "Comm Dup", "community", "member", "active")
+        val betaDupOrg = MemberOrganisation(sharedOrgId, "beta-dup", "Beta Dup", "beta-sa", "member", "active")
+        val root = Files.createTempDirectory("kodera-dup-org-tombstone").toFile()
+        val sessionDir = SessionStorage.sessionDirectory(root)
+        val oidcKeys = HashMap<String, SoftwareKeys>()
+        val store = EncryptedMultiIssuerOidcStore(
+            oidcIssuersDirectory = SessionStorage.oidcIssuersDirectory(root),
+            issuerKeys = { h -> oidcKeys.getOrPut(h) { SoftwareKeys() } },
+            knownSpacesFile = SessionStorage.knownSpacesFile(root),
+            knownSpacesKeys = SoftwareKeys(),
+        )
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val immediate = Executor { it.run() }
+
+        try {
+            // Session 1: Sign into Community (commDupOrg + orgSharedAcme), sign out of commDupOrg -> tombstoned on Community.
+            // Then sign into Beta (betaDupOrg with the SAME orgId!) so Beta sets activeOrganisationId = sharedOrgId.
+            val s1 = KoderaSignInService(config, store, TestBackend())
+            val c1 = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = s1,
+                main = immediate,
+                onMainThread = { true },
+                workers = immediate,
+                fetchMember = {
+                    val activeIssuer = s1.captureAcceptedOwner()?.session?.issuer
+                    val orgs = if (activeIssuer == issuerBeta) listOf(betaDupOrg) else listOf(commDupOrg, orgSharedAcme)
+                    MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
+                },
+                fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                sessionStateDir = sessionDir,
+            )
+            c1.onForeground()
+            c1.start()
+            c1.signIn(issuerCommunity, sharedOrgId, commDupOrg.slug)
+            c1.signOutWorkspace(sharedOrgId, issuerCommunity)
+            assertTrue("$issuerCommunity|$sharedOrgId" in store.loadKnownSpaces().signedOutSpaceKeys)
+            c1.signInAdditionalSpace(issuerBeta, sharedOrgId, betaDupOrg.slug)
+            assertEquals(sharedOrgId, store.loadKnownSpaces().activeOrganisationId)
+            c1.close()
+
+            // Simulate switching activeIssuer back to Community at store layer (or cold restore picking Community
+            // even with a stale activeOrganisationId pointing to sharedOrgId!):
+            store.setActiveIssuer(issuerCommunity)
+            assertNull("setActiveIssuer across issuers clears stale activeOrganisationId", store.loadKnownSpaces().activeOrganisationId)
+            // Even if disk somehow carried a stale activeOrganisationId == sharedOrgId for Community,
+            // cold restore MUST reject tombstoned automatic preference and land on orgSharedAcme!
+            store.saveKnownSpaces(
+                store.loadKnownSpaces().copy(
+                    activeIssuer = issuerCommunity,
+                    activeOrganisationId = sharedOrgId,
+                )
+            )
+            val s2 = KoderaSignInService(config, store, TestBackend())
+            val c2 = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = s2,
+                main = immediate,
+                onMainThread = { true },
+                workers = immediate,
+                fetchMember = {
+                    MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", listOf(commDupOrg, orgSharedAcme)))
+                },
+                fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
+                sessionStateDir = sessionDir,
+            )
+            c2.onForeground()
+            c2.start()
+            assertEquals(
+                "Cold recovery MUST NOT resurrect tombstoned duplicate orgId on Community",
+                orgSharedAcme.id,
+                (c2.workspace as WorkspaceViewState.Loaded).snapshot.organisationId,
+            )
+            assertFalse("Tombstoned commDupOrg stays excluded from knownSpaces", c2.knownSpaces.any { it.issuer == issuerCommunity && it.organisationId == sharedOrgId })
+            c2.close()
+        } finally {
+            root.deleteRecursively()
         }
     }
 
