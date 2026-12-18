@@ -7,13 +7,15 @@ import KoderaDomain
 struct ChannelConversationScope: Equatable, Hashable, Identifiable, Sendable {
     let organisationId: String
     let channelId: String
+    let directRoomId: String?
     let channelName: String
     let channelTopic: String
     let kind: WorkspaceChannelKind
     let isConfidential: Bool?
     let roomState: WorkspaceChannelRoomState
 
-    var id: String { "\(organisationId):\(channelId)" }
+    var isDirectMessage: Bool { directRoomId != nil }
+    var id: String { "\(organisationId):\(directRoomId ?? channelId)" }
 
     init?(organisationId: String, channel: WorkspaceChannel) {
         guard TrustPolicy.canonicalNonNilUUID(organisationId),
@@ -23,11 +25,28 @@ struct ChannelConversationScope: Equatable, Hashable, Identifiable, Sendable {
         }
         self.organisationId = organisationId
         self.channelId = channel.id
+        self.directRoomId = nil
         self.channelName = channel.name
         self.channelTopic = channel.topic
         self.kind = channel.kind
         self.roomState = channel.roomState
         self.isConfidential = channel.isConfidential
+    }
+
+    init?(organisationId: String, directRoomId: String, title: String, isConfidential: Bool? = false) {
+        guard TrustPolicy.canonicalNonNilUUID(organisationId),
+              DirectConversations.isMatrixRoomId(directRoomId) else {
+            return nil
+        }
+        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.organisationId = organisationId
+        self.channelId = directRoomId
+        self.directRoomId = directRoomId
+        self.channelName = cleaned.isEmpty ? directRoomId : cleaned
+        self.channelTopic = ""
+        self.kind = .text
+        self.roomState = .ready
+        self.isConfidential = isConfidential
     }
 }
 
@@ -63,6 +82,10 @@ final class ChannelConversationModel: ObservableObject {
     private let onMessagesChanged: () -> Void
     private var reducer: MatrixTimelineReducer
     @Published private var roomId: String?
+    var loadedRoomId: String? { roomId }
+    @Published private(set) var inFlightUploadAttachmentId: String?
+    private var activeUploadTask: Task<Void, Never>?
+    var canCancelInFlightUpload: Bool { inFlightUploadAttachmentId != nil && !fence.isInvalidated }
     private var requiresFullSync = false
     private var sinceToken: String?
     /// Every send not confirmed yet (sending or failed), with what Try again needs.
@@ -444,11 +467,19 @@ final class ChannelConversationModel: ObservableObject {
         loadFailed = false
         defer { isSyncing = false }
         do {
-            let bootstrapped = try await transport.bootstrapRoom(
-                organisationId: scope.organisationId,
-                channelId: scope.channelId,
-                allowsInteractiveFallback: allowsInteractiveFallback
-            )
+            let bootstrapped: (roomId: String, initialBatch: MatrixSyncBatch)
+            if let dmRoomId = scope.directRoomId {
+                bootstrapped = try await transport.bootstrapDirectRoom(
+                    roomId: dmRoomId,
+                    allowsInteractiveFallback: allowsInteractiveFallback
+                )
+            } else {
+                bootstrapped = try await transport.bootstrapRoom(
+                    organisationId: scope.organisationId,
+                    channelId: scope.channelId,
+                    allowsInteractiveFallback: allowsInteractiveFallback
+                )
+            }
             guard !fence.isInvalidated, !Task.isCancelled else { return false }
             if reducer.ownUserId != transport.ownUserId {
                 reducer = MatrixTimelineReducer(ownUserId: transport.ownUserId)
@@ -598,6 +629,59 @@ final class ChannelConversationModel: ObservableObject {
     func removeStagedAttachment(at index: Int) {
         guard stagedAttachments.indices.contains(index) else { return }
         stagedAttachments.remove(at: index)
+    }
+
+    /// Cancels strictly an in-flight, uncompleted upload ticket (never calling DELETE on a completed attachment).
+    func cancelInFlightUpload() {
+        guard !fence.isInvalidated, let ticketId = inFlightUploadAttachmentId, let transport else { return }
+        inFlightUploadAttachmentId = nil
+        let orgId = scope.organisationId
+        launchFencedTask {
+            try? await transport.cancelAttachmentUpload(organisationId: orgId, attachmentId: ticketId)
+        }
+    }
+
+    /// Resolves short-lived download metadata for an ordinary attachment in this conversation.
+    func resolveAttachmentDownload(attachmentId: String) async throws -> AttachmentDownloadResolution {
+        guard !fence.isInvalidated, isConfidential == false, let transport else {
+            throw MatrixClientFailure.plaintextForbidden
+        }
+        return try await transport.resolveAttachmentDownload(
+            organisationId: scope.organisationId,
+            attachmentId: attachmentId
+        )
+    }
+
+    /// Downloads bounded, SHA-256-verified ordinary attachment bytes.
+    func downloadAttachmentBytes(
+        resolution: AttachmentDownloadResolution,
+        expectedSha256: String? = nil,
+        expectedSizeBytes: Int? = nil
+    ) async throws -> Data {
+        guard !fence.isInvalidated, isConfidential == false, let transport else {
+            throw MatrixClientFailure.plaintextForbidden
+        }
+        return try await transport.downloadAttachmentBytes(
+            resolution: resolution,
+            expectedSha256: expectedSha256,
+            expectedSizeBytes: expectedSizeBytes
+        )
+    }
+
+    /// Client-side search across currently loaded messages in this conversation (`B7`).
+    func searchLoadedMessages(query: String) -> MessageSearchResult {
+        let searchable = messages.map { message in
+            SearchableMessage(
+                id: message.key,
+                eventId: message.eventId,
+                body: message.body,
+                senderDisplayName: message.senderDisplayName,
+                attachmentFilenames: message.attachments.map(\.filename),
+                originServerTs: message.originServerTs,
+                isRedacted: message.isRedacted
+            )
+        }
+        return MessageSearchMatcher.searchMessages(searchable, query: query)
     }
 
     func sendComposerMessage() async {
@@ -802,6 +886,9 @@ final class ChannelConversationModel: ObservableObject {
         composerText = ""
         activeReplyTarget = nil
         stagedAttachments = []
+        activeUploadTask?.cancel()
+        activeUploadTask = nil
+        inFlightUploadAttachmentId = nil
         outbounds.removeAll()
         roomId = nil
         sinceToken = nil
@@ -845,11 +932,30 @@ final class ChannelConversationModel: ObservableObject {
             while !remainingPayloads.isEmpty {
                 guard !fence.isInvalidated, !Task.isCancelled else { return }
                 let nextPayload = remainingPayloads[0]
-                let ref = try await transport.uploadAttachment(
-                    organisationId: scope.organisationId,
-                    channelId: scope.channelId,
-                    payload: nextPayload
-                )
+                let onTicket: @Sendable (String) -> Void = { [weak self] ticketId in
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.fence.isInvalidated else { return }
+                        self.inFlightUploadAttachmentId = ticketId
+                    }
+                }
+                defer { inFlightUploadAttachmentId = nil }
+                let ref: AttachmentMetadataRef
+                if let dmRoomId = scope.directRoomId {
+                    ref = try await transport.uploadRoomAttachment(
+                        organisationId: scope.organisationId,
+                        roomId: dmRoomId,
+                        payload: nextPayload,
+                        onTicketCreated: onTicket
+                    )
+                } else {
+                    ref = try await transport.uploadAttachment(
+                        organisationId: scope.organisationId,
+                        channelId: scope.channelId,
+                        payload: nextPayload,
+                        onTicketCreated: onTicket
+                    )
+                }
+                inFlightUploadAttachmentId = nil
                 guard !fence.isInvalidated, !Task.isCancelled else { return }
                 completedRefs.append(ref)
                 remainingPayloads.removeFirst()
@@ -1006,6 +1112,9 @@ final class ChannelConversationModel: ObservableObject {
 struct ChannelConversationView: View {
     @ObservedObject var model: ChannelConversationModel
     let onBack: () -> Void
+    var liveCanInvite: Bool = false
+    var onOpenInvite: (() -> Void)? = nil
+    var initialHighlightEventId: String? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.kodera) private var kodera
@@ -1026,6 +1135,11 @@ struct ChannelConversationView: View {
     @State private var actionMessageKey: String?
     @State private var copiedFromSheet = false
     @State private var copyToastID: UUID?
+    @State private var isSearchVisible = false
+    @State private var searchQuery = ""
+    @State private var pendingScrollTargetKey: String?
+    @State private var highlightedMessageKey: String?
+    @State private var previewingAttachment: AttachmentMetadataRef?
     /// VoiceOver focus on the timeline state, moved there after "Try again" so focus is not lost when the
     /// button it was on goes away.
     @AccessibilityFocusState private var focusedTimelineState: ChannelConversationModel.TimelinePlaceholder?
@@ -1083,9 +1197,28 @@ struct ChannelConversationView: View {
                 )
             }
         }
+        .sheet(item: $previewingAttachment) { attachment in
+            AttachmentPreviewSheet(
+                attachment: attachment,
+                resolve: { try await model.resolveAttachmentDownload(attachmentId: attachment.id) },
+                download: { resolution in
+                    try await model.downloadAttachmentBytes(
+                        resolution: resolution,
+                        expectedSizeBytes: attachment.sizeBytes
+                    )
+                },
+                onDismiss: { previewingAttachment = nil }
+            )
+            .kSheetChrome(detents: [.medium, .large])
+        }
         .onAppear {
             if model.isConfidential == false {
                 model.startSyncLoop()
+            }
+            if let eventId = initialHighlightEventId,
+               let match = model.messages.first(where: { $0.eventId == eventId }) {
+                pendingScrollTargetKey = match.key
+                highlightedMessageKey = match.key
             }
         }
         .onDisappear {
@@ -1121,6 +1254,23 @@ struct ChannelConversationView: View {
                     channelHeading
                 }
                 if model.hasLoaded {
+                    if model.isConfidential == false {
+                        KIconButton(
+                            .search,
+                            accessibilityLabel: Text("search.conversation_action"),
+                            isSelected: isSearchVisible
+                        ) {
+                            isSearchVisible.toggle()
+                            if !isSearchVisible { searchQuery = "" }
+                        }
+                    }
+                    if liveCanInvite, !model.scope.isDirectMessage, let onOpenInvite {
+                        KIconButton(
+                            .personPlus,
+                            accessibilityLabel: Text("invite.open_action"),
+                            action: onOpenInvite
+                        )
+                    }
                     if let actionKey, showsStandaloneAction, !dynamicTypeSize.isAccessibilitySize {
                         KButton(Text(LocalizedStringKey(actionKey)), variant: .secondary, size: .sm,
                                 isEnabled: !model.isSyncing, action: reloadTimeline)
@@ -1129,6 +1279,9 @@ struct ChannelConversationView: View {
                                     isEnabled: !model.isSyncing, action: reloadTimeline)
                     }
                 }
+            }
+            if isSearchVisible, model.isConfidential == false {
+                conversationSearchPanel
             }
             if dynamicTypeSize.isAccessibilitySize {
                 channelHeading
@@ -1153,9 +1306,68 @@ struct ChannelConversationView: View {
         .background(palette.surface)
     }
 
+    private var conversationSearchPanel: some View {
+        let searchResult = model.searchLoadedMessages(query: searchQuery)
+        let foldedCount = MessageSearchMatcher.foldForSearch(searchQuery)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ")).count
+        return VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+            KTextField(
+                text: $searchQuery,
+                accessibilityLabel: Text("search.conversation_placeholder"),
+                prompt: Text("search.conversation_placeholder"),
+                clearLabel: Text("input.clear"),
+                onClear: { searchQuery = "" },
+                submitLabel: .search,
+                focusOnAppear: true
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+
+            if foldedCount >= MessageSearchMatcher.minQueryLength {
+                if searchResult.matches.isEmpty {
+                    Text("search.no_results_title")
+                        .koderaTextStyle(.footnote)
+                        .foregroundStyle(palette.ink2)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
+                            ForEach(searchResult.matches) { match in
+                                Button {
+                                    isSearchVisible = false
+                                    pendingScrollTargetKey = match.id
+                                    highlightedMessageKey = match.id
+                                } label: {
+                                    VStack(alignment: .leading, spacing: KoderaTokens.Space.s1 / 2) {
+                                        Text(verbatim: match.senderDisplayName)
+                                            .koderaTextStyle(.caption)
+                                            .foregroundStyle(palette.accentInk)
+                                        Text(verbatim: MessageSearchMatcher.excerptOf(match.body))
+                                            .koderaTextStyle(.footnote)
+                                            .foregroundStyle(palette.ink)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                    .padding(KoderaTokens.Space.s2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .kHitTarget()
+                                    .background(palette.sunken, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 200)
+                }
+            }
+        }
+    }
+
     private var channelHeading: some View {
         HStack(alignment: .top, spacing: KoderaTokens.Space.s2) {
-            KIcon(model.isConfidential == true ? .lock : (model.scope.kind == .audio ? .voice : .hash), size: .sm)
+            KIcon(
+                model.isConfidential == true ? .lock : (model.scope.isDirectMessage ? .person : (model.scope.kind == .audio ? .voice : .hash)),
+                size: .sm
+            )
                 .foregroundStyle(palette.ink3)
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
                 Text(verbatim: model.scope.channelName)
@@ -1225,7 +1437,11 @@ struct ChannelConversationView: View {
                                 },
                                 onDeleteFailedSend: { txnId in
                                     model.deleteFailedMessage(transactionId: txnId)
-                                }
+                                },
+                                isHighlighted: highlightedMessageKey == message.key,
+                                onOpenAttachment: (model.isConfidential == false && message.deliveryStatus == .sent && model.hasLiveTransport)
+                                    ? { ref in previewingAttachment = ref }
+                                    : nil
                             )
                             .padding(.top, grouped ? KoderaTokens.Space.s1 : KoderaTokens.Space.s3)
                             .id(message.key)
@@ -1284,6 +1500,21 @@ struct ChannelConversationView: View {
             }
             .onChange(of: model.messages.isEmpty) { empty in
                 if empty { jumpState = ConversationJumpState() }
+            }
+            .onChange(of: pendingScrollTargetKey) { targetKey in
+                guard let targetKey else { return }
+                pendingScrollTargetKey = nil
+                withAnimation(Self.timelineSpring(reduceMotion: reduceMotion)) {
+                    proxy.scrollTo(targetKey, anchor: .center)
+                }
+            }
+            .onChange(of: model.messages.count) { _ in
+                if let eventId = initialHighlightEventId,
+                   highlightedMessageKey == nil,
+                   let match = model.messages.first(where: { $0.eventId == eventId }) {
+                    highlightedMessageKey = match.key
+                    proxy.scrollTo(match.key, anchor: .center)
+                }
             }
             .overlay(alignment: .bottomTrailing) {
                 if jumpState.shouldShowJumpButton, !model.messages.isEmpty {
@@ -1531,6 +1762,23 @@ struct ChannelConversationView: View {
                 .clipShape(RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
             }
 
+            if model.canCancelInFlightUpload {
+                HStack(spacing: KoderaTokens.Space.s2) {
+                    ProgressView()
+                        .tint(palette.action)
+                    Text("attachment.uploading_status")
+                        .koderaTextStyle(.caption)
+                        .foregroundStyle(palette.ink2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    KButton(Text("attachment.cancel_upload_action"), variant: .secondary, size: .sm) {
+                        model.cancelInFlightUpload()
+                    }
+                }
+                .padding(.horizontal, KoderaTokens.Space.s3)
+                .padding(.vertical, KoderaTokens.Space.s1)
+                .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
+            }
+
             if !model.stagedAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: KoderaTokens.Space.s2) {
@@ -1666,6 +1914,8 @@ struct ConversationMessageRow: View {
     let onSelectEmoji: (String) -> Void
     let onRetrySend: (String) -> Void
     let onDeleteFailedSend: (String) -> Void
+    var isHighlighted: Bool = false
+    var onOpenAttachment: ((AttachmentMetadataRef) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
@@ -1842,12 +2092,34 @@ struct ConversationMessageRow: View {
         if !message.attachments.isEmpty {
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
                 ForEach(message.attachments, id: \.id) { ref in
-                    Text(verbatim: "\(ref.contentType.isAudio ? "🎤" : "📎") \(ref.filename)")
-                        .font(NativeTypography.monoCaption)
-                        .foregroundStyle(palette.accentInk)
-                        .padding(.horizontal, KoderaTokens.Space.s3)
-                        .padding(.vertical, KoderaTokens.Space.s2)
-                        .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
+                    if let onOpenAttachment {
+                        Button {
+                            onOpenAttachment(ref)
+                        } label: {
+                            HStack(spacing: KoderaTokens.Space.s2) {
+                                Text(verbatim: "\(ref.contentType.isAudio ? "🎤" : "📎") \(ref.filename)")
+                                    .font(NativeTypography.monoCaption)
+                                    .foregroundStyle(palette.accentInk)
+                                    .lineLimit(1)
+                                Text(verbatim: AttachmentPreviewSheet.formattedSize(ref.sizeBytes))
+                                    .koderaTextStyle(.caption)
+                                    .foregroundStyle(palette.ink3)
+                            }
+                            .padding(.horizontal, KoderaTokens.Space.s3)
+                            .padding(.vertical, KoderaTokens.Space.s2)
+                            .kHitTarget()
+                            .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(verbatim: "\(ref.filename), \(AttachmentPreviewSheet.formattedSize(ref.sizeBytes))"))
+                    } else {
+                        Text(verbatim: "\(ref.contentType.isAudio ? "🎤" : "📎") \(ref.filename)")
+                            .font(NativeTypography.monoCaption)
+                            .foregroundStyle(palette.accentInk)
+                            .padding(.horizontal, KoderaTokens.Space.s3)
+                            .padding(.vertical, KoderaTokens.Space.s2)
+                            .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
+                    }
                 }
             }
         }
@@ -1877,6 +2149,11 @@ struct ConversationMessageRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(isHighlighted ? KoderaTokens.Space.s2 : 0)
+        .background(
+            isHighlighted ? palette.accentSoft : Color.clear,
+            in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md)
+        )
         .contentShape(Rectangle())
         .offset(x: canReply ? swipeOffset : 0)
         .animation(swipeOffset == 0 ? ChannelConversationView.timelineSpring(reduceMotion: reduceMotion) : nil,

@@ -8,12 +8,18 @@ struct ChannelRef: Hashable, Codable, Sendable {
     let channelId: String
 }
 
+struct DirectMessageRef: Hashable, Codable, Sendable {
+    let organisationId: String
+    let roomId: String
+}
+
 enum AppTab: Hashable {
-    case channels, aroundMe, you
+    case channels, messages, aroundMe, you
 }
 
 enum AppRoute: Hashable {
     case channel(ChannelRef)
+    case directMessage(DirectMessageRef)
 }
 
 /// One shell for the selected workspace. Links describe destinations, never authority.
@@ -24,6 +30,9 @@ final class AppRouter: ObservableObject {
     }
     @Published var channelsPath: [AppRoute] = [] {
         didSet { if oldValue != channelsPath { reconcileChannel() } }
+    }
+    @Published var messagesPath: [AppRoute] = [] {
+        didSet { if oldValue != messagesPath { reconcileDirectMessage() } }
     }
     @Published var youPath: [AppRoute] = []
     @Published private(set) var pendingDeepLink: DeepLinkTarget?
@@ -39,6 +48,7 @@ final class AppRouter: ObservableObject {
 
     func reset(clearPending: Bool = true) {
         channelsPath = []
+        messagesPath = []
         youPath = []
         tab = .channels
         if clearPending || deepLinkNoticeKey != "deeplink.unsupported" {
@@ -47,13 +57,14 @@ final class AppRouter: ObservableObject {
         if clearPending { pendingDeepLink = nil }
     }
 
-    func openChannel(_ channel: WorkspaceChannel, organisationId: String) {
+    func openChannel(_ channel: WorkspaceChannel, organisationId: String, highlightEventId: String? = nil) {
         dismissDeepLinkNotice()
         guard let session else { return }
         let ref = ChannelRef(organisationId: organisationId, channelId: channel.id)
         let route = AppRoute.channel(ref)
-        if channelsPath.last != route || session.activeChannelScope == nil {
-            session.openChannel(channel, organisationId: organisationId)
+        if !messagesPath.isEmpty { messagesPath = [] }
+        if channelsPath.last != route || session.activeChannelScope == nil || highlightEventId != nil {
+            session.openChannel(channel, organisationId: organisationId, highlightEventId: highlightEventId)
             guard session.activeChannelScope?.organisationId == ref.organisationId,
                   session.activeChannelScope?.channelId == ref.channelId else { return }
             if channelsPath != [route] { channelsPath = [route] }
@@ -61,22 +72,51 @@ final class AppRouter: ObservableObject {
         tab = .channels
     }
 
+    func openDirectMessage(roomId: String, title: String, organisationId: String, highlightEventId: String? = nil) {
+        dismissDeepLinkNotice()
+        guard let session else { return }
+        let ref = DirectMessageRef(organisationId: organisationId, roomId: roomId)
+        let route = AppRoute.directMessage(ref)
+        if !channelsPath.isEmpty { channelsPath = [] }
+        if messagesPath.last != route || session.activeChannelScope?.directRoomId != roomId || highlightEventId != nil {
+            session.openDirectMessage(roomId: roomId, title: title, organisationId: organisationId, highlightEventId: highlightEventId)
+            guard session.activeChannelScope?.organisationId == ref.organisationId,
+                  session.activeChannelScope?.directRoomId == ref.roomId else { return }
+            if messagesPath != [route] { messagesPath = [route] }
+        }
+        tab = .messages
+    }
+
     func conversationOpened(_ ref: ChannelRef) {
         dismissDeepLinkNotice()
         let route = AppRoute.channel(ref)
+        if !messagesPath.isEmpty { messagesPath = [] }
         if channelsPath != [route] { channelsPath = [route] }
         tab = .channels
     }
 
+    func directMessageOpened(_ ref: DirectMessageRef) {
+        dismissDeepLinkNotice()
+        let route = AppRoute.directMessage(ref)
+        if !channelsPath.isEmpty { channelsPath = [] }
+        if messagesPath != [route] { messagesPath = [route] }
+        tab = .messages
+    }
+
     func popChannel() { if !channelsPath.isEmpty { channelsPath.removeLast() } }
 
+    func popDirectMessage() { if !messagesPath.isEmpty { messagesPath.removeLast() } }
+
     /// Session-driven closure (access loss included) must also remove the displayed route.
-    func conversationClosed() { channelsPath = [] }
+    func conversationClosed() {
+        channelsPath = []
+        messagesPath = []
+    }
 
     private func reconcileChannel() {
         guard let session else { return }
         guard case let .channel(ref)? = channelsPath.last else {
-            if session.activeChannelScope != nil { session.closeChannel() }
+            if let scope = session.activeChannelScope, !scope.isDirectMessage { session.closeChannel() }
             return
         }
         guard case let .loaded(snapshot) = session.workspace, snapshot.organisationId == ref.organisationId,
@@ -90,6 +130,23 @@ final class AppRouter: ObservableObject {
         session.openChannel(channel, organisationId: ref.organisationId)
         if session.activeChannelScope?.organisationId != ref.organisationId ||
             session.activeChannelScope?.channelId != ref.channelId { channelsPath = [] }
+    }
+
+    private func reconcileDirectMessage() {
+        guard let session else { return }
+        guard case let .directMessage(ref)? = messagesPath.last else {
+            if let scope = session.activeChannelScope, scope.isDirectMessage { session.closeChannel() }
+            return
+        }
+        guard case let .loaded(snapshot) = session.workspace, snapshot.organisationId == ref.organisationId else {
+            messagesPath = []
+            return
+        }
+        if session.activeChannelScope?.organisationId == ref.organisationId,
+           session.activeChannelScope?.directRoomId == ref.roomId { return }
+        let title = session.directMessagesController.summaries.first(where: { $0.roomId == ref.roomId })?.name ?? ref.roomId
+        session.openDirectMessage(roomId: ref.roomId, title: title, organisationId: ref.organisationId)
+        if session.activeChannelScope?.directRoomId != ref.roomId { messagesPath = [] }
     }
 
     func handleIncomingURL(_ url: URL, allowedHosts: Set<String>? = nil) {
@@ -114,21 +171,40 @@ final class AppRouter: ObservableObject {
     }
 
     func consumePendingDeepLink() {
-        guard let target = pendingDeepLink, let session, case .signedIn = session.phase,
-              case .loaded = session.member, case let .loaded(snapshot) = session.workspace, snapshot.setup.state == .ready,
+        guard let target = pendingDeepLink, let session, case .signedIn = session.phase else { return }
+        // Incoming invite links MUST present whenever signed in — including no-organisation / non-ready state!
+        switch target {
+        case let .workspaceInvite(code):
+            pendingDeepLink = nil
+            session.receiveIncomingInvite(.workspace(code: code))
+            return
+        case let .organisationInvite(organisationId, organisationSlug, token):
+            pendingDeepLink = nil
+            session.receiveIncomingInvite(.organisation(
+                organisationId: organisationId,
+                organisationSlug: organisationSlug,
+                token: token
+            ))
+            return
+        case .channel, .joinWorkspace:
+            break
+        }
+        guard case .loaded = session.member, case let .loaded(snapshot) = session.workspace, snapshot.setup.state == .ready,
               let slug = session.loadedOrganisationSlug else { return }
         pendingDeepLink = nil
-        guard target.organisationSlug.lowercased() == slug.lowercased() else {
+        guard let targetSlug = target.organisationSlug, targetSlug.lowercased() == slug.lowercased() else {
             deepLinkNoticeKey = "deeplink.other_workspace"
             return
         }
         switch target {
         case .joinWorkspace:
             tab = .channels
-        case let .channel(_, channelId, _):
+        case let .channel(_, channelId, eventId):
             guard let channel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
                 .first(where: { $0.id == channelId && $0.kind == .text && $0.lifecycle == .active }) else { return }
-            openChannel(channel, organisationId: snapshot.organisationId)
+            openChannel(channel, organisationId: snapshot.organisationId, highlightEventId: eventId)
+        case .workspaceInvite, .organisationInvite:
+            break
         }
     }
 }

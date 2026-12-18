@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add workspace and channel capability controls (`can_invite`, `can_create_channel`, `can_manage_workspace`, and workspace flags), ordinary attachment download/preview/export with integrity verification and in-flight upload cancellation, the new Messages tab for direct conversations and pending direct invitations with a real workspace member picker, client-side in-conversation and workspace search over ordinary messages, and production workspace/channel/email invitations with fragment-only incoming invite handling and cross-account isolation on sign-out.
 - Add confidential device management, key-renewal recovery, local Ed25519 verification bundle checks, 8×4 security code verification sheets, and a durable scoped trust store wiped on sign-out, account deletion, and self-device revocation (gated behind `DEBUG` and `KODERA_E2EE_RELAY_ENABLED`).
 - Join ordinary voice channels directly from the channel list with a persistent call bar that stays connected while you browse channels, switch tabs, or background the app, with mute, audio output selection (speakerphone by default unless a headset or Bluetooth device is connected), automatic phone-call hold, and fail-closed protection keeping confidential voice channels blocked with guidance.
 - Message actions now offer Report message / Signaler ce message for verified workspace members, keeping reporting hidden for your own, redacted, or unverified senders.

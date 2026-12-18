@@ -64,8 +64,6 @@ final class KoderaDeepLinkParserTests: XCTestCase {
     func testCleanAdmittedHostRoutesOutsideMobileGrammarAreUnsupported() {
         for path in [
             "/invitations/accept/abc",
-            "/invitations/accept/" + channel + "/atelier#secret-token",
-            "/join#invite-code",
             "/spaces/foo",
             "/atelier/workspace/" + channel + "/extra",
             "/",
@@ -76,6 +74,38 @@ final class KoderaDeepLinkParserTests: XCTestCase {
         // Fragments on matched channel or join routes remain rejected.
         XCTAssertNil(KoderaDeepLinkParser.parse("https://app.kodera.test/atelier/workspace/" + channel + "#frag", allowedHosts: hosts))
         XCTAssertNil(KoderaDeepLinkParser.parse("https://app.kodera.test/join/atelier#frag", allowedHosts: hosts))
+    }
+
+    func testInviteDeepLinksRequireFragmentSecretsAndRejectQueryTokens() {
+        let code = "AbCdEf123456_xyz"
+        XCTAssertEqual(
+            KoderaDeepLinkParser.parse("https://app.kodera.test/join#" + code, allowedHosts: hosts),
+            .target(.workspaceInvite(code: code))
+        )
+        let orgToken = "inv1_" + String(repeating: "a", count: 40)
+        XCTAssertEqual(
+            KoderaDeepLinkParser.parse(
+                "https://app.kodera.test/invitations/accept/" + channel + "/atelier#" + orgToken,
+                allowedHosts: hosts
+            ),
+            .target(.organisationInvite(organisationId: channel, organisationSlug: "atelier", token: orgToken))
+        )
+        // Reject query-string tokens, missing fragments, too-short secrets, percent-encoded fragments, or invalid IDs.
+        let rejected = [
+            "https://app.kodera.test/join?code=" + code,
+            "https://app.kodera.test/join?code=" + code + "#" + code,
+            "https://app.kodera.test/join",
+            "https://app.kodera.test/join#short",
+            "https://app.kodera.test/join#bad%20code",
+            "https://app.kodera.test/invitations/accept/" + channel + "/atelier?token=" + orgToken,
+            "https://app.kodera.test/invitations/accept/" + channel + "/atelier?token=" + orgToken + "#" + orgToken,
+            "https://app.kodera.test/invitations/accept/" + channel + "/atelier",
+            "https://app.kodera.test/invitations/accept/" + channel + "/atelier#too-short",
+            "https://app.kodera.test/invitations/accept/00000000-0000-0000-0000-000000000000/atelier#" + orgToken,
+        ]
+        for input in rejected {
+            XCTAssertNil(KoderaDeepLinkParser.parse(input, allowedHosts: hosts), input)
+        }
     }
 
     func testEventIdentifiersAreBoundedAndUnambiguous() {

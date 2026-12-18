@@ -487,7 +487,7 @@ public enum AttachmentMimeType: String, CaseIterable, Equatable, Sendable {
     public var isAudio: Bool { [.oggAudio, .webmAudio, .mp4Audio].contains(self) }
 }
 
-public struct AttachmentMetadataRef: Equatable, Hashable, Sendable {
+public struct AttachmentMetadataRef: Equatable, Hashable, Identifiable, Sendable {
     public static let maxFilenameLength = 255
     public static let maxSizeBytes = 26_214_400
     public static let maxRefsPerMessage = 10
