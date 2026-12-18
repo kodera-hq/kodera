@@ -166,12 +166,9 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             } else {
                 nil
             }
-            // Immediately suppress process-wide audio outside `_publishSerialRunner` AND disconnect retired
-            // transport without EVER awaiting `setMicrophone(enabled: false)` before `previousRoom.disconnect()`!
+            // Synchronously register the single shared retired-room stop task BEFORE awaiting disconnect!
             let stopCameraTask: Task<Bool, Never>? = previousHandle.map { prevHandle in
-                Task { @MainActor [cameraCoordinator] in
-                    await cameraCoordinator.stopForTeardown(handle: prevHandle, explicitRoom: previousDriver)
-                }
+                cameraCoordinator.beginRetiringStop(handle: prevHandle, explicitRoom: previousDriver)
             }
             let audioToken = beginRetiringAudioSuppression(for: previousRoom)
             await previousRoom.disconnect()
@@ -483,6 +480,13 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         let currentProxy = delegateProxy
         let clearingHandle = activeHandle
 
+        // Synchronously register the single shared retired-room stop task BEFORE detaching activeHandle
+        // and BEFORE awaiting `currentRoom.disconnect()` so concurrent `setCameraEnabled(handle, false)`
+        // coalesces onto this exact retired-driver verification task!
+        let stopCameraTask: Task<Bool, Never>? = clearingHandle.map { handle in
+            cameraCoordinator.beginRetiringStop(handle: handle, explicitRoom: currentDriver)
+        }
+
         // Acquire retiring audio-suppression token BEFORE resetCallStateForTermination so overlapping
         // disconnects NEVER flash process-wide AudioManager `.default` while a disconnect is in flight!
         let audioToken: UUID? = currentRoom.map { beginRetiringAudioSuppression(for: $0) }
@@ -507,25 +511,15 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                 }
             }
 
-            if let clearingHandle {
+            if let stopCameraTask {
                 Task { @MainActor [weak self] in
-                    guard let self else {
-                        await disconnectTask.value
-                        if let cleanupProxy {
-                            currentRoom.remove(delegate: cleanupProxy)
-                        }
-                        return
-                    }
-                    let stopped = await self.cameraCoordinator.stopForTeardown(
-                        handle: clearingHandle,
-                        explicitRoom: currentDriver
-                    )
+                    let stopped = await stopCameraTask.value
                     await disconnectTask.value
                     if let cleanupProxy {
                         currentRoom.remove(delegate: cleanupProxy)
                     }
                     if !stopped {
-                        self.onEvent?(.cameraShutdownFailed)
+                        self?.onEvent?(.cameraShutdownFailed)
                     }
                 }
             } else {
@@ -537,8 +531,8 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             }
 
             await disconnectTask.value
-        } else if let clearingHandle {
-            let stopped = await cameraCoordinator.stopForTeardown(handle: clearingHandle, explicitRoom: currentDriver)
+        } else if let stopCameraTask {
+            let stopped = await stopCameraTask.value
             if !stopped {
                 onEvent?(.cameraShutdownFailed)
             }

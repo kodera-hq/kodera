@@ -501,6 +501,43 @@ final class KoderaMediaTests: XCTestCase {
     }
 
     @MainActor
+    func testSetCameraDisabledAfterDetachCoalescesOntoRetiredRoomDriverCleanupAndPropagatesFailure() async throws {
+        let room = FakeCameraDriverRoom()
+        // Unexpected track present ONLY on the retired room driver (never retained via setCameraEnabled(true))!
+        let rogueTrack = FakeCameraDriverTrack(facing: .front, stopsCleanly: false)
+        room.activeTrack = rogueTrack
+        room.isCameraEnabled = true
+        room.suspendNextUnpublish = true
+
+        let coordinator = CameraLifecycleCoordinator(deviceResolver: FakeCameraDeviceResolver())
+        let handle = UUID()
+        coordinator.bindConnection(handle: handle, room: room, listenOnly: false, pausedForHold: false)
+
+        // Simulate disconnect() registering the shared retired-room stop task BEFORE detaching activeHandle!
+        let retiringTask = coordinator.beginRetiringStop(handle: handle, explicitRoom: room)
+        _ = coordinator.detachActiveConnection(expectedHandle: handle)
+        await waitUntil { room.unpublishContinuation != nil }
+
+        // Concurrent `setCameraEnabled(handle, enabled: false)` AFTER detach MUST coalesce onto the
+        // retired room driver cleanup rather than seeing `room == nil` and returning `true` prematurely!
+        let callerStopTask = Task {
+            try await coordinator.setCameraEnabled(handle: handle, enabled: false, facing: .front)
+        }
+        // Release retired room driver's suspended unpublish; rogueTrack refuses to stop -> BOTH return false!
+        room.resumeUnpublish()
+        let retiringResult = await retiringTask.value
+        let callerResult = try await callerStopTask.value
+        XCTAssertFalse(retiringResult)
+        XCTAssertFalse(callerResult, "Detached setCameraEnabled(false) must await retired-room cleanup and propagate false on unverified stop")
+        XCTAssertGreaterThan(rogueTrack.stopCaptureCallCount, 0)
+
+        // Once hardware stops cleanly, retry cleanup succeeds!
+        rogueTrack.stopsCleanly = true
+        let retryResult = try await coordinator.setCameraEnabled(handle: handle, enabled: false, facing: .front)
+        XCTAssertTrue(retryResult)
+    }
+
+    @MainActor
     private func waitUntil(
         timeoutSeconds: TimeInterval = 2.0,
         file: StaticString = #filePath,
@@ -725,6 +762,8 @@ private final class FakeCameraDriverRoom: CameraDriverRoom {
     var disconnectCallCount = 0
     var unpublishError: (any Error)?
     var clearTrackOnUnpublish = false
+    var suspendNextUnpublish = false
+    var unpublishContinuation: CheckedContinuation<Void, Never>?
     var onDisconnect: (@MainActor () -> Void)?
 
     var currentCameraTrack: (any CameraDriverTrack)? { activeTrack }
@@ -743,6 +782,12 @@ private final class FakeCameraDriverRoom: CameraDriverRoom {
 
     func unpublishCameraPublication() async throws {
         unpublishCallCount += 1
+        if suspendNextUnpublish {
+            suspendNextUnpublish = false
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                unpublishContinuation = cont
+            }
+        }
         if clearTrackOnUnpublish {
             activeTrack = nil
         }
@@ -750,6 +795,12 @@ private final class FakeCameraDriverRoom: CameraDriverRoom {
             throw unpublishError
         }
         activeTrack = nil
+    }
+
+    func resumeUnpublish() {
+        let cont = unpublishContinuation
+        unpublishContinuation = nil
+        cont?.resume()
     }
 
     func disableCameraFlag() async throws {

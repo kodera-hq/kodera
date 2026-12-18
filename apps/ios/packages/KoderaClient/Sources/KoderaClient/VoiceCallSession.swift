@@ -618,6 +618,9 @@ public final class VoiceCallSession: VoiceCallObservable {
     /// Latched `true` whenever a camera hardware stop fails or `.cameraShutdownFailed` arrives;
     /// cleared ONLY on positive verified hardware stop so `join()` / `retry()` fail closed.
     private var hasUnresolvedCameraShutdown = false
+    /// Observable counter incremented whenever a detached-handle `shutdownCameraVerified` call
+    /// coalesces onto an in-flight teardown shutdown task (used for deterministic test barriers).
+    internal private(set) var coalescedCameraOffCount = 0
 
     public init(
         engine: any VoiceMediaEngine,
@@ -1351,9 +1354,11 @@ public final class VoiceCallSession: VoiceCallObservable {
             // shutdown task, coalesce onto that task instead of calling failClosedCameraShutdown
             // (which would falsely latch `hasUnresolvedCameraShutdown = true`!).
             if let pendingTask = pendingCameraShutdownTask {
+                coalescedCameraOffCount += 1
                 return await pendingTask.value
             }
             if isTearingDown {
+                coalescedCameraOffCount += 1
                 return true
             }
             if lastAppliedCameraOn {

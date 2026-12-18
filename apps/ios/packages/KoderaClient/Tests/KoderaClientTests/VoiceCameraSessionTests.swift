@@ -998,7 +998,8 @@ final class VoiceCameraSessionTests: XCTestCase {
         await waitUntil { engine.cameraOffContinuation != nil }
 
         let camOffTap = Task { await session.setCameraEnabled(false) }
-        await Task.yield()
+        // Deterministically wait until the detached Camera Off tap enters the coalescing branch!
+        await waitUntil { session.coalescedCameraOffCount == 1 }
 
         // Pending hardware stop succeeds -> coalesced tap MUST NOT latch unresolved failure!
         engine.resumeCameraOff(true)

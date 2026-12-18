@@ -75,6 +75,10 @@ internal final class CameraLifecycleCoordinator {
     /// Tracks physical camera tracks whose verified stop FAILED — blocks restarting camera on ANY handle
     /// (including the same handle!) until retry cleanup positively verifies every track stopped.
     private var unverifiedTracksByHandle: [UUID: [ObjectIdentifier: any CameraDriverTrack]] = [:]
+    /// Single shared handle-bound camera-shutdown verification task created synchronously when a
+    /// handle is detached for disconnect / room move / replacement so concurrent `setCameraEnabled(false)`
+    /// or `stopForTeardown` calls coalesce onto the retired room driver cleanup instead of seeing `room == nil`.
+    private var retiringStopTasksByHandle: [UUID: Task<Bool, Never>] = [:]
     private var operationTail: Task<Void, Never>?
 
     init(deviceResolver: any CameraDeviceResolver) {
@@ -166,6 +170,11 @@ internal final class CameraLifecycleCoordinator {
             if activeHandle == handle {
                 desiredCameraEnabled = false
                 cameraIntentVersion &+= 1
+            }
+            // If this handle is already retiring with an active retired-room stop task, coalesce onto it
+            // so callers receive the real retired-room hardware verification result instead of seeing `room == nil`!
+            if let retiringTask = retiringStopTasksByHandle[handle] {
+                return await retiringTask.value
             }
             return await enqueue { [weak self] in
                 guard let self else { return false }
@@ -287,21 +296,16 @@ internal final class CameraLifecycleCoordinator {
             await room.disconnectRoom()
         }
 
-        // Independently stop/verify any live or late camera tracks on the serialized camera queue.
+        // Synchronously register the single shared retired-room stop task BEFORE any await!
+        let stopTask = beginRetiringStop(handle: handle, explicitRoom: room)
+
+        // Independently observe both stop verification and disconnect completion.
         Task { @MainActor [weak self] in
-            guard let self else {
-                await disconnectTask.value
-                onCleanupComplete?()
-                return
-            }
-            let stopped = await self.enqueue { [weak self] in
-                guard let self else { return false }
-                return await self.stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room)
-            }
+            let stopped = await stopTask.value
             await disconnectTask.value
             onCleanupComplete?()
             if !stopped {
-                self.onEvent?(.cameraShutdownFailed)
+                self?.onEvent?(.cameraShutdownFailed)
             }
         }
     }
@@ -338,35 +342,49 @@ internal final class CameraLifecycleCoordinator {
 
     /// Verifies stop on terminal disconnection; emits `.cameraShutdownFailed` if hardware cannot be verified stopped.
     func handleDisconnected(handle: UUID, room: any CameraDriverRoom) {
+        let stopTask = beginRetiringStop(handle: handle, explicitRoom: room)
+        Task { @MainActor [weak self] in
+            let stopped = await stopTask.value
+            if !stopped {
+                self?.onEvent?(.cameraShutdownFailed)
+            }
+        }
+    }
+
+    /// Synchronously creates (or returns an existing) shared handle-bound shutdown verification task
+    /// for a retiring connection handle BEFORE `room.disconnect()` awaits, so concurrent
+    /// `setCameraEnabled(handle, enabled: false)` or `stopForTeardown` calls coalesce onto the
+    /// retired room driver cleanup and receive its real verified result.
+    @discardableResult
+    func beginRetiringStop(
+        handle: UUID,
+        explicitRoom: (any CameraDriverRoom)?
+    ) -> Task<Bool, Never> {
         if activeHandle == handle {
             desiredCameraEnabled = false
             isFlipInFlight = false
             cameraIntentVersion &+= 1
         }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        if let existing = retiringStopTasksByHandle[handle] {
+            return existing
+        }
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
             let stopped = await self.enqueue { [weak self] in
                 guard let self else { return false }
-                return await self.stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room)
+                return await self.stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: explicitRoom)
             }
-            if !stopped {
-                self.onEvent?(.cameraShutdownFailed)
-            }
+            self.retiringStopTasksByHandle.removeValue(forKey: handle)
+            return stopped
         }
+        retiringStopTasksByHandle[handle] = task
+        return task
     }
 
     /// Stops any retained track owned by `handle` during connection replacement or explicit disconnect.
     @discardableResult
     func stopForTeardown(handle: UUID, explicitRoom: (any CameraDriverRoom)?) async -> Bool {
-        if activeHandle == handle {
-            desiredCameraEnabled = false
-            isFlipInFlight = false
-            cameraIntentVersion &+= 1
-        }
-        return await enqueue { [weak self] in
-            guard let self else { return false }
-            return await self.stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: explicitRoom)
-        }
+        await beginRetiringStop(handle: handle, explicitRoom: explicitRoom).value
     }
 
     // MARK: - Private Serialized Workers
