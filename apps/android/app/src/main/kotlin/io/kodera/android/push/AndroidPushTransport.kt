@@ -296,6 +296,14 @@ class UnifiedPushTransport(
         val token = current.unifiedPushInstanceToken
         val distributor = current.unifiedPushDistributorPackage
         val pinnedCert = current.unifiedPushDistributorCertSha256
+        val hasUnifiedPushState = token != null ||
+            distributor != null ||
+            pinnedCert != null ||
+            current.parsedTransport == NativePushTransport.UNIFIED_PUSH ||
+            current.parsedPendingTransport == NativePushTransport.UNIFIED_PUSH
+        // Never call stateStore.update when no UnifiedPush state exists (prevents recreating
+        // push-state.bin or minting a fresh Keystore key if unregister() is called after wipe()).
+        if (!hasUnifiedPushState) return
         // Clear instance token & distributor pin immediately so late broadcasts are rejected.
         runCatching {
             stateStore.update { prev ->

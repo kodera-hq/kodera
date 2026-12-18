@@ -3412,8 +3412,10 @@ class SessionController internal constructor(
                         deleteCore = effectivePushTeardown.coreDeviceId != null,
                     )
                 } else false
-                // Wipe PushStateStore BEFORE deciding whether push-device-id.txt can be deleted so
-                // device-ID retention matches recovery-marker retention if state wipe returns false!
+                // Unregister push transport BEFORE wiping PushStateStore so UnifiedPushTransport can
+                // read its pinned distributor + instanceToken and send ACTION_DISTRIBUTOR_UNREGISTER,
+                // then wipe PushStateStore BEFORE deciding whether push-device-id.txt can be deleted!
+                runCatching { pushTransport?.unregister() }
                 val pushStateWipedOk = wipePushStateStoreOnWorker()
                 val pushSafeToClearId = (pushEnqueued || directCleanupConfirmed) && pushStateWipedOk
                 var pushClean = pushSafeToClearId
@@ -3422,7 +3424,7 @@ class SessionController internal constructor(
                         captured = effectivePushTeardown,
                         owner = owner,
                         deleteCore = effectivePushTeardown.coreDeviceId != null,
-                        unregisterTransport = true,
+                        unregisterTransport = false,
                         wipeStateStore = false,
                         directFallbackAlreadyDone = !pushEnqueued && directCleanupConfirmed,
                     )
@@ -7314,62 +7316,61 @@ class SessionController internal constructor(
                     if (recordActiveSession && activeMemberOrganisation?.id == organisationId) {
                         activeMatrixSession = established
                         if (TrustPolicy.canonicalNonNilUUID(organisationId) && telecomCoordinator.matrixPusher != null) {
-                            // Serialize Matrix setPusher + activeMatrixPusher publication through pushQueue + pushExecutionLock
-                            // so concurrent endpoint rotations or space teardowns can never interleave or clobber state.
-                            pushQueue.execute {
-                                synchronized(pushExecutionLockFor(owner)) {
-                                    if (closed || conversationFence.isInvalidated || owner.isRetired ||
-                                        generation !== owner || activeMemberOrganisation?.id != organisationId
-                                    ) {
-                                        return@synchronized
-                                    }
-                                    val observedGen = pushGeneration.get()
-                                    val basePusher = telecomCoordinator.matrixPusher ?: return@synchronized
-                                    val scopedPusher = basePusher.withOrganisationId(organisationId)
-                                    val setOk = runCatching {
-                                        invokeSetMatrixPusher(established, scopedPusher, conversationFence)
-                                    }.isSuccess
-                                    if (setOk) {
-                                        val record = ActiveMatrixPusherRecord(
-                                            issuer = owner.session.issuer,
-                                            organisationId = organisationId,
-                                            homeserverOrigin = established.homeserverOrigin,
-                                            accessToken = established.accessToken,
-                                            pushkey = scopedPusher.pushkey,
-                                            appId = scopedPusher.appId,
-                                        )
-                                        val stillCurrent = !closed &&
-                                            !conversationFence.isInvalidated &&
-                                            !owner.isRetired &&
-                                            generation === owner &&
-                                            activeMemberOrganisation?.id == organisationId &&
-                                            pushGeneration.get() == observedGen
-                                        if (stillCurrent) {
-                                            synchronized(pushLifecycleLock) { activeMatrixPusher = record }
-                                            // Supersede any deferred Matrix pusher cleanup for this exact restored pusher!
-                                            runCatching {
-                                                pushCleanupStore?.supersedeMatrixCleanup(
-                                                    homeserverOrigin = established.homeserverOrigin,
-                                                    pushkey = scopedPusher.pushkey,
-                                                    appId = scopedPusher.appId,
-                                                )
-                                            }
-                                            pushReconcileNeeded.set(false)
-                                        } else {
-                                            enqueuePushCleanupDurable(
-                                                captured = CapturedPushTeardown(
-                                                    issuer = owner.session.issuer,
-                                                    pusher = record,
-                                                    coreDeviceId = null,
-                                                ),
-                                                owner = owner,
-                                                deleteCore = false,
+                            // Synchronize Matrix setPusher + activeMatrixPusher publication under pushExecutionLockFor(owner)
+                            // synchronously on this worker thread so pusher registration completes before session ready
+                            // while staying strictly serialized against concurrent rotations, teardowns, and cleanup replay.
+                            synchronized(pushExecutionLockFor(owner)) {
+                                if (closed || conversationFence.isInvalidated || owner.isRetired ||
+                                    generation !== owner || activeMemberOrganisation?.id != organisationId
+                                ) {
+                                    return@synchronized
+                                }
+                                val observedGen = pushGeneration.get()
+                                val basePusher = telecomCoordinator.matrixPusher ?: return@synchronized
+                                val scopedPusher = basePusher.withOrganisationId(organisationId)
+                                val setOk = runCatching {
+                                    invokeSetMatrixPusher(established, scopedPusher, conversationFence)
+                                }.isSuccess
+                                if (setOk) {
+                                    val record = ActiveMatrixPusherRecord(
+                                        issuer = owner.session.issuer,
+                                        organisationId = organisationId,
+                                        homeserverOrigin = established.homeserverOrigin,
+                                        accessToken = established.accessToken,
+                                        pushkey = scopedPusher.pushkey,
+                                        appId = scopedPusher.appId,
+                                    )
+                                    val stillCurrent = !closed &&
+                                        !conversationFence.isInvalidated &&
+                                        !owner.isRetired &&
+                                        generation === owner &&
+                                        activeMemberOrganisation?.id == organisationId &&
+                                        pushGeneration.get() == observedGen
+                                    if (stillCurrent) {
+                                        synchronized(pushLifecycleLock) { activeMatrixPusher = record }
+                                        // Supersede any deferred Matrix pusher cleanup for this exact restored pusher!
+                                        runCatching {
+                                            pushCleanupStore?.supersedeMatrixCleanup(
+                                                homeserverOrigin = established.homeserverOrigin,
+                                                pushkey = scopedPusher.pushkey,
+                                                appId = scopedPusher.appId,
                                             )
                                         }
+                                        pushReconcileNeeded.set(false)
                                     } else {
-                                        // Non-fatal to Matrix session adoption: schedule reconciliation retry.
-                                        pushReconcileNeeded.set(true)
+                                        enqueuePushCleanupDurable(
+                                            captured = CapturedPushTeardown(
+                                                issuer = owner.session.issuer,
+                                                pusher = record,
+                                                coreDeviceId = null,
+                                            ),
+                                            owner = owner,
+                                            deleteCore = false,
+                                        )
                                     }
+                                } else {
+                                    // Non-fatal to Matrix session adoption: schedule reconciliation retry.
+                                    pushReconcileNeeded.set(true)
                                 }
                             }
                         }
@@ -8537,9 +8538,11 @@ class SessionController internal constructor(
                     directCoreDeletedForRecovery = deleteCorePushWithOwner(accepted, recoveredPushDeviceId)
                 }
             }
-            // Check PushStateStore.wipe() outcome BEFORE deleting push-device-id.txt so device-ID
-            // retention matches recovery-marker retention on wipe failure!
+            // Unregister transport BEFORE wiping PushStateStore so UnifiedPushTransport reads its
+            // pinned distributor + instanceToken and sends ACTION_DISTRIBUTOR_UNREGISTER, then check
+            // PushStateStore.wipe() BEFORE deleting push-device-id.txt!
             if (!preserve && hasPushInfra) {
+                runCatching { pushTransport?.unregister() }
                 pushStateWipedForRecovery = wipePushStateStoreOnWorker()
             }
             val safeToClearPushDeviceId = !preserve &&
@@ -8567,7 +8570,7 @@ class SessionController internal constructor(
                 captured = recoveredCapturedPush,
                 owner = accepted,
                 deleteCore = recoveredPushDeviceId != null,
-                unregisterTransport = true,
+                unregisterTransport = false,
                 wipeStateStore = false,
                 directFallbackAlreadyDone = !pushEnqueuedForRecovery && directCoreDeletedForRecovery,
             )

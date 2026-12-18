@@ -2046,6 +2046,142 @@ class AndroidPushTests {
         }
     }
 
+    @Test
+    fun realUnifiedPushTransportUnregistersBeforeWipeAndLeavesPushStateAbsentOnSignOutAndColdRecovery() {
+        val root = Files.createTempDirectory("kodera-push-r5-unreg-order").toFile()
+        val orgCommunity = MemberOrganisation(orgCommunityId, "community", "Community", "community", "member", "active")
+        val stateKeys = SoftwareKeys()
+        val stateFile = SessionStorage.pushStateFile(root)
+        val stateStore = PushStateStore(stateFile, stateKeys)
+        val cleanupStore = PushCleanupStore(SessionStorage.pushCleanupDirectory(root), SoftwareKeys(), LoopbackPolicy.REFUSE)
+        val sentBroadcasts = CopyOnWriteArrayList<Intent>()
+        val realTransport = UnifiedPushTransport(
+            context = context,
+            stateStore = stateStore,
+            broadcastSender = { sentBroadcasts += it },
+            distributorResolver = { listOf(UnifiedPushDistributorInfo("io.heckel.ntfy", ntfyCertSha256)) },
+        )
+        val store = InMemoryOidcSessionStore()
+        val appClient = "test-mobile-client"
+        val config = SignInConfiguration(appClient, setOf(issuerOrigin), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, store, FakeBackend())
+        val immediate = Executor { it.run() }
+
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null, null),
+            backend = null,
+            service = service,
+            main = immediate,
+            onMainThread = { true },
+            workers = immediate,
+            fetchMember = {
+                MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
+            },
+            fetchWorkspace = { _, orgId ->
+                WorkspaceOutcome.Loaded(
+                    WorkspaceSnapshot(
+                        organisationId = orgId,
+                        state = WorkspaceState.INITIALISED,
+                        setup = WorkspaceSetup(WorkspaceSetupState.READY, null),
+                        canInitialise = false,
+                        id = "77777777-7777-4777-8777-777777777777",
+                        categories = emptyList(),
+                        uncategorisedChannels = emptyList(),
+                    )
+                )
+            },
+            sessionStateDir = SessionStorage.sessionDirectory(root),
+            pushStateStore = stateStore,
+            pushCleanupStore = cleanupStore,
+            pushTransport = realTransport,
+            registerNativePush = { _, _, _ -> },
+            revokePush = { _, _ -> },
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            controller.signIn(issuerCommunity, orgCommunityId, "community")
+            controller.reconcilePushIfPermitted(notificationsPermitted = true)
+            val boundToken1 = checkNotNull(stateStore.loadStrict().unifiedPushInstanceToken)
+            assertTrue(
+                realTransport.handleBroadcast(
+                    Intent(UnifiedPushTransport.ACTION_NEW_ENDPOINT).apply {
+                        putExtra(UnifiedPushTransport.EXTRA_TOKEN, boundToken1)
+                        putExtra(UnifiedPushTransport.EXTRA_ENDPOINT, validUpEndpoint)
+                    }
+                )
+            )
+            assertTrue("push-state.bin exists before signOut", stateFile.isFile)
+            sentBroadcasts.clear()
+
+            // 1. Global signOut(): sends ACTION_DISTRIBUTOR_UNREGISTER with bound token AND leaves push-state.bin absent!
+            controller.signOut()
+            val unregBroadcast1 = sentBroadcasts.firstOrNull { it.action == UnifiedPushTransport.ACTION_DISTRIBUTOR_UNREGISTER }
+            assertNotNull("signOut must dispatch ACTION_DISTRIBUTOR_UNREGISTER BEFORE wiping push-state.bin", unregBroadcast1)
+            assertEquals("io.heckel.ntfy", unregBroadcast1!!.`package`)
+            assertEquals(boundToken1, unregBroadcast1.getStringExtra(UnifiedPushTransport.EXTRA_TOKEN))
+            assertFalse("push-state.bin MUST remain absent after signOut", stateFile.exists())
+            assertNull("PushStateStore Keystore key must stay destroyed after signOut", stateKeys.existing())
+
+            // Calling unregister() again on an already-wiped store must NOT recreate push-state.bin or mint a key!
+            realTransport.unregister()
+            assertFalse("Redundant unregister() must not recreate push-state.bin", stateFile.exists())
+            assertNull("Redundant unregister() must not mint a new Keystore key", stateKeys.existing())
+
+            // 2. Cold recoverInterruptedSignOut(): sends ACTION_DISTRIBUTOR_UNREGISTER AND leaves push-state.bin absent!
+            controller.signIn(issuerCommunity, orgCommunityId, "community")
+            controller.reconcilePushIfPermitted(notificationsPermitted = true)
+            val boundToken2 = checkNotNull(stateStore.loadStrict().unifiedPushInstanceToken)
+            assertTrue(
+                realTransport.handleBroadcast(
+                    Intent(UnifiedPushTransport.ACTION_NEW_ENDPOINT).apply {
+                        putExtra(UnifiedPushTransport.EXTRA_TOKEN, boundToken2)
+                        putExtra(UnifiedPushTransport.EXTRA_ENDPOINT, validUpEndpoint2)
+                    }
+                )
+            )
+            assertTrue(stateFile.isFile)
+            SessionStorage.unwipedMarkerFile(SessionStorage.sessionDirectory(root)).writeText("1\n$orgCommunityId\t$issuerCommunity\n")
+            controller.close()
+
+            val coldBroadcasts = CopyOnWriteArrayList<Intent>()
+            val coldTransport = UnifiedPushTransport(
+                context = context,
+                stateStore = stateStore,
+                broadcastSender = { coldBroadcasts += it },
+                distributorResolver = { listOf(UnifiedPushDistributorInfo("io.heckel.ntfy", ntfyCertSha256)) },
+            )
+            val coldController = SessionController(
+                deployment = Deployment(null, config, coreOrigin, null, null),
+                backend = null,
+                service = KoderaSignInService(config, store, FakeBackend()),
+                main = immediate,
+                onMainThread = { true },
+                workers = immediate,
+                sessionStateDir = SessionStorage.sessionDirectory(root),
+                pushStateStore = stateStore,
+                pushCleanupStore = cleanupStore,
+                pushTransport = coldTransport,
+                revokePush = { _, _ -> },
+            )
+            try {
+                coldController.start()
+                assertEquals(SessionPhase.SignedOut, coldController.phase)
+                val unregBroadcast2 = coldBroadcasts.firstOrNull { it.action == UnifiedPushTransport.ACTION_DISTRIBUTOR_UNREGISTER }
+                assertNotNull("Cold recovery must dispatch ACTION_DISTRIBUTOR_UNREGISTER BEFORE wiping push-state.bin", unregBroadcast2)
+                assertEquals("io.heckel.ntfy", unregBroadcast2!!.`package`)
+                assertEquals(boundToken2, unregBroadcast2.getStringExtra(UnifiedPushTransport.EXTRA_TOKEN))
+                assertFalse("push-state.bin MUST remain absent after cold recovery", stateFile.exists())
+                assertNull("PushStateStore Keystore key must stay destroyed after cold recovery", stateKeys.existing())
+            } finally {
+                coldController.close()
+            }
+        } finally {
+            controller.close()
+            root.deleteRecursively()
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long = 5_000L, condition: () -> Boolean) {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (!condition()) {
