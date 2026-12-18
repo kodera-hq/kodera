@@ -536,7 +536,9 @@ class ChannelConversationController internal constructor(
         }
     }
 
-    /** Resolves and downloads an ordinary attachment with bounded bytes for native in-app preview (`B5`). */
+    private var previewDownloadFence: SessionFence? = null
+
+    /** Resolves and downloads an ordinary attachment with bounded bytes, integrity checks, and dismiss cancellation (`B5`). */
     fun openAttachmentPreview(ref: AttachmentMetadataRef) {
         if (isCleared || isConfidential != false || isQuarantined) return
         val activeTransport = transport
@@ -544,16 +546,32 @@ class ChannelConversationController internal constructor(
             attachmentPreviewState = AttachmentPreviewState.Failed(ref)
             return
         }
+        val downloadFence = SessionFence()
+        synchronized(lock) {
+            previewDownloadFence?.invalidate()
+            previewDownloadFence = downloadFence
+        }
+        fence.registerCancellation { downloadFence.invalidate() }
         attachmentPreviewState = AttachmentPreviewState.Loading(ref)
         workerExecutor.execute {
-            if (isCleared) return@execute
+            if (isCleared || downloadFence.isInvalidated) return@execute
             val result = runCatching {
                 val metadata = activeTransport.resolveAttachmentDownload(scope.organisationId, ref.id)
-                val bytes = activeTransport.downloadAttachmentBytes(metadata.downloadUrl)
+                downloadFence.checkActive()
+                if (ref.sizeBytes > 0 && metadata.sizeBytes != ref.sizeBytes) {
+                    throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+                }
+                val bytes = activeTransport.downloadAttachmentBytes(
+                    downloadUrl = metadata.downloadUrl,
+                    maxBytes = minOf(AttachmentMetadataRef.MAX_SIZE_BYTES, metadata.sizeBytes),
+                    expectedSizeBytes = metadata.sizeBytes,
+                    expectedSha256 = metadata.sha256,
+                    downloadFence = downloadFence,
+                )
                 metadata to bytes
             }
             mainExecutor.execute {
-                if (isCleared) return@execute
+                if (isCleared || downloadFence.isInvalidated) return@execute
                 if (attachmentPreviewState?.attachment?.id != ref.id) return@execute
                 attachmentPreviewState = result.fold(
                     onSuccess = { (meta, bytes) -> AttachmentPreviewState.Ready(ref, meta, bytes) },
@@ -569,6 +587,10 @@ class ChannelConversationController internal constructor(
     }
 
     fun dismissAttachmentPreview() {
+        synchronized(lock) {
+            previewDownloadFence?.invalidate()
+            previewDownloadFence = null
+        }
         attachmentPreviewState = null
     }
 
@@ -906,8 +928,6 @@ class ChannelConversationController internal constructor(
 
     fun deleteFailedMessage(transactionId: String): Boolean {
         if (isCleared || messages.none { it.transactionId == transactionId && it.deliveryStatus == MatrixDeliveryStatus.FAILED }) return false
-        val failedEntry = storedOutbounds().firstOrNull { it.message.transactionId == transactionId }
-        failedEntry?.uploadedRefs?.forEach { ref -> cancelPendingAttachmentUpload(ref.id) }
         failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
         messages = synchronized(lock) {
             reducer.removeFailedOptimisticSend(transactionId)
@@ -1010,6 +1030,8 @@ class ChannelConversationController internal constructor(
         cleared = true
         fence.invalidate()
         synchronized(lock) {
+            previewDownloadFence?.invalidate()
+            previewDownloadFence = null
             bootstrapInFlight = false
             backgroundedDuringBootstrap = false
             syncInFlight = false
@@ -1187,6 +1209,7 @@ fun ChannelConversationScreen(
     onBack: () -> Unit,
     confidentialController: ConfidentialConversationController? = null,
     focusEventId: String? = null,
+    canInvite: Boolean = controller.scope.canInvite,
     onInvite: (() -> Unit)? = null,
 ) {
     if (confidentialController != null) {
@@ -1388,7 +1411,7 @@ fun ChannelConversationScreen(
                     searchOpen = !searchOpen
                     if (!searchOpen) searchQuery = ""
                 },
-                onInvite = onInvite?.takeIf { !controller.scope.isDirectMessage && controller.scope.canInvite },
+                onInvite = onInvite?.takeIf { !controller.scope.isDirectMessage && canInvite },
             )
             if (searchOpen) {
                 ConversationSearchPanel(

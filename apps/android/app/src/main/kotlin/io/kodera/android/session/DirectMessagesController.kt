@@ -6,20 +6,24 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.kodera.android.R
 import io.kodera.android.client.ChannelConversationTransport
+import io.kodera.android.client.MatrixDirectoryUser
 import io.kodera.android.client.MembershipsOutcome
 import io.kodera.android.client.SessionFence
 import io.kodera.android.client.WorkspaceMemberDirectoryEntry
 import io.kodera.android.domain.DirectConversations
 import io.kodera.android.domain.DirectMap
 import io.kodera.android.domain.DirectSummary
+import io.kodera.android.domain.MessageSearchMatcher
 import io.kodera.android.domain.PendingDirectInvite
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Session-fenced controller for the `Messages` tab (`B6`):
- * - Syncs `m.direct` account data, pending DM invitations, and joined DM summaries
- * - Accepts (`join` + serialized `m.direct` update) or declines (`leave`) pending DM invites
- * - Loads Core memberships directory and starts/reuses 1:1 or group DMs (max 8 peers)
+ * - Syncs `m.direct` account data, pending `is_direct` DM invitations, and joined DM summaries
+ * - Accepts (`join` + atomic fail-closed `m.direct` RMW) or declines (`leave`) pending DM invites
+ * - Searches the Matrix user directory (`/_matrix/client/v3/user_directory/search`) plus known DM peers
+ *   so starting a DM always uses verified Matrix user IDs
  */
 class DirectMessagesController internal constructor(
     val organisationId: String,
@@ -28,10 +32,13 @@ class DirectMessagesController internal constructor(
     private val mainExecutor: Executor = Executor { it.run() },
     private val workerExecutor: Executor = Executor { it.run() },
     private val fence: SessionFence = SessionFence(),
+    private val onEncryptedRoomsObserved: ((Set<String>) -> Unit)? = null,
 ) {
     private val lock = Any()
     private var sinceToken: String? = null
     private var directMap: DirectMap = emptyMap()
+    private var encryptedRoomIds: Set<String> = emptySet()
+    private val directorySearchSequence = AtomicLong(0L)
     @Volatile private var closed = false
 
     var directs by mutableStateOf<List<DirectSummary>>(emptyList())
@@ -43,10 +50,16 @@ class DirectMessagesController internal constructor(
     var directoryMembers by mutableStateOf<List<WorkspaceMemberDirectoryEntry>>(emptyList())
         private set
 
+    var directoryUsers by mutableStateOf<List<MatrixDirectoryUser>>(emptyList())
+        private set
+
     var isLoading by mutableStateOf(false)
         private set
 
     var isLoadingDirectory by mutableStateOf(false)
+        private set
+
+    var isSearchingDirectory by mutableStateOf(false)
         private set
 
     var isMutating by mutableStateOf(false)
@@ -67,6 +80,7 @@ class DirectMessagesController internal constructor(
         isLoading = true
         errorRes = null
         val (since, currentMap) = synchronized(lock) { sinceToken to directMap }
+        val wasInitialSync = since == null
         workerExecutor.execute {
             if (!isActive) return@execute
             val result = runCatching {
@@ -79,20 +93,60 @@ class DirectMessagesController internal constructor(
                     val mergedDirects = synchronized(lock) {
                         sinceToken = snapshot.nextBatch
                         snapshot.directMap?.let { directMap = it }
+                        if (snapshot.encryptedRoomIds.isNotEmpty()) {
+                            encryptedRoomIds = encryptedRoomIds + snapshot.encryptedRoomIds
+                        }
+                        val activeDirectRoomIds = if (snapshot.directMap != null) {
+                            DirectConversations.directRooms(directMap).keys
+                        } else {
+                            null
+                        }
                         val byRoom = LinkedHashMap<String, DirectSummary>()
                         for (existing in directs) {
-                            if (existing.roomId !in snapshot.leftRoomIds) {
-                                byRoom[existing.roomId] = existing
+                            val removedFromDirectMap = activeDirectRoomIds != null && existing.roomId !in activeDirectRoomIds
+                            if (existing.roomId !in snapshot.leftRoomIds && !removedFromDirectMap) {
+                                byRoom[existing.roomId] = if (existing.roomId in encryptedRoomIds) {
+                                    existing.copy(lastPreview = null)
+                                } else {
+                                    existing
+                                }
                             }
                         }
                         for (updated in snapshot.joinedDirects) {
-                            byRoom[updated.roomId] = updated
+                            if (updated.roomId !in snapshot.leftRoomIds &&
+                                (activeDirectRoomIds == null || updated.roomId in activeDirectRoomIds)
+                            ) {
+                                byRoom[updated.roomId] = if (updated.roomId in encryptedRoomIds) {
+                                    updated.copy(lastPreview = null)
+                                } else {
+                                    updated
+                                }
+                            }
                         }
                         byRoom.values.sortedByDescending { it.lastTimestampMs ?: 0L }
                     }
+                    if (snapshot.encryptedRoomIds.isNotEmpty()) {
+                        onEncryptedRoomsObserved?.invoke(snapshot.encryptedRoomIds)
+                    }
                     directs = mergedDirects
                     val joinedIds = mergedDirects.map { it.roomId }.toSet()
-                    pendingInvites = snapshot.pendingInvites.filter { it.roomId !in joinedIds && it.roomId !in snapshot.leftRoomIds }
+                    val freshInvites = snapshot.pendingInvites.filter {
+                        it.isDirect && it.roomId !in joinedIds && it.roomId !in snapshot.leftRoomIds
+                    }
+                    pendingInvites = if (wasInitialSync) {
+                        freshInvites
+                    } else {
+                        val merged = LinkedHashMap<String, PendingDirectInvite>()
+                        for (existing in pendingInvites) {
+                            if (existing.isDirect && existing.roomId !in joinedIds && existing.roomId !in snapshot.leftRoomIds) {
+                                merged[existing.roomId] = existing
+                            }
+                        }
+                        for (incoming in freshInvites) {
+                            merged[incoming.roomId] = incoming
+                        }
+                        merged.values.toList()
+                    }
                     errorRes = null
                 }.onFailure {
                     errorRes = R.string.direct_messages_load_error
@@ -104,6 +158,7 @@ class DirectMessagesController internal constructor(
     fun loadDirectory() {
         if (!isActive || isLoadingDirectory) return
         isLoadingDirectory = true
+        directoryUsers = knownRosterPeers("")
         workerExecutor.execute {
             if (!isActive) return@execute
             val outcome = runCatching { fetchDirectory(organisationId) }.getOrNull()
@@ -117,8 +172,65 @@ class DirectMessagesController internal constructor(
         }
     }
 
+    /**
+     * Searches the Matrix user directory combined with known peers from existing DMs.
+     * Every returned [MatrixDirectoryUser.userId] is a validated `@localpart:server` Matrix ID.
+     */
+    fun searchDirectory(query: String) {
+        if (!isActive) return
+        val seq = directorySearchSequence.incrementAndGet()
+        val trimmed = query.trim()
+        val localPeers = knownRosterPeers(trimmed)
+        directoryUsers = localPeers
+        if (trimmed.length < 2) {
+            isSearchingDirectory = false
+            return
+        }
+        val transport = transportProvider() ?: run {
+            isSearchingDirectory = false
+            return
+        }
+        isSearchingDirectory = true
+        workerExecutor.execute {
+            if (!isActive || directorySearchSequence.get() != seq) return@execute
+            val remote = runCatching { transport.searchUserDirectory(trimmed, limit = 30) }.getOrDefault(emptyList())
+            mainExecutor.execute {
+                if (!isActive || directorySearchSequence.get() != seq) return@execute
+                isSearchingDirectory = false
+                val combined = LinkedHashMap<String, MatrixDirectoryUser>()
+                for (user in remote) {
+                    combined[user.userId] = user
+                }
+                for (peer in localPeers) {
+                    combined.putIfAbsent(peer.userId, peer)
+                }
+                directoryUsers = combined.values.toList()
+            }
+        }
+    }
+
+    private fun knownRosterPeers(query: String): List<MatrixDirectoryUser> {
+        val folded = MessageSearchMatcher.foldForSearch(query).trim()
+        val seen = LinkedHashMap<String, MatrixDirectoryUser>()
+        for (dm in directs) {
+            for (peerId in dm.userIds) {
+                if (!DirectConversations.isMatrixUserId(peerId)) continue
+                val displayName = if (dm.userIds.size == 1) dm.name else peerId.removePrefix("@").substringBefore(":")
+                seen.putIfAbsent(
+                    peerId,
+                    MatrixDirectoryUser(userId = peerId, displayName = displayName, avatarUrl = dm.avatarMxc),
+                )
+            }
+        }
+        if (folded.isEmpty()) return seen.values.toList()
+        return seen.values.filter { user ->
+            val hay = MessageSearchMatcher.foldForSearch(listOfNotNull(user.displayName, user.userId).joinToString(" "))
+            hay.contains(folded)
+        }
+    }
+
     fun acceptInvite(invite: PendingDirectInvite, onAccepted: ((DirectSummary) -> Unit)? = null) {
-        if (!isActive || isMutating) return
+        if (!isActive || isMutating || !invite.isDirect) return
         val transport = transportProvider() ?: return
         isMutating = true
         errorRes = null
@@ -126,10 +238,9 @@ class DirectMessagesController internal constructor(
             if (!isActive) return@execute
             val result = runCatching {
                 transport.joinRoom(invite.roomId)
-                val current = runCatching { transport.getDirectAccountData() }.getOrDefault(synchronized(lock) { directMap })
-                val updated = DirectConversations.withDirect(current, invite.roomId, listOf(invite.inviterUserId))
-                transport.setDirectAccountData(updated)
-                updated
+                transport.updateDirectAccountData { current ->
+                    DirectConversations.withDirect(current, invite.roomId, listOf(invite.inviterUserId))
+                }
             }
             mainExecutor.execute {
                 if (!isActive) return@execute
@@ -212,9 +323,9 @@ class DirectMessagesController internal constructor(
             if (!isActive) return@execute
             val result = runCatching {
                 val roomId = transport.createDirectRoom(peers)
-                val current = runCatching { transport.getDirectAccountData() }.getOrDefault(synchronized(lock) { directMap })
-                val updated = DirectConversations.withDirect(current, roomId, peers)
-                transport.setDirectAccountData(updated)
+                val updated = transport.updateDirectAccountData { current ->
+                    DirectConversations.withDirect(current, roomId, peers)
+                }
                 roomId to updated
             }
             mainExecutor.execute {
@@ -242,18 +353,31 @@ class DirectMessagesController internal constructor(
         items: List<DirectSummary>,
         invites: List<PendingDirectInvite> = emptyList(),
         members: List<WorkspaceMemberDirectoryEntry> = emptyList(),
+        users: List<MatrixDirectoryUser> = emptyList(),
     ) {
         directs = items
         pendingInvites = invites
         directoryMembers = members
+        directoryUsers = users
     }
 
     fun close() {
         closed = true
         fence.invalidate()
+        synchronized(lock) {
+            sinceToken = null
+            directMap = emptyMap()
+            encryptedRoomIds = emptySet()
+        }
+        directorySearchSequence.incrementAndGet()
         directs = emptyList()
         pendingInvites = emptyList()
         directoryMembers = emptyList()
+        directoryUsers = emptyList()
+        isLoading = false
+        isLoadingDirectory = false
+        isSearchingDirectory = false
+        isMutating = false
         errorRes = null
     }
 }

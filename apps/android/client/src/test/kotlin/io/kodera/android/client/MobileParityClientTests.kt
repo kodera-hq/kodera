@@ -166,10 +166,12 @@ class MobileParityClientTests {
     }
 
     @Test
-    fun uploadRoomAttachmentSendsRoomIdInsteadOfChannelId() {
+    fun uploadRoomAttachmentEnforcesFailClosedSecurityAndCleansUpPendingTicketOnPutFailure() {
         val raw = "hello dm file".toByteArray(Charsets.UTF_8)
         val sha = MatrixRoomClient.sha256LowercaseHex(raw)
         var capturedCreateBody = ""
+        var failPut = false
+        val deletedIds = mutableListOf<String>()
         WireFixture { req ->
             val path = req.target.substringBefore('?')
             when {
@@ -187,25 +189,105 @@ class MobileParityClientTests {
                         """{"id":"$attachmentId","filename":"note.txt","contentType":"text/plain","sizeBytes":${raw.size},"sha256":"$sha"}""".toByteArray(),
                         jsonHeaders,
                     )
+                req.method == "DELETE" && path == "/api/v1/organisations/$orgId/workspace/attachments/$attachmentId" -> {
+                    deletedIds += attachmentId
+                    WireReply(204, ByteArray(0))
+                }
                 else -> WireReply(404, ByteArray(0))
             }
         }.use { wire ->
             CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
                 val stub = MatrixHttpStub { req ->
-                    assertEquals("PUT", req.method)
-                    assertEquals("https://storage.kodera.test/put/1", req.url)
-                    MatrixHttpReply(200, ByteArray(0))
+                    when {
+                        req.method == "GET" && req.url.contains("/_matrix/client/v3/sync?") ->
+                            MatrixHttpReply(
+                                200,
+                                """{"next_batch":"s_plain","rooms":{"join":{"!dmroom1:acme.kodera.test":{"state":{"events":[]},"timeline":{"events":[]}}}}}""".toByteArray(),
+                            )
+                        req.method == "PUT" && req.url == "https://storage.kodera.test/put/1" ->
+                            if (failPut) MatrixHttpReply(503) else MatrixHttpReply(200, ByteArray(0))
+                        else -> MatrixHttpReply(404)
+                    }
                 }
                 MatrixRoomClient(requester, LoopbackPolicy.REFUSE, httpStub = stub).use { client ->
+                    // Missing homeserverOrigin fails closed.
+                    val missingOrigin = assertThrows(MatrixClientException::class.java) {
+                        client.uploadRoomAttachment(
+                            organisationId = orgId,
+                            roomId = "!dmroom1:acme.kodera.test",
+                            payload = AttachmentUploadPayload("note.txt", AttachmentMimeType.PLAIN_TEXT, raw),
+                            homeserverOrigin = null,
+                        )
+                    }
+                    assertEquals(MatrixClientError.PLAINTEXT_FORBIDDEN, missingOrigin.reason)
+
+                    // Bind + verify plaintext room state via sync, then upload succeeds with roomId.
+                    client.bindDirectRoomSecurity(hsOrigin, "!dmroom1:acme.kodera.test")
+                    client.sync(hsOrigin, matrixToken, since = null, roomId = "!dmroom1:acme.kodera.test")
+
                     val ref = client.uploadRoomAttachment(
                         organisationId = orgId,
                         roomId = "!dmroom1:acme.kodera.test",
                         payload = AttachmentUploadPayload("note.txt", AttachmentMimeType.PLAIN_TEXT, raw),
+                        homeserverOrigin = hsOrigin,
                     )
                     assertEquals(attachmentId, ref.id)
                     val json = JsonParser.parseString(capturedCreateBody).asJsonObject
                     assertEquals("!dmroom1:acme.kodera.test", json.get("roomId").asString)
                     assertFalse(json.has("channelId"))
+                    assertTrue(deletedIds.isEmpty())
+
+                    // Presigned PUT failure cancels the pending upload ticket on Core.
+                    failPut = true
+                    assertThrows(MatrixClientException::class.java) {
+                        client.uploadRoomAttachment(
+                            organisationId = orgId,
+                            roomId = "!dmroom1:acme.kodera.test",
+                            payload = AttachmentUploadPayload("note.txt", AttachmentMimeType.PLAIN_TEXT, raw),
+                            homeserverOrigin = hsOrigin,
+                        )
+                    }
+                    assertEquals(listOf(attachmentId), deletedIds)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun downloadAttachmentBytesVerifiesExpectedLengthAndSha256() {
+        val sampleBytes = "verified-attachment-payload".toByteArray(Charsets.UTF_8)
+        val validSha = MatrixRoomClient.sha256LowercaseHex(sampleBytes)
+        val wrongSha = "0".repeat(64)
+        WireFixture { WireReply(200, "{}".toByteArray(), jsonHeaders) }.use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val stub = MatrixHttpStub {
+                    MatrixHttpReply(200, sampleBytes, mapOf("Content-Type" to "application/octet-stream"))
+                }
+                MatrixRoomClient(requester, LoopbackPolicy.REFUSE, httpStub = stub).use { client ->
+                    val ok = client.downloadAttachmentBytes(
+                        downloadUrl = "https://storage.kodera.test/verified",
+                        expectedSizeBytes = sampleBytes.size,
+                        expectedSha256 = validSha,
+                    )
+                    assertArrayEquals(sampleBytes, ok)
+
+                    val badSha = assertThrows(MatrixClientException::class.java) {
+                        client.downloadAttachmentBytes(
+                            downloadUrl = "https://storage.kodera.test/verified",
+                            expectedSizeBytes = sampleBytes.size,
+                            expectedSha256 = wrongSha,
+                        )
+                    }
+                    assertEquals(MatrixClientError.PROTOCOL_VIOLATION, badSha.reason)
+
+                    val badLen = assertThrows(MatrixClientException::class.java) {
+                        client.downloadAttachmentBytes(
+                            downloadUrl = "https://storage.kodera.test/verified",
+                            expectedSizeBytes = sampleBytes.size + 5,
+                            expectedSha256 = validSha,
+                        )
+                    }
+                    assertEquals(MatrixClientError.PROTOCOL_VIOLATION, badLen.reason)
                 }
             }
         }
@@ -215,12 +297,12 @@ class MobileParityClientTests {
 
     @Test
     fun directRoomAccountDataCreateLeaveInviteAndOverviewSyncWorkEndToEnd() {
-        var storedDirectJson = """{"@alice:acme.kodera.test":["!dm1:acme.kodera.test"]}"""
-        val seenPaths = mutableListOf<String>()
+        var storedDirectJson = """{"@alice:acme.kodera.test":["!dm1:acme.kodera.test"],"@eve:acme.kodera.test":["!dm_enc:acme.kodera.test"]}"""
+        var sawHistoryVisibilityStatePut = false
+        val syncUrls = mutableListOf<String>()
         WireFixture { WireReply(200, "{}".toByteArray(), jsonHeaders) }.use { wire ->
             CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
                 val stub = MatrixHttpStub { req ->
-                    seenPaths += "${req.method} ${req.url}"
                     when {
                         req.method == "GET" && req.url.contains("/account_data/m.direct") ->
                             MatrixHttpReply(200, storedDirectJson.toByteArray())
@@ -231,42 +313,84 @@ class MobileParityClientTests {
                         req.method == "POST" && req.url.endsWith("/_matrix/client/v3/createRoom") -> {
                             val obj = JsonParser.parseString(req.bodyUtf8).asJsonObject
                             assertTrue(obj.get("is_direct").asBoolean)
-                            assertEquals("trusted_private_chat", obj.get("preset").asString)
+                            assertEquals("private_chat", obj.get("preset").asString)
+                            assertEquals("private", obj.get("visibility").asString)
+                            assertFalse("Synapse policy rejects initial_state on DM createRoom", obj.has("initial_state"))
                             MatrixHttpReply(200, """{"room_id":"!dm2:acme.kodera.test"}""".toByteArray())
+                        }
+                        req.method == "PUT" && req.url.endsWith("/state/m.room.history_visibility/") -> {
+                            val obj = JsonParser.parseString(req.bodyUtf8).asJsonObject
+                            assertEquals("invited", obj.get("history_visibility").asString)
+                            sawHistoryVisibilityStatePut = true
+                            MatrixHttpReply(200, """{"event_id":"${'$'}hv1"}""".toByteArray())
                         }
                         req.method == "POST" && req.url.endsWith("/leave") ->
                             MatrixHttpReply(200, "{}".toByteArray())
                         req.method == "POST" && req.url.endsWith("/invite") ->
                             MatrixHttpReply(200, "{}".toByteArray())
-                        req.method == "GET" && req.url.contains("/_matrix/client/v3/sync?") ->
-                            MatrixHttpReply(
-                                200,
-                                """{
-                                    "next_batch":"s_dm_1",
-                                    "account_data":{"events":[{"type":"m.direct","content":{"@alice:acme.kodera.test":["!dm1:acme.kodera.test"]}}]},
-                                    "rooms":{
-                                        "invite":{
-                                            "!inv1:acme.kodera.test":{
-                                                "invite_state":{"events":[
-                                                    {"type":"m.room.member","state_key":"@me:acme.kodera.test","sender":"@bob:acme.kodera.test","content":{"membership":"invite","is_direct":true}},
-                                                    {"type":"m.room.member","state_key":"@bob:acme.kodera.test","sender":"@bob:acme.kodera.test","content":{"membership":"join","displayname":"Bob Martin"}}
-                                                ]}
-                                            }
-                                        },
-                                        "join":{
-                                            "!dm1:acme.kodera.test":{
-                                                "state":{"events":[
-                                                    {"type":"m.room.member","state_key":"@alice:acme.kodera.test","content":{"membership":"join","displayname":"Alice Dupont"}}
-                                                ]},
-                                                "timeline":{"events":[
-                                                    {"type":"m.room.message","event_id":"${'$'}ev1","sender":"@alice:acme.kodera.test","origin_server_ts":1700000000000,"content":{"msgtype":"m.text","body":"Bonjour!"}}
-                                                ]},
-                                                "unread_notifications":{"notification_count":3}
+                        req.method == "GET" && req.url.contains("/_matrix/client/v3/sync?") -> {
+                            syncUrls += req.url
+                            if (syncUrls.size == 1) {
+                                // Call A: control sync (m.direct + invites; includes one non-direct invite that must be filtered out).
+                                MatrixHttpReply(
+                                    200,
+                                    """{
+                                        "next_batch":"s_dm_1",
+                                        "account_data":{"events":[{"type":"m.direct","content":{"@alice:acme.kodera.test":["!dm1:acme.kodera.test"],"@eve:acme.kodera.test":["!dm_enc:acme.kodera.test"]}}]},
+                                        "rooms":{
+                                            "invite":{
+                                                "!inv1:acme.kodera.test":{
+                                                    "invite_state":{"events":[
+                                                        {"type":"m.room.member","state_key":"@me:acme.kodera.test","sender":"@bob:acme.kodera.test","content":{"membership":"invite","is_direct":true}},
+                                                        {"type":"m.room.member","state_key":"@bob:acme.kodera.test","sender":"@bob:acme.kodera.test","content":{"membership":"join","displayname":"Bob Martin"}}
+                                                    ]}
+                                                },
+                                                "!inv_channel:acme.kodera.test":{
+                                                    "invite_state":{"events":[
+                                                        {"type":"m.room.member","state_key":"@me:acme.kodera.test","sender":"@bob:acme.kodera.test","content":{"membership":"invite","is_direct":false}}
+                                                    ]}
+                                                }
                                             }
                                         }
-                                    }
-                                }""".toByteArray(),
-                            )
+                                    }""".toByteArray(),
+                                )
+                            } else {
+                                // Call B: DM-scoped sync with lazy_load_members + room filter.
+                                val decoded = java.net.URLDecoder.decode(req.url, "UTF-8")
+                                assertTrue(decoded.contains("\"lazy_load_members\":true"))
+                                assertTrue(decoded.contains("!dm1:acme.kodera.test"))
+                                assertTrue(decoded.contains("\"limit\":1"))
+                                MatrixHttpReply(
+                                    200,
+                                    """{
+                                        "next_batch":"s_dm_rooms",
+                                        "rooms":{
+                                            "join":{
+                                                "!dm1:acme.kodera.test":{
+                                                    "state":{"events":[
+                                                        {"type":"m.room.member","state_key":"@alice:acme.kodera.test","content":{"membership":"join","displayname":"Alice Dupont"}}
+                                                    ]},
+                                                    "timeline":{"events":[
+                                                        {"type":"m.room.message","event_id":"${'$'}ev1","sender":"@alice:acme.kodera.test","origin_server_ts":1700000000000,"content":{"msgtype":"m.text","body":"Bonjour!"}}
+                                                    ]},
+                                                    "unread_notifications":{"notification_count":3}
+                                                },
+                                                "!dm_enc:acme.kodera.test":{
+                                                    "state":{"events":[
+                                                        {"type":"m.room.encryption","content":{"algorithm":"m.megolm.v1.aes-sha2"}},
+                                                        {"type":"m.room.member","state_key":"@eve:acme.kodera.test","content":{"membership":"join","displayname":"Eve"}}
+                                                    ]},
+                                                    "timeline":{"events":[
+                                                        {"type":"m.room.message","event_id":"${'$'}ev2","sender":"@eve:acme.kodera.test","origin_server_ts":1700000001000,"content":{"msgtype":"m.text","body":"Secret preview"}}
+                                                    ]},
+                                                    "unread_notifications":{"notification_count":1}
+                                                }
+                                            }
+                                        }
+                                    }""".toByteArray(),
+                                )
+                            }
+                        }
                         else -> MatrixHttpReply(404)
                     }
                 }
@@ -276,9 +400,11 @@ class MobileParityClientTests {
 
                     val created = client.createDirectRoom(hsOrigin, matrixToken, listOf("@bob:acme.kodera.test"))
                     assertEquals("!dm2:acme.kodera.test", created)
+                    assertTrue(sawHistoryVisibilityStatePut)
 
-                    val updated = DirectConversations.withDirect(map, created, listOf("@bob:acme.kodera.test"))
-                    val written = client.setDirectAccountData(hsOrigin, matrixToken, "@me:acme.kodera.test", updated)
+                    val written = client.updateDirectAccountData(hsOrigin, matrixToken, "@me:acme.kodera.test") { current ->
+                        DirectConversations.withDirect(current, created, listOf("@bob:acme.kodera.test"))
+                    }
                     assertEquals(listOf("!dm2:acme.kodera.test"), written["@bob:acme.kodera.test"])
 
                     client.inviteToRoom(hsOrigin, matrixToken, "!dm1:acme.kodera.test", "@carol:acme.kodera.test")
@@ -286,15 +412,92 @@ class MobileParityClientTests {
 
                     val overview = client.syncDirectOverview(hsOrigin, matrixToken, "@me:acme.kodera.test")
                     assertEquals("s_dm_1", overview.nextBatch)
+                    // Non-direct invite (!inv_channel) MUST be filtered out.
                     assertEquals(1, overview.pendingInvites.size)
+                    assertEquals("!inv1:acme.kodera.test", overview.pendingInvites.first().roomId)
                     assertEquals("@bob:acme.kodera.test", overview.pendingInvites.first().inviterUserId)
                     assertEquals("Bob Martin", overview.pendingInvites.first().inviterDisplayName)
                     assertTrue(overview.pendingInvites.first().isDirect)
-                    assertEquals(1, overview.joinedDirects.size)
-                    val dm = overview.joinedDirects.first()
-                    assertEquals("Alice Dupont", dm.name)
-                    assertEquals(3, dm.unread)
-                    assertEquals("Bonjour!", dm.lastPreview)
+
+                    assertEquals(2, overview.joinedDirects.size)
+                    val plainDm = overview.joinedDirects.first { it.roomId == "!dm1:acme.kodera.test" }
+                    assertEquals("Alice Dupont", plainDm.name)
+                    assertEquals(3, plainDm.unread)
+                    assertEquals("Bonjour!", plainDm.lastPreview)
+
+                    val encDm = overview.joinedDirects.first { it.roomId == "!dm_enc:acme.kodera.test" }
+                    assertNull("Encrypted DM preview must be masked", encDm.lastPreview)
+                    assertEquals(setOf("!dm_enc:acme.kodera.test"), overview.encryptedRoomIds)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun updateDirectAccountDataTreats404AsEmptyAndAbortsWriteOn500() {
+        var getStatus = 404
+        var putCalls = 0
+        WireFixture { WireReply(200, "{}".toByteArray(), jsonHeaders) }.use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val stub = MatrixHttpStub { req ->
+                    when {
+                        req.method == "GET" && req.url.contains("/account_data/m.direct") ->
+                            MatrixHttpReply(getStatus, "{}".toByteArray())
+                        req.method == "PUT" && req.url.contains("/account_data/m.direct") -> {
+                            putCalls++
+                            MatrixHttpReply(200, "{}".toByteArray())
+                        }
+                        else -> MatrixHttpReply(404)
+                    }
+                }
+                MatrixRoomClient(requester, LoopbackPolicy.REFUSE, httpStub = stub).use { client ->
+                    // HTTP 404 starts from an empty map and writes the new mapping.
+                    val from404 = client.updateDirectAccountData(hsOrigin, matrixToken, "@me:acme.kodera.test") { current ->
+                        assertTrue(current.isEmpty())
+                        DirectConversations.withDirect(current, "!dm1:acme.kodera.test", listOf("@alice:acme.kodera.test"))
+                    }
+                    assertEquals(listOf("!dm1:acme.kodera.test"), from404["@alice:acme.kodera.test"])
+                    assertEquals(1, putCalls)
+
+                    // HTTP 500 aborts the RMW without ever issuing PUT (never clobbers existing m.direct).
+                    getStatus = 500
+                    assertThrows(MatrixClientException::class.java) {
+                        client.updateDirectAccountData(hsOrigin, matrixToken, "@me:acme.kodera.test") { current ->
+                            DirectConversations.withDirect(current, "!dm2:acme.kodera.test", listOf("@bob:acme.kodera.test"))
+                        }
+                    }
+                    assertEquals(1, putCalls)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun searchUserDirectoryFiltersOwnUserIdAndServiceAccounts() {
+        WireFixture { WireReply(200, "{}".toByteArray(), jsonHeaders) }.use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val stub = MatrixHttpStub { req ->
+                    assertEquals("POST", req.method)
+                    assertTrue(req.url.endsWith("/_matrix/client/v3/user_directory/search"))
+                    val body = JsonParser.parseString(req.bodyUtf8).asJsonObject
+                    assertEquals("ali", body.get("search_term").asString)
+                    MatrixHttpReply(
+                        200,
+                        """{"results":[
+                            {"user_id":"@me:acme.kodera.test","display_name":"Me"},
+                            {"user_id":"@kodera-agent:acme.kodera.test","display_name":"Agent"},
+                            {"user_id":"@room-access:acme.kodera.test","display_name":"Access"},
+                            {"user_id":"@alice:acme.kodera.test","display_name":"Alice Dupont","avatar_url":"mxc://acme.kodera.test/av1"},
+                            {"user_id":"not-a-matrix-id","display_name":"Bad"}
+                        ]}""".toByteArray(),
+                    )
+                }
+                MatrixRoomClient(requester, LoopbackPolicy.REFUSE, httpStub = stub).use { client ->
+                    val users = client.searchUserDirectory(hsOrigin, matrixToken, "ali", ownUserId = "@me:acme.kodera.test")
+                    assertEquals(1, users.size)
+                    assertEquals("@alice:acme.kodera.test", users.first().userId)
+                    assertEquals("Alice Dupont", users.first().displayName)
+                    assertEquals("mxc://acme.kodera.test/av1", users.first().avatarUrl)
                 }
             }
         }
@@ -398,7 +601,7 @@ class MobileParityClientTests {
 
                 val created = (client.createInviteLink(orgId, "2026-12-31T00:00:00Z", 5, channelId = channelId) as InvitationsOutcome.Success).value
                 assertEquals("srv_code_123456", created.code)
-                assertEquals("https://app.kodera.test/join#srv_code_123456", created.shareableValue)
+                assertEquals("https://app.kodera.test/join#srv_code_123456", created.resolvedShareUrl)
 
                 assertTrue(client.revokeInviteLink(orgId, inviteLinkId) is InvitationsOutcome.Success)
 

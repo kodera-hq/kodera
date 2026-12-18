@@ -24,7 +24,11 @@ sealed interface IncomingInvitePreviewState {
     data object Idle : IncomingInvitePreviewState
     data object Loading : IncomingInvitePreviewState
     data class WorkspaceReady(val code: String, val preview: WorkspaceInvitePreview) : IncomingInvitePreviewState
-    data class OrgReady(val token: String, val preview: OrgInvitationPreview) : IncomingInvitePreviewState
+    data class OrgReady(
+        val token: String,
+        val preview: OrgInvitationPreview,
+        val expectedOrganisationId: String? = null,
+    ) : IncomingInvitePreviewState
     data class Accepted(val organisationId: String?) : IncomingInvitePreviewState
     data object Invalid : IncomingInvitePreviewState
 }
@@ -40,7 +44,7 @@ class ProductionInviteController internal constructor(
     private val mainExecutor: Executor = Executor { it.run() },
     private val workerExecutor: Executor = Executor { it.run() },
     private val fence: SessionFence = SessionFence(),
-    private val onWorkspaceJoined: (() -> Unit)? = null,
+    private val onWorkspaceJoined: ((String?) -> Unit)? = null,
 ) {
     @Volatile private var closed = false
 
@@ -283,7 +287,7 @@ class ProductionInviteController internal constructor(
                 if (outcome is InvitationsOutcome.Success) {
                     val redeemed: WorkspaceInviteRedemption = outcome.value
                     incomingState = IncomingInvitePreviewState.Accepted(redeemed.organisationId)
-                    onWorkspaceJoined?.invoke()
+                    onWorkspaceJoined?.invoke(redeemed.organisationId)
                 } else {
                     errorRes = R.string.prod_invite_error
                 }
@@ -291,7 +295,7 @@ class ProductionInviteController internal constructor(
         }
     }
 
-    fun previewIncomingOrgInvitation(token: String) {
+    fun previewIncomingOrgInvitation(token: String, expectedOrganisationId: String? = null) {
         if (!isActive) return
         val client = clientProvider() ?: run {
             incomingState = IncomingInvitePreviewState.Invalid
@@ -304,14 +308,18 @@ class ProductionInviteController internal constructor(
             mainExecutor.execute {
                 if (!isActive) return@execute
                 incomingState = when (outcome) {
-                    is InvitationsOutcome.Success -> IncomingInvitePreviewState.OrgReady(token, outcome.value)
+                    is InvitationsOutcome.Success -> IncomingInvitePreviewState.OrgReady(
+                        token = token,
+                        preview = outcome.value,
+                        expectedOrganisationId = expectedOrganisationId,
+                    )
                     else -> IncomingInvitePreviewState.Invalid
                 }
             }
         }
     }
 
-    fun acceptIncomingOrgInvitation(token: String) {
+    fun acceptIncomingOrgInvitation(token: String, expectedOrganisationId: String? = null) {
         if (!isActive || isBusy) return
         val client = clientProvider() ?: return
         isBusy = true
@@ -324,8 +332,12 @@ class ProductionInviteController internal constructor(
                 isBusy = false
                 if (outcome is InvitationsOutcome.Success) {
                     val accepted: AcceptedOrgMembership = outcome.value
+                    if (expectedOrganisationId != null && accepted.organisationId != expectedOrganisationId) {
+                        errorRes = R.string.prod_invite_error
+                        return@execute
+                    }
                     incomingState = IncomingInvitePreviewState.Accepted(accepted.organisationId)
-                    onWorkspaceJoined?.invoke()
+                    onWorkspaceJoined?.invoke(accepted.organisationId)
                 } else {
                     errorRes = R.string.prod_invite_error
                 }

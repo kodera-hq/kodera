@@ -181,7 +181,15 @@ class MainActivity : ComponentActivity() {
                             router.bindFence(session.navigationFenceId.takeIf { session.phase is SessionPhase.SignedIn },
                                 loaded?.snapshot?.organisationId, session::closeChannel)
                         }
-                        incomingDeepLink?.let(router::offer)
+                        incomingDeepLink?.let { incoming ->
+                            if (incoming is io.kodera.android.app.DeepLinkTarget.WorkspaceInvite ||
+                                incoming is io.kodera.android.app.DeepLinkTarget.OrgInvitation
+                            ) {
+                                session.offerPendingInvite(incoming)
+                            } else {
+                                router.offer(incoming)
+                            }
+                        }
                         incomingDeepLink = null
                         if (session.phase is SessionPhase.SignedIn) {
                             model.clear()
@@ -241,7 +249,10 @@ class MainActivity : ComponentActivity() {
                                     directMessagesController = session.directMessagesController,
                                     onOpenDirectRoom = session::openDirectRoom,
                                     productionInviteController = session.productionInviteController,
+                                    pendingInviteTarget = session.pendingInviteTarget,
+                                    onDismissPendingInvite = session::dismissPendingInvite,
                                     cachedSearchMessages = session.cachedSearchMessages,
+                                    isScopePlaintextSearchAllowed = session::isScopePlaintextSearchAllowed,
                                 )
                             }
                         }

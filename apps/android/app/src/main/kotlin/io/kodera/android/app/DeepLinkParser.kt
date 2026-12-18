@@ -66,19 +66,14 @@ object DeepLinkParser {
             if (!validInviteCode(parts[2]) || uri.rawQuery != null || uri.rawFragment != null) return null
             return DeepLinkTarget.WorkspaceInvite(parts[2])
         }
-        // Organisation email invitation via `/invitations/accept/<organisationId>/<slug>#<token>` or `?token=<token>`.
+        // Organisation email invitation via fragment-only `/invitations/accept/<organisationId>/<slug>#<token>`.
+        // Query-string `?token=` is rejected so invitation secrets never enter server logs or referrer headers.
         if (parts.size == 5 && parts[0].isEmpty() && parts[1] == "invitations" && parts[2] == "accept") {
             val orgId = parts[3]
             val slug = parts[4]
             if (!TrustPolicy.canonicalNonNilUUID(orgId) || !TrustPolicy.canonicalSlug(slug)) return null
-            val token = when {
-                uri.rawFragment != null && uri.rawQuery == null -> uri.rawFragment
-                uri.rawQuery != null && uri.rawFragment == null && uri.rawQuery.startsWith("token=") &&
-                    '&' !in uri.rawQuery && '+' !in uri.rawQuery ->
-                    runCatching { URLDecoder.decode(uri.rawQuery.removePrefix("token="), "UTF-8") }.getOrNull()
-                else -> null
-            } ?: return null
-            if (!validOrgInviteToken(token)) return null
+            val token = if (uri.rawFragment != null && uri.rawQuery == null) uri.rawFragment else null
+            if (token == null || !validOrgInviteToken(token)) return null
             return DeepLinkTarget.OrgInvitation(orgId, slug, token)
         }
         if (parts.size == 3 && parts[0].isEmpty() && parts[1] == "join") {
@@ -289,26 +284,19 @@ class AppRouter {
     }
 
     companion object {
+        // Invite codes and org invitation tokens are sensitive secrets and must never be persisted
+        // into Android savedInstanceState Bundles; they live strictly in memory on SessionController.
         val Saver = listSaver<AppRouter, String>(
             save = { router ->
                 val target = router.pendingDeepLink?.target
-                val inviteKind = when (target) {
-                    is DeepLinkTarget.WorkspaceInvite -> "ws-invite"
-                    is DeepLinkTarget.OrgInvitation -> "org-invite"
-                    else -> ""
-                }
-                val inviteSecret = when (target) {
-                    is DeepLinkTarget.WorkspaceInvite -> target.code
-                    is DeepLinkTarget.OrgInvitation -> "${target.organisationId}|${target.token}"
-                    else -> ""
-                }
+                    ?.takeUnless { it is DeepLinkTarget.WorkspaceInvite || it is DeepLinkTarget.OrgInvitation }
                 listOf(router.selectedTab.name, router.conversation?.organisationId.orEmpty(),
                     router.conversation?.channelId.orEmpty(), router.conversation?.focusEventId.orEmpty(),
                     when (router.youRoute) { AppRoute.Diagnostics -> "diagnostics"; AppRoute.Appearance -> "appearance"; else -> "you" },
                     router.fenceId.orEmpty(), router.organisationId.orEmpty(), router.otherWorkspaceNotice.toString(),
                     target?.organisationSlug.orEmpty(), (target as? DeepLinkTarget.Channel)?.channelId.orEmpty(),
                     (target as? DeepLinkTarget.Channel)?.eventId.orEmpty(), router.unsupportedNotice.toString(),
-                    router.conversation?.directRoomId.orEmpty(), inviteKind, inviteSecret)
+                    router.conversation?.directRoomId.orEmpty())
             },
             restore = { saved -> AppRouter().apply {
                 selectedTab = AppTab.valueOf(saved[0])
@@ -329,16 +317,7 @@ class AppRouter {
                 organisationId = saved[6].ifEmpty { null }
                 otherWorkspaceNotice = saved[7].toBoolean()
                 unsupportedNotice = saved.getOrNull(11).toBoolean()
-                val inviteKind = saved.getOrNull(13).orEmpty()
-                val inviteSecret = saved.getOrNull(14).orEmpty()
-                if (inviteKind == "ws-invite" && inviteSecret.isNotEmpty()) {
-                    pendingDeepLink = PendingDeepLink(DeepLinkTarget.WorkspaceInvite(inviteSecret))
-                } else if (inviteKind == "org-invite" && '|' in inviteSecret && saved[8].isNotEmpty()) {
-                    val parts = inviteSecret.split('|', limit = 2)
-                    if (parts.size == 2) {
-                        pendingDeepLink = PendingDeepLink(DeepLinkTarget.OrgInvitation(parts[0], saved[8], parts[1]))
-                    }
-                } else if (saved[8].isNotEmpty()) {
+                if (saved[8].isNotEmpty()) {
                     pendingDeepLink = PendingDeepLink(
                         if (saved[9].isEmpty()) DeepLinkTarget.JoinWorkspace(saved[8])
                         else DeepLinkTarget.Channel(saved[8], saved[9], saved[10].ifEmpty { null })

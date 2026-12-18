@@ -1,8 +1,11 @@
 package io.kodera.android.ui.screens
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -65,7 +68,7 @@ internal fun InviteSheet(
     val palette = LocalKoderaPalette.current
     val context = LocalContext.current
     val locale = LocalConfiguration.current.locales[0]?.language ?: "en"
-    var copiedNotice by rememberSaveable { mutableStateOf(false) }
+    var copiedNoticeRes by rememberSaveable { mutableStateOf<Int?>(null) }
     var emailInput by rememberSaveable { mutableStateOf("") }
 
     val shareTitle = stringResource(R.string.prod_invite_share_link)
@@ -74,8 +77,14 @@ internal fun InviteSheet(
     ) { }
 
     val copySink: (String) -> Unit = onCopyText ?: { text ->
-        context.getSystemService(ClipboardManager::class.java)
-            ?.setPrimaryClip(ClipData.newPlainText(shareTitle, text))
+        val clip = ClipData.newPlainText(shareTitle, text).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+        }
+        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
     }
 
     LaunchedEffect(organisationId, canManageWorkspace) {
@@ -110,9 +119,9 @@ internal fun InviteSheet(
                         .semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
-            if (copiedNotice) {
+            copiedNoticeRes?.let { noticeRes ->
                 KBanner(
-                    message = stringResource(R.string.prod_invite_copied),
+                    message = stringResource(noticeRes),
                     tone = KBannerTone.Info,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -132,7 +141,7 @@ internal fun InviteSheet(
             KButton(
                 label = stringResource(R.string.prod_invite_create_link),
                 onClick = {
-                    copiedNotice = false
+                    copiedNoticeRes = null
                     controller.createInviteLink(organisationId = organisationId, channelId = channelId)
                 },
                 enabled = !controller.isBusy,
@@ -140,31 +149,53 @@ internal fun InviteSheet(
             )
 
             controller.latestCreatedLink?.let { created ->
+                val serverShareUrl = created.resolvedShareUrl
                 KCard(modifier = Modifier.fillMaxWidth()) {
                     Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                        Text(
-                            text = created.shareableValue,
-                            style = NativeTypography.monoCaption,
-                            color = palette.ink,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
-                            KButton(
-                                label = stringResource(R.string.prod_invite_copy_link),
-                                onClick = {
-                                    copySink(created.shareableValue)
-                                    copiedNotice = true
-                                },
-                                size = KButtonSize.Sm,
+                        if (serverShareUrl != null) {
+                            Text(
+                                text = serverShareUrl,
+                                style = NativeTypography.monoCaption,
+                                color = palette.ink,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
+                                KButton(
+                                    label = stringResource(R.string.prod_invite_copy_link),
+                                    onClick = {
+                                        copySink(serverShareUrl)
+                                        copiedNoticeRes = R.string.prod_invite_copied
+                                    },
+                                    size = KButtonSize.Sm,
+                                )
+                                KButton(
+                                    label = stringResource(R.string.prod_invite_share_link),
+                                    onClick = {
+                                        val intent = Intent(Intent.ACTION_SEND)
+                                            .setType("text/plain")
+                                            .putExtra(Intent.EXTRA_TEXT, serverShareUrl)
+                                        shareLauncher.launch(Intent.createChooser(intent, shareTitle))
+                                    },
+                                    variant = KButtonVariant.Secondary,
+                                    size = KButtonSize.Sm,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = stringResource(R.string.prod_invite_code_label),
+                                style = NativeTypography.mobile.caption,
+                                color = palette.ink2,
+                            )
+                            Text(
+                                text = created.code,
+                                style = NativeTypography.monoCaption,
+                                color = palette.ink,
                             )
                             KButton(
-                                label = stringResource(R.string.prod_invite_share_link),
+                                label = stringResource(R.string.prod_invite_copy_code),
                                 onClick = {
-                                    val intent = Intent(Intent.ACTION_SEND)
-                                        .setType("text/plain")
-                                        .putExtra(Intent.EXTRA_TEXT, created.shareableValue)
-                                    shareLauncher.launch(Intent.createChooser(intent, shareTitle))
+                                    copySink(created.code)
+                                    copiedNoticeRes = R.string.prod_invite_code_copied
                                 },
-                                variant = KButtonVariant.Secondary,
                                 size = KButtonSize.Sm,
                             )
                         }
@@ -298,7 +329,7 @@ internal fun IncomingInviteSheet(
     LaunchedEffect(target) {
         when (target) {
             is DeepLinkTarget.WorkspaceInvite -> controller.previewIncomingWorkspaceInvite(target.code)
-            is DeepLinkTarget.OrgInvitation -> controller.previewIncomingOrgInvitation(target.token)
+            is DeepLinkTarget.OrgInvitation -> controller.previewIncomingOrgInvitation(target.token, target.organisationId)
             else -> Unit
         }
     }
@@ -361,7 +392,7 @@ internal fun IncomingInviteSheet(
                     }
                     KButton(
                         label = stringResource(R.string.prod_invite_incoming_accept),
-                        onClick = { controller.acceptIncomingOrgInvitation(state.token) },
+                        onClick = { controller.acceptIncomingOrgInvitation(state.token, state.expectedOrganisationId) },
                         enabled = !controller.isBusy,
                         fullWidth = true,
                     )

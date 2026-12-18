@@ -660,10 +660,34 @@ class SessionController internal constructor(
         private set
     var productionInviteController by mutableStateOf<ProductionInviteController?>(null)
         private set
+    /**
+     * Incoming workspace/org invite deep-link target kept strictly in memory (never written to
+     * Android savedInstanceState Bundles) and cleared on every sign-out or session retirement.
+     */
+    var pendingInviteTarget by mutableStateOf<io.kodera.android.app.DeepLinkTarget?>(null)
+        private set
     private val cachedTimelineMessages = mutableStateMapOf<String, List<MatrixTimelineMessage>>()
     val cachedSearchMessages: Map<String, List<MatrixTimelineMessage>>
         get() = cachedTimelineMessages.toMap()
     private var directOverviewTransport: MatrixChannelConversationTransport? = null
+
+    fun offerPendingInvite(target: io.kodera.android.app.DeepLinkTarget) {
+        requireMain()
+        if (closed) return
+        if (target is io.kodera.android.app.DeepLinkTarget.WorkspaceInvite ||
+            target is io.kodera.android.app.DeepLinkTarget.OrgInvitation
+        ) {
+            pendingInviteTarget = target
+        }
+    }
+
+    fun dismissPendingInvite() {
+        requireMain()
+        pendingInviteTarget = null
+    }
+
+    fun isScopePlaintextSearchAllowed(scopeKey: String, isConfidentialFlag: Boolean? = null): Boolean =
+        isConfidentialFlag != true && !confidentialBoundaryTracker.isProtected(scopeKey)
     /** App-owned voice call snapshot; survives channel switches, tab switches, and backgrounding. */
     var voiceCallSnapshot by mutableStateOf(VoiceCallSnapshot())
         private set
@@ -700,7 +724,10 @@ class SessionController internal constructor(
         invalidateRead(retainPresentation = false)
         clearReportSenderCache()
         closeChannel()
-        resetParityControllers()
+        resetParityControllers(clearPendingInvite = false)
+        if (phase is SessionPhase.SignedIn) {
+            ensureProductionInviteController()
+        }
         disconnectVoiceCallForSessionBoundary()
         stopAllDocsControllers()
         confidentialBoundaryTracker.clear()
@@ -1063,6 +1090,8 @@ class SessionController internal constructor(
                 main.execute { if (generation === owner && activeMemberOrganisation?.id == org.id) {
                     activeConfidentialConversation?.onAccessEnded()
                     closeChannel()
+                    resetParityControllers(clearPendingInvite = true)
+                    ensureProductionInviteController()
                     disconnectVoiceCallForSessionBoundary()
                     stopWorkspaceMessages()
                     workspaceMessages = WorkspaceMessagesState.Failed(MatrixClientError.ACCESS_ENDED)
@@ -1691,9 +1720,13 @@ class SessionController internal constructor(
             generation = accepted
         }
         // A rebuild for the same owner keeps the accounts' shared state (an ended access, a refused token).
-        endCore(clearExchangeAccounts = previousOwner !== accepted)
+        endCore(
+            clearExchangeAccounts = previousOwner !== accepted,
+            clearPendingInvite = previousOwner != null && previousOwner !== accepted,
+        )
         core = coreClients(accepted)
         phase = SessionPhase.SignedIn(accepted.session)
+        ensureProductionInviteController()
         // Whatever the last attempt left (an interrupted step included) no longer applies.
         notice = null
         loadMember(refreshFirst)
@@ -2339,12 +2372,29 @@ class SessionController internal constructor(
         if (outcome is WorkspaceOutcome.Loaded) {
             val loadedChannels = outcome.workspace.uncategorisedChannels + outcome.workspace.categories.flatMap { it.channels }
             for (workspaceChannel in loadedChannels) {
-                confidentialBoundaryTracker.observeChannelFlag(
-                    "${outcome.workspace.organisationId}:${workspaceChannel.id}",
+                val scopeKey = "${outcome.workspace.organisationId}:${workspaceChannel.id}"
+                val chBoundary = confidentialBoundaryTracker.observeChannelFlag(
+                    scopeKey,
                     workspaceChannel.isConfidential,
                 )
+                if (!chBoundary.permitsPlaintext) {
+                    cachedTimelineMessages.remove(scopeKey)
+                }
             }
             activeConversation?.let { conversation ->
+                if (conversation.scope.isDirectMessage) {
+                    val workspaceUnavailable = outcome.workspace.organisationId != conversation.scope.organisationId ||
+                        outcome.workspace.state != WorkspaceState.INITIALISED ||
+                        outcome.workspace.setup.state != WorkspaceSetupState.READY ||
+                        confidentialBoundaryTracker.isProtected(conversation.scope.key)
+                    if (workspaceUnavailable) {
+                        if (confidentialBoundaryTracker.isProtected(conversation.scope.key)) {
+                            cachedTimelineMessages.remove(conversation.scope.key)
+                        }
+                        closeChannel()
+                    }
+                    return@let
+                }
                 val channel = loadedChannels.firstOrNull { it.id == conversation.scope.channelId }
                 if (outcome.workspace.organisationId != conversation.scope.organisationId || channel == null || channel.lifecycle != WorkspaceChannelLifecycle.ACTIVE) closeChannel()
                 else {
@@ -2362,6 +2412,7 @@ class SessionController internal constructor(
                     if ((!boundary.permitsPlaintext || unsupportedReason != null) && wasOrdinary) {
                         // Invariant 1: synchronously revoke plaintext, invalidate fence, and tear down
                         // ordinary conversation BEFORE attempting confidential replacement.
+                        cachedTimelineMessages.remove(conversation.scope.key)
                         conversation.updateChannelSecurity(channel.isConfidential)
                         if (boundary is ConfidentialBoundaryState.Quarantined) {
                             conversation.latchQuarantine()
@@ -2374,6 +2425,9 @@ class SessionController internal constructor(
                             openConfidentialReplacement(nextScope, boundary)
                         }
                     } else {
+                        if (!boundary.permitsPlaintext) {
+                            cachedTimelineMessages.remove(conversation.scope.key)
+                        }
                         conversation.updateChannelSecurity(channel.isConfidential)
                         if (boundary is ConfidentialBoundaryState.Quarantined) {
                             conversation.latchQuarantine()
@@ -2407,6 +2461,8 @@ class SessionController internal constructor(
             (outcome.failure == WorkspaceFailure.Forbidden || outcome.failure == WorkspaceFailure.NotFound)
         ) {
             closeChannel()
+            resetParityControllers(clearPendingInvite = false)
+            ensureProductionInviteController()
             disconnectVoiceCallForSessionBoundary()
         }
     }
@@ -2483,6 +2539,7 @@ class SessionController internal constructor(
                     val observedAlg = batch.roomEncryptionAlgorithms[roomId]
                     val sawEncryption = roomId in batch.encryptedRooms || observedAlg != null
                     if (sawEncryption) {
+                        cachedTimelineMessages.remove(scope.key)
                         if (observedAlg != null) {
                             observedChannelAlgorithms[scope.key] = observedAlg
                         }
@@ -2543,6 +2600,10 @@ class SessionController internal constructor(
         if (snapshot.organisationId != organisationId || snapshot.state != WorkspaceState.INITIALISED ||
             snapshot.setup.state != WorkspaceSetupState.READY) return
         val scope = ChannelConversationScope.fromDirect(organisationId, summary, snapshot.allowLinkPreviews) ?: return
+        if (confidentialBoundaryTracker.isProtected(scope.key)) {
+            cachedTimelineMessages.remove(scope.key)
+            return
+        }
         closeChannel()
         val conversationFence = SessionFence()
         activeSessionFence.registerCancellation { conversationFence.invalidate() }
@@ -2585,13 +2646,39 @@ class SessionController internal constructor(
             fence = conversationFence,
             initialForeground = _isForeground.value,
             failedSendStore = failedSendStore,
+            onAuthenticatedSync = { roomId, batch ->
+                if (!conversationFence.isInvalidated) {
+                    val observedAlg = batch.roomEncryptionAlgorithms[roomId]
+                    val sawEncryption = roomId in batch.encryptedRooms || observedAlg != null
+                    if (sawEncryption) {
+                        cachedTimelineMessages.remove(scope.key)
+                        if (observedAlg != null) {
+                            observedChannelAlgorithms[scope.key] = observedAlg
+                        }
+                        confidentialBoundaryTracker.observeRoomState(
+                            scope.key,
+                            ConfidentialChannelObservation(
+                                isConfidential = false,
+                                hasEncryptionState = true,
+                                algorithm = observedAlg,
+                            ),
+                        )
+                        val current = activeConversation
+                        if (current != null && current.scope.key == scope.key) {
+                            current.updateChannelSecurity(true)
+                            current.latchQuarantine()
+                            closeChannel()
+                        }
+                    }
+                }
+            },
             onTransportFailure = { failure ->
                 if (!conversationFence.isInvalidated && failure.reason == MatrixClientError.ACCESS_ENDED) {
                     clearReportSenderCache()
                 }
             },
             onMessagesUpdated = { updatedMessages ->
-                if (!conversationFence.isInvalidated) {
+                if (!conversationFence.isInvalidated && !confidentialBoundaryTracker.isProtected(scope.key)) {
                     cachedTimelineMessages[scope.key] = updatedMessages
                 }
             },
@@ -2600,17 +2687,46 @@ class SessionController internal constructor(
         activeConversation = conversation
     }
 
+    private fun ensureProductionInviteController() {
+        if (productionInviteController != null || closed) return
+        val inviteFence = SessionFence()
+        activeSessionFence.registerCancellation { inviteFence.invalidate() }
+        productionInviteController = ProductionInviteController(
+            clientProvider = { core?.invitations },
+            mainExecutor = main,
+            workerExecutor = workers,
+            fence = inviteFence,
+            onWorkspaceJoined = { joinedOrgId ->
+                if (!closed && phase is SessionPhase.SignedIn) {
+                    pendingInviteTarget = null
+                    if (joinedOrgId != null) {
+                        selectOrganisation(organisationId = joinedOrgId)
+                    } else {
+                        loadMember(refreshFirst = false)
+                    }
+                }
+            },
+        )
+    }
+
     private fun ensureParityControllers(organisationId: String) {
         if (directMessagesController?.organisationId != organisationId) {
             directMessagesController?.close()
-            runCatching { directOverviewTransport?.close() }
+            val previousOverview = directOverviewTransport
             directOverviewTransport = null
+            if (previousOverview != null) {
+                workers.execute { runCatching { previousOverview.close() } }
+            }
             val dmFence = SessionFence()
             activeSessionFence.registerCancellation { dmFence.invalidate() }
             directMessagesController = DirectMessagesController(
                 organisationId = organisationId,
                 transportProvider = {
-                    directOverviewTransport ?: buildMatrixTransport(organisationId, dmFence)?.also {
+                    val sharedWorkspace = workspaceMatrixTransport?.takeIf {
+                        workspaceMatrixScope?.first == organisationId &&
+                            workspaceMatrixScope?.second?.isInvalidated == false
+                    }
+                    sharedWorkspace ?: directOverviewTransport ?: buildMatrixTransport(organisationId, dmFence)?.also {
                         directOverviewTransport = it
                     }
                 },
@@ -2623,24 +2739,31 @@ class SessionController internal constructor(
                 mainExecutor = main,
                 workerExecutor = workers,
                 fence = dmFence,
-            )
-        }
-        if (productionInviteController == null) {
-            val inviteFence = SessionFence()
-            activeSessionFence.registerCancellation { inviteFence.invalidate() }
-            productionInviteController = ProductionInviteController(
-                clientProvider = { core?.invitations },
-                mainExecutor = main,
-                workerExecutor = workers,
-                fence = inviteFence,
-                onWorkspaceJoined = {
-                    if (!closed && phase is SessionPhase.SignedIn) retryWorkspace()
+                onEncryptedRoomsObserved = { encryptedRooms ->
+                    for (roomId in encryptedRooms) {
+                        val scopeKey = "$organisationId:dm:$roomId"
+                        cachedTimelineMessages.remove(scopeKey)
+                        confidentialBoundaryTracker.observeRoomState(
+                            scopeKey,
+                            ConfidentialChannelObservation(
+                                isConfidential = false,
+                                hasEncryptionState = true,
+                                algorithm = null,
+                            ),
+                        )
+                        if (activeConversation?.scope?.key == scopeKey) {
+                            activeConversation?.updateChannelSecurity(true)
+                            activeConversation?.latchQuarantine()
+                            closeChannel()
+                        }
+                    }
                 },
             )
         }
+        ensureProductionInviteController()
     }
 
-    private fun resetParityControllers() {
+    private fun resetParityControllers(clearPendingInvite: Boolean = true) {
         directMessagesController?.close()
         directMessagesController = null
         val overview = directOverviewTransport
@@ -2651,6 +2774,9 @@ class SessionController internal constructor(
         productionInviteController?.close()
         productionInviteController = null
         cachedTimelineMessages.clear()
+        if (clearPendingInvite) {
+            pendingInviteTarget = null
+        }
     }
 
     /** Provisioned call adapters share the selected audio channel's authenticated transport. */
@@ -3950,12 +4076,13 @@ class SessionController internal constructor(
     }
 
     /** Closes the ended session's requester, once: a request still in flight finishes and is fenced. */
-    private fun endCore(clearExchangeAccounts: Boolean = true) {
+    private fun endCore(clearExchangeAccounts: Boolean = true, clearPendingInvite: Boolean = true) {
         leaveProximitySession()
         proximityPermissionsPrompted = false
         voluntaryProximityController?.updateStatusNote("")
         loadedWorkspaceKey = null
         closeChannel()
+        resetParityControllers(clearPendingInvite = clearPendingInvite)
         disconnectVoiceCallForSessionBoundary()
         stopWorkspaceMessages()
         if (clearExchangeAccounts) {

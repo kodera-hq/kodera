@@ -19,10 +19,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -80,25 +85,37 @@ internal fun AttachmentPreviewSheet(
     var saveFeedbackRes by remember(ref.id) { mutableStateOf<Int?>(null) }
     var saveIsError by remember(ref.id) { mutableStateOf(false) }
 
+    val coroutineScope = rememberCoroutineScope()
     val readyBytes = (state as? AttachmentPreviewState.Ready)?.bytes
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument(ref.contentType.wireValue),
     ) { uri: Uri? ->
-        if (uri == null || readyBytes == null) return@rememberLauncherForActivityResult
-        val saved = runCatching {
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(readyBytes)
-                out.flush()
-            } != null
-        }.getOrDefault(false)
-        saveFeedbackRes = if (saved) R.string.attachment_preview_saved else R.string.attachment_preview_save_error
-        saveIsError = !saved
+        val bytesToWrite = readyBytes ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        val appContext = context.applicationContext ?: context
+        coroutineScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    appContext.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytesToWrite)
+                        out.flush()
+                    } != null
+                }.getOrDefault(false)
+            }
+            saveFeedbackRes = if (saved) R.string.attachment_preview_saved else R.string.attachment_preview_save_error
+            saveIsError = !saved
+        }
     }
 
-    val decodedBitmap = remember(readyBytes, ref.contentType) {
-        if (readyBytes != null && ref.contentType.isRasterImage) {
-            decodeBoundedBitmap(readyBytes, maxEdgePx = 1024)
-        } else null
+    var decodedBitmap by remember(readyBytes, ref.contentType) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(readyBytes, ref.contentType) {
+        decodedBitmap = if (readyBytes != null && ref.contentType.isRasterImage) {
+            withContext(Dispatchers.IO) {
+                decodeBoundedBitmap(readyBytes, maxEdgePx = 1024)
+            }
+        } else {
+            null
+        }
     }
 
     KSheet(
@@ -165,7 +182,8 @@ internal fun AttachmentPreviewSheet(
                     )
                 }
                 is AttachmentPreviewState.Ready -> {
-                    if (decodedBitmap != null) {
+                    val previewBitmap = decodedBitmap
+                    if (previewBitmap != null) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -175,7 +193,7 @@ internal fun AttachmentPreviewSheet(
                             contentAlignment = Alignment.Center,
                         ) {
                             Image(
-                                bitmap = decodedBitmap.asImageBitmap(),
+                                bitmap = previewBitmap.asImageBitmap(),
                                 contentDescription = ref.filename,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
@@ -224,7 +242,7 @@ internal fun decodeBoundedBitmap(bytes: ByteArray, maxEdgePx: Int): Bitmap? {
     }
     val decodeOpts = BitmapFactory.Options().apply {
         inSampleSize = sampleSize
-        inPreferredConfig = Bitmap.Config.RGB_565
+        inPreferredConfig = Bitmap.Config.ARGB_8888
     }
     return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) }.getOrNull()
 }

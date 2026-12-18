@@ -300,6 +300,13 @@ data class AttachmentDownloadMetadata(
     val disposition: String? = null,
 )
 
+/** Directory user returned by `POST /_matrix/client/v3/user_directory/search`. */
+data class MatrixDirectoryUser(
+    val userId: String,
+    val displayName: String? = null,
+    val avatarUrl: String? = null,
+)
+
 /** Snapshot of `m.direct` account data, pending DM invitations, and joined DM summaries from `/sync`. */
 data class MatrixDirectSyncSnapshot(
     val nextBatch: String,
@@ -307,6 +314,7 @@ data class MatrixDirectSyncSnapshot(
     val pendingInvites: List<PendingDirectInvite>,
     val joinedDirects: List<DirectSummary>,
     val leftRoomIds: Set<String> = emptySet(),
+    val encryptedRoomIds: Set<String> = emptySet(),
 )
 
 data class MatrixSyncBatch(
@@ -400,11 +408,23 @@ interface ChannelConversationTransport {
         channelId: String,
         payload: AttachmentUploadPayload,
     ): AttachmentMetadataRef
+    fun uploadAttachment(
+        organisationId: String,
+        channelId: String,
+        payload: AttachmentUploadPayload,
+        uploadFence: SessionFence?,
+    ): AttachmentMetadataRef = uploadAttachment(organisationId, channelId, payload)
     fun uploadRoomAttachment(
         organisationId: String,
         roomId: String,
         payload: AttachmentUploadPayload,
     ): AttachmentMetadataRef = throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+    fun uploadRoomAttachment(
+        organisationId: String,
+        roomId: String,
+        payload: AttachmentUploadPayload,
+        uploadFence: SessionFence?,
+    ): AttachmentMetadataRef = uploadRoomAttachment(organisationId, roomId, payload)
     fun resolveAttachmentDownload(
         organisationId: String,
         attachmentId: String,
@@ -412,6 +432,9 @@ interface ChannelConversationTransport {
     fun downloadAttachmentBytes(
         downloadUrl: String,
         maxBytes: Int = AttachmentMetadataRef.MAX_SIZE_BYTES,
+        expectedSizeBytes: Int? = null,
+        expectedSha256: String? = null,
+        downloadFence: SessionFence? = null,
     ): ByteArray = throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
     fun cancelAttachmentUpload(
         organisationId: String,
@@ -436,6 +459,15 @@ interface ChannelConversationTransport {
     fun setDirectAccountData(map: DirectMap) {
         throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
     }
+    fun updateDirectAccountData(transform: (DirectMap) -> DirectMap): DirectMap {
+        val updated = DirectConversations.directMap(transform(getDirectAccountData()))
+        setDirectAccountData(updated)
+        return updated
+    }
+    fun searchUserDirectory(
+        searchTerm: String,
+        limit: Int = 30,
+    ): List<MatrixDirectoryUser> = emptyList()
     fun createDirectRoom(inviteUserIds: List<String>): String =
         throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
     fun syncDirectOverview(
@@ -681,7 +713,98 @@ class MatrixRoomClient private constructor(
         cleaned
     }
 
-    /** Creates a direct conversation room (`POST /_matrix/client/v3/createRoom`, `is_direct: true`, `preset: trusted_private_chat`). */
+    /**
+     * Atomically reads, transforms, and writes `m.direct` under [directAccountDataLock].
+     * Only HTTP 404 on GET is treated as an empty map; any other read error aborts the write
+     * so existing DM mappings are never clobbered.
+     */
+    fun updateDirectAccountData(
+        homeserverOrigin: String,
+        matrixAccessToken: String,
+        userId: String,
+        extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
+        transform: (DirectMap) -> DirectMap,
+    ): DirectMap = synchronized(directAccountDataLock) {
+        val current = getDirectAccountData(
+            homeserverOrigin = homeserverOrigin,
+            matrixAccessToken = matrixAccessToken,
+            userId = userId,
+            extraFence = extraFence,
+            beforeDispatch = beforeDispatch,
+        )
+        val updated = DirectConversations.directMap(transform(current))
+        setDirectAccountData(
+            homeserverOrigin = homeserverOrigin,
+            matrixAccessToken = matrixAccessToken,
+            userId = userId,
+            directMap = updated,
+            beforeDispatch = beforeDispatch,
+        )
+    }
+
+    /**
+     * Searches the Matrix user directory (`POST /_matrix/client/v3/user_directory/search`),
+     * filtering out invalid IDs, the caller's own ID, and service accounts.
+     */
+    fun searchUserDirectory(
+        homeserverOrigin: String,
+        matrixAccessToken: String,
+        searchTerm: String,
+        ownUserId: String,
+        limit: Int = 30,
+        extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
+    ): List<MatrixDirectoryUser> {
+        validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
+        if (runCatching { MatrixUserId.parse(ownUserId) }.isFailure) {
+            throw MatrixClientException(MatrixClientError.INVALID_INPUT)
+        }
+        val trimmed = searchTerm.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        if (trimmed.length > 128) {
+            throw MatrixClientException(MatrixClientError.INVALID_INPUT)
+        }
+        val clampedLimit = limit.coerceIn(1, 50)
+        val payload = JsonObject().apply {
+            addProperty("search_term", trimmed)
+            addProperty("limit", clampedLimit)
+        }
+        val root = matrixJsonRequest(
+            url = "$homeserverOrigin/_matrix/client/v3/user_directory/search",
+            method = "POST",
+            matrixAccessToken = matrixAccessToken,
+            jsonBody = payload.toString().toByteArray(Charsets.UTF_8),
+            extraFence = extraFence,
+            beforeDispatch = beforeDispatch,
+        )
+        val rawResults = (root["results"] as? JsonValue.ArrayValue)?.values.orEmpty()
+        val seen = HashSet<String>()
+        val results = ArrayList<MatrixDirectoryUser>()
+        for (item in rawResults) {
+            val obj = (item as? JsonValue.ObjectValue)?.fields ?: continue
+            val userId = (obj["user_id"] as? JsonValue.StringValue)?.value?.trim() ?: continue
+            if (!DirectConversations.isMatrixUserId(userId) || userId.length > 255) continue
+            if (userId == ownUserId || isServiceAccountUserId(userId)) continue
+            if (!seen.add(userId)) continue
+            val displayName = (obj["display_name"] as? JsonValue.StringValue)?.value
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.take(120)
+            val avatarUrl = (obj["avatar_url"] as? JsonValue.StringValue)?.value
+                ?.trim()
+                ?.takeIf { it.startsWith("mxc://") && it.length <= 512 }
+            results.add(MatrixDirectoryUser(userId = userId, displayName = displayName, avatarUrl = avatarUrl))
+        }
+        return results
+    }
+
+    /**
+     * Creates a direct conversation room compliant with Kodera's Synapse policy:
+     * `POST /_matrix/client/v3/createRoom` with `preset: "private_chat"`, `visibility: "private"`,
+     * `is_direct: true` (and NO `initial_state`), followed by setting `m.room.history_visibility`
+     * to `"invited"` via `PUT /_matrix/client/v3/rooms/{roomId}/state/m.room.history_visibility/`.
+     */
     fun createDirectRoom(
         homeserverOrigin: String,
         matrixAccessToken: String,
@@ -697,7 +820,8 @@ class MatrixRoomClient private constructor(
         }
         val payload = JsonObject().apply {
             addProperty("is_direct", true)
-            addProperty("preset", "trusted_private_chat")
+            addProperty("visibility", "private")
+            addProperty("preset", "private_chat")
             add("invite", JsonArray().apply { uniquePeers.forEach(::add) })
         }
         val root = matrixJsonRequest(
@@ -711,12 +835,28 @@ class MatrixRoomClient private constructor(
         if (roomId == null || !DirectConversations.isMatrixRoomId(roomId)) {
             throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
         }
+        val historyPayload = JsonObject().apply {
+            addProperty("history_visibility", "invited")
+        }
+        val encodedRoom = percentEncodeSegment(roomId)
+        matrixJsonRequest(
+            url = "$homeserverOrigin/_matrix/client/v3/rooms/$encodedRoom/state/m.room.history_visibility/",
+            method = "PUT",
+            matrixAccessToken = matrixAccessToken,
+            jsonBody = historyPayload.toString().toByteArray(Charsets.UTF_8),
+            beforeDispatch = beforeDispatch,
+        )
         return roomId
     }
 
     /**
-     * Runs a bounded `/sync` for the Messages / Directs overview: reads `m.direct` account data,
-     * pending room invitations (`rooms.invite`), and joined DM summaries (names, last preview, unread counts).
+     * Runs a scalable, bounded `/sync` for the Messages / Directs overview:
+     * 1. Control sync (`timeline.limit = 0`, `state.not_types = ["*"]`) reads `m.direct` account data,
+     *    pending `is_direct: true` invitations (`rooms.invite`), and left rooms without pulling channel
+     *    timelines or member rosters.
+     * 2. If `m.direct` has rooms, a DM-scoped sync filtered strictly to those room IDs with
+     *    `lazy_load_members: true` and `timeline.limit: 1` retrieves display names, last previews,
+     *    unread counts, and encryption/confidentiality flags without exceeding the 262 KiB sync cap.
      */
     fun syncDirectOverview(
         homeserverOrigin: String,
@@ -734,13 +874,13 @@ class MatrixRoomClient private constructor(
         if (since != null && (since.isEmpty() || since.length > 256 || !TrustPolicy.isVisibleASCII(since))) {
             throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         }
-        val encodedFilter = percentEncodeSegment(DIRECT_OVERVIEW_SYNC_FILTER)
-        val query = buildString {
-            append("filter=").append(encodedFilter).append("&timeout=0")
+        val controlFilter = percentEncodeSegment(DIRECT_CONTROL_SYNC_FILTER)
+        val controlQuery = buildString {
+            append("filter=").append(controlFilter).append("&timeout=0")
             if (since != null) append("&since=").append(percentEncodeSegment(since))
         }
-        val root = matrixJsonRequest(
-            url = "$homeserverOrigin/_matrix/client/v3/sync?$query",
+        val controlRoot = matrixJsonRequest(
+            url = "$homeserverOrigin/_matrix/client/v3/sync?$controlQuery",
             method = "GET",
             matrixAccessToken = matrixAccessToken,
             jsonBody = null,
@@ -748,22 +888,43 @@ class MatrixRoomClient private constructor(
             responseByteLimit = SYNC_RESPONSE_BYTE_LIMIT,
             beforeDispatch = beforeDispatch,
         )
-        val nextBatch = (root["next_batch"] as? JsonValue.StringValue)?.value
+        val nextBatch = (controlRoot["next_batch"] as? JsonValue.StringValue)?.value
         if (nextBatch.isNullOrEmpty() || nextBatch.length > 256 || !TrustPolicy.isVisibleASCII(nextBatch)) {
             throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
         }
-        val parsedDirectMap = extractDirectAccountData(root)
+        val parsedDirectMap = extractDirectAccountData(controlRoot)
         val effectiveDirectMap = parsedDirectMap ?: existingDirectMap
         val directRoomPeers = DirectConversations.directRooms(effectiveDirectMap)
 
-        val roomsObj = (root["rooms"] as? JsonValue.ObjectValue)?.fields
-        val pendingInvites = parsePendingInvites(roomsObj, ownUserId)
-        val leftRooms = ((roomsObj?.get("leave") as? JsonValue.ObjectValue)?.fields?.keys ?: emptySet())
+        val controlRoomsObj = (controlRoot["rooms"] as? JsonValue.ObjectValue)?.fields
+        val pendingInvites = parsePendingInvites(controlRoomsObj, ownUserId)
+        val leftRooms = ((controlRoomsObj?.get("leave") as? JsonValue.ObjectValue)?.fields?.keys ?: emptySet())
             .filter(DirectConversations::isMatrixRoomId)
             .toSet()
 
-        val joined = (roomsObj?.get("join") as? JsonValue.ObjectValue)?.fields.orEmpty()
+        val activeDirectRoomIds = directRoomPeers.keys
+            .filter { it !in leftRooms }
+            .take(MAX_DIRECT_OVERVIEW_ROOMS)
+
+        val joined: Map<String, JsonValue> = if (activeDirectRoomIds.isEmpty()) {
+            emptyMap()
+        } else {
+            val roomsFilter = percentEncodeSegment(directRoomsSyncFilterJson(activeDirectRoomIds))
+            val roomsRoot = matrixJsonRequest(
+                url = "$homeserverOrigin/_matrix/client/v3/sync?filter=$roomsFilter&timeout=0",
+                method = "GET",
+                matrixAccessToken = matrixAccessToken,
+                jsonBody = null,
+                extraFence = extraFence,
+                responseByteLimit = SYNC_RESPONSE_BYTE_LIMIT,
+                beforeDispatch = beforeDispatch,
+            )
+            val roomsObj = (roomsRoot["rooms"] as? JsonValue.ObjectValue)?.fields
+            (roomsObj?.get("join") as? JsonValue.ObjectValue)?.fields.orEmpty()
+        }
+
         val summaries = ArrayList<DirectSummary>()
+        val encryptedRoomIds = HashSet<String>()
         for ((roomKey, roomVal) in joined) {
             if (!DirectConversations.isMatrixRoomId(roomKey)) continue
             val peersFromDirect = directRoomPeers[roomKey] ?: continue
@@ -771,6 +932,7 @@ class MatrixRoomClient private constructor(
             val stateEvents = ((roomObj["state"] as? JsonValue.ObjectValue)?.fields?.get("events") as? JsonValue.ArrayValue)?.values.orEmpty()
             val timelineEvents = ((roomObj["timeline"] as? JsonValue.ObjectValue)?.fields?.get("events") as? JsonValue.ArrayValue)?.values.orEmpty()
             var explicitName: String? = null
+            var isEncrypted = false
             val displayNames = LinkedHashMap<String, String>()
             val avatars = LinkedHashMap<String, String>()
             for (raw in stateEvents + timelineEvents) {
@@ -778,6 +940,9 @@ class MatrixRoomClient private constructor(
                 val type = (obj["type"] as? JsonValue.StringValue)?.value ?: continue
                 val content = (obj["content"] as? JsonValue.ObjectValue)?.fields ?: continue
                 when (type) {
+                    "m.room.encryption", "io.kodera.room.confidential", "io.kodera.room.security", "m.room.encrypted" -> {
+                        isEncrypted = true
+                    }
                     "m.room.name" -> {
                         val candidate = (content["name"] as? JsonValue.StringValue)?.value?.trim()
                         if (!candidate.isNullOrEmpty()) explicitName = candidate
@@ -791,6 +956,13 @@ class MatrixRoomClient private constructor(
                     }
                 }
             }
+            if (isEncrypted) {
+                encryptedRoomIds.add(roomKey)
+                synchronized(securityLock) {
+                    val state = security.getOrPut(securityKey(homeserverOrigin, roomKey)) { RoomSecurity(false) }
+                    state.blocked = true
+                }
+            }
             val displayTitle = explicitName ?: peersFromDirect.joinToString(", ") { peerId ->
                 displayNames[peerId] ?: peerId.removePrefix("@").substringBefore(":")
             }
@@ -800,11 +972,15 @@ class MatrixRoomClient private constructor(
             } catch (_: Exception) {
                 0
             }
-            val lastMessage = timelineEvents.mapNotNull(::decodeTimelineEvent).lastOrNull {
-                it.type == "m.room.message" && !it.isRedactedUnsigned
+            val lastMessage = if (isEncrypted) {
+                null
+            } else {
+                timelineEvents.mapNotNull(::decodeTimelineEvent).lastOrNull {
+                    it.type == "m.room.message" && !it.isRedactedUnsigned
+                }
             }
             val lastPreview = when {
-                lastMessage == null -> null
+                isEncrypted || lastMessage == null -> null
                 !lastMessage.body.isNullOrBlank() -> lastMessage.body.trim().take(140)
                 lastMessage.attachments.isNotEmpty() -> lastMessage.attachments.first().filename
                 else -> null
@@ -828,6 +1004,7 @@ class MatrixRoomClient private constructor(
             pendingInvites = pendingInvites,
             joinedDirects = summaries.sortedByDescending { it.lastTimestampMs ?: 0L },
             leftRoomIds = leftRooms,
+            encryptedRoomIds = encryptedRoomIds.toSet(),
         )
     }
 
@@ -1621,25 +1798,29 @@ class MatrixRoomClient private constructor(
         organisationId: String,
         channelId: String,
         payload: AttachmentUploadPayload,
+        extraFence: SessionFence? = null,
     ): AttachmentMetadataRef = uploadAttachment(
         organisationId = organisationId,
         channelId = channelId,
         roomId = null,
         payload = payload,
+        extraFence = extraFence,
     )
 
-    /** Executes the 3-step Core-scoped attachment upload for a DM room (`roomId`) or channel (`channelId`). */
+    /** Executes the 3-step Core-scoped attachment upload for a DM room (`roomId`). Fail-closed when [homeserverOrigin] is missing or the room is confidential/unverified. */
     fun uploadRoomAttachment(
         organisationId: String,
         roomId: String,
         payload: AttachmentUploadPayload,
         homeserverOrigin: String? = null,
+        extraFence: SessionFence? = null,
     ): AttachmentMetadataRef = uploadAttachment(
         organisationId = organisationId,
         channelId = null,
         roomId = roomId,
         payload = payload,
         homeserverOrigin = homeserverOrigin,
+        extraFence = extraFence,
     )
 
     fun uploadAttachment(
@@ -1648,6 +1829,7 @@ class MatrixRoomClient private constructor(
         roomId: String? = null,
         payload: AttachmentUploadPayload,
         homeserverOrigin: String? = null,
+        extraFence: SessionFence? = null,
     ): AttachmentMetadataRef {
         if (!TrustPolicy.canonicalNonNilUUID(organisationId)) {
             throw MatrixClientException(MatrixClientError.INVALID_INPUT)
@@ -1666,12 +1848,11 @@ class MatrixRoomClient private constructor(
             if (!DirectConversations.isMatrixRoomId(roomId)) {
                 throw MatrixClientException(MatrixClientError.INVALID_INPUT)
             }
-            if (homeserverOrigin != null) {
-                requirePlaintextAllowed(homeserverOrigin, roomId)
-            } else {
-                fence.checkActive()
-            }
+            val origin = homeserverOrigin
+                ?: throw MatrixClientException(MatrixClientError.PLAINTEXT_FORBIDDEN)
+            requirePlaintextAllowed(origin, roomId)
         }
+        extraFence?.checkActive()
         val rawBytes = payload.dataBytes()
         val sha256Hex = sha256LowercaseHex(rawBytes)
         val createIdempotency = UuidV7Identifier.mint().toString()
@@ -1687,6 +1868,7 @@ class MatrixRoomClient private constructor(
         }.toString().toByteArray(Charsets.UTF_8)
 
         fence.checkActive()
+        extraFence?.checkActive()
         val createReply = coreRequester.post(
             path = "/api/v1/organisations/$organisationId/workspace/attachments/uploads",
             jsonBody = createReqJson,
@@ -1697,18 +1879,24 @@ class MatrixRoomClient private constructor(
         val ticketBytes = unwrapCoreReply(createReply, setOf(201))
         val ticket = decodeUploadTicket(ticketBytes, loopback)
 
-        // Step 2: Credential-free presigned PUT (ZERO Authorization, Cookie, or redirect following).
-        if (channelId != null) requireUploadAllowed(organisationId, channelId)
-        else if (roomId != null && homeserverOrigin != null) requirePlaintextAllowed(homeserverOrigin, roomId)
-        else fence.checkActive()
-        val putBuilder = Request.Builder()
-            .url(ticket.uploadUrl)
-            .put(rawBytes.toRequestBody(null))
-        for ((headerName, headerVal) in ticket.headers) {
-            putBuilder.header(headerName, headerVal)
+        fun cleanupPendingTicket() {
+            if (!fence.isInvalidated) {
+                runCatching { cancelAttachmentUpload(organisationId, ticket.attachmentId) }
+            }
         }
+
+        // Step 2: Credential-free presigned PUT (ZERO Authorization, Cookie, or redirect following).
         try {
-            executeFencedCall(putBuilder.build()) { putResp ->
+            if (channelId != null) requireUploadAllowed(organisationId, channelId)
+            else requirePlaintextAllowed(homeserverOrigin!!, roomId!!)
+            extraFence?.checkActive()
+            val putBuilder = Request.Builder()
+                .url(ticket.uploadUrl)
+                .put(rawBytes.toRequestBody(null))
+            for ((headerName, headerVal) in ticket.headers) {
+                putBuilder.header(headerName, headerVal)
+            }
+            executeFencedCall(putBuilder.build(), extraFence) { putResp ->
                 if (putResp.code in 300..399) {
                     throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
                 }
@@ -1721,15 +1909,23 @@ class MatrixRoomClient private constructor(
                 }
             }
         } catch (err: MatrixClientException) {
+            cleanupPendingTicket()
             throw err
         } catch (io: IOException) {
+            cleanupPendingTicket()
+            if (fence.isInvalidated || extraFence?.isInvalidated == true) {
+                throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+            }
             throw MatrixClientException(MatrixClientError.TRANSPORT, mapIoException(io))
         }
 
         // Step 3: Complete upload on Core and verify server-confirmed SHA-256 & byte size.
         if (channelId != null) requireUploadAllowed(organisationId, channelId)
-        else if (roomId != null && homeserverOrigin != null) requirePlaintextAllowed(homeserverOrigin, roomId)
-        else fence.checkActive()
+        else requirePlaintextAllowed(homeserverOrigin!!, roomId!!)
+        if (extraFence?.isInvalidated == true) {
+            cleanupPendingTicket()
+            throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        }
         val completeReply = coreRequester.post(
             path = "/api/v1/organisations/$organisationId/workspace/attachments/${ticket.attachmentId}/complete",
             jsonBody = "{}".toByteArray(Charsets.UTF_8),
@@ -1764,17 +1960,29 @@ class MatrixRoomClient private constructor(
 
     /**
      * Downloads attachment bytes from a validated HTTPS presigned URL with strict byte cap,
-     * zero Authorization/Cookie headers, and zero redirect following.
+     * zero Authorization/Cookie headers, zero redirect following, and optional Core-confirmed
+     * byte-length & SHA-256 integrity verification.
      */
     fun downloadAttachmentBytes(
         downloadUrl: String,
         maxBytes: Int = AttachmentMetadataRef.MAX_SIZE_BYTES,
+        expectedSizeBytes: Int? = null,
+        expectedSha256: String? = null,
         extraFence: SessionFence? = null,
     ): ByteArray {
         fence.checkActive()
+        extraFence?.checkActive()
         if (maxBytes !in 1..AttachmentMetadataRef.MAX_SIZE_BYTES) {
             throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         }
+        if (expectedSizeBytes != null && expectedSizeBytes !in 1..AttachmentMetadataRef.MAX_SIZE_BYTES) {
+            throw MatrixClientException(MatrixClientError.INVALID_INPUT)
+        }
+        val normalizedSha = expectedSha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (normalizedSha != null && (normalizedSha.length != 64 || !normalizedSha.all { it in '0'..'9' || it in 'a'..'f' })) {
+            throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+        }
+        val effectiveMaxBytes = if (expectedSizeBytes != null) minOf(maxBytes, expectedSizeBytes) else maxBytes
         val validatedUrl = safeDownloadUrl(downloadUrl, loopback)
             ?: throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
         val request = Request.Builder()
@@ -1782,7 +1990,7 @@ class MatrixRoomClient private constructor(
             .get()
             .header("Cache-Control", "no-store")
             .build()
-        return try {
+        val bytes = try {
             executeFencedCall(request, extraFence) { response ->
                 if (response.code in 300..399) {
                     throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
@@ -1790,10 +1998,10 @@ class MatrixRoomClient private constructor(
                 when (response.code) {
                     200 -> {
                         val declared = response.header("Content-Length")?.toLongOrNull()
-                        if (declared != null && declared > maxBytes) {
+                        if (declared != null && declared > effectiveMaxBytes) {
                             throw MatrixClientException(MatrixClientError.PAYLOAD_TOO_LARGE)
                         }
-                        readBounded(response, maxBytes)
+                        readBounded(response, effectiveMaxBytes)
                             ?: throw MatrixClientException(MatrixClientError.PAYLOAD_TOO_LARGE)
                     }
                     404 -> throw MatrixClientException(MatrixClientError.NOT_FOUND)
@@ -1812,6 +2020,13 @@ class MatrixRoomClient private constructor(
             }
             throw MatrixClientException(MatrixClientError.TRANSPORT, mapIoException(io))
         }
+        if (expectedSizeBytes != null && bytes.size != expectedSizeBytes) {
+            throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+        }
+        if (normalizedSha != null && sha256LowercaseHex(bytes) != normalizedSha) {
+            throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+        }
+        return bytes
     }
 
     /** Cancels a pending attachment upload (`DELETE /api/v1/organisations/{org}/workspace/attachments/{attachment_id}`). */
@@ -2053,11 +2268,37 @@ class MatrixRoomClient private constructor(
             "\"account_data\":{\"not_types\":[\"*\"]},\"room\":{\"timeline\":{\"limit\":0}," +
             "\"state\":{\"not_types\":[\"*\"]},\"ephemeral\":{\"not_types\":[\"*\"]}," +
             "\"account_data\":{\"not_types\":[\"*\"]}}}"
-        internal const val DIRECT_OVERVIEW_SYNC_FILTER: String = "{\"presence\":{\"not_types\":[\"*\"]}," +
+        internal const val DIRECT_CONTROL_SYNC_FILTER: String = "{\"presence\":{\"not_types\":[\"*\"]}," +
             "\"account_data\":{\"types\":[\"m.direct\"]}," +
-            "\"room\":{\"timeline\":{\"limit\":1}," +
-            "\"state\":{\"types\":[\"m.room.member\",\"m.room.name\",\"m.room.encryption\",\"io.kodera.room.confidential\"]}," +
-            "\"ephemeral\":{\"not_types\":[\"*\"]},\"account_data\":{\"not_types\":[\"*\"]}}}"
+            "\"room\":{\"timeline\":{\"limit\":0,\"lazy_load_members\":true}," +
+            "\"state\":{\"not_types\":[\"*\"]},\"ephemeral\":{\"not_types\":[\"*\"]}," +
+            "\"account_data\":{\"not_types\":[\"*\"]}}}"
+        internal const val MAX_DIRECT_OVERVIEW_ROOMS: Int = 200
+        internal fun directRoomsSyncFilterJson(roomIds: List<String>): String = JsonObject().apply {
+            add("presence", JsonObject().apply { add("not_types", JsonArray().apply { add("*") }) })
+            add("account_data", JsonObject().apply { add("not_types", JsonArray().apply { add("*") }) })
+            add("room", JsonObject().apply {
+                add("rooms", JsonArray().apply { roomIds.forEach(::add) })
+                add("timeline", JsonObject().apply {
+                    addProperty("limit", 1)
+                    addProperty("lazy_load_members", true)
+                })
+                add("state", JsonObject().apply {
+                    addProperty("lazy_load_members", true)
+                    add("types", JsonArray().apply {
+                        add("m.room.member")
+                        add("m.room.name")
+                        add("m.room.encryption")
+                        add("io.kodera.room.confidential")
+                        add("io.kodera.room.security")
+                    })
+                })
+                add("ephemeral", JsonObject().apply { add("not_types", JsonArray().apply { add("*") }) })
+                add("account_data", JsonObject().apply { add("not_types", JsonArray().apply { add("*") }) })
+            })
+        }.toString()
+        internal fun isServiceAccountUserId(userId: String): Boolean =
+            userId.startsWith("@kodera-agent:") || userId.startsWith("@room-access:")
         const val SYNC_RESPONSE_BYTE_LIMIT = 262_144
         fun boundedSyncFilterJson(roomId: String): String = JsonObject().apply {
             add("room", JsonObject().apply {
@@ -2438,6 +2679,7 @@ class MatrixRoomClient private constructor(
                         }
                     }
                 }
+                if (!isDirect) continue
                 val validInviter = inviter?.takeIf(DirectConversations::isMatrixUserId) ?: continue
                 results.add(
                     PendingDirectInvite(
@@ -2445,7 +2687,7 @@ class MatrixRoomClient private constructor(
                         inviterUserId = validInviter,
                         inviterDisplayName = names[validInviter],
                         roomName = roomName,
-                        isDirect = isDirect,
+                        isDirect = true,
                     )
                 )
             }
@@ -4209,13 +4451,34 @@ class MatrixChannelConversationTransport private constructor(
         payload: AttachmentUploadPayload,
     ): AttachmentMetadataRef = roomClient.uploadChannelAttachment(organisationId, channelId, payload)
 
+    override fun uploadAttachment(
+        organisationId: String,
+        channelId: String,
+        payload: AttachmentUploadPayload,
+        uploadFence: SessionFence?,
+    ): AttachmentMetadataRef = roomClient.uploadChannelAttachment(organisationId, channelId, payload, extraFence = uploadFence)
+
     override fun uploadRoomAttachment(
         organisationId: String,
         roomId: String,
         payload: AttachmentUploadPayload,
+    ): AttachmentMetadataRef = uploadRoomAttachment(organisationId, roomId, payload, uploadFence = null)
+
+    override fun uploadRoomAttachment(
+        organisationId: String,
+        roomId: String,
+        payload: AttachmentUploadPayload,
+        uploadFence: SessionFence?,
     ): AttachmentMetadataRef {
         val origin = synchronized(stateLock) { cachedHomeserverOrigin }
-        return roomClient.uploadRoomAttachment(organisationId, roomId, payload, homeserverOrigin = origin)
+            ?: throw MatrixClientException(MatrixClientError.PLAINTEXT_FORBIDDEN)
+        return roomClient.uploadRoomAttachment(
+            organisationId = organisationId,
+            roomId = roomId,
+            payload = payload,
+            homeserverOrigin = origin,
+            extraFence = uploadFence,
+        )
     }
 
     override fun resolveAttachmentDownload(
@@ -4226,7 +4489,16 @@ class MatrixChannelConversationTransport private constructor(
     override fun downloadAttachmentBytes(
         downloadUrl: String,
         maxBytes: Int,
-    ): ByteArray = roomClient.downloadAttachmentBytes(downloadUrl, maxBytes)
+        expectedSizeBytes: Int?,
+        expectedSha256: String?,
+        downloadFence: SessionFence?,
+    ): ByteArray = roomClient.downloadAttachmentBytes(
+        downloadUrl = downloadUrl,
+        maxBytes = maxBytes,
+        expectedSizeBytes = expectedSizeBytes,
+        expectedSha256 = expectedSha256,
+        extraFence = downloadFence,
+    )
 
     override fun cancelAttachmentUpload(
         organisationId: String,
@@ -4279,6 +4551,31 @@ class MatrixChannelConversationTransport private constructor(
             roomClient.setDirectAccountData(origin, token, ownUserId, map, guard)
         }
     }
+
+    override fun updateDirectAccountData(transform: (DirectMap) -> DirectMap): DirectMap =
+        withAuthenticatedRetry { origin, token, activeSyncFence, guard ->
+            roomClient.updateDirectAccountData(
+                homeserverOrigin = origin,
+                matrixAccessToken = token,
+                userId = ownUserId,
+                transform = transform,
+                extraFence = activeSyncFence,
+                beforeDispatch = guard,
+            )
+        }
+
+    override fun searchUserDirectory(searchTerm: String, limit: Int): List<MatrixDirectoryUser> =
+        withAuthenticatedRetry { origin, token, activeSyncFence, guard ->
+            roomClient.searchUserDirectory(
+                homeserverOrigin = origin,
+                matrixAccessToken = token,
+                searchTerm = searchTerm,
+                ownUserId = ownUserId,
+                limit = limit,
+                extraFence = activeSyncFence,
+                beforeDispatch = guard,
+            )
+        }
 
     override fun createDirectRoom(inviteUserIds: List<String>): String =
         withAuthenticatedRetry { origin, token, _, guard ->

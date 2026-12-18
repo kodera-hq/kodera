@@ -114,6 +114,8 @@ class DeepLinkParserTests {
             DeepLinkTarget.OrgInvitation(channel, "samourai", validToken),
             parse(url(path = "/invitations/accept/$channel/samourai#$validToken")),
         )
+        // Query-string ?token= must be refused so invitation secrets stay fragment-only.
+        assertNull(parse(url(path = "/invitations/accept/$channel/samourai?token=$validToken")))
         assertNull(parse(url(path = "/invitations/accept/$channel/samourai#short")))
     }
 

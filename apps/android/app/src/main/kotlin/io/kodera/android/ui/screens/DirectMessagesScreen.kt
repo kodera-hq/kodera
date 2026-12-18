@@ -34,7 +34,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import io.kodera.android.R
-import io.kodera.android.client.WorkspaceMemberDirectoryEntry
+import io.kodera.android.client.MatrixDirectoryUser
+import io.kodera.android.domain.DirectConversations
 import io.kodera.android.domain.DirectSummary
 import io.kodera.android.domain.MessageSearchMatcher
 import io.kodera.android.domain.PendingDirectInvite
@@ -216,9 +217,11 @@ internal fun DirectMessagesScreen(
 
     if (pickerOpen && controller != null) {
         NewDirectMessageSheet(
-            members = controller.directoryMembers,
+            users = controller.directoryUsers,
+            isSearching = controller.isSearchingDirectory,
             isBusy = controller.isMutating,
             errorRes = controller.errorRes,
+            onSearchQueryChanged = controller::searchDirectory,
             onStartConversation = { peers, nameHint ->
                 controller.startConversation(peers, nameHint) { opened ->
                     pickerOpen = false
@@ -370,24 +373,20 @@ private fun DirectConversationRow(
 
 @Composable
 private fun NewDirectMessageSheet(
-    members: List<WorkspaceMemberDirectoryEntry>,
+    users: List<MatrixDirectoryUser>,
+    isSearching: Boolean,
     isBusy: Boolean,
     errorRes: Int?,
+    onSearchQueryChanged: (String) -> Unit,
     onStartConversation: (List<String>, String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalKoderaPalette.current
-    var filterQuery by rememberSaveable { mutableStateOf("") }
-    var addressInput by rememberSaveable { mutableStateOf("") }
-    val foldedQuery = remember(filterQuery) { MessageSearchMatcher.foldForSearch(filterQuery).trim() }
-    val filteredMembers = remember(members, foldedQuery) {
-        if (foldedQuery.isEmpty()) members
-        else members.filter { member ->
-            val label = MessageSearchMatcher.foldForSearch(
-                listOfNotNull(member.displayName, member.email).joinToString(" ")
-            )
-            label.contains(foldedQuery)
-        }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedUsers by remember { mutableStateOf<List<MatrixDirectoryUser>>(emptyList()) }
+
+    LaunchedEffect(searchQuery) {
+        onSearchQueryChanged(searchQuery)
     }
 
     KSheet(
@@ -407,82 +406,89 @@ private fun NewDirectMessageSheet(
                 )
             }
             KTextField(
-                value = addressInput,
-                onValueChange = { addressInput = it },
-                placeholder = stringResource(R.string.direct_messages_picker_address_placeholder),
-                contentDescription = stringResource(R.string.direct_messages_picker_address_label),
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = stringResource(R.string.direct_messages_picker_search),
+                contentDescription = stringResource(R.string.direct_messages_picker_search),
                 clearContentDescription = stringResource(R.string.input_clear),
-                onClear = { addressInput = "" },
+                onClear = { searchQuery = "" },
             )
+            if (selectedUsers.isNotEmpty()) {
+                Text(
+                    text = stringResource(
+                        R.string.direct_messages_picker_selected,
+                        selectedUsers.size,
+                        DirectConversations.MAX_DIRECT_PEOPLE,
+                    ),
+                    style = NativeTypography.mobile.footnote,
+                    color = palette.ink2,
+                )
+            }
             KButton(
                 label = stringResource(R.string.direct_messages_picker_start),
                 onClick = {
-                    val peers = addressInput.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
-                    onStartConversation(peers, null)
+                    val peers = selectedUsers.map { it.userId }
+                    val nameHint = selectedUsers.joinToString(", ") { user ->
+                        user.displayName?.takeIf { it.isNotBlank() }
+                            ?: user.userId.removePrefix("@").substringBefore(":")
+                    }
+                    onStartConversation(peers, nameHint)
                 },
-                enabled = !isBusy && addressInput.isNotBlank(),
+                enabled = !isBusy && selectedUsers.isNotEmpty(),
                 fullWidth = true,
             )
 
-            if (members.isNotEmpty()) {
-                KTextField(
-                    value = filterQuery,
-                    onValueChange = { filterQuery = it },
-                    placeholder = stringResource(R.string.direct_messages_picker_search),
-                    contentDescription = stringResource(R.string.direct_messages_picker_search),
-                    clearContentDescription = stringResource(R.string.input_clear),
-                    onClear = { filterQuery = "" },
+            if (isSearching && users.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.direct_messages_picker_searching),
+                    style = NativeTypography.mobile.footnote,
+                    color = palette.ink2,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
-                if (filteredMembers.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.direct_messages_picker_empty),
-                        style = NativeTypography.mobile.footnote,
-                        color = palette.ink2,
-                    )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
-                        for (member in filteredMembers.take(20)) {
-                            val title = member.displayName?.takeIf { it.isNotBlank() } ?: member.email ?: member.id
-                            val shape = RoundedCornerShape(KoderaTokens.Radius.sm)
-                            Surface(
-                                color = palette.surface,
-                                shape = shape,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .kHitTarget()
-                                    .clip(shape)
-                                    .clickable(enabled = !isBusy, role = Role.Button) {
-                                        val mail = member.email
-                                        if (addressInput.isBlank() && mail != null) {
-                                            addressInput = mail
-                                        }
-                                    },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                                ) {
-                                    KAvatar(name = title, identity = member.id, size = KAvatarSize.Sm, decorative = true)
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = title,
-                                            style = NativeTypography.mobile.bodyCompact,
-                                            color = palette.ink,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        member.email?.let { mail ->
-                                            Text(
-                                                text = mail,
-                                                style = NativeTypography.mobile.caption,
-                                                color = palette.ink3,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
+            } else if (users.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.direct_messages_picker_empty),
+                    style = NativeTypography.mobile.footnote,
+                    color = palette.ink2,
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
+                    for (user in users.take(20)) {
+                        val isSelected = selectedUsers.any { it.userId == user.userId }
+                        val title = user.displayName?.takeIf { it.isNotBlank() }
+                            ?: user.userId.removePrefix("@").substringBefore(":")
+                        val shape = RoundedCornerShape(KoderaTokens.Radius.sm)
+                        Surface(
+                            color = if (isSelected) palette.accentSoft else palette.surface,
+                            shape = shape,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .kHitTarget()
+                                .clip(shape)
+                                .clickable(enabled = !isBusy, role = Role.Button) {
+                                    selectedUsers = if (isSelected) {
+                                        selectedUsers.filterNot { it.userId == user.userId }
+                                    } else if (selectedUsers.size < DirectConversations.MAX_DIRECT_PEOPLE) {
+                                        selectedUsers + user
+                                    } else {
+                                        selectedUsers
                                     }
-                                }
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                            ) {
+                                KAvatar(name = title, identity = user.userId, size = KAvatarSize.Sm, decorative = true)
+                                Text(
+                                    text = title,
+                                    style = NativeTypography.mobile.bodyCompact,
+                                    color = if (isSelected) palette.accentInk else palette.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
                         }
                     }

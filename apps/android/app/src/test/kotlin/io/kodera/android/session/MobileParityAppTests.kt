@@ -14,15 +14,18 @@ import io.kodera.android.client.AttachmentDownloadMetadata
 import io.kodera.android.client.AttachmentUploadPayload
 import io.kodera.android.client.BootstrappedMatrixRoom
 import io.kodera.android.client.ChannelConversationTransport
+import io.kodera.android.client.CreatedWorkspaceInviteLink
 import io.kodera.android.client.MatrixClientError
 import io.kodera.android.client.MatrixClientException
 import io.kodera.android.client.MatrixDirectSyncSnapshot
+import io.kodera.android.client.MatrixDirectoryUser
 import io.kodera.android.client.MatrixRawTimelineEvent
 import io.kodera.android.client.MatrixRoomSyncDelta
 import io.kodera.android.client.MatrixSyncBatch
 import io.kodera.android.client.SessionFence
 import io.kodera.android.client.WorkspaceChannel
 import io.kodera.android.client.WorkspaceChannelLifecycle
+import io.kodera.android.client.WorkspaceInviteLink
 import io.kodera.android.client.WorkspaceMemberDirectoryEntry
 import io.kodera.android.domain.AttachmentMetadataRef
 import io.kodera.android.domain.AttachmentMimeType
@@ -34,6 +37,7 @@ import io.kodera.android.domain.PendingDirectInvite
 import io.kodera.android.snapshots.DebugComposeTest
 import io.kodera.android.ui.screens.AttachmentPreviewState
 import io.kodera.android.ui.screens.DirectMessagesScreen
+import io.kodera.android.ui.screens.InviteSheet
 import io.kodera.android.ui.screens.formatAttachmentSize
 import io.kodera.android.ui.theme.KoderaTheme
 import org.junit.Assert.assertArrayEquals
@@ -68,8 +72,11 @@ class MobileParityAppTests : DebugComposeTest() {
         val leftRooms = mutableListOf<String>()
         val createdDirectPeers = mutableListOf<List<String>>()
         var storedDirectMap: DirectMap = emptyMap()
+        var directoryResults: List<MatrixDirectoryUser> = emptyList()
+        var lastDownloadFence: SessionFence? = null
         var failDownload = false
         var failSendMessage = false
+        var failDirectRead = false
         var overviewSnapshot: MatrixDirectSyncSnapshot = MatrixDirectSyncSnapshot(
             nextBatch = "s1",
             directMap = emptyMap(),
@@ -159,7 +166,14 @@ class MobileParityAppTests : DebugComposeTest() {
             )
         }
 
-        override fun downloadAttachmentBytes(downloadUrl: String, maxBytes: Int): ByteArray {
+        override fun downloadAttachmentBytes(
+            downloadUrl: String,
+            maxBytes: Int,
+            expectedSizeBytes: Int?,
+            expectedSha256: String?,
+            downloadFence: SessionFence?,
+        ): ByteArray {
+            lastDownloadFence = downloadFence
             if (failDownload) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
             return "hello world".toByteArray(Charsets.UTF_8)
         }
@@ -176,11 +190,16 @@ class MobileParityAppTests : DebugComposeTest() {
             leftRooms += roomId
         }
 
-        override fun getDirectAccountData(): DirectMap = storedDirectMap
+        override fun getDirectAccountData(): DirectMap {
+            if (failDirectRead) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+            return storedDirectMap
+        }
 
         override fun setDirectAccountData(map: DirectMap) {
             storedDirectMap = map
         }
+
+        override fun searchUserDirectory(searchTerm: String, limit: Int): List<MatrixDirectoryUser> = directoryResults
 
         override fun createDirectRoom(inviteUserIds: List<String>): String {
             createdDirectPeers += inviteUserIds
@@ -219,8 +238,12 @@ class MobileParityAppTests : DebugComposeTest() {
         controller.retryAttachmentPreview()
         val ready = controller.attachmentPreviewState as AttachmentPreviewState.Ready
         assertArrayEquals("hello world".toByteArray(Charsets.UTF_8), ready.bytes)
+        val downloadFence = transport.lastDownloadFence
+        assertNotNull(downloadFence)
+        assertFalse(downloadFence!!.isInvalidated)
         controller.dismissAttachmentPreview()
         assertNull(controller.attachmentPreviewState)
+        assertTrue("Dismissing preview must invalidate active download fence", downloadFence.isInvalidated)
 
         assertEquals("512 B", formatAttachmentSize(512, Locale.ENGLISH))
         assertEquals("512 o", formatAttachmentSize(512, Locale.FRENCH))
@@ -232,7 +255,7 @@ class MobileParityAppTests : DebugComposeTest() {
     }
 
     @Test
-    fun dmConversationUsesRoomIdAttachmentUploadAndCancelsUploadedOnFailedDelete() {
+    fun dmConversationUsesRoomIdAttachmentUploadWithoutDeletingCompletedAttachmentsOnFailedSendDelete() {
         val transport = ParityFakeTransport().apply { failSendMessage = true }
         val summary = DirectSummary(dmRoomId, listOf("@alice:acme.kodera.test"), "Alice")
         val scope = ChannelConversationScope.fromDirect(orgId, summary)!!
@@ -246,7 +269,8 @@ class MobileParityAppTests : DebugComposeTest() {
         assertEquals(listOf(dmRoomId), transport.uploadedRoomIds)
         val failedTxn = controller.messages.first().transactionId!!
         assertTrue(controller.deleteFailedMessage(failedTxn))
-        assertEquals(listOf("01943f15-8888-7222-8333-123456789abc"), transport.cancelledAttachmentIds)
+        // Completed attachments are already finalized on Core (DELETE would return 409); only in-flight PUT failures cancel.
+        assertTrue(transport.cancelledAttachmentIds.isEmpty())
         controller.clear()
     }
 
@@ -294,6 +318,33 @@ class MobileParityAppTests : DebugComposeTest() {
         controller.declineInvite(invite2)
         assertEquals(listOf("!inv2:acme.kodera.test"), transport.leftRooms)
         assertTrue(controller.pendingInvites.isEmpty())
+
+        // Incremental sync preserves still-pending invites when incremental snapshot has no new invites,
+        // and prunes rooms removed from m.direct.
+        val invite3 = PendingDirectInvite("!inv3:acme.kodera.test", "@erin:acme.kodera.test", "Erin", isDirect = true)
+        val nonDirectInvite = PendingDirectInvite("!inv_ch:acme.kodera.test", "@frank:acme.kodera.test", "Frank", isDirect = false)
+        controller.seedForTest(controller.directs, listOf(invite3))
+        transport.overviewSnapshot = MatrixDirectSyncSnapshot(
+            nextBatch = "s3",
+            directMap = mapOf("@bob:acme.kodera.test" to listOf("!inv1:acme.kodera.test")),
+            pendingInvites = listOf(nonDirectInvite),
+            joinedDirects = emptyList(),
+        )
+        controller.refresh()
+        assertEquals(listOf("!inv3:acme.kodera.test"), controller.pendingInvites.map { it.roomId })
+        assertTrue(controller.directs.none { it.roomId == dmRoomId })
+
+        // Matrix directory search returns verified Matrix user IDs.
+        transport.directoryResults = listOf(MatrixDirectoryUser("@zoe:acme.kodera.test", "Zoe"))
+        controller.searchDirectory("zo")
+        assertTrue(controller.directoryUsers.any { it.userId == "@zoe:acme.kodera.test" })
+
+        // Failed m.direct read aborts write without clobbering storedDirectMap.
+        val beforeFailure = transport.storedDirectMap
+        transport.failDirectRead = true
+        controller.startConversation(listOf("@zoe:acme.kodera.test")) {}
+        assertEquals(beforeFailure, transport.storedDirectMap)
+        assertEquals(R.string.direct_messages_create_error, controller.errorRes)
         controller.close()
     }
 
@@ -404,8 +455,8 @@ class MobileParityAppTests : DebugComposeTest() {
         val orgHash = DeepLinkParser.parse(link("/invitations/accept/$orgId/samourai#$token"), hosts)
         assertEquals(DeepLinkTarget.OrgInvitation(orgId, "samourai", token), orgHash)
 
-        val orgQuery = DeepLinkParser.parse(link("/invitations/accept/$orgId/samourai?token=$token"), hosts)
-        assertEquals(DeepLinkTarget.OrgInvitation(orgId, "samourai", token), orgQuery)
+        // Query-string ?token= must be rejected (fragment-only secret policy).
+        assertNull(DeepLinkParser.parse(link("/invitations/accept/$orgId/samourai?token=$token"), hosts))
 
         // Existing negative test: short `/invitations/accept/abc` remains Unsupported.
         assertEquals(DeepLinkOutcome.Unsupported, DeepLinkParser.parse(link("/invitations/accept/abc"), hosts))
@@ -413,13 +464,84 @@ class MobileParityAppTests : DebugComposeTest() {
         assertNull(DeepLinkParser.parse(link("/join#short"), hosts))
         assertNull(DeepLinkParser.parse(link("/invitations/accept/$orgId/samourai#short"), hosts))
 
-        // AppRouter consumes incoming invites into pendingInviteTarget.
+        // AppRouter.Saver must NEVER serialize invite codes or tokens into savedInstanceState.
         val router = AppRouter()
         assertTrue(router.receive(link("/join#AbCdEf123456"), hosts))
+        val savedValues = with(AppRouter.Saver) {
+            androidx.compose.runtime.saveable.SaverScope { true }.save(router)
+        } as? List<*>
+        assertNotNull(savedValues)
+        assertFalse(savedValues!!.any { it.toString().contains("AbCdEf123456") })
+
         router.consume(WorkspaceViewState.Hidden, null) { _, _ -> false }
         assertEquals(DeepLinkTarget.WorkspaceInvite("AbCdEf123456"), router.pendingInviteTarget)
         assertNotNull(AppTab.MESSAGES)
         router.dismissPendingInvite()
         assertNull(router.pendingInviteTarget)
+    }
+
+    @Test
+    fun incomingInviteSheetIsReachableInNoOrganisationYetState() {
+        val inviteController = ProductionInviteController(clientProvider = { null })
+        compose.setContent {
+            KoderaTheme {
+                SignedInScreen(
+                    member = MemberState.NoOrganisationYet,
+                    workspace = WorkspaceViewState.Hidden,
+                    onRetry = {},
+                    onCheckAgain = {},
+                    onWorkspaceRetry = {},
+                    onSignOut = {},
+                    productionInviteController = inviteController,
+                    pendingInviteTarget = DeepLinkTarget.WorkspaceInvite("AbCdEf123456"),
+                )
+            }
+        }
+        compose.onNodeWithText(label(R.string.prod_invite_incoming_title)).assertIsDisplayed()
+        inviteController.close()
+    }
+
+    @Test
+    fun inviteSheetHidesShareLinkWhenServerReturnsCodeOnly() {
+        val fakeInvites = ProductionInviteController(clientProvider = { null })
+        val field = ProductionInviteController::class.java.getDeclaredField("latestCreatedLink\$delegate")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val state = field.get(fakeInvites) as androidx.compose.runtime.MutableState<CreatedWorkspaceInviteLink?>
+        state.value = CreatedWorkspaceInviteLink(
+            link = WorkspaceInviteLink(
+                id = "01943f15-3333-7222-8333-123456789abc",
+                expiresAt = "2026-12-31T00:00:00Z",
+                maxUses = 10,
+                usesCount = 0,
+                revokedAt = null,
+                channelId = null,
+                role = "org_member",
+                shareUrl = null,
+            ),
+            code = "OPAQUE_CODE_ONLY",
+            shareUrl = null,
+        )
+        var copied: String? = null
+        compose.setContent {
+            KoderaTheme {
+                InviteSheet(
+                    organisationId = orgId,
+                    channelId = null,
+                    channelName = null,
+                    canInvite = true,
+                    canManageWorkspace = false,
+                    controller = fakeInvites,
+                    onDismiss = {},
+                    onCopyText = { copied = it },
+                )
+            }
+        }
+        compose.onNodeWithText(label(R.string.prod_invite_code_label)).assertIsDisplayed()
+        compose.onNodeWithText("OPAQUE_CODE_ONLY").assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.prod_invite_copy_code)).assertIsDisplayed().performClick()
+        assertEquals("OPAQUE_CODE_ONLY", copied)
+        compose.onNodeWithText(label(R.string.prod_invite_share_link)).assertDoesNotExist()
+        fakeInvites.close()
     }
 }

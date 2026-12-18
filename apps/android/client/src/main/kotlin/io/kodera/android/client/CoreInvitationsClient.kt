@@ -38,8 +38,8 @@ data class CreatedWorkspaceInviteLink(
     val code: String,
     val shareUrl: String? = null,
 ) {
-    /** Server-issued share text: prefers server-issued URL when present, otherwise the opaque code. */
-    val shareableValue: String get() = shareUrl ?: link.shareUrl ?: code
+    /** Server-issued HTTPS share link when provided by Core; `null` when only an opaque code was returned. */
+    val resolvedShareUrl: String? get() = shareUrl ?: link.shareUrl
 }
 
 data class WorkspaceInvitePreview(

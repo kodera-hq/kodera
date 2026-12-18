@@ -68,6 +68,7 @@ internal fun WorkspaceSearchSheet(
     directs: List<DirectSummary>,
     cachedMessagesByScope: Map<String, List<MatrixTimelineMessage>>,
     organisationId: String?,
+    isScopePlaintextAllowed: (String, Boolean?) -> Boolean = { _, isConfidential -> isConfidential != true },
     onSelectChannel: (WorkspaceChannel) -> Unit,
     onSelectDirect: (DirectSummary) -> Unit,
     onSelectMessageHit: (WorkspaceMessageSearchHit) -> Unit,
@@ -93,7 +94,7 @@ internal fun WorkspaceSearchSheet(
         }
     }
 
-    val messageResult = remember(channels, directs, cachedMessagesByScope, organisationId, query) {
+    val messageResult = remember(channels, directs, cachedMessagesByScope, organisationId, query, isScopePlaintextAllowed) {
         if (terms.isEmpty() || organisationId == null) {
             io.kodera.android.domain.MessageSearchResult<WorkspaceMessageSearchHit>(emptyList(), false)
         } else {
@@ -104,6 +105,7 @@ internal fun WorkspaceSearchSheet(
                 val ch = channelByKey[scopeKey]
                 val dm = directByKey[scopeKey]
                 if (ch == null && dm == null) continue
+                if (!isScopePlaintextAllowed(scopeKey, ch?.isConfidential)) continue
                 val title = ch?.let { "#${it.name}" } ?: dm?.name ?: continue
                 for (msg in msgs) {
                     allHits.add(

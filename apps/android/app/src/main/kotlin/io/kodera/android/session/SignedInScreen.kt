@@ -195,7 +195,10 @@ fun SignedInScreen(
     directMessagesController: DirectMessagesController? = null,
     onOpenDirectRoom: ((DirectSummary, String) -> Unit)? = null,
     productionInviteController: ProductionInviteController? = null,
+    pendingInviteTarget: io.kodera.android.app.DeepLinkTarget? = null,
+    onDismissPendingInvite: (() -> Unit)? = null,
     cachedSearchMessages: Map<String, List<MatrixTimelineMessage>> = emptyMap(),
+    isScopePlaintextSearchAllowed: (String, Boolean?) -> Boolean = { _, isConfidential -> isConfidential != true },
 ) {
     val context = LocalContext.current
     val safetyController = SessionController.safetyController(member, workspace)
@@ -276,6 +279,19 @@ fun SignedInScreen(
                 .semantics { liveRegion = LiveRegionMode.Polite },
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
+            // Incoming invite confirmation sheet is reachable in ANY signed-in state, including
+            // NoOrganisationYet or non-ready workspaces, so newly invited users can join immediately.
+            val incomingInvite = pendingInviteTarget ?: router.pendingInviteTarget
+            if (incomingInvite != null && productionInviteController != null) {
+                IncomingInviteSheet(
+                    target = incomingInvite,
+                    controller = productionInviteController,
+                    onDismiss = {
+                        onDismissPendingInvite?.invoke()
+                        router.dismissPendingInvite()
+                    },
+                )
+            }
             val presentation = shellPresentation(member, workspace)
             if (presentation == null) {
                 BlockingStateScreen(member, workspace, onRetry,
@@ -318,6 +334,14 @@ fun SignedInScreen(
                                 LocalSafetyReportActions provides reportActions,
                                 LocalAbuseReportAttempts provides safetyController?.let { it::abuseReportAttempt },
                             ) {
+                                val liveChannelCanInvite = if (targetConversation.scope.isDirectMessage) {
+                                    false
+                                } else {
+                                    val snapshot = presentation.workspace.snapshot
+                                    val liveChannel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels })
+                                        .firstOrNull { it.id == targetConversation.scope.channelId }
+                                    liveChannel?.effectiveCanInvite ?: targetConversation.scope.canInvite
+                                }
                                 ChannelConversationScreen(
                                     controller = targetConversation,
                                     onBack = {
@@ -329,8 +353,9 @@ fun SignedInScreen(
                                     },
                                     focusEventId = pendingSearchFocusEventId
                                         ?: (router.route as? AppRoute.Conversation)?.focusEventId,
+                                    canInvite = liveChannelCanInvite,
                                     onInvite = productionInviteController
-                                        ?.takeIf { !targetConversation.scope.isDirectMessage && targetConversation.scope.canInvite }
+                                        ?.takeIf { liveChannelCanInvite }
                                         ?.let {
                                             {
                                                 activeInviteChannelId = targetConversation.scope.channelId
@@ -501,6 +526,7 @@ fun SignedInScreen(
                     directs = directMessagesController?.directs.orEmpty(),
                     cachedMessagesByScope = cachedSearchMessages,
                     organisationId = loadedSnapshot.organisationId,
+                    isScopePlaintextAllowed = isScopePlaintextSearchAllowed,
                     onSelectChannel = { channel ->
                         onOpenChannel?.invoke(channel, loadedSnapshot.organisationId)
                     },
@@ -539,14 +565,6 @@ fun SignedInScreen(
                 } else {
                     inviteSheetOpen = false
                 }
-            }
-            val incomingInvite = router.pendingInviteTarget
-            if (incomingInvite != null && productionInviteController != null) {
-                IncomingInviteSheet(
-                    target = incomingInvite,
-                    controller = productionInviteController,
-                    onDismiss = router::dismissPendingInvite,
-                )
             }
         }
     }
