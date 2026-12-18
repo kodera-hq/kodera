@@ -92,6 +92,7 @@ class DirectMessagesController internal constructor(
         errorRes = null
         val (since, currentMap) = synchronized(lock) { sinceToken to directMap }
         val wasInitialSync = since == null
+        val notifiedEncrypted = HashSet<String>()
         workerExecutor.execute {
             if (!isActive) return@execute
             val result = runCatching {
@@ -100,8 +101,17 @@ class DirectMessagesController internal constructor(
                     existingDirectMap = currentMap,
                     syncFence = fence,
                     onEncryptedRoomsObserved = { observedEncrypted ->
-                        mainExecutor.execute {
-                            observedEncrypted.forEach(::markRoomProtected)
+                        if (observedEncrypted.isNotEmpty()) {
+                            mainExecutor.execute {
+                                if (!isActive) return@execute
+                                val fresh = synchronized(lock) {
+                                    observedEncrypted.filterTo(LinkedHashSet()) { notifiedEncrypted.add(it) }
+                                }
+                                if (fresh.isNotEmpty()) {
+                                    fresh.forEach(::markRoomProtected)
+                                    this@DirectMessagesController.onEncryptedRoomsObserved?.invoke(fresh)
+                                }
+                            }
                         }
                     },
                 )
@@ -145,8 +155,11 @@ class DirectMessagesController internal constructor(
                         }
                         byRoom.values.sortedByDescending { it.lastTimestampMs ?: 0L }
                     }
-                    if (snapshot.encryptedRoomIds.isNotEmpty()) {
-                        onEncryptedRoomsObserved?.invoke(snapshot.encryptedRoomIds)
+                    val remainingEncrypted = synchronized(lock) {
+                        snapshot.encryptedRoomIds.filterTo(LinkedHashSet()) { notifiedEncrypted.add(it) }
+                    }
+                    if (remainingEncrypted.isNotEmpty()) {
+                        this@DirectMessagesController.onEncryptedRoomsObserved?.invoke(remainingEncrypted)
                     }
                     directs = mergedDirects
                     val joinedIds = mergedDirects.map { it.roomId }.toSet()

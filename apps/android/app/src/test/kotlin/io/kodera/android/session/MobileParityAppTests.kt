@@ -235,12 +235,18 @@ class MobileParityAppTests : DebugComposeTest() {
             return "!created_dm_${createdDirectPeers.size}:acme.kodera.test"
         }
 
+        var failDirectOverviewAfterObservedEncrypted: Set<String>? = null
+
         override fun syncDirectOverview(
             since: String?,
             existingDirectMap: DirectMap,
             syncFence: SessionFence?,
             onEncryptedRoomsObserved: ((Set<String>) -> Unit)?,
         ): MatrixDirectSyncSnapshot {
+            failDirectOverviewAfterObservedEncrypted?.let { observed ->
+                onEncryptedRoomsObserved?.invoke(observed)
+                throw MatrixClientException(MatrixClientError.NETWORK)
+            }
             if (overviewSnapshot.encryptedRoomIds.isNotEmpty()) {
                 onEncryptedRoomsObserved?.invoke(overviewSnapshot.encryptedRoomIds)
             }
@@ -685,5 +691,46 @@ class MobileParityAppTests : DebugComposeTest() {
         assertEquals("OPAQUE_CODE_ONLY", copied)
         compose.onNodeWithText(label(R.string.prod_invite_share_link)).assertDoesNotExist()
         fakeInvites.close()
+    }
+
+    @Test
+    fun directMessagesForwardsEncryptedBatchToSessionOnPartialSyncFailure() {
+        val dmRoomId = "!dm_partial_fail:acme.kodera.test"
+        val transport = ParityFakeTransport()
+        transport.overviewSnapshot = MatrixDirectSyncSnapshot(
+            nextBatch = "b1",
+            directMap = mapOf("@bob:acme.kodera.test" to listOf(dmRoomId)),
+            joinedDirects = listOf(
+                DirectSummary(
+                    roomId = dmRoomId,
+                    userIds = listOf("@bob:acme.kodera.test"),
+                    name = "Bob",
+                    lastPreview = "Initial plaintext",
+                    lastTimestampMs = 100L,
+                ),
+            ),
+            pendingInvites = emptyList(),
+            leftRoomIds = emptySet(),
+            encryptedRoomIds = emptySet(),
+        )
+        val observedBySession = mutableListOf<Set<String>>()
+        val controller = DirectMessagesController(
+            organisationId = orgId,
+            transportProvider = { transport },
+            onEncryptedRoomsObserved = { observedBySession += it },
+            workerExecutor = { it.run() },
+            mainExecutor = { it.run() },
+        )
+        controller.refresh()
+        assertEquals("Initial plaintext", controller.directs.single().lastPreview)
+        assertTrue(observedBySession.isEmpty())
+
+        transport.failDirectOverviewAfterObservedEncrypted = setOf(dmRoomId)
+        controller.refresh()
+
+        assertNotNull(controller.errorRes)
+        assertNull(controller.directs.single().lastPreview)
+        assertEquals(listOf(setOf(dmRoomId)), observedBySession)
+        controller.close()
     }
 }
