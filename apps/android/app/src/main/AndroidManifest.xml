@@ -69,6 +69,16 @@
         <service android:name=".session.MatrixReexchangeJobService"
             android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".calls.NativeCallActionReceiver" android:exported="false"/>
+        <receiver
+            android:name=".push.UnifiedPushBroadcastReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+            </intent-filter>
+        </receiver>
         <service
             android:name="io.livekit.android.room.track.screencapture.ScreenCaptureService"
             tools:node="remove" />

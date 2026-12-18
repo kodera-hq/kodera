@@ -98,6 +98,42 @@ class PushWakeupCoordinator(private val requester: CoreRequester) {
         }
     }
 
+    /**
+     * Registers a Core `0.77.0` native mobile push subscription (`fcm` or `unifiedpush`)
+     * via `PUT /api/v1/push/subscriptions/{device_id}` using the exact strict JSON key set.
+     */
+    fun registerNativeSubscription(
+        deviceId: String,
+        payload: NativePushSubscriptionPayload,
+    ) {
+        if (!TrustPolicy.canonicalNonNilUUID(deviceId)) {
+            throw PushWakeupException(PushWakeupError.INVALID_INPUT, "invalid-device-id")
+        }
+        val bodyBytes = payload.toStrictJsonBytes()
+        val reply = requester.put(
+            path = deviceWakeupPath(deviceId),
+            jsonBody = bodyBytes,
+        ) { it.code }
+        when (reply) {
+            is CoreReply.Answered -> when (reply.value) {
+                200, 204 -> Unit
+                400, 422 -> throw PushWakeupException(PushWakeupError.INVALID_INPUT, "http-${reply.value}")
+                409 -> throw PushWakeupException(PushWakeupError.PROTOCOL_VIOLATION, "conflict")
+                429 -> throw PushWakeupException(PushWakeupError.RATE_LIMITED)
+                in 500..599 -> throw PushWakeupException(PushWakeupError.SERVICE_UNAVAILABLE)
+                else -> throw PushWakeupException(PushWakeupError.PROTOCOL_VIOLATION)
+            }
+            CoreReply.Forbidden -> throw PushWakeupException(PushWakeupError.FORBIDDEN)
+            CoreReply.SignedOut -> throw PushWakeupException(PushWakeupError.SIGNED_OUT)
+            CoreReply.IdentityUnavailable -> throw PushWakeupException(PushWakeupError.IDENTITY_UNAVAILABLE)
+            CoreReply.PathRefused, CoreReply.Unsendable -> throw PushWakeupException(PushWakeupError.PROTOCOL_VIOLATION)
+            is CoreReply.Transport -> throw PushWakeupException(PushWakeupError.TRANSPORT, reply.reason.name)
+        }
+    }
+
+    /** Revokes a native push subscription via `DELETE /api/v1/push/subscriptions/{device_id}` (idempotent on 404). */
+    fun deleteNativeSubscription(deviceId: String) = revokeOnSignOut(deviceId)
+
     fun revokeOnSignOut(deviceId: String) {
         if (!TrustPolicy.canonicalNonNilUUID(deviceId)) {
             throw PushWakeupException(PushWakeupError.INVALID_INPUT)

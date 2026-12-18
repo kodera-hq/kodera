@@ -2451,6 +2451,92 @@ class MatrixRoomClient private constructor(
             return MatrixSsoTokenGrant(loginToken = loginToken, redactedCallbackUri = redactedUri)
         }
 
+        /** Standalone Matrix `POST /_matrix/client/v3/pushers/set` registration usable outside exchange mode. */
+        fun setPusherStandalone(
+            homeserverOrigin: String,
+            matrixAccessToken: String,
+            registration: MatrixPusherRegistration,
+            loopback: LoopbackPolicy,
+            httpStub: MatrixHttpStub? = null,
+            timeoutMillis: Long = 5_000L,
+        ): Boolean {
+            if (runCatching { IssuerAdmission.validateOrigin(homeserverOrigin, loopback) }.isFailure ||
+                matrixAccessToken.isEmpty() ||
+                !TrustPolicy.isVisibleASCII(matrixAccessToken)
+            ) {
+                return false
+            }
+            val client = buildHardenedHttpClient(
+                testInterceptor = httpStub?.let(::stubToInterceptor),
+                timeoutMillis = timeoutMillis,
+            )
+            return try {
+                val req = Request.Builder()
+                    .url("$homeserverOrigin/_matrix/client/v3/pushers/set")
+                    .header("Authorization", "Bearer $matrixAccessToken")
+                    .header("Accept", "application/json")
+                    .header("Cache-Control", "no-store")
+                    .post(registration.json().toRequestBody("application/json".toMediaType()))
+                    .build()
+                runCatching { client.newCall(req).execute().use { it.code == 200 } }.getOrDefault(false)
+            } finally {
+                client.connectionPool.evictAll()
+                client.dispatcher.executorService.shutdown()
+            }
+        }
+
+        /**
+         * Standalone Matrix `POST /_matrix/client/v3/pushers/set` unregistration (`kind: null`)
+         * usable during sign-out, space switch, and durable pending-cleanup replay.
+         * Returns `true` on HTTP 200 or `401 M_UNKNOWN_TOKEN` (not soft_logout).
+         */
+        fun deletePusherStandalone(
+            homeserverOrigin: String,
+            matrixAccessToken: String,
+            pushkey: String,
+            appId: String = NativePushValidation.DEFAULT_APP_ID,
+            loopback: LoopbackPolicy,
+            httpStub: MatrixHttpStub? = null,
+            timeoutMillis: Long = 5_000L,
+        ): Boolean {
+            if (runCatching { IssuerAdmission.validateOrigin(homeserverOrigin, loopback) }.isFailure ||
+                matrixAccessToken.isEmpty() ||
+                !TrustPolicy.isVisibleASCII(matrixAccessToken) ||
+                NativePushValidation.validateAppId(appId) == null ||
+                NativePushValidation.validatePushkey(pushkey) == null
+            ) {
+                return false
+            }
+            val client = buildHardenedHttpClient(
+                testInterceptor = httpStub?.let(::stubToInterceptor),
+                timeoutMillis = timeoutMillis,
+            )
+            return try {
+                val req = Request.Builder()
+                    .url("$homeserverOrigin/_matrix/client/v3/pushers/set")
+                    .header("Authorization", "Bearer $matrixAccessToken")
+                    .header("Accept", "application/json")
+                    .header("Cache-Control", "no-store")
+                    .post(MatrixPusherRegistration.deleteJson(pushkey, appId).toRequestBody("application/json".toMediaType()))
+                    .build()
+                runCatching {
+                    client.newCall(req).execute().use { response ->
+                        if (response.code == 200) true
+                        else if (response.code != 401) false
+                        else {
+                            val bytes = readBounded(response, JSON_BYTE_LIMIT)
+                            val root = bytes?.let { runCatching { StrictJson.parse(it, JSON_BYTE_LIMIT).objectValue() }.getOrNull() }
+                            root?.get("errcode") == JsonValue.StringValue("M_UNKNOWN_TOKEN") &&
+                                (root["soft_logout"] == null || root["soft_logout"] == JsonValue.BooleanValue(false))
+                        }
+                    }
+                }.getOrDefault(false)
+            } finally {
+                client.connectionPool.evictAll()
+                client.dispatcher.executorService.shutdown()
+            }
+        }
+
         /** Standalone best-effort Matrix `/logout` usable during sign-out even after a channel screen closed. */
         fun logoutStandalone(
             homeserverOrigin: String,

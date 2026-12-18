@@ -249,8 +249,16 @@ REDIRECT_DATA = frozenset({frozenset({("scheme", "io.kodera.app")})})
 CALL_SERVICE = "io.kodera.android.calls.KoderaConnectionService"
 CALL_BIND_PERMISSION = "android.permission.BIND_TELECOM_CONNECTION_SERVICE"
 CALL_SERVICE_ACTION = "android.telecom.ConnectionService"
+UNIFIED_PUSH_RECEIVER = "io.kodera.android.push.UnifiedPushBroadcastReceiver"
+UNIFIED_PUSH_ACTIONS = {
+    "org.unifiedpush.android.connector.MESSAGE",
+    "org.unifiedpush.android.connector.NEW_ENDPOINT",
+    "org.unifiedpush.android.connector.REGISTRATION_FAILED",
+    "org.unifiedpush.android.connector.UNREGISTERED",
+}
 MERGED_EXPORTED = {
     CALL_SERVICE: ("service", CALL_BIND_PERMISSION, [({CALL_SERVICE_ACTION}, set(), frozenset())]),
+    UNIFIED_PUSH_RECEIVER: ("receiver", None, [(UNIFIED_PUSH_ACTIONS, set(), frozenset())]),
     "io.kodera.android.MainActivity": (
         "activity", None, [(LAUNCHER_ACTIONS, LAUNCHER_CATEGORIES, frozenset()),
                            (VIEW_ACTIONS, VIEW_CATEGORIES, WORKSPACE_LINK_DATA)]),
@@ -757,6 +765,12 @@ def findings(root):
             if actions != {CALL_SERVICE_ACTION} or categories or intent_filter.findall("data"):
                 errors.append("Call service must carry only the Telecom binder action")
             continue
+        is_up_receiver = any(intent_filter in list(receiver) and receiver.get(ANDROID + "name") == ".push.UnifiedPushBroadcastReceiver"
+                             and receiver.get(ANDROID + "exported") == "true" for receiver in manifest.iter("receiver"))
+        if is_up_receiver:
+            if actions != UNIFIED_PUSH_ACTIONS or categories or intent_filter.findall("data"):
+                errors.append("UnifiedPush receiver must carry only the standard connector actions")
+            continue
         if actions != LAUNCHER_ACTIONS or categories != LAUNCHER_CATEGORIES or intent_filter.findall("data"):
             errors.append("AndroidManifest.xml declares an intent filter other than MAIN/LAUNCHER")
     for tag in ("provider", "receiver", "service"):
@@ -770,6 +784,10 @@ def findings(root):
             if (tag == "service" and component.get(ANDROID + "name") == ".calls.KoderaConnectionService"
                     and component.get(ANDROID + "permission") == CALL_BIND_PERMISSION
                     and component.get(ANDROID + "exported") == "true"):
+                continue
+            if (tag == "receiver" and component.get(ANDROID + "name") == ".push.UnifiedPushBroadcastReceiver"
+                    and component.get(ANDROID + "exported") == "true"
+                    and len(component.findall("intent-filter")) == 1):
                 continue
             if exposed(component):
                 errors.append(f"AndroidManifest.xml exports a {tag} ({component.get(ANDROID + 'name')})")

@@ -2058,7 +2058,28 @@ expect_merged_refusal "merged manifest MainActivity without PiP opt-in" 1 'merge
 merged_fresh; replace $F '</application>' '<service android:name="io.livekit.android.room.track.screencapture.ScreenCaptureService" android:exported="false" /></application>'
 expect_merged_refusal "merged manifest retaining non-exported ScreenCaptureService" 1 "merged manifest retains forbidden service io.livekit.android.room.track.screencapture.ScreenCaptureService"
 
+# UnifiedPush connector receiver source & merged manifest pins.
+fresh; replace $M/AndroidManifest.xml 'org.unifiedpush.android.connector.UNREGISTERED' 'android.intent.action.BOOT_COMPLETED'
+expect_refusal "UnifiedPush receiver accepting another action" 1 "UnifiedPush receiver must carry only the standard connector actions"
+fresh; replace $M/AndroidManifest.xml '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" />' '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" /><category android:name="android.intent.category.DEFAULT" />'
+expect_refusal "UnifiedPush receiver with a category" 1 "UnifiedPush receiver must carry only the standard connector actions"
+fresh; replace $M/AndroidManifest.xml '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" />' '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" /><data android:scheme="https" />'
+expect_refusal "UnifiedPush receiver with a data element" 1 "UnifiedPush receiver must carry only the standard connector actions"
+merged_fresh; replace $F 'org.unifiedpush.android.connector.UNREGISTERED' 'android.intent.action.BOOT_COMPLETED'
+expect_merged_refusal "merged UnifiedPush receiver accepting another action" 1 "merged manifest gives io.kodera.android.push.UnifiedPushBroadcastReceiver an intent filter outside the allowlist"
+merged_fresh; replace $F '<receiver
+            android:name="io.kodera.android.push.UnifiedPushBroadcastReceiver"
+            android:exported="true">' '<service
+            android:name="io.kodera.android.push.UnifiedPushBroadcastReceiver"
+            android:exported="true">'
+replace $F '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+            </intent-filter>
+        </receiver>' '<action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+            </intent-filter>
+        </service>'
+expect_merged_refusal "merged UnifiedPush receiver exported as service" 1 "merged manifest exports io.kodera.android.push.UnifiedPushBroadcastReceiver as <service>, not <receiver>"
+
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=274
+expected_cases=279
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

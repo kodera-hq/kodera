@@ -33,9 +33,14 @@ internal object SessionStorage {
     const val VAULT_V2_DIRECTORY = "vault-v2"
     const val VAULT_DEVICE_ID_FILE = "vault-device-id.txt"
     const val PUSH_DEVICE_ID_FILE = "push-device-id.txt"
+    const val PUSH_STATE_FILE = "push-state.bin"
+    const val PUSH_PROMPT_FILE = "push-prompt.txt"
+    const val PUSH_CLEANUP_DIRECTORY = "push-cleanup"
     const val VAULT_UNWIPED_MARKER_FILE = "vault-unwiped.flag"
     const val SIGN_OUT_DIRECTORY = "sign-out-intents"
     private const val SIGN_OUT_KEY_ALIAS = "io.kodera.app.sign_out_intents"
+    private const val PUSH_STATE_KEY_ALIAS = "io.kodera.app.push_state"
+    private const val PUSH_CLEANUP_KEY_ALIAS = "io.kodera.app.push_cleanup"
     private const val KEY_ALIAS = "io.kodera.app.session"
     /** One Keystore key per canonical issuer SHA-256 hex digest. */
     const val OIDC_ISSUER_KEY_ALIAS_PREFIX = "io.kodera.app.oidc_issuer."
@@ -59,6 +64,9 @@ internal object SessionStorage {
         "$SESSION_DIRECTORY/$VAULT_V2_DIRECTORY",
         "$SESSION_DIRECTORY/$VAULT_DEVICE_ID_FILE",
         "$SESSION_DIRECTORY/$PUSH_DEVICE_ID_FILE",
+        "$SESSION_DIRECTORY/$PUSH_STATE_FILE",
+        "$SESSION_DIRECTORY/$PUSH_PROMPT_FILE",
+        "$SESSION_DIRECTORY/$PUSH_CLEANUP_DIRECTORY",
         "$SESSION_DIRECTORY/$VAULT_UNWIPED_MARKER_FILE",
     )
 
@@ -85,6 +93,31 @@ internal object SessionStorage {
 
     /** Registered payload-free push wakeup device identifier for explicit revocation on sign-out. */
     fun pushDeviceIdFile(sessionDir: File): File = File(sessionDir, PUSH_DEVICE_ID_FILE)
+
+    /** Sealed per-device push registration state (UnifiedPush token binding & opaque room hints). */
+    fun pushStateFile(filesDir: File): File = File(sessionDirectory(filesDir), PUSH_STATE_FILE)
+
+    /** Persisted `POST_NOTIFICATIONS` refusal cooldown timestamp (`0600`, cleared on sign-out). */
+    fun pushPromptFile(filesDir: File): File = File(sessionDirectory(filesDir), PUSH_PROMPT_FILE)
+
+    /** Sealed durable pending push teardown records directory under [filesDir], excluded from backup. */
+    fun pushCleanupDirectory(filesDir: File): File = File(sessionDirectory(filesDir), PUSH_CLEANUP_DIRECTORY)
+
+    fun pushStateKeys(): SessionKeys = KeystoreSessionKeys(PUSH_STATE_KEY_ALIAS)
+    fun pushCleanupKeys(): SessionKeys = KeystoreSessionKeys(PUSH_CLEANUP_KEY_ALIAS)
+
+    fun pushStateStore(context: Context): io.kodera.android.push.PushStateStore =
+        io.kodera.android.push.PushStateStore(pushStateFile(context.filesDir), pushStateKeys())
+
+    fun pushPromptCooldownStore(context: Context): io.kodera.android.push.PushPromptCooldownStore =
+        io.kodera.android.push.PushPromptCooldownStore(pushPromptFile(context.filesDir))
+
+    fun pushCleanupStore(context: Context): io.kodera.android.client.PushCleanupStore =
+        io.kodera.android.client.PushCleanupStore(
+            directory = pushCleanupDirectory(context.filesDir),
+            keys = pushCleanupKeys(),
+            loopback = io.kodera.android.DevelopmentBuild.loopback,
+        )
 
     /** Persistent refusal marker written if session vault destruction fails; blocks session restore until wiped. */
     fun unwipedMarkerFile(sessionDir: File): File = File(sessionDir, VAULT_UNWIPED_MARKER_FILE)

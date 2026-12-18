@@ -25,6 +25,7 @@ import android.os.Looper
 import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -125,7 +126,25 @@ import io.kodera.android.client.MemberOrganisation
 import io.kodera.android.client.MemberProfile
 import io.kodera.android.client.PersistedMatrixSession
 import io.kodera.android.client.ProximityBootstrap
+import io.kodera.android.client.Dec3PushWakeupParser
+import io.kodera.android.client.Dec3WakeupPayload
+import io.kodera.android.client.MatrixPusherRegistration
+import io.kodera.android.client.NativePushSubscriptionPayload
+import io.kodera.android.client.NativePushValidation
+import io.kodera.android.client.PendingPushCleanup
+import io.kodera.android.client.PushCleanupStore
 import io.kodera.android.client.PushWakeupCoordinator
+import io.kodera.android.push.AndroidPushTransport
+import io.kodera.android.push.AndroidPushTransportListener
+import io.kodera.android.push.ForegroundConversationTracker
+import io.kodera.android.push.NotificationPermissionPolicy
+import io.kodera.android.push.PushEndpointRegistration
+import io.kodera.android.push.PushNotificationDisplayer
+import io.kodera.android.push.PushRoomRouteHint
+import io.kodera.android.push.PushRuntimeBridge
+import io.kodera.android.push.PushStateStore
+import io.kodera.android.push.PushTapTarget
+import io.kodera.android.push.UnifiedPushTransport
 import io.kodera.android.client.RustSessionVault
 import io.kodera.android.client.SessionVaultBinding
 import io.kodera.android.client.Session
@@ -242,6 +261,7 @@ sealed interface PendingCallLeaveAction {
         val onSuccess: (() -> Unit)?,
     ) : PendingCallLeaveAction
     data class AcceptInviteWorkspace(val organisationId: String) : PendingCallLeaveAction
+    data class OpenPushTargetInSpace(val targetSpace: KnownSpace, val pushTarget: PushTapTarget) : PendingCallLeaveAction
 }
 
 /** Confirmation prompt state for `LeaveCallGuard` before switching away from an active call. */
@@ -391,6 +411,16 @@ class SessionController internal constructor(
     private val voiceMediaEngine: VoiceMediaEngine? = null,
     private val voiceSystemCallBridge: VoiceSystemCallBridge = VoiceSystemCallBridge.NoOp,
     private val voiceGrantProvider: VoiceCallGrantProvider? = null,
+    private val pushStateStore: PushStateStore? = null,
+    private val pushCleanupStore: PushCleanupStore? = null,
+    private val pushNotificationDisplayer: PushNotificationDisplayer? = null,
+    private val foregroundConversationTracker: ForegroundConversationTracker = ForegroundConversationTracker(),
+    private val notificationPermissionPolicy: NotificationPermissionPolicy? = null,
+    private val pushTransport: AndroidPushTransport? = null,
+    private val registerNativePush: (PushWakeupCoordinator, String, NativePushSubscriptionPayload) -> Unit =
+        { client, deviceId, payload -> client.registerNativeSubscription(deviceId, payload) },
+    private val setMatrixPusher: ((PersistedMatrixSession, MatrixPusherRegistration, SessionFence) -> Unit)? = null,
+    private val deleteMatrixPusher: ((String, String, String, String) -> Boolean)? = null,
 ) : AutoCloseable {
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
@@ -512,6 +542,60 @@ class SessionController internal constructor(
     @Volatile private var reportSenderCache: ReportSenderCache? = null
     private var reportSendersRevision by mutableLongStateOf(0L)
 
+    /** Pending validated notification tap waiting for signed-in workspace / space switch resolution. */
+    var pendingPushTapTarget by mutableStateOf<PushTapTarget?>(null)
+        private set
+
+    /** Monotonic counter incremented when a channel/DM actually opens; gates API 33+ `POST_NOTIFICATIONS` prompt. */
+    var channelOpenedPromptSequence by mutableIntStateOf(0)
+        private set
+
+    private data class ActiveMatrixPusherRecord(
+        val issuer: String,
+        val organisationId: String,
+        val homeserverOrigin: String,
+        val accessToken: String,
+        val pushkey: String,
+        val appId: String,
+    )
+
+    private val pushLifecycleLock = Any()
+    @Volatile private var activePushRegistration: PushEndpointRegistration? = null
+    @Volatile private var activeMatrixPusher: ActiveMatrixPusherRecord? = null
+    private val roomToChannelHints = java.util.concurrent.ConcurrentHashMap<String, PushRoomRouteHint>()
+    private var unifiedPushBridgeHandler: ((Intent) -> Boolean)? = null
+
+    init {
+        pushStateStore?.load()?.let { restored ->
+            roomToChannelHints.putAll(restored.roomDirectory)
+        }
+        val transport = pushTransport
+        if (transport != null) {
+            transport.start(object : AndroidPushTransportListener {
+                override fun onEndpointRegistered(registration: PushEndpointRegistration) {
+                    main.execute {
+                        if (!closed) registerNativePushEndpoint(registration)
+                    }
+                }
+
+                override fun onEndpointUnregistered(reason: String?) {
+                    main.execute {
+                        if (!closed) unregisterNativePush(reason)
+                    }
+                }
+
+                override fun onWakeupReceived(wakeup: Dec3WakeupPayload) {
+                    handleDec3PushWakeup(wakeup)
+                }
+            })
+            if (transport is UnifiedPushTransport) {
+                val handler: (Intent) -> Boolean = { intent -> transport.handleBroadcast(intent) }
+                unifiedPushBridgeHandler = handler
+                PushRuntimeBridge.attach(handler)
+            }
+        }
+    }
+
     private val deletionAttempts = mutableStateMapOf<String, SafetyAttempt<AccountDeletionReceipt>>()
     private val reportAttempts = mutableStateMapOf<String, SafetyAttempt<AbuseReportReceipt>>()
     internal fun accountDeletionAttempt(key: String): SafetyAttemptState<AccountDeletionReceipt>? = deletionAttempts[key]?.state
@@ -595,13 +679,17 @@ class SessionController internal constructor(
         val failedOidcIssuers = pendingFailedIssuerOidcCleanups.toList()
         val failedVaultEntries = pendingFailedIssuerVaultCleanups.mapValues { it.value.toList() }
         val hasDedicatedRetries = failedOidcIssuers.isNotEmpty() || failedVaultEntries.isNotEmpty()
-        if (signedOut && !signOutFinishing && effectiveMarkerState() == MarkerState.ABSENT && !hasDedicatedRetries) return
-        if (!signedOut && signOutIntents == null && !hasDedicatedRetries) return
+        val hasPendingPushCleanup = pushCleanupStore?.pending()?.isNotEmpty() == true
+        if (signedOut && !signOutFinishing && effectiveMarkerState() == MarkerState.ABSENT && !hasDedicatedRetries && !hasPendingPushCleanup) return
+        if (!signedOut && signOutIntents == null && !hasDedicatedRetries && !hasPendingPushCleanup) return
         signOutRetryRunning = true
         val svc = service
         // Serialize dedicated issuer cleanup retries on spaceTransitionQueue against replacement sign-in!
         val executor: Executor = if (hasDedicatedRetries) spaceTransitionQueue else workers
         executor.execute {
+            if (hasPendingPushCleanup) {
+                replayPendingPushCleanups(generation)
+            }
             val recovery = if (signedOut) recoverInterruptedSignOut() else null
             val retriedOidcSucceeded = ArrayList<String>()
             var oidcRetryComplete = true
@@ -988,6 +1076,7 @@ class SessionController internal constructor(
         preferredOrganisationExplicit = true
         navigationFenceId = java.util.UUID.randomUUID().toString()
         if (changingOrg) {
+            teardownActivePushForBoundary(deleteCoreSubscription = false)
             activeMatrixSession = null
             activeConversationMatrixSession?.second?.set(null)
             activeConversationMatrixSession = null
@@ -1055,7 +1144,11 @@ class SessionController internal constructor(
 
     fun cancelPendingSpaceSwitch() {
         requireMain()
+        val pending = pendingSpaceSwitchConfirmation
         pendingSpaceSwitchConfirmation = null
+        if (pending?.action is PendingCallLeaveAction.OpenPushTargetInSpace) {
+            pendingPushTapTarget = null
+        }
     }
 
     fun confirmLeaveCallAndSwitchSpace() {
@@ -1080,6 +1173,10 @@ class SessionController internal constructor(
                 is PendingCallLeaveAction.AcceptInviteWorkspace -> {
                     pendingInviteTarget = null
                     selectOrganisation(organisationId = action.organisationId)
+                }
+                is PendingCallLeaveAction.OpenPushTargetInSpace -> {
+                    pendingPushTapTarget = action.pushTarget
+                    executeSwitchSpace(action.targetSpace)
                 }
             }
         }
@@ -1154,6 +1251,22 @@ class SessionController internal constructor(
                 if (activeSvcOwner != null && !activeSvcOwner.isRetired && activeSvcIssuer == targetCanonical) {
                     IssuerSwitchOutcome.Switched(activeSvcOwner)
                 } else {
+                    if (activeSvcOwner != null && !activeSvcOwner.isRetired) {
+                        val departingPusher = synchronized(pushLifecycleLock) {
+                            activeMatrixPusher.also { activeMatrixPusher = null }
+                        }
+                        val departingDeviceId = synchronized(vaultStateLock) {
+                            registeredPushDeviceId ?: readPersistedPushDeviceIdLocked()
+                        }
+                        if (departingPusher != null || departingDeviceId != null) {
+                            performPushCleanup(
+                                owner = activeSvcOwner,
+                                pusher = departingPusher,
+                                coreDeviceId = departingDeviceId,
+                                deleteCore = departingDeviceId != null,
+                            )
+                        }
+                    }
                     ownerService.switchIssuerResult(target.issuer, shouldCommit)
                 }
             } else {
@@ -1178,7 +1291,7 @@ class SessionController internal constructor(
                             preferredOrganisationId = target.organisationId
                             preferredOrganisationSlug = target.slug
                             preferredOrganisationExplicit = true
-                            teardownActiveSpaceBeforeEnter()
+                            teardownActiveSpaceBeforeEnter(deleteCorePush = false)
                             updateKnownSpacesForIssuerReauth(targetCanonical, needsReauth = false, expectedEpoch = originEpoch)
                             persistActiveSpacePointer(targetCanonical, target.organisationId, originEpoch)
                             if (!enter(switched, refreshFirst = false) && !closed) {
@@ -1385,7 +1498,9 @@ class SessionController internal constructor(
     private fun teardownActiveSpaceBeforeEnter(
         disconnectVoice: Boolean = true,
         useVoiceBarrier: Boolean = false,
+        deleteCorePush: Boolean = true,
     ) {
+        teardownActivePushForBoundary(deleteCoreSubscription = deleteCorePush)
         leaveProximitySession()
         proximityPermissionsPrompted = false
         voluntaryProximityController?.updateStatusNote("")
@@ -1868,6 +1983,7 @@ class SessionController internal constructor(
         if (closed || resumed) return
         resumed = true
         _isForeground.value = true
+        foregroundConversationTracker.setForeground(true)
         retrySignOuts()
         activeConversation?.onForegroundChanged(true)
         voluntaryProximityController?.onForegroundChanged(true)
@@ -1883,6 +1999,7 @@ class SessionController internal constructor(
         proximityPermissionPause = null
         resumed = false
         _isForeground.value = false
+        foregroundConversationTracker.setForeground(false)
         activeConversation?.onForegroundChanged(false)
         voluntaryProximityController?.onForegroundChanged(false)
         proximityV2Controller.onBackground()
@@ -1948,6 +2065,9 @@ class SessionController internal constructor(
                     .map { it.organisationId }
             ).toSet()
         val retireDedicatedIssuer = multiIssuer && otherSpacesOnSameIssuer.isEmpty()
+        if (activeMemberOrganisation?.id == org.id) {
+            teardownActivePushForBoundary(deleteCoreSubscription = retireDedicatedIssuer)
+        }
 
         val subject = owner.cachedAuthenticatedSubject() ?: owner.authenticatedSubject()
         val vault = rustSessionVault
@@ -2876,6 +2996,18 @@ class SessionController internal constructor(
         requireMain()
         if (closed || phase !is SessionPhase.SignedIn) return
         val owner = generation ?: return
+        val departingMatrixPusher = synchronized(pushLifecycleLock) {
+            val captured = activeMatrixPusher
+            activeMatrixPusher = null
+            activePushRegistration = null
+            captured
+        }
+        telecomCoordinator.provisionMatrixPusher(null)
+        pendingPushTapTarget = null
+        roomToChannelHints.clear()
+        foregroundConversationTracker.clear()
+        pushNotificationDisplayer?.cancelAll()
+        runCatching { notificationPermissionPolicy?.clearOnSignOut() }
         val matrixToLogout = activeMatrixTransport
         val retainedMatrixSession = activeMatrixSession
         // Read-only & lock-free on main thread: never acquire KoderaSignInService.lock on UI thread.
@@ -3077,16 +3209,60 @@ class SessionController internal constructor(
                 // Drain any in-flight pre-signout directory write OFF the main thread before wiping.
                 synchronized(directoryBarrierLock) { }
                 val revokeDevice = {
-                    if (pushDeviceId != null && coreOrigin != null) {
-                        val tempRequester = try {
-                            CoreRequester(coreOrigin, DevelopmentBuild.loopback, owner)
-                        } catch (_: IllegalArgumentException) {
-                            null
+                    val pushDevice = pushDeviceId
+                    val pusherSnapshot = departingMatrixPusher
+                    val cleanupStore = pushCleanupStore
+                    if (cleanupStore != null && (pusherSnapshot != null || pushDevice != null)) {
+                        val cleanupAppId = pusherSnapshot?.appId ?: NativePushValidation.DEFAULT_APP_ID
+                        val cleanupPushkey = pusherSnapshot?.pushkey ?: pushDevice ?: "revoked"
+                        val cleanupId = PendingPushCleanup.deterministicId(
+                            appId = cleanupAppId,
+                            pushkey = cleanupPushkey,
+                            coreDeviceId = pushDevice?.takeIf(TrustPolicy::canonicalNonNilUUID),
+                            issuer = issuerAtSignOut,
+                            matrixHomeserverOrigin = pusherSnapshot?.homeserverOrigin,
+                        )
+                        runCatching {
+                            cleanupStore.enqueue(
+                                PendingPushCleanup(
+                                    id = cleanupId,
+                                    appId = cleanupAppId,
+                                    pushkey = cleanupPushkey,
+                                    coreDeviceId = pushDevice?.takeIf(TrustPolicy::canonicalNonNilUUID),
+                                    issuer = issuerAtSignOut,
+                                    organisationId = pusherSnapshot?.organisationId,
+                                    matrixHomeserverOrigin = pusherSnapshot?.homeserverOrigin,
+                                    matrixAccessToken = pusherSnapshot?.accessToken,
+                                    corePending = pushDevice != null && TrustPolicy.canonicalNonNilUUID(pushDevice),
+                                    matrixPending = pusherSnapshot != null,
+                                )
+                            )
                         }
-                        tempRequester?.use { requester ->
-                            runCatching { revokePush(PushWakeupCoordinator(requester), pushDeviceId) }
+                        replayPendingPushCleanups(owner, allowRetiredOwner = true)
+                    } else {
+                        if (pusherSnapshot != null) {
+                            runCatching {
+                                invokeDeleteMatrixPusher(
+                                    pusherSnapshot.homeserverOrigin,
+                                    pusherSnapshot.accessToken,
+                                    pusherSnapshot.pushkey,
+                                    pusherSnapshot.appId,
+                                )
+                            }
+                        }
+                        if (pushDevice != null && coreOrigin != null) {
+                            val tempRequester = try {
+                                CoreRequester(coreOrigin, DevelopmentBuild.loopback, owner)
+                            } catch (_: IllegalArgumentException) {
+                                null
+                            }
+                            tempRequester?.use { requester ->
+                                runCatching { revokePush(PushWakeupCoordinator(requester), pushDevice) }
+                            }
                         }
                     }
+                    runCatching { pushTransport?.unregister() }
+                    runCatching { pushStateStore?.wipe() }
                     Unit
                 }
                 if (signOutIntents == null) revokeDevice()
@@ -4330,6 +4506,19 @@ class SessionController internal constructor(
                     nativeCalls?.coordinator?.consumeAuthenticatedSync(batch, roomId)
                     val observedAlg = batch.roomEncryptionAlgorithms[roomId]
                     val sawEncryption = roomId in batch.encryptedRooms || observedAlg != null
+                    recordRoomRouteHint(
+                        roomId = roomId,
+                        hint = PushRoomRouteHint(
+                            organisationId = scope.organisationId,
+                            channelId = scope.channelId,
+                            isConfidential = sawEncryption || scope.isConfidential == true ||
+                                confidentialBoundaryTracker.isProtected(scope.key),
+                            isDirect = false,
+                        ),
+                    )
+                    if (activeConversation?.scope?.key == scope.key) {
+                        foregroundConversationTracker.setActiveConversation(scope.organisationId, scope.channelId, roomId)
+                    }
                     if (sawEncryption) {
                         cachedTimelineMessages.remove(scope.key)
                         if (observedAlg != null) {
@@ -4382,6 +4571,11 @@ class SessionController internal constructor(
         )
         activeConversationMatrixSession = conversation to establishedConversationSession
         activeConversation = conversation
+        val knownRoomId = roomToChannelHints.entries.firstOrNull { (_, hint) ->
+            hint.organisationId == scope.organisationId && hint.channelId == scope.channelId
+        }?.key
+        foregroundConversationTracker.setActiveConversation(scope.organisationId, scope.channelId, knownRoomId)
+        channelOpenedPromptSequence++
     }
 
     /** Opens a Direct Message room (`B6`) scoped by `roomId` with `B5` DM attachment support. */
@@ -4442,6 +4636,15 @@ class SessionController internal constructor(
                 if (!conversationFence.isInvalidated) {
                     val observedAlg = batch.roomEncryptionAlgorithms[roomId]
                     val sawEncryption = roomId in batch.encryptedRooms || observedAlg != null
+                    recordRoomRouteHint(
+                        roomId = roomId,
+                        hint = PushRoomRouteHint(
+                            organisationId = scope.organisationId,
+                            channelId = null,
+                            isConfidential = sawEncryption || confidentialBoundaryTracker.isProtected(scope.key),
+                            isDirect = true,
+                        ),
+                    )
                     if (sawEncryption) {
                         cachedTimelineMessages.remove(scope.key)
                         directMessagesController?.markRoomProtected(roomId)
@@ -4478,6 +4681,20 @@ class SessionController internal constructor(
         )
         activeConversationMatrixSession = conversation to establishedConversationSession
         activeConversation = conversation
+        val dmRoomId = scope.directRoomId
+        if (dmRoomId != null) {
+            recordRoomRouteHint(
+                roomId = dmRoomId,
+                hint = PushRoomRouteHint(
+                    organisationId = scope.organisationId,
+                    channelId = null,
+                    isConfidential = confidentialBoundaryTracker.isProtected(scope.key),
+                    isDirect = true,
+                ),
+            )
+        }
+        foregroundConversationTracker.setActiveConversation(scope.organisationId, scope.channelId, dmRoomId)
+        channelOpenedPromptSequence++
     }
 
     private fun ensureProductionInviteController() {
@@ -5451,10 +5668,13 @@ class SessionController internal constructor(
             wrapper.latchQuarantine()
         }
         activeConversation = wrapper
+        foregroundConversationTracker.setActiveConversation(scope.organisationId, scope.channelId, null)
+        channelOpenedPromptSequence++
     }
 
     fun closeChannel() {
         requireMain()
+        foregroundConversationTracker.setActiveConversation(null, null, null)
         clearReportSenderCache()
         nativeCalls?.stop(); nativeCalls = null
         activeConversationMatrixSession?.second?.set(null)
@@ -5508,6 +5728,495 @@ class SessionController internal constructor(
         if (envelope.organisationId != orgId) return false
         activeConversation?.refreshAutomatically()
         return true
+    }
+
+    /** Checks whether `POST_NOTIFICATIONS` should be prompted on API 33+ after a channel opens. */
+    internal fun shouldPromptNotificationPermission(sdkInt: Int, isGranted: Boolean): Boolean =
+        notificationPermissionPolicy?.shouldPromptOnChannelOpen(sdkInt, isGranted) == true
+
+    internal fun markNotificationPermissionPromptLaunched() {
+        notificationPermissionPolicy?.markPromptLaunched()
+    }
+
+    internal fun onNotificationPermissionResult(granted: Boolean) {
+        notificationPermissionPolicy?.onPermissionResult(granted)
+        if (granted) {
+            pushNotificationDisplayer?.ensureChannel()
+            val pendingReg = activePushRegistration
+            if (pendingReg != null && phase is SessionPhase.SignedIn) {
+                registerNativePushEndpoint(pendingReg)
+            } else if (phase is SessionPhase.SignedIn) {
+                pushTransport?.register()
+            }
+        }
+    }
+
+    /**
+     * Registers a Core `0.77.0` native Android push subscription (`fcm` or `unifiedpush`) AND
+     * registers the corresponding Matrix HTTP pusher (`format: event_id_only`, scoped by `organisation_id`).
+     */
+    fun registerNativePushEndpoint(
+        registration: PushEndpointRegistration,
+        onComplete: ((Boolean) -> Unit)? = null,
+    ) {
+        requireMain()
+        if (closed || phase !is SessionPhase.SignedIn) {
+            onComplete?.invoke(false)
+            return
+        }
+        val owner = generation ?: run { onComplete?.invoke(false); return }
+        val clients = core ?: run { onComplete?.invoke(false); return }
+        val coreOrigin = deployment.coreApiOrigin ?: run { onComplete?.invoke(false); return }
+        val orgId = activeMemberOrganisation?.id ?: targetOrganisation
+        val fenceSnapshot = activeSessionFence
+        val previousPusher = synchronized(pushLifecycleLock) {
+            activePushRegistration = registration
+            val prev = activeMatrixPusher
+            if (prev != null && (prev.pushkey != registration.pushkey || prev.appId != registration.appId)) {
+                activeMatrixPusher = null
+                prev
+            } else null
+        }
+        val lang = java.util.Locale.getDefault().language.takeIf {
+            it.length in 2..8 && it.all { c -> c in 'a'..'z' || c in 'A'..'Z' }
+        } ?: "en"
+        val matrixPusher = runCatching {
+            MatrixPusherRegistration.forCoreGateway(
+                coreOrigin = coreOrigin,
+                pushkey = registration.pushkey,
+                appId = registration.appId,
+                organisationId = orgId,
+                lang = lang,
+            )
+        }.getOrNull() ?: run { onComplete?.invoke(false); return }
+        telecomCoordinator.provisionMatrixPusher(matrixPusher)
+        val matrixSessionSnapshot = activeMatrixSession
+        workers.execute {
+            if (fenceSnapshot.isInvalidated || owner.isRetired) {
+                main.execute { onComplete?.invoke(false) }
+                return@execute
+            }
+            if (previousPusher != null) {
+                enqueueAndReplayMatrixPusherCleanup(previousPusher)
+            }
+            val deviceId = synchronized(vaultStateLock) {
+                registeredPushDeviceId?.takeIf(TrustPolicy::canonicalNonNilUUID)
+                    ?: readPersistedPushDeviceIdLocked()?.takeIf(TrustPolicy::canonicalNonNilUUID)
+                    ?: java.util.UUID.randomUUID().toString()
+            }
+            val coreOk = runCatching {
+                registerNativePush(clients.pushWakeup, deviceId, registration.toCorePayload())
+            }.isSuccess
+            val persisted = coreOk && persistPushDeviceId(deviceId, owner, fenceSnapshot)
+            var matrixOk = true
+            if (persisted && matrixSessionSnapshot != null) {
+                matrixOk = runCatching {
+                    invokeSetMatrixPusher(matrixSessionSnapshot, matrixPusher, fenceSnapshot)
+                    if (orgId != null && !fenceSnapshot.isInvalidated && !owner.isRetired) {
+                        synchronized(pushLifecycleLock) {
+                            activeMatrixPusher = ActiveMatrixPusherRecord(
+                                issuer = owner.session.issuer,
+                                organisationId = orgId,
+                                homeserverOrigin = matrixSessionSnapshot.homeserverOrigin,
+                                accessToken = matrixSessionSnapshot.accessToken,
+                                pushkey = matrixPusher.pushkey,
+                                appId = matrixPusher.appId,
+                            )
+                        }
+                    }
+                }.isSuccess
+            }
+            if (persisted) {
+                runCatching {
+                    pushStateStore?.update { prev ->
+                        prev.copy(
+                            activeTransport = registration.transport.wireValue,
+                            activePushkey = registration.pushkey,
+                            activeAppId = registration.appId,
+                            activeOrganisationId = orgId,
+                            activeIssuer = owner.session.issuer,
+                            activeHomeserverOrigin = matrixSessionSnapshot?.homeserverOrigin ?: prev.activeHomeserverOrigin,
+                        )
+                    }
+                }
+            }
+            val done = persisted && matrixOk
+            main.execute { onComplete?.invoke(done) }
+        }
+    }
+
+    /**
+     * Unregisters the active native push transport (Core `DELETE /api/v1/push/subscriptions/{device_id}`
+     * and Matrix `POST /_matrix/client/v3/pushers/set` with `kind: null`), persisting durable cleanup
+     * on transient network errors.
+     */
+    fun unregisterNativePush(
+        reason: String? = null,
+        onComplete: ((Boolean) -> Unit)? = null,
+    ) {
+        requireMain()
+        if (closed) {
+            onComplete?.invoke(false)
+            return
+        }
+        val owner = generation
+        val pusherSnapshot = synchronized(pushLifecycleLock) {
+            activePushRegistration = null
+            activeMatrixPusher.also { activeMatrixPusher = null }
+        }
+        telecomCoordinator.provisionMatrixPusher(null)
+        val deviceId = synchronized(vaultStateLock) {
+            val id = registeredPushDeviceId ?: readPersistedPushDeviceIdLocked()
+            registeredPushDeviceId = null
+            id
+        }
+        workers.execute {
+            val allClean = performPushCleanup(
+                owner = owner,
+                pusher = pusherSnapshot,
+                coreDeviceId = deviceId,
+                deleteCore = deviceId != null,
+            )
+            runCatching {
+                pushStateStore?.update { prev ->
+                    prev.copy(
+                        activeTransport = null,
+                        activePushkey = null,
+                        activeOrganisationId = null,
+                        activeHomeserverOrigin = null,
+                    )
+                }
+            }
+            main.execute { onComplete?.invoke(allClean) }
+        }
+    }
+
+    /**
+     * Handles a strict `DEC-3` wakeup payload (from UnifiedPush or FCM data-only bridge):
+     * suppresses OS notification when viewing the matching active `(orgId, channelId/roomId)` in
+     * foreground (refreshing timeline instead), otherwise renders fail-closed generic copy.
+     */
+    fun handleDec3PushWakeup(wakeup: Dec3WakeupPayload): Boolean {
+        if (closed) return false
+        val roomHint = wakeup.roomId?.let { roomId ->
+            roomToChannelHints[roomId] ?: runCatching { pushStateStore?.load()?.roomDirectory?.get(roomId) }.getOrNull()
+        }
+        if (foregroundConversationTracker.isViewing(roomHint?.organisationId, roomHint?.channelId, wakeup.roomId)) {
+            main.execute {
+                if (!closed && phase is SessionPhase.SignedIn) {
+                    activeConversation?.refreshAutomatically()
+                }
+            }
+            return false
+        }
+        return pushNotificationDisplayer?.displayWakeup(wakeup, roomHint) ?: false
+    }
+
+    /** Admits a data-only FCM map via [Dec3PushWakeupParser] and routes through [handleDec3PushWakeup]. */
+    fun handleFcmDataWakeup(
+        data: Map<String, String>,
+        hasNotificationBlock: Boolean = false,
+    ): Boolean {
+        val wakeup = Dec3PushWakeupParser.parseFcmData(data, hasNotificationBlock) ?: return false
+        return handleDec3PushWakeup(wakeup)
+    }
+
+    /** Accepts a validated [PushTapTarget] from `MainActivity` and initiates space switch / `LeaveCallGuard` if needed. */
+    fun offerPushTapTarget(target: PushTapTarget) {
+        requireMain()
+        if (closed || phase == SessionPhase.SignedOut) return
+        pendingPushTapTarget = target
+        if (phase !is SessionPhase.SignedIn) return
+        val targetOrgId = target.organisationId ?: return
+        val activeOrgId = activeMemberOrganisation?.id
+        if (activeOrgId != null && activeOrgId == targetOrgId) return
+        val targetSpace = knownSpaces.firstOrNull { it.organisationId == targetOrgId } ?: return
+        val targetKey = runCatching { targetSpace.spaceKey }.getOrNull() ?: return
+        if (targetKey == activeSpaceKey) return
+        if (voiceCallSnapshot.isActive) {
+            pendingSpaceSwitchConfirmation = PendingSpaceSwitch(
+                targetName = targetSpace.name,
+                activeCallChannelName = voiceCallSnapshot.target?.channelName,
+                target = targetSpace,
+                action = PendingCallLeaveAction.OpenPushTargetInSpace(targetSpace, target),
+            )
+            return
+        }
+        requestSwitchSpace(targetSpace)
+    }
+
+    /**
+     * Resolves and opens [pendingPushTapTarget] once the target workspace is loaded.
+     * Respects multi-space isolation, `LeaveCallGuard`, and confidential channel boundaries.
+     */
+    fun consumePendingPushTapTarget(router: io.kodera.android.app.AppRouter): Boolean {
+        requireMain()
+        val target = pendingPushTapTarget ?: return false
+        if (closed || phase !is SessionPhase.SignedIn) {
+            if (phase == SessionPhase.SignedOut) pendingPushTapTarget = null
+            return false
+        }
+        val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return false
+        if (snapshot.state != WorkspaceState.INITIALISED || snapshot.setup.state != WorkspaceSetupState.READY) {
+            return false
+        }
+        val targetOrgId = target.organisationId
+        if (targetOrgId != null && targetOrgId != snapshot.organisationId) {
+            val targetSpace = knownSpaces.firstOrNull { it.organisationId == targetOrgId }
+            if (targetSpace == null) {
+                // Unknown or inaccessible space: fail closed and discard tap target.
+                pendingPushTapTarget = null
+                return false
+            }
+            if (voiceCallSnapshot.isActive) {
+                if (pendingSpaceSwitchConfirmation == null) {
+                    pendingSpaceSwitchConfirmation = PendingSpaceSwitch(
+                        targetName = targetSpace.name,
+                        activeCallChannelName = voiceCallSnapshot.target?.channelName,
+                        target = targetSpace,
+                        action = PendingCallLeaveAction.OpenPushTargetInSpace(targetSpace, target),
+                    )
+                }
+                return false
+            }
+            if (pendingSpaceReauth == null) {
+                requestSwitchSpace(targetSpace)
+            }
+            return false
+        }
+        // 1. Try resolving as a workspace text channel (by explicit channelId or recorded roomId -> channelId hint).
+        val resolvedChannelId = target.channelId
+            ?: roomToChannelHints[target.roomId]?.takeIf { it.organisationId == snapshot.organisationId }?.channelId
+        if (resolvedChannelId != null) {
+            val channel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels })
+                .firstOrNull {
+                    it.id == resolvedChannelId &&
+                        it.kind == ChannelKind.TEXT &&
+                        it.lifecycle == WorkspaceChannelLifecycle.ACTIVE
+                }
+            if (channel != null) {
+                pendingPushTapTarget = null
+                openChannel(channel, snapshot.organisationId)
+                val opened = activeConversation?.scope?.let {
+                    it.organisationId == snapshot.organisationId && it.channelId == channel.id
+                } == true || activeConfidentialConversation?.scope?.let {
+                    it.organisationId == snapshot.organisationId && it.channelId == channel.id
+                } == true
+                if (opened) {
+                    router.openConversation(
+                        io.kodera.android.app.AppRoute.Conversation(
+                            organisationId = snapshot.organisationId,
+                            channelId = channel.id,
+                            focusEventId = target.eventId,
+                        )
+                    )
+                    return true
+                }
+                return false
+            }
+        }
+        // 2. Try resolving as an active Direct Message room.
+        val dmController = directMessagesController
+        val dm = dmController?.directs?.firstOrNull { it.roomId == target.roomId }
+        if (dm != null) {
+            pendingPushTapTarget = null
+            openDirectRoom(dm, snapshot.organisationId)
+            val opened = activeConversation?.scope?.let {
+                it.organisationId == snapshot.organisationId && it.directRoomId == dm.roomId
+            } == true
+            if (opened) {
+                router.openConversation(
+                    io.kodera.android.app.AppRoute.Conversation(
+                        organisationId = snapshot.organisationId,
+                        channelId = dm.roomId,
+                        focusEventId = target.eventId,
+                        directRoomId = dm.roomId,
+                    )
+                )
+                return true
+            }
+            return false
+        }
+        if (dmController != null && dmController.isLoading) {
+            return false
+        }
+        // Fail closed on unknown/unmapped room IDs.
+        pendingPushTapTarget = null
+        return false
+    }
+
+    private fun recordRoomRouteHint(roomId: String, hint: PushRoomRouteHint) {
+        if (!Dec3PushWakeupParser.validRoomId(roomId)) return
+        val previous = roomToChannelHints.put(roomId, hint)
+        val stateStore = pushStateStore
+        if (previous != hint && stateStore != null) {
+            workers.execute {
+                runCatching {
+                    stateStore.update { state ->
+                        val nextMap = LinkedHashMap(state.roomDirectory)
+                        nextMap[roomId] = hint
+                        while (nextMap.size > io.kodera.android.push.PersistedPushState.MAX_ROOM_DIRECTORY_ENTRIES) {
+                            val firstKey = nextMap.keys.firstOrNull() ?: break
+                            nextMap.remove(firstKey)
+                        }
+                        state.copy(roomDirectory = nextMap)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun teardownActivePushForBoundary(deleteCoreSubscription: Boolean) {
+        val owner = generation
+        val pusherSnapshot = synchronized(pushLifecycleLock) {
+            activeMatrixPusher.also { activeMatrixPusher = null }
+        }
+        val deviceId = if (deleteCoreSubscription) {
+            synchronized(vaultStateLock) { registeredPushDeviceId ?: readPersistedPushDeviceIdLocked() }
+        } else null
+        if (pusherSnapshot == null && deviceId == null) return
+        workers.execute {
+            performPushCleanup(
+                owner = owner,
+                pusher = pusherSnapshot,
+                coreDeviceId = deviceId,
+                deleteCore = deleteCoreSubscription && deviceId != null,
+            )
+        }
+    }
+
+    private fun performPushCleanup(
+        owner: AcceptedOwner?,
+        pusher: ActiveMatrixPusherRecord?,
+        coreDeviceId: String?,
+        deleteCore: Boolean,
+    ): Boolean {
+        val validCoreId = coreDeviceId?.takeIf { deleteCore && TrustPolicy.canonicalNonNilUUID(it) }
+        val store = pushCleanupStore
+        if (store != null && (pusher != null || validCoreId != null)) {
+            val appId = pusher?.appId ?: NativePushValidation.DEFAULT_APP_ID
+            val pushkey = pusher?.pushkey ?: validCoreId ?: "revoked"
+            val id = PendingPushCleanup.deterministicId(
+                appId = appId,
+                pushkey = pushkey,
+                coreDeviceId = validCoreId,
+                issuer = pusher?.issuer ?: owner?.session?.issuer,
+                matrixHomeserverOrigin = pusher?.homeserverOrigin,
+            )
+            runCatching {
+                store.enqueue(
+                    PendingPushCleanup(
+                        id = id,
+                        appId = appId,
+                        pushkey = pushkey,
+                        coreDeviceId = validCoreId,
+                        issuer = pusher?.issuer ?: owner?.session?.issuer,
+                        organisationId = pusher?.organisationId,
+                        matrixHomeserverOrigin = pusher?.homeserverOrigin,
+                        matrixAccessToken = pusher?.accessToken,
+                        corePending = validCoreId != null,
+                        matrixPending = pusher != null,
+                    )
+                )
+            }
+            return replayPendingPushCleanups(owner)
+        }
+        var ok = true
+        if (pusher != null) {
+            ok = runCatching {
+                invokeDeleteMatrixPusher(pusher.homeserverOrigin, pusher.accessToken, pusher.pushkey, pusher.appId)
+            }.getOrDefault(false) && ok
+        }
+        if (validCoreId != null && owner != null) {
+            ok = deleteCorePushWithOwner(owner, validCoreId) && ok
+        }
+        return ok
+    }
+
+    private fun enqueueAndReplayMatrixPusherCleanup(pusher: ActiveMatrixPusherRecord): Boolean =
+        performPushCleanup(owner = null, pusher = pusher, coreDeviceId = null, deleteCore = false)
+
+    private fun replayPendingPushCleanups(owner: AcceptedOwner?, allowRetiredOwner: Boolean = false): Boolean {
+        val store = pushCleanupStore ?: return true
+        return store.replay(
+            deleteCore = { item ->
+                val deviceId = item.coreDeviceId ?: return@replay true
+                val candidateOwner = owner?.takeIf {
+                    (allowRetiredOwner || !it.isRetired) && (item.issuer == null || it.session.issuer == item.issuer)
+                }
+                if (candidateOwner == null) false
+                else deleteCorePushWithOwner(candidateOwner, deviceId)
+            },
+            deleteMatrix = { item ->
+                val origin = item.matrixHomeserverOrigin ?: return@replay true
+                val token = item.matrixAccessToken ?: return@replay true
+                invokeDeleteMatrixPusher(origin, token, item.pushkey, item.appId)
+            },
+        )
+    }
+
+    private fun deleteCorePushWithOwner(owner: AcceptedOwner, deviceId: String): Boolean {
+        val coreOrigin = deployment.coreApiOrigin ?: return false
+        val tempRequester = try {
+            CoreRequester(coreOrigin, DevelopmentBuild.loopback, owner)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        return tempRequester.use { requester ->
+            runCatching {
+                revokePush(PushWakeupCoordinator(requester), deviceId)
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun invokeSetMatrixPusher(
+        session: PersistedMatrixSession,
+        registration: MatrixPusherRegistration,
+        fence: SessionFence,
+    ) {
+        val custom = setMatrixPusher
+        if (custom != null) {
+            custom.invoke(session, registration, fence)
+            return
+        }
+        val exchangeClient = matrixSessionExchange.client
+        if (exchangeClient != null) {
+            exchangeClient.setPusher(session, registration, fence)
+            return
+        }
+        val ok = MatrixRoomClient.setPusherStandalone(
+            homeserverOrigin = session.homeserverOrigin,
+            matrixAccessToken = session.accessToken,
+            registration = registration,
+            loopback = DevelopmentBuild.loopback,
+            httpStub = matrixHttpStub,
+        )
+        if (!ok) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+    }
+
+    private fun invokeDeleteMatrixPusher(
+        homeserverOrigin: String,
+        accessToken: String,
+        pushkey: String,
+        appId: String,
+    ): Boolean {
+        val custom = deleteMatrixPusher
+        if (custom != null) {
+            return custom.invoke(homeserverOrigin, accessToken, pushkey, appId)
+        }
+        val exchangeClient = matrixSessionExchange.client
+        if (exchangeClient != null) {
+            return exchangeClient.deletePusher(homeserverOrigin, accessToken, pushkey, appId)
+        }
+        return MatrixRoomClient.deletePusherStandalone(
+            homeserverOrigin = homeserverOrigin,
+            matrixAccessToken = accessToken,
+            pushkey = pushkey,
+            appId = appId,
+            loopback = DevelopmentBuild.loopback,
+            httpStub = matrixHttpStub,
+        )
     }
 
     /**
@@ -5766,7 +6475,22 @@ class SessionController internal constructor(
             },
             onSessionEstablished = { established ->
                 if (!conversationFence.isInvalidated && !owner.isRetired && generation === owner) {
-                    telecomCoordinator.matrixPusher?.let { matrixSessionExchange.client?.setPusher(established, it, conversationFence) }
+                    telecomCoordinator.matrixPusher?.let { basePusher ->
+                        val scopedPusher = if (basePusher.organisationId == null && TrustPolicy.canonicalNonNilUUID(organisationId)) {
+                            basePusher.withOrganisationId(organisationId)
+                        } else basePusher
+                        invokeSetMatrixPusher(established, scopedPusher, conversationFence)
+                        synchronized(pushLifecycleLock) {
+                            activeMatrixPusher = ActiveMatrixPusherRecord(
+                                issuer = owner.session.issuer,
+                                organisationId = organisationId,
+                                homeserverOrigin = established.homeserverOrigin,
+                                accessToken = established.accessToken,
+                                pushkey = scopedPusher.pushkey,
+                                appId = scopedPusher.appId,
+                            )
+                        }
+                    }
                     if (recordActiveSession && activeMemberOrganisation?.id == organisationId) {
                         activeMatrixSession = established
                     }
@@ -6298,6 +7022,22 @@ class SessionController internal constructor(
             migrateOnFirstOpen(organisationId)
         }
         runCatching { telecomCoordinator.configureOrganisation(organisationId) }
+        val activeReg = activePushRegistration
+        val coreOrigin = deployment.coreApiOrigin
+        if (organisationId != null && activeReg != null && coreOrigin != null) {
+            val lang = java.util.Locale.getDefault().language.takeIf {
+                it.length in 2..8 && it.all { c -> c in 'a'..'z' || c in 'A'..'Z' }
+            } ?: "en"
+            runCatching {
+                MatrixPusherRegistration.forCoreGateway(
+                    coreOrigin = coreOrigin,
+                    pushkey = activeReg.pushkey,
+                    appId = activeReg.appId,
+                    organisationId = organisationId,
+                    lang = lang,
+                )
+            }.getOrNull()?.let { telecomCoordinator.provisionMatrixPusher(it) }
+        }
         runCatching { proximityV2Controller.configureOrganisation(organisationId) }
         inviteCoordinator.configureOrganisation(organisationId)
         passkeyCoordinator.configureOrganisation(organisationId)
@@ -6537,7 +7277,31 @@ class SessionController internal constructor(
             val dir = sessionStateDir ?: return@synchronized true
             runCatching {
                 dir.mkdirs()
-                SessionStorage.pushDeviceIdFile(dir).writeText(deviceId, Charsets.UTF_8)
+                val target = SessionStorage.pushDeviceIdFile(dir)
+                val pending = File(dir, "${target.name}.pending")
+                java.io.FileOutputStream(pending).use { out ->
+                    out.write(deviceId.toByteArray(Charsets.UTF_8))
+                    out.fd.sync()
+                }
+                runCatching {
+                    java.nio.file.Files.setPosixFilePermissions(
+                        pending.toPath(),
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"),
+                    )
+                }
+                java.nio.file.Files.move(
+                    pending.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+                runCatching {
+                    java.nio.file.Files.setPosixFilePermissions(
+                        target.toPath(),
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"),
+                    )
+                }
+                RustSessionVault.fsync(dir)
             }
             true
         }
@@ -6975,6 +7739,10 @@ class SessionController internal constructor(
         // Close voice call session cleanly before shutting down Core/background resources.
         VoiceRoomTelecomBridge.pipToggleMuteHandler = null
         VoiceRoomTelecomBridge.pipLeaveHandler = null
+        unifiedPushBridgeHandler?.let(PushRuntimeBridge::detach)
+        unifiedPushBridgeHandler = null
+        runCatching { pushTransport?.stop() }
+        foregroundConversationTracker.clear()
         activeVoiceGrantContext = null
         runCatching { voiceCallObserver?.close() }
         voiceCallObserver = null
@@ -7125,6 +7893,11 @@ class SessionController internal constructor(
             val exchange = MatrixSessionExchangeWiring.production(context)
             val intentClient = exchange.client ?: MatrixSessionExchangeClient()
             val intents = SessionStorage.signOutIntents(context, intentClient)
+            val pushStateStore = SessionStorage.pushStateStore(context)
+            val pushCleanupStore = SessionStorage.pushCleanupStore(context)
+            val pushPermissionPolicy = NotificationPermissionPolicy(SessionStorage.pushPromptCooldownStore(context))
+            val pushDisplayer = PushNotificationDisplayer(context, PushRuntimeBridge.foregroundTracker)
+            val unifiedPushTransport = UnifiedPushTransport(context, pushStateStore)
             MatrixReexchangeJobService.schedule(context)
             return SessionController(
                 deployment = deployment,
@@ -7140,6 +7913,12 @@ class SessionController internal constructor(
                 signOutIntents = intents,
                 voiceMediaEngine = LiveKitMediaEngine(context.applicationContext),
                 voiceSystemCallBridge = VoiceRoomTelecomBridge(context.applicationContext),
+                pushStateStore = pushStateStore,
+                pushCleanupStore = pushCleanupStore,
+                pushNotificationDisplayer = pushDisplayer,
+                foregroundConversationTracker = PushRuntimeBridge.foregroundTracker,
+                notificationPermissionPolicy = pushPermissionPolicy,
+                pushTransport = unifiedPushTransport,
             ).also { controller ->
                 val connectivity = context.getSystemService(android.net.ConnectivityManager::class.java)
                 connectivity.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {

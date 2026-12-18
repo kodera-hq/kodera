@@ -736,4 +736,8 @@
     <string name="space_reauth_body">Reconnectez-vous pour ouvrir cet espace. Vos autres espaces restent connectés.</string>
     <string name="split_view_empty_title">Sélectionnez une conversation</string>
     <string name="split_view_empty_body">Choisissez un salon ou un message direct dans la liste pour commencer à lire.</string>
+    <string name="push_new_message">Nouveau message</string>
+    <string name="push_new_confidential_message">Nouveau message confidentiel</string>
+    <string name="push_channel_messages_name">Messages</string>
+    <string name="push_channel_messages_description">Alertes pour les nouveaux messages</string>
 </resources>

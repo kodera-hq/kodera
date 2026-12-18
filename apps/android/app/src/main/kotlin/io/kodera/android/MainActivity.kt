@@ -57,6 +57,7 @@ import io.kodera.android.calls.LiveKitVideoSurface
 import io.kodera.android.calls.NativeCallActionReceiver
 import io.kodera.android.calls.NativeTelecomRuntime
 import io.kodera.android.calls.VoiceRoomTelecomBridge
+import io.kodera.android.push.PushTapTarget
 import io.kodera.android.client.VoiceCallSnapshot
 import io.kodera.android.client.VoiceCameraState
 import io.kodera.android.entry.EntryStart
@@ -84,12 +85,19 @@ import io.kodera.android.ui.theme.LocalUiPreferences
 class MainActivity : ComponentActivity() {
     private var incomingDeepLink: DeepLinkOutcome? = null
     private var deepLinkSequence by mutableIntStateOf(0)
+    private var incomingPushTarget: PushTapTarget? = null
+    private var pushTargetSequence by mutableIntStateOf(0)
     private fun receiveDeepLink(intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW) return
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         val target = DeepLinkParser.parse(intent.dataString ?: return, setOf("app.kodera.io")) ?: return
         incomingDeepLink = target
         deepLinkSequence++
+    }
+    private fun receivePushTarget(intent: Intent?) {
+        val target = PushTapTarget.fromIntent(intent) ?: return
+        incomingPushTarget = target
+        pushTargetSequence++
     }
 
     private lateinit var model: OrganisationEntryViewModel
@@ -127,6 +135,22 @@ class MainActivity : ComponentActivity() {
             session.setVoiceCameraEnabledForCall(token.callId, token.callGeneration, token.connectionEpoch, true)
         } else {
             session.reportVoiceCameraDeniedForCall(token.callId, token.callGeneration, token.connectionEpoch)
+        }
+    }
+    private val postNotificationsPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        session.onNotificationPermissionResult(granted)
+    }
+
+    private fun maybePromptNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        val granted = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (!session.shouldPromptNotificationPermission(Build.VERSION.SDK_INT, granted)) return
+        session.markNotificationPermissionPromptLaunched()
+        try {
+            postNotificationsPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } catch (_: Exception) {
+            session.onNotificationPermissionResult(false)
         }
     }
 
@@ -305,7 +329,10 @@ class MainActivity : ComponentActivity() {
         session.onActivityCreated(fresh = savedInstanceState == null, carriesResult = carriesAuthorizationResult(intent))
         session.start()
         // Saved navigation includes its pending request. Never replay a consumed launch intent on rotation.
-        if (savedInstanceState == null) receiveDeepLink(intent)
+        if (savedInstanceState == null) {
+            receiveDeepLink(intent)
+            receivePushTarget(intent)
+        }
         val systemDarkTheme = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         applyEdgeToEdge(uiPreferences.themePreference.value.resolveTheme(systemDarkTheme).isDark)
@@ -351,6 +378,26 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(session.phase) {
                         if (session.phase !is SessionPhase.SignedIn) {
                             joinSpaceOpen = false
+                        }
+                    }
+                    LaunchedEffect(session.channelOpenedPromptSequence) {
+                        if (session.channelOpenedPromptSequence > 0 && session.phase is SessionPhase.SignedIn) {
+                            maybePromptNotificationPermission()
+                        }
+                    }
+                    LaunchedEffect(
+                        session.phase,
+                        session.workspace,
+                        session.pendingPushTapTarget,
+                        session.directMessagesController?.directs,
+                        pushTargetSequence,
+                    ) {
+                        incomingPushTarget?.let { target ->
+                            incomingPushTarget = null
+                            session.offerPushTapTarget(target)
+                        }
+                        if (session.phase is SessionPhase.SignedIn) {
+                            session.consumePendingPushTapTarget(router)
                         }
                     }
                     LaunchedEffect(session.phase, session.navigationFenceId, session.workspace, session.member,
@@ -620,6 +667,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         receiveDeepLink(intent)
+        receivePushTarget(intent)
     }
     override fun onStart() {
         super.onStart()

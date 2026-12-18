@@ -1,0 +1,378 @@
+package io.kodera.android.client
+
+import com.google.gson.JsonParser
+import io.kodera.android.domain.LoopbackPolicy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.CopyOnWriteArrayList
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+
+class NativePushSubscriptionTests {
+    private val deviceId = "01935800-0000-7000-8000-000000000042"
+    private val orgId = "01935800-0000-7000-8000-000000000001"
+    private val validFcmToken = "fcm_token_valid_0123456789_abcdef:APA91bExample"
+    private val validUpEndpoint = "https://push.ntfy.example.org/up_abc123?k=1"
+
+    private class MemoryTokens : AccessTokenProvider {
+        override fun accessToken(forceRefresh: Boolean): AccessToken = AccessToken("core_bearer_tok", 1L)
+        override fun endSession(token: AccessToken) = Unit
+    }
+
+    private class SoftwareKeys : SessionKeys {
+        private var key: SecretKey? = null
+        override fun existing(): SecretKey? = key
+        override fun getOrCreate(): SecretKey =
+            key ?: KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also { key = it }
+        override fun destroy() { key = null }
+    }
+
+    @Test
+    fun coreNativeFcmSubscriptionSendsExactStrictKeySetAndAccepts204() {
+        val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        WireFixture(reply = { req ->
+            requests += "${req.method} ${req.target}" to String(req.body, Charsets.UTF_8)
+            WireReply(status = 204, body = ByteArray(0))
+        }).use { wire ->
+            CoreRequester("https://core.test", MemoryTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val coordinator = PushWakeupCoordinator(requester)
+                val payload = NativePushSubscriptionPayload.Fcm(validFcmToken)
+                coordinator.registerNativeSubscription(deviceId, payload)
+
+                assertEquals(1, requests.size)
+                assertEquals("PUT /api/v1/push/subscriptions/$deviceId", requests[0].first)
+                val body = JsonParser.parseString(requests[0].second).asJsonObject
+                assertEquals(setOf("transport", "platform", "token", "appId"), body.keySet())
+                assertEquals("fcm", body["transport"].asString)
+                assertEquals("android", body["platform"].asString)
+                assertEquals(validFcmToken, body["token"].asString)
+                assertEquals("io.kodera.app", body["appId"].asString)
+            }
+        }
+    }
+
+    @Test
+    fun coreNativeUnifiedPushSubscriptionCanonicalizesAndSendsExactStrictKeySet() {
+        val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        WireFixture(reply = { req ->
+            requests += "${req.method} ${req.target}" to String(req.body, Charsets.UTF_8)
+            WireReply(status = 204, body = ByteArray(0))
+        }).use { wire ->
+            CoreRequester("https://core.test", MemoryTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val coordinator = PushWakeupCoordinator(requester)
+                val payload = NativePushSubscriptionPayload.UnifiedPush("HTTPS://PUSH.EXAMPLE.ORG:443")
+                assertEquals("https://push.example.org/", payload.endpoint)
+                coordinator.registerNativeSubscription(deviceId, payload)
+
+                assertEquals(1, requests.size)
+                assertEquals("PUT /api/v1/push/subscriptions/$deviceId", requests[0].first)
+                val body = JsonParser.parseString(requests[0].second).asJsonObject
+                assertEquals(setOf("transport", "platform", "endpoint", "appId"), body.keySet())
+                assertEquals("unifiedpush", body["transport"].asString)
+                assertEquals("android", body["platform"].asString)
+                assertEquals("https://push.example.org/", body["endpoint"].asString)
+                assertEquals("io.kodera.app", body["appId"].asString)
+            }
+        }
+    }
+
+    @Test
+    fun coreNativeDeleteSubscriptionIsIdempotentOn204And404() {
+        val statuses = ArrayDeque(listOf(204, 404))
+        val paths = CopyOnWriteArrayList<String>()
+        WireFixture(reply = { req ->
+            paths += "${req.method} ${req.target}"
+            WireReply(status = statuses.removeFirst(), body = ByteArray(0))
+        }).use { wire ->
+            CoreRequester("https://core.test", MemoryTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val coordinator = PushWakeupCoordinator(requester)
+                coordinator.deleteNativeSubscription(deviceId)
+                coordinator.deleteNativeSubscription(deviceId)
+                assertEquals(
+                    listOf(
+                        "DELETE /api/v1/push/subscriptions/$deviceId",
+                        "DELETE /api/v1/push/subscriptions/$deviceId",
+                    ),
+                    paths.toList(),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun nativePushValidationRejectsSsrfIpLiteralsFragmentsAndMalformedTokens() {
+        // Valid endpoints & canonicalization
+        assertEquals(
+            "https://push.example.org/up?token=1",
+            NativePushValidation.validateAndCanonicalizeUnifiedPushEndpoint("HTTPS://PUSH.EXAMPLE.ORG:443/up?token=1"),
+        )
+        assertEquals(
+            "https://push.example.org/",
+            NativePushValidation.validateAndCanonicalizeUnifiedPushEndpoint("https://push.example.org."),
+        )
+
+        // Rejected UnifiedPush endpoints (HTTP, fragments, userinfo, non-443 ports, IP literals, non-canonical hosts)
+        val rejectedEndpoints = listOf(
+            "",
+            "http://push.example.org/up",
+            "https://push.example.org/up#fragment",
+            "https://user:pass@push.example.org/up",
+            "https://push.example.org:8443/up",
+            "https://127.0.0.1/up",
+            "https://10.0.0.1/up",
+            "https://[::1]/up",
+            "https://[::ffff:10.0.0.1]/up",
+            "https://127.1/up",
+            "https://0177.0.0.1/up",
+            "https://0x7f000001/up",
+            "https://2130706433/up",
+            "https://localhost/up",
+            "https://sub.localhost/up",
+            "https://printer.local/up",
+            "https://router.home.arpa/up",
+            "https://push.example.org\\bad",
+            "https://push.example.org/%ZZ",
+            "https://push.example.org/with space",
+            "https://push.example.org/" + "a".repeat(2050),
+        )
+        for (bad in rejectedEndpoints) {
+            assertNull("Expected endpoint to be rejected: $bad", NativePushValidation.validateAndCanonicalizeUnifiedPushEndpoint(bad))
+            assertThrows(PushWakeupException::class.java) {
+                NativePushSubscriptionPayload.UnifiedPush(bad)
+            }
+        }
+
+        // Rejected FCM tokens
+        val rejectedTokens = listOf("", "short_15_chars_", "a".repeat(513), "token with spaces 123456", "token\nnewline123456")
+        for (bad in rejectedTokens) {
+            assertNull("Expected FCM token to be rejected: $bad", NativePushValidation.validateFcmToken(bad))
+            assertThrows(PushWakeupException::class.java) {
+                NativePushSubscriptionPayload.Fcm(bad)
+            }
+        }
+    }
+
+    @Test
+    fun matrixPusherSetRegistersWithOrganisationIdAndDeletesWithExplicitNullKind() {
+        val requests = CopyOnWriteArrayList<MatrixHttpInspection>()
+        val stub = MatrixHttpStub { req ->
+            requests += req
+            MatrixHttpReply(200, "{}".toByteArray())
+        }
+        val client = MatrixSessionExchangeClient(stub, { 0L }, { _, _ -> }, { 0.0 })
+        val session = PersistedMatrixSession(
+            homeserverOrigin = "https://atelier.matrix.kodera.io",
+            serverName = "atelier.matrix.kodera.io",
+            userId = "@member:atelier.matrix.kodera.io",
+            deviceId = "KDRABCDEFGHJKLMNPQRSTUVWX2",
+            accessToken = "mtx_access_1",
+            refreshToken = "mtx_refresh_1",
+        )
+        val registration = MatrixPusherRegistration.forCoreGateway(
+            coreOrigin = "https://api.kodera.io",
+            pushkey = validUpEndpoint,
+            appId = NativePushValidation.DEFAULT_APP_ID,
+            organisationId = orgId,
+            deviceDisplayName = "Pixel",
+            lang = "fr",
+            profileTag = "android_main",
+        )
+
+        client.setPusher(session, registration)
+        assertTrue(client.deletePusher(session, validUpEndpoint, NativePushValidation.DEFAULT_APP_ID))
+
+        assertEquals(2, requests.size)
+        // 1. Register payload
+        val registerJson = JsonParser.parseString(requests[0].bodyUtf8).asJsonObject
+        assertEquals("http", registerJson["kind"].asString)
+        assertEquals("io.kodera.app", registerJson["app_id"].asString)
+        assertEquals(validUpEndpoint, registerJson["pushkey"].asString)
+        assertEquals("Kodera", registerJson["app_display_name"].asString)
+        assertEquals("Pixel", registerJson["device_display_name"].asString)
+        assertEquals("fr", registerJson["lang"].asString)
+        assertEquals("android_main", registerJson["profile_tag"].asString)
+        val data = registerJson["data"].asJsonObject
+        assertEquals("https://api.kodera.io/_matrix/push/v1/notify", data["url"].asString)
+        assertEquals("event_id_only", data["format"].asString)
+        assertEquals(orgId, data["organisation_id"].asString)
+
+        // 2. Delete payload (`kind: null` explicitly serialized!)
+        val deleteJson = JsonParser.parseString(requests[1].bodyUtf8).asJsonObject
+        assertTrue(deleteJson.has("kind"))
+        assertTrue(deleteJson["kind"].isJsonNull)
+        assertEquals("io.kodera.app", deleteJson["app_id"].asString)
+        assertEquals(validUpEndpoint, deleteJson["pushkey"].asString)
+    }
+
+    @Test
+    fun matrixDeletePusherHandlesUnknownTokenAsIdempotentAndFailsClosedOn5xxOrSoftLogout() {
+        val responses = ArrayDeque(
+            listOf(
+                MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray()),
+                MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN","soft_logout":true}""".toByteArray()),
+                MatrixHttpReply(503, "{}".toByteArray()),
+            )
+        )
+        val stub = MatrixHttpStub { responses.removeFirst() }
+        val client = MatrixSessionExchangeClient(stub, { 0L }, { _, _ -> }, { 0.0 })
+        val origin = "https://atelier.matrix.kodera.io"
+
+        assertTrue(client.deletePusher(origin, "mtx_tok", validFcmToken))
+        assertFalse(client.deletePusher(origin, "mtx_tok", validFcmToken))
+        assertFalse(client.deletePusher(origin, "mtx_tok", validFcmToken))
+
+        // Standalone path also handles 200 and M_UNKNOWN_TOKEN cleanly.
+        val standaloneStub = MatrixHttpStub { MatrixHttpReply(200, "{}".toByteArray()) }
+        assertTrue(
+            MatrixRoomClient.deletePusherStandalone(
+                homeserverOrigin = origin,
+                matrixAccessToken = "mtx_tok",
+                pushkey = validFcmToken,
+                loopback = LoopbackPolicy.REFUSE,
+                httpStub = standaloneStub,
+            )
+        )
+    }
+
+    @Test
+    fun dec3ParserAcceptsValidWakeupsAndRejectsCleartextOversizeAndMalformedInputs() {
+        // Valid FCM data-only wakeup
+        val fcm = Dec3PushWakeupParser.parseFcmData(
+            mapOf("event_id" to "\$ev_123", "room_id" to "!room1:atelier.kodera.io", "unread" to "7")
+        )
+        assertNotNull(fcm)
+        assertEquals("\$ev_123", fcm!!.eventId)
+        assertEquals("!room1:atelier.kodera.io", fcm.roomId)
+        assertEquals(7, fcm.unreadCount)
+        assertTrue(fcm.shouldNotifyUser)
+
+        // Valid UnifiedPush JSON wakeup
+        val upJson = """{"notification":{"event_id":"${'$'}ev_456","room_id":"!room2:atelier.kodera.io","counts":{"unread":3}}}"""
+        val up = Dec3PushWakeupParser.parseUnifiedPushBytes(upJson.toByteArray())
+        assertNotNull(up)
+        assertEquals("\$ev_456", up!!.eventId)
+        assertEquals("!room2:atelier.kodera.io", up.roomId)
+        assertEquals(3, up.unreadCount)
+        assertTrue(up.shouldNotifyUser)
+
+        // Valid empty/badge-only wakeup does not notify visibly
+        val silentUp = Dec3PushWakeupParser.parseUnifiedPushBytes("""{"notification":{}}""".toByteArray())
+        assertNotNull(silentUp)
+        assertFalse(silentUp!!.shouldNotifyUser)
+
+        // Reject FCM payload with notification block
+        assertNull(
+            Dec3PushWakeupParser.parseFcmData(
+                mapOf("event_id" to "\$ev_123", "room_id" to "!room1:atelier.kodera.io"),
+                hasNotificationBlock = true,
+            )
+        )
+
+        // Reject ANY cleartext field in FCM data map or UnifiedPush JSON
+        val cleartextKeys = listOf(
+            "sender", "sender_display_name", "room_name", "room_alias",
+            "content", "body", "title", "message", "alert", "tweaks",
+        )
+        for (forbidden in cleartextKeys) {
+            assertNull(
+                "FCM must reject cleartext key $forbidden",
+                Dec3PushWakeupParser.parseFcmData(
+                    mapOf("event_id" to "\$ev_1", "room_id" to "!r:a.io", forbidden to "secret")
+                ),
+            )
+            val badUp = """{"notification":{"event_id":"${'$'}ev_1","room_id":"!r:a.io","$forbidden":"secret"}}"""
+            assertNull(
+                "UnifiedPush must reject cleartext key $forbidden",
+                Dec3PushWakeupParser.parseUnifiedPushBytes(badUp.toByteArray()),
+            )
+        }
+
+        // Reject oversize > 16 KiB BEFORE parsing
+        val oversize = ("{\"notification\":{\"event_id\":\"\$" + "a".repeat(Dec3PushWakeupParser.MAX_WAKEUP_BYTES) + "\"}}").toByteArray()
+        assertTrue(oversize.size > Dec3PushWakeupParser.MAX_WAKEUP_BYTES)
+        assertNull(Dec3PushWakeupParser.parseUnifiedPushBytes(oversize))
+
+        // Reject duplicate JSON keys, extra top-level keys, non-integer unread, invalid room/event IDs
+        assertNull(Dec3PushWakeupParser.parseUnifiedPushBytes("""{"notification":{"event_id":"${'$'}a","event_id":"${'$'}b"}}""".toByteArray()))
+        assertNull(Dec3PushWakeupParser.parseUnifiedPushBytes("""{"notification":{},"extra":1}""".toByteArray()))
+        assertNull(Dec3PushWakeupParser.parseUnifiedPushBytes("""{"notification":{"counts":{"unread":"3"}}}""".toByteArray()))
+        assertNull(Dec3PushWakeupParser.parseUnifiedPushBytes("""{"notification":{"counts":{"unread":-1}}}""".toByteArray()))
+        assertNull(Dec3PushWakeupParser.parseUnifiedPushBytes("""{"notification":{"event_id":"no_dollar"}}""".toByteArray()))
+        assertNull(Dec3PushWakeupParser.parseUnifiedPushBytes("""{"notification":{"room_id":"!bad..room:example.org"}}""".toByteArray()))
+        assertNull(Dec3PushWakeupParser.parseFcmData(mapOf("unread" to "01")))
+    }
+
+    @Test
+    fun pushCleanupStoreSealsWith0600PermsAndRetriesTransientFailuresUntilComplete() {
+        val dir = Files.createTempDirectory("kodera-push-cleanup-test").toFile()
+        try {
+            val keys = SoftwareKeys()
+            val store = PushCleanupStore(dir, keys, LoopbackPolicy.REFUSE)
+            val cleanupId = PendingPushCleanup.deterministicId(
+                appId = NativePushValidation.DEFAULT_APP_ID,
+                pushkey = validFcmToken,
+                coreDeviceId = deviceId,
+                issuer = "https://id.kodera.test/realms/acme",
+                matrixHomeserverOrigin = "https://acme.matrix.kodera.test",
+            )
+            store.enqueue(
+                PendingPushCleanup(
+                    id = cleanupId,
+                    appId = NativePushValidation.DEFAULT_APP_ID,
+                    pushkey = validFcmToken,
+                    coreDeviceId = deviceId,
+                    issuer = "https://id.kodera.test/realms/acme",
+                    organisationId = orgId,
+                    matrixHomeserverOrigin = "https://acme.matrix.kodera.test",
+                    matrixAccessToken = "mtx_secret_token_999",
+                    corePending = true,
+                    matrixPending = true,
+                )
+            )
+            val sealedFile = File(dir, "$cleanupId.sealed")
+            assertTrue(sealedFile.isFile)
+            assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(sealedFile.toPath()))
+            val rawDisk = String(sealedFile.readBytes(), Charsets.ISO_8859_1)
+            assertFalse("Matrix token must be sealed on disk", rawDisk.contains("mtx_secret_token_999"))
+            assertFalse("Pushkey must be sealed on disk", rawDisk.contains(validFcmToken))
+
+            // 1. Matrix succeeds, Core fails transiently -> record stays with matrixPending=false, corePending=true
+            var coreCalls = 0
+            var matrixCalls = 0
+            assertFalse(
+                store.replay(
+                    deleteCore = { coreCalls++; false },
+                    deleteMatrix = { matrixCalls++; true },
+                )
+            )
+            assertEquals(1, coreCalls)
+            assertEquals(1, matrixCalls)
+            val remaining = store.pending().single()
+            assertFalse(remaining.matrixPending)
+            assertNull(remaining.matrixAccessToken)
+            assertTrue(remaining.corePending)
+
+            // 2. Subsequent retry completes Core leg and deletes the sealed file
+            assertTrue(
+                store.replay(
+                    deleteCore = { coreCalls++; true },
+                    deleteMatrix = { matrixCalls++; true },
+                )
+            )
+            assertEquals(2, coreCalls)
+            assertEquals(1, matrixCalls)
+            assertTrue(store.pending().isEmpty())
+            assertFalse(sealedFile.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}
