@@ -854,11 +854,25 @@ final class PushNotificationLifecycleTests: XCTestCase {
             let url = req.url!
             if url.path.hasSuffix("/me") {
                 let me = """
-                {"id":"11111111-2222-4333-8444-555555555555","email":"a@kodera.test","display_name":"Ada","organisations":[{"organisation":{"id":"\(siblingOrgId)","slug":"ws-b","name":"WS B","realm":"shared-realm"},"role":"member","state":"active"}]}
+                {
+                  "id":"11111111-2222-4333-8444-555555555555",
+                  "email":"a@kodera.test",
+                  "display_name":"Ada",
+                  "organisations":[
+                    {"organisation":{"id":"\(outgoingOrgId)","slug":"ws-alpha","name":"WS A","realm":"shared-realm"},"role":"member","state":"active"},
+                    {"organisation":{"id":"\(siblingOrgId)","slug":"ws-bravo","name":"WS B","realm":"shared-realm"},"role":"member","state":"active"}
+                  ]
+                }
                 """
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(me.utf8))
             }
-            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+            if url.path.hasSuffix("/tenants") {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"data":[],"has_more":false}"#.utf8))
+            }
+            if url.path.hasPrefix("/_matrix/") {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
         }
 
         defaults.set(true, forKey: FirstLaunch.markerKey)
@@ -878,6 +892,19 @@ final class PushNotificationLifecycleTests: XCTestCase {
                 )
             },
             matrixProtocolClass: PushAppMockURLProtocol.self,
+            fetchWorkspace: { orgId in
+                let snapshot = WorkspaceSnapshot(
+                    organisationId: orgId,
+                    state: .initialised,
+                    setup: WorkspaceSetup(state: .ready, reason: nil),
+                    canInitialise: false,
+                    id: "ws-\(orgId)",
+                    categories: [],
+                    uncategorisedChannels: []
+                )
+                return .loaded(snapshot)
+            },
+            matrixSessionExchange: MatrixSessionExchangeWiring(isEnabled: false, interactiveFallbackAvailable: false),
             confidentialTrustStoreWipe: {},
             issuerStore: issuerStore,
             notificationSessionStore: notifStore,
@@ -885,20 +912,61 @@ final class PushNotificationLifecycleTests: XCTestCase {
             pushOwnershipStore: PushOwnershipStore(storage: InMemoryPushCleanupStorage()),
             pushBridge: RecordingPushBridge()
         )
+        model.setForeground(true)
         await model.start()
-        guard case .signedIn = model.phase else {
-            return XCTFail("Expected signedIn phase on live sibling issuer")
+        for _ in 0..<50 {
+            if case .loaded = model.member { break }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        model.selectOrganisation(id: outgoingOrgId)
+        for _ in 0..<50 where model.presentationWorkspace?.organisationId != outgoingOrgId {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard case .signedIn = model.phase, model.presentationWorkspace?.organisationId == outgoingOrgId else {
+            return XCTFail("Expected signedIn phase on outgoing workspace A (phase=\(model.phase), member=\(model.member), ws=\(String(describing: model.presentationWorkspace?.organisationId)))")
         }
 
-        // Simulate failed same-issuer workspace sign-out for outgoing WS A while sibling WS B remains active on the SAME issuer!
+        // Seed outgoing WS A active Matrix session AND inject a notification clear failure BEFORE calling `signOutWorkspace()`.
+        model.activeMatrixSession = try PersistedMatrixSession(
+            homeserverOrigin: outgoingOrigin,
+            serverName: "ws-a.kodera.test",
+            userId: "@sub-shared:ws-a.kodera.test",
+            deviceId: "KDRAPPWSAAAAAAAAAAAAAAAAAAAAA",
+            accessToken: "syt_app_ws_a",
+            refreshToken: nil
+        )
         let outgoingKey = outgoingRecord.recordKey
-        model.pendingFailedRecordKeyNotificationCleanups.insert(outgoingKey)
-        model.savePendingFailedIssuerCleanups()
+        notifStore.setInjectedClearFailure(.keychain(errSecInteractionNotAllowed))
+
+        // Exercise the REAL same-issuer `signOutWorkspace()` path (which calls `retrySignOut()` immediately!).
+        model.signOutWorkspace()
+        for _ in 0..<80 where model.presentationWorkspace?.organisationId != siblingOrgId || !model.pendingFailedRecordKeyNotificationCleanups.contains(outgoingKey) {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        await model.pushCoordinator.awaitPendingQueue()
+
+        // `signOutWorkspace()` MUST have cleared `activeMatrixSession` BEFORE `retrySignOut()` so the outgoing
+        // `recordKey` is NOT falsely dropped as `liveRecordKey` while the sibling is still loading!
+        XCTAssertNil(model.activeMatrixSession)
+        XCTAssertTrue(
+            model.pendingFailedRecordKeyNotificationCleanups.contains(outgoingKey),
+            "Failed outgoing recordKey MUST survive immediate retrySignOut() during same-issuer signOutWorkspace()"
+        )
         // Verify UserDefaults persistence round-trip of recordKey containing NUL separator!
         model.pendingFailedRecordKeyNotificationCleanups.removeAll()
         model.loadPendingFailedIssuerCleanups()
         XCTAssertTrue(model.pendingFailedRecordKeyNotificationCleanups.contains(outgoingKey))
 
+        // Now storage recovers and sibling WS B becomes active on the SAME issuer -> retry retires ONLY WS A!
+        notifStore.setInjectedClearFailure(nil)
+        model.activeMatrixSession = try PersistedMatrixSession(
+            homeserverOrigin: siblingOrigin,
+            serverName: "ws-b.kodera.test",
+            userId: "@sub-shared:ws-b.kodera.test",
+            deviceId: "KDRAPPWSBBBBBBBBBBBBBBBBBBBBB",
+            accessToken: "syt_app_ws_b",
+            refreshToken: nil
+        )
         await model.retryPendingFailedIssuerCleanups()
 
         XCTAssertTrue(model.pendingFailedRecordKeyNotificationCleanups.isEmpty)

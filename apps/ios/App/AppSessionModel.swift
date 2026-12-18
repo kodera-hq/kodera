@@ -2524,6 +2524,7 @@ final class AppSessionModel: ObservableObject {
                 ?? (pushCoordinator.activeMatrixPusher?.organisationId.lowercased() == organisation.id.lowercased()
                     ? pushCoordinator.activeMatrixPusher?.homeserverOrigin : nil)
             let outgoingSubject = vaultSubject
+            activeMatrixSession = nil
             let workspacePushOk = await pushCoordinator.retireMatrixOwnershipForWorkspace(
                 issuer: outgoingIssuer,
                 organisationId: organisation.id,
