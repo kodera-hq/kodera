@@ -785,4 +785,70 @@ class TelecomVoiceRoomTests {
         )
         assertEquals(2, switchCalls)
     }
+
+    @Test
+    fun liveKitTeardownRoomConnectionPropagatesDisconnectReleaseAndCameraFailures() {
+        // 1. room.disconnect() failure MUST propagate while still calling room.release()
+        var released = false
+        try {
+            LiveKitMediaEngine.teardownRoomConnection(
+                closePolicy = {},
+                cancelEvents = {},
+                clearBindings = {},
+                stopCamera = { true },
+                disconnectRoom = { throw IllegalStateException("room disconnect failed") },
+                releaseRoom = { released = true },
+            )
+            org.junit.Assert.fail("Expected disconnectRoom failure to propagate")
+        } catch (error: IllegalStateException) {
+            assertEquals("room disconnect failed", error.message)
+        }
+        assertTrue("room.release() must still run even after room.disconnect() throws", released)
+
+        // 2. room.release() failure MUST propagate
+        try {
+            LiveKitMediaEngine.teardownRoomConnection(
+                closePolicy = {},
+                cancelEvents = {},
+                clearBindings = {},
+                stopCamera = { true },
+                disconnectRoom = {},
+                releaseRoom = { throw IllegalStateException("room release failed") },
+            )
+            org.junit.Assert.fail("Expected releaseRoom failure to propagate")
+        } catch (error: IllegalStateException) {
+            assertEquals("room release failed", error.message)
+        }
+
+        // 3. Unverified local camera shutdown MUST propagate failure while still disconnecting/releasing room
+        var disconnected = false
+        released = false
+        try {
+            LiveKitMediaEngine.teardownRoomConnection(
+                closePolicy = {},
+                cancelEvents = {},
+                clearBindings = {},
+                stopCamera = { false },
+                disconnectRoom = { disconnected = true },
+                releaseRoom = { released = true },
+            )
+            org.junit.Assert.fail("Expected unverified camera shutdown to propagate")
+        } catch (_: IllegalStateException) {
+            // Expected
+        }
+        assertTrue(disconnected)
+        assertTrue(released)
+
+        // 4. Healthy teardown completes without throwing
+        var steps = 0
+        LiveKitMediaEngine.teardownRoomConnection(
+            closePolicy = { steps++ },
+            cancelEvents = { steps++ },
+            clearBindings = { steps++ },
+            stopCamera = { steps++; true },
+            disconnectRoom = { steps++ },
+            releaseRoom = { steps++ },
+        )
+        assertEquals(6, steps)
+    }
 }

@@ -63,15 +63,32 @@ class SignInConfiguration(clientId: String, admittedIssuerOrigins: Set<String>, 
 /** A signed-in session as the interface sees it. It carries no token. */
 data class Session(val issuer: String, val realm: String)
 
+/** Outcome of hot-switching the active in-memory owner to another stored issuer. */
+sealed class IssuerSwitchOutcome {
+    data class Switched(val owner: AcceptedOwner) : IssuerSwitchOutcome()
+    object ReauthRequired : IssuerSwitchOutcome()
+    object TransientStorageFailure : IssuerSwitchOutcome()
+}
+
 /**
  * An accepted grant lifetime, issued atomically by its concrete sign-in service. Equal public
  * sessions are not equal owners. No token is exposed; retirement is permanent, including failed wipes.
  */
-class AcceptedOwner internal constructor(val session: Session, internal val service: KoderaSignInService,
-    internal val generation: Long) {
+class AcceptedOwner internal constructor(
+    val session: Session,
+    internal val service: KoderaSignInService,
+    internal val generation: Long,
+    initialSubject: String? = null,
+) {
     @Volatile var isRetired: Boolean = false
         private set
-    internal fun retire() { isRetired = true }
+    @Volatile internal var cachedSubject: String? = initialSubject
+    internal fun retire() {
+        isRetired = true
+        cachedSubject = null
+    }
+    /** Lock-free cached OIDC `sub` identity for main-thread callers (never acquires service locks). */
+    fun cachedAuthenticatedSubject(): String? = if (isRetired) null else cachedSubject
     /** Launch's forced refresh, scoped to this exact owner. Call off the main thread. */
     fun refresh() { service.accessTokenFor(this, true) }
     /**
@@ -138,6 +155,17 @@ interface SignInService : AccessTokenProvider {
     fun signInAccepted(issuer: String, prompt: AuthPrompt?): AcceptedOwner = signInAccepted(issuer)
     fun signInAccepted(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt): AcceptedOwner =
         signInAccepted(issuer, prompt)
+    /**
+     * Authorizes [issuer] only while the service's global retirement generation still equals
+     * [expectedGlobalRetirementGeneration] (when non-null), preventing a late additional sign-in
+     * from resurrecting a session across an intervening global sign-out / account deletion.
+     */
+    fun signInAccepted(
+        issuer: String,
+        prompt: AuthPrompt?,
+        attempt: SignInAttempt,
+        expectedGlobalRetirementGeneration: Long?,
+    ): AcceptedOwner = signInAccepted(issuer, prompt, attempt)
     /** True only when this attempt has stored nothing and cannot store anything later. */
     fun cancelSignIn(attempt: SignInAttempt): Boolean = false
     /** No network. A repeated restore of the same held grant returns the same receipt. */
@@ -171,6 +199,65 @@ interface SignInService : AccessTokenProvider {
     fun signOut()
     /** Strict disk cleanup for interrupted sign-out recovery; failures must retain the refusal marker. */
     fun forgetStoredGrantForSignOut() { signOut() }
+    /** True when backed by a per-issuer [OidcSessionStore] (`F7`). */
+    val supportsMultiIssuer: Boolean get() = false
+    /** Underlying per-issuer store when multi-issuer storage is enabled. */
+    val oidcStore: OidcSessionStore? get() = null
+    /**
+     * Hot-switches the active in-memory owner to [issuer]'s stored OIDC grant without wiping any
+     * other stored issuer. Returns null if no usable grant exists for [issuer] (re-auth needed).
+     */
+    fun switchIssuerAccepted(issuer: String): AcceptedOwner? = null
+    /**
+     * Hot-switches only if [shouldCommit] still holds under the service lock immediately BEFORE
+     * mutating the active issuer pointer or retiring the outgoing owner.
+     */
+    fun switchIssuerAccepted(issuer: String, shouldCommit: () -> Boolean): AcceptedOwner? =
+        if (shouldCommit()) switchIssuerAccepted(issuer) else null
+    /**
+     * Hot-switches only if [shouldCommit] still holds under the service lock, distinguishing a
+     * transient storage outage ([IssuerSwitchOutcome.TransientStorageFailure] — zero mutations,
+     * caller must NOT mark the issuer `needsReauth`) from an absent/corrupt/unusable grant
+     * ([IssuerSwitchOutcome.ReauthRequired]).
+     */
+    fun switchIssuerResult(issuer: String, shouldCommit: () -> Boolean = { true }): IssuerSwitchOutcome =
+        switchIssuerAccepted(issuer, shouldCommit)?.let(IssuerSwitchOutcome::Switched)
+            ?: IssuerSwitchOutcome.ReauthRequired
+    /**
+     * Lock-free global sign-out fence counter readable from the main thread before dispatching
+     * additional sign-in onto a worker.
+     */
+    fun currentGlobalRetirementGeneration(): Long = 0L
+    /**
+     * Lock-free bump of the global sign-out fence (safe on the main thread) so any in-flight or
+     * queued authorization, switch, or refresh cannot persist or install a session after global
+     * sign-out starts. When [retiringOwner] is provided (the live owner finishing its own push and
+     * logout revocations), that owner remains usable for its cleanup worker while any concurrently
+     * published racing owner is retired immediately.
+     */
+    fun beginGlobalSignOut(retiringOwner: AcceptedOwner? = null) {}
+    /** Cancels any unstored in-flight browser authorization attempt. Call off the main thread. */
+    fun cancelRunningAuthorization() {}
+    /** Resolves the authenticated OIDC `sub` bound to [issuer]'s stored grant, or null if absent. */
+    fun storedSubjectForIssuer(issuer: String): String? = null
+    /** True if a stored grant currently exists for [issuer]. */
+    fun hasStoredGrant(issuer: String): Boolean = false
+    /** Retires and wipes only [issuer]'s OIDC grant without touching sibling stored issuers. */
+    fun signOutIssuer(issuer: String): Boolean = false
+    /**
+     * Retries wiping [issuer] ONLY when it is still queued in `pendingRetireIssuers` from an
+     * earlier failed sign-out. Never touches a freshly reauthenticated live owner or grant.
+     */
+    fun retryPendingRetireIssuer(issuer: String): Boolean = true
+    /** Wipes every stored issuer grant, key, and local space directory, revoking stored grants. */
+    fun signOutAll() { signOut() }
+    /**
+     * Strict full sign-out returning `true` ONLY when every stored grant, key, legacy copy, and
+     * local space directory was durably wiped. Never swallows storage/unlink failures.
+     */
+    fun signOutAllStrict(): Boolean = try { signOutAll(); true } catch (_: TokenStoreException) { false }
+    /** Canonical issuers currently holding stored grants on this device. */
+    fun storedIssuers(): Set<String> = emptySet()
     /** Whether a session is held in memory right now. Never blocks, never touches the store. */
     val isSignedIn: Boolean
     /**

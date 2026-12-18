@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import io.kodera.android.R
+import io.kodera.android.client.KnownSpace
 import io.kodera.android.client.VoiceCallSnapshot
 import io.kodera.android.client.VoiceSessionPhase
 import io.kodera.android.client.WorkspaceChannel
@@ -100,6 +101,10 @@ internal fun ChannelListScreen(
     },
     onInviteWorkspace: (() -> Unit)? = null,
     onOpenWorkspaceSearch: (() -> Unit)? = null,
+    spaces: List<KnownSpace> = emptyList(),
+    activeSpaceKey: String? = null,
+    onSelectSpace: ((KnownSpace) -> Unit)? = null,
+    onJoinSpace: (() -> Unit)? = null,
 ) {
     val snapshot = when (workspace) {
         is WorkspaceViewState.Loaded -> workspace
@@ -331,6 +336,10 @@ internal fun ChannelListScreen(
             onDismiss = { sheet = null },
             onInviteWorkspace = onInviteWorkspace?.takeIf { snapshot?.effectiveCanInvite == true },
             onOpenWorkspaceSearch = onOpenWorkspaceSearch,
+            spaces = spaces,
+            activeSpaceKey = activeSpaceKey,
+            onSelectSpace = onSelectSpace,
+            onJoinSpace = onJoinSpace,
         )
         ChannelListSheet.ConfidentialCallsRefused -> ConfidentialCallsRefusedSheet(onDismiss = { sheet = null })
         null -> Unit

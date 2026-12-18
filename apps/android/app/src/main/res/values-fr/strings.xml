@@ -718,4 +718,22 @@
     <string name="prod_invite_incoming_accept">Rejoindre l’espace</string>
     <string name="prod_invite_incoming_invalid">Cette invitation n’est plus valide.</string>
     <string name="prod_invite_incoming_accepted">Invitation acceptée.</string>
+    <string name="space_rail_label">Espaces</string>
+    <string name="space_switcher_heading">Changer d’espace</string>
+    <string name="space_join_action">Rejoindre un espace</string>
+    <string name="space_active_status">Espace actuel</string>
+    <string name="space_needs_reauth_status">Connexion requise</string>
+    <plurals name="space_unread_count">
+        <item quantity="one">%1$d non lu</item>
+        <item quantity="many">%1$d non lus</item>
+        <item quantity="other">%1$d non lus</item>
+    </plurals>
+    <string name="space_leave_call_title">Quitter l’appel ?</string>
+    <string name="space_leave_call_body">Passer à %1$s mettra fin à votre appel en cours.</string>
+    <string name="space_leave_call_confirm">Quitter et changer</string>
+    <string name="space_leave_call_cancel">Annuler</string>
+    <string name="space_reauth_title">Se connecter à %1$s</string>
+    <string name="space_reauth_body">Reconnectez-vous pour ouvrir cet espace. Vos autres espaces restent connectés.</string>
+    <string name="split_view_empty_title">Sélectionnez une conversation</string>
+    <string name="split_view_empty_body">Choisissez un salon ou un message direct dans la liste pour commencer à lire.</string>
 </resources>

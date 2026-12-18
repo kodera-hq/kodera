@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,6 +43,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
@@ -57,6 +59,8 @@ import io.kodera.android.calls.NativeTelecomRuntime
 import io.kodera.android.calls.VoiceRoomTelecomBridge
 import io.kodera.android.client.VoiceCallSnapshot
 import io.kodera.android.client.VoiceCameraState
+import io.kodera.android.entry.EntryStart
+import io.kodera.android.entry.JoinWorkspaceScreen
 import io.kodera.android.entry.OrganisationEntryScreen
 import io.kodera.android.entry.OrganisationEntryViewModel
 import io.kodera.android.entry.SignInPanel
@@ -68,8 +72,11 @@ import io.kodera.android.session.WorkspaceViewState
 import io.kodera.android.settings.UiPreferencesRepository
 import io.kodera.android.ui.kit.KBanner
 import io.kodera.android.ui.kit.KBannerTone
+import io.kodera.android.ui.screens.LeaveCallGuardSheet
+import io.kodera.android.ui.screens.VoiceCallBar
 import io.kodera.android.ui.screens.VoiceCallPipOverlay
 import io.kodera.android.ui.screens.VoiceVideoSurfaceRenderer
+import io.kodera.android.ui.screens.nextVoiceAudioRoute
 import io.kodera.android.ui.theme.KoderaTheme
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.LocalUiPreferences
@@ -313,8 +320,39 @@ class MainActivity : ComponentActivity() {
             KoderaTheme(themeOverride = activeTheme) {
                 CompositionLocalProvider(LocalUiPreferences provides uiPreferences) {
                     val router = rememberAppRouter()
+                    val authenticatedStateHolder = key(session.authenticatedSessionEpoch) {
+                        rememberSaveableStateHolder()
+                    }
+                    // Hoisted alongside authenticatedStateHolder (outside navigationFenceId disposal)
+                    // and saved across Activity recreation so retiring an inactive workspace always
+                    // evicts every opened `:conv:` saved-state entry.
+                    val hoistedConversationSaveKeys = key(session.authenticatedSessionEpoch) {
+                        rememberSaveable { ArrayList<String>() }
+                    }
+                    LaunchedEffect(session.retiredSpaceSaveKeys, authenticatedStateHolder) {
+                        for (retired in session.retiredSpaceSaveKeys) {
+                            for (tab in io.kodera.android.session.WorkspaceTab.entries) {
+                                authenticatedStateHolder.removeState("$retired:${tab.name}")
+                            }
+                            val prefix = "$retired:conv:"
+                            val iterator = hoistedConversationSaveKeys.iterator()
+                            while (iterator.hasNext()) {
+                                val convKey = iterator.next()
+                                if (convKey.startsWith(prefix)) {
+                                    authenticatedStateHolder.removeState(convKey)
+                                    iterator.remove()
+                                }
+                            }
+                        }
+                    }
                     var joinPrefillCount by rememberSaveable { mutableIntStateOf(0) }
+                    var joinSpaceOpen by rememberSaveable { mutableStateOf(false) }
                     val loaded = session.workspace as? WorkspaceViewState.Loaded
+                    LaunchedEffect(session.phase) {
+                        if (session.phase !is SessionPhase.SignedIn) {
+                            joinSpaceOpen = false
+                        }
+                    }
                     LaunchedEffect(session.phase, session.navigationFenceId, session.workspace, session.member,
                         session.navigationOrganisationSlug, deepLinkSequence, router.pendingDeepLink) {
                         if (session.phase != SessionPhase.Restoring) {
@@ -374,9 +412,75 @@ class MainActivity : ComponentActivity() {
                         )
                     } else {
                     SignInBackHandler(session.phase, session::cancelSignIn)
+                    BackHandler(enabled = session.phase is SessionPhase.SignedIn && session.spaceReauthInProgress) {
+                        session.cancelAdditionalSignIn()
+                    }
                     when (session.phase) {
                         SessionPhase.Restoring -> RestoringScreen()
                         is SessionPhase.SignedIn -> {
+                            if (joinSpaceOpen) {
+                                session.pendingSpaceSwitchConfirmation?.let { pending ->
+                                    LeaveCallGuardSheet(
+                                        pending = pending,
+                                        onConfirmLeaveAndSwitch = session::confirmLeaveCallAndSwitchSpace,
+                                        onCancel = session::cancelPendingSpaceSwitch,
+                                    )
+                                }
+                                Column(Modifier.fillMaxSize()) {
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        JoinWorkspaceScreen(
+                                            state = model.state,
+                                            signIn = SignInPanel(
+                                                configured = session.signInConfigured,
+                                                canSignIn = session.signInConfigured && !session.spaceReauthInProgress,
+                                                signingIn = session.spaceReauthInProgress,
+                                                cancelling = session.cancellingSignIn,
+                                                developmentIssuer = session.developmentIssuer,
+                                                notice = session.spaceReauthNotice,
+                                            ),
+                                            busyStart = EntryStart.MANUAL,
+                                            onBack = {
+                                                joinSpaceOpen = false
+                                                session.dismissSpaceReauth()
+                                                model.clear()
+                                            },
+                                            onSlugChanged = model::updateSlug,
+                                            onLookup = { model.lookup(session::dismissSpaceReauth) },
+                                            onClear = model::clear,
+                                            onCancel = model::cancelLookup,
+                                            onSelect = model::select,
+                                            onSignIn = { issuer, organisationId, organisationSlug ->
+                                                session.signInAdditionalSpace(
+                                                    issuer = issuer,
+                                                    organisationId = organisationId,
+                                                    organisationSlug = organisationSlug,
+                                                    onSuccess = {
+                                                        joinSpaceOpen = false
+                                                        model.clear()
+                                                    },
+                                                )
+                                            },
+                                            onCancelSignIn = session::cancelAdditionalSignIn,
+                                            onSelectRecent = { model.selectRecentWorkspace(it, session::dismissSpaceReauth) },
+                                            onClearRecents = model::clearRecentWorkspaces,
+                                            signOutFinishing = session.signOutFinishing,
+                                            onSignOutRetry = session::retrySignOuts,
+                                        )
+                                    }
+                                    if (voiceSnapshot.isActive) {
+                                        VoiceCallBar(
+                                            snapshot = voiceSnapshot,
+                                            onExpand = {
+                                                joinSpaceOpen = false
+                                                expandVoiceSheetRequest++
+                                            },
+                                            onToggleMute = session::toggleVoiceMute,
+                                            onCycleAudioRoute = { session.setVoiceAudioRoute(nextVoiceAudioRoute(voiceSnapshot)) },
+                                            onLeave = session::leaveVoiceChannel,
+                                        )
+                                    }
+                                }
+                            } else {
                             key(session.navigationFenceId) {
                                 val proximityTextChannel = session.proximityTextChannel
                                 SignedInScreen(
@@ -428,7 +532,36 @@ class MainActivity : ComponentActivity() {
                                     onDismissPendingInvite = session::dismissPendingInvite,
                                     cachedSearchMessages = session.cachedSearchMessages,
                                     isScopePlaintextSearchAllowed = session::isScopePlaintextSearchAllowed,
+                                    spaces = session.knownSpaces,
+                                    activeSpaceKey = session.activeSpaceKey,
+                                    activeSpaceIssuer = session.activeSpaceIssuer,
+                                    onSelectSpace = session::requestSwitchSpace,
+                                    onJoinSpace = {
+                                        model.clear()
+                                        session.dismissSpaceReauth()
+                                        joinSpaceOpen = true
+                                    },
+                                    pendingSpaceSwitchConfirmation = session.pendingSpaceSwitchConfirmation,
+                                    onConfirmLeaveCallAndSwitch = session::confirmLeaveCallAndSwitchSpace,
+                                    onCancelSpaceSwitch = session::cancelPendingSpaceSwitch,
+                                    pendingSpaceReauth = session.pendingSpaceReauth,
+                                    spaceReauthInProgress = session.spaceReauthInProgress,
+                                    spaceReauthNotice = session.spaceReauthNotice,
+                                    onSignInSpaceReauth = { space ->
+                                        session.signInAdditionalSpace(
+                                            issuer = space.issuer,
+                                            organisationId = space.organisationId,
+                                            organisationSlug = space.slug,
+                                        )
+                                    },
+                                    onDismissSpaceReauth = session::dismissSpaceReauth,
+                                    saveableStateHolder = authenticatedStateHolder,
+                                    retiredSpaceSaveKeys = session.retiredSpaceSaveKeys,
+                                    openedConversationSaveKeys = hoistedConversationSaveKeys,
+                                    directoryPersistenceError = session.directoryPersistenceError,
+                                    onDismissDirectoryPersistenceError = session::dismissDirectoryPersistenceError,
                                 )
+                            }
                             }
                         }
                         else -> Column(Modifier.fillMaxSize().background(LocalKoderaPalette.current.page)) {

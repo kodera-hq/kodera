@@ -718,4 +718,21 @@
     <string name="prod_invite_incoming_accept">Join workspace</string>
     <string name="prod_invite_incoming_invalid">This invitation is no longer valid.</string>
     <string name="prod_invite_incoming_accepted">Invitation accepted.</string>
+    <string name="space_rail_label">Workspaces</string>
+    <string name="space_switcher_heading">Switch workspace</string>
+    <string name="space_join_action">Join a workspace</string>
+    <string name="space_active_status">Current workspace</string>
+    <string name="space_needs_reauth_status">Sign-in required</string>
+    <plurals name="space_unread_count">
+        <item quantity="one">%1$d unread</item>
+        <item quantity="other">%1$d unread</item>
+    </plurals>
+    <string name="space_leave_call_title">Leave call?</string>
+    <string name="space_leave_call_body">Switching to %1$s will disconnect your current call.</string>
+    <string name="space_leave_call_confirm">Leave &amp; switch</string>
+    <string name="space_leave_call_cancel">Cancel</string>
+    <string name="space_reauth_title">Sign in to %1$s</string>
+    <string name="space_reauth_body">Sign in again to open this workspace. Your other workspaces stay signed in.</string>
+    <string name="split_view_empty_title">Select a conversation</string>
+    <string name="split_view_empty_body">Choose a channel or direct message from the list to start reading.</string>
 </resources>

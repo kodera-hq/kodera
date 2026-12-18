@@ -18,6 +18,7 @@ internal sealed interface JsonValue {
 internal fun JsonValue.objectValue(): Map<String, JsonValue> = (this as? JsonValue.ObjectValue)?.fields ?: refused()
 internal fun JsonValue.arrayValue(): List<JsonValue> = (this as? JsonValue.ArrayValue)?.values ?: refused()
 internal fun JsonValue.stringValue(): String = (this as? JsonValue.StringValue)?.value ?: refused()
+internal fun JsonValue.booleanValue(): Boolean = (this as? JsonValue.BooleanValue)?.value ?: refused()
 internal fun JsonValue.integerValue(): Long {
     val raw = (this as? JsonValue.NumberValue)?.raw ?: refused()
     if (!Regex("-?(0|[1-9][0-9]*)").matches(raw)) refused()
