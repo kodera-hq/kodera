@@ -99,11 +99,22 @@ class DeepLinkParserTests {
     }
 
     @Test fun cleanAdmittedHostRoutesOutsideMobileGrammarAreUnsupported() {
-        listOf("/", "$path/extra", "/invitations/accept/abc", "/invitations/accept/$channel/samourai#secret-token",
-            "/join#invite-code", "/spaces/foo", "/join/samourai/", "/join/samourai/extra").forEach {
+        listOf("/", "$path/extra", "/invitations/accept/abc",
+            "/spaces/foo", "/join/samourai/", "/join/samourai/extra").forEach {
             assertEquals(it, DeepLinkOutcome.Unsupported, parse(url(path = it)))
         }
         assertNull(parse(url(path = "/join/samourai", suffix = "#fragment")))
+    }
+
+    @Test fun productionInviteDeepLinksParseWorkspaceAndOrganisationInvitations() {
+        assertEquals(DeepLinkTarget.WorkspaceInvite("invite-code"), parse(url(path = "/join#invite-code")))
+        assertEquals(DeepLinkTarget.WorkspaceInvite("invite-code"), parse(url(path = "/invite/invite-code")))
+        val validToken = "a".repeat(32)
+        assertEquals(
+            DeepLinkTarget.OrgInvitation(channel, "samourai", validToken),
+            parse(url(path = "/invitations/accept/$channel/samourai#$validToken")),
+        )
+        assertNull(parse(url(path = "/invitations/accept/$channel/samourai#short")))
     }
 
     @Test fun cleanWebWorkspaceSectionsAreUnsupportedRatherThanInvalidChannels() {

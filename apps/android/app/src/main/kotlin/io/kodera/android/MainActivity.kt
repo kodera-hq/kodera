@@ -238,6 +238,10 @@ class MainActivity : ComponentActivity() {
                                     onLeaveProximity = session::leaveProximitySession,
                                     canActivateProximity = session.canActivateProximity,
                                     onOpenProximityChannel = proximityTextChannel?.let { session::openProximityChannel },
+                                    directMessagesController = session.directMessagesController,
+                                    onOpenDirectRoom = session::openDirectRoom,
+                                    productionInviteController = session.productionInviteController,
+                                    cachedSearchMessages = session.cachedSearchMessages,
                                 )
                             }
                         }

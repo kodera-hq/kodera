@@ -59,7 +59,9 @@ import io.kodera.android.domain.ChannelKind
 import io.kodera.android.client.AcceptedOwner
 import io.kodera.android.client.AccessTokenException
 import io.kodera.android.client.ChannelConversationTransport
+import io.kodera.android.client.CoreInvitationsClient
 import io.kodera.android.client.CoreMeClient
+import io.kodera.android.client.CoreMembershipsClient
 import io.kodera.android.client.CoreNotificationPage
 import io.kodera.android.client.CoreNotificationsClient
 import io.kodera.android.client.CoreProximityClient
@@ -144,6 +146,7 @@ import io.kodera.android.confidential.ConfidentialConversationController
 import io.kodera.android.confidential.vault.FileConfidentialTrustStore
 import io.kodera.android.domain.DocsWorkspaceScope
 import io.kodera.android.domain.ChannelRoomState
+import io.kodera.android.domain.DirectSummary
 import io.kodera.android.domain.MatrixSessionRecord
 import io.kodera.android.domain.MatrixSessionRole
 import io.kodera.android.domain.VaultAccount
@@ -653,6 +656,14 @@ class SessionController internal constructor(
         private set
     var activeConfidentialConversation by mutableStateOf<ConfidentialConversationController?>(null)
         private set
+    var directMessagesController by mutableStateOf<DirectMessagesController?>(null)
+        private set
+    var productionInviteController by mutableStateOf<ProductionInviteController?>(null)
+        private set
+    private val cachedTimelineMessages = mutableStateMapOf<String, List<MatrixTimelineMessage>>()
+    val cachedSearchMessages: Map<String, List<MatrixTimelineMessage>>
+        get() = cachedTimelineMessages.toMap()
+    private var directOverviewTransport: MatrixChannelConversationTransport? = null
     /** App-owned voice call snapshot; survives channel switches, tab switches, and backgrounding. */
     var voiceCallSnapshot by mutableStateOf(VoiceCallSnapshot())
         private set
@@ -689,6 +700,7 @@ class SessionController internal constructor(
         invalidateRead(retainPresentation = false)
         clearReportSenderCache()
         closeChannel()
+        resetParityControllers()
         disconnectVoiceCallForSessionBoundary()
         stopAllDocsControllers()
         confidentialBoundaryTracker.clear()
@@ -1632,6 +1644,7 @@ class SessionController internal constructor(
         val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
         val exchangeRetired = retireExchangeState(endedIssuer)
         clearReportSenderCache()
+        resetParityControllers()
         invalidateRead(retainPresentation = false)
         stopAllDocsControllers()
         confidentialBoundaryTracker.clear()
@@ -2317,6 +2330,10 @@ class SessionController internal constructor(
             voluntaryProximityController?.updateStatusNote("")
             loadedWorkspaceKey = nextKey
         }
+        if (nextWorkspace != null && nextWorkspace.state == WorkspaceState.INITIALISED &&
+            nextWorkspace.setup.state == WorkspaceSetupState.READY) {
+            ensureParityControllers(nextWorkspace.organisationId)
+        }
         if (outcome is WorkspaceOutcome.Loaded && matrixSessionExchange.isEnabled &&
             workspace is WorkspaceViewState.Loaded) startWorkspaceMessages(outcome.workspace)
         if (outcome is WorkspaceOutcome.Loaded) {
@@ -2406,7 +2423,7 @@ class SessionController internal constructor(
             snapshot.setup.state != WorkspaceSetupState.READY) return
         val visible = snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels }
         if (visible.none { it == channel && it.kind == ChannelKind.TEXT && it.lifecycle == WorkspaceChannelLifecycle.ACTIVE }) return
-        val scope = ChannelConversationScope.fromChannel(organisationId, channel) ?: return
+        val scope = ChannelConversationScope.fromChannel(organisationId, channel, snapshot.allowLinkPreviews) ?: return
         val boundary = confidentialBoundaryTracker.observeChannelFlag(scope.key, channel.isConfidential)
         val observedAlg = observedChannelAlgorithms[scope.key]
         val unsupportedReason = ConfidentialBoundaryTracker.checkFeatureSupport(
@@ -2506,11 +2523,134 @@ class SessionController internal constructor(
                 if (!conversationFence.isInvalidated) nativeCalls?.coordinator?.revoke()
             },
             onMessagesUpdated = { updatedMessages ->
-                if (!conversationFence.isInvalidated) resolveReportSendersForActiveConversation(updatedMessages)
+                if (!conversationFence.isInvalidated) {
+                    resolveReportSendersForActiveConversation(updatedMessages)
+                    if (scope.isConfidential == false && !confidentialBoundaryTracker.isProtected(scope.key)) {
+                        cachedTimelineMessages[scope.key] = updatedMessages
+                    }
+                }
             },
         )
         activeConversationMatrixSession = conversation to establishedConversationSession
         activeConversation = conversation
+    }
+
+    /** Opens a Direct Message room (`B6`) scoped by `roomId` with `B5` DM attachment support. */
+    fun openDirectRoom(summary: DirectSummary, organisationId: String) {
+        requireMain()
+        if (closed || requestingAccountDeletion || phase !is SessionPhase.SignedIn || member !is MemberState.Loaded) return
+        val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return
+        if (snapshot.organisationId != organisationId || snapshot.state != WorkspaceState.INITIALISED ||
+            snapshot.setup.state != WorkspaceSetupState.READY) return
+        val scope = ChannelConversationScope.fromDirect(organisationId, summary, snapshot.allowLinkPreviews) ?: return
+        closeChannel()
+        val conversationFence = SessionFence()
+        activeSessionFence.registerCancellation { conversationFence.invalidate() }
+        val owner = generation ?: return
+        val ownerSubject = owner.authenticatedSubject()
+        val establishedConversationSession = java.util.concurrent.atomic.AtomicReference<PersistedMatrixSession?>(null)
+        val transport = if (conversationTransportFactory != null) {
+            conversationTransportFactory.invoke(
+                scope,
+                core?.requester,
+                owner,
+                activeMemberOrganisation,
+                ownerSubject,
+                conversationFence,
+            )
+        } else {
+            buildMatrixTransport(
+                scope.organisationId,
+                conversationFence,
+                onConversationSessionEstablished = { established ->
+                    if (!conversationFence.isInvalidated && !owner.isRetired) {
+                        establishedConversationSession.set(established)
+                    }
+                },
+            )?.also { activeMatrixTransport = it }
+        }
+        val ownId = transport?.ownUserId
+            ?: ownerSubject?.let { sub ->
+                val slug = activeMemberOrganisation?.slug?.lowercase()
+                val domain = deployment.coreApiOrigin?.let { MatrixRoomClient.deriveMatrixDomain(it, DevelopmentBuild.loopback) }
+                if (slug != null && domain != null) "@$sub:$slug.$domain" else "@me:kodera.local"
+            }
+            ?: "@me:kodera.local"
+        val conversation = ChannelConversationController(
+            scope = scope,
+            transport = transport,
+            ownUserId = ownId,
+            mainExecutor = main,
+            workerExecutor = workers,
+            fence = conversationFence,
+            initialForeground = _isForeground.value,
+            failedSendStore = failedSendStore,
+            onTransportFailure = { failure ->
+                if (!conversationFence.isInvalidated && failure.reason == MatrixClientError.ACCESS_ENDED) {
+                    clearReportSenderCache()
+                }
+            },
+            onMessagesUpdated = { updatedMessages ->
+                if (!conversationFence.isInvalidated) {
+                    cachedTimelineMessages[scope.key] = updatedMessages
+                }
+            },
+        )
+        activeConversationMatrixSession = conversation to establishedConversationSession
+        activeConversation = conversation
+    }
+
+    private fun ensureParityControllers(organisationId: String) {
+        if (directMessagesController?.organisationId != organisationId) {
+            directMessagesController?.close()
+            runCatching { directOverviewTransport?.close() }
+            directOverviewTransport = null
+            val dmFence = SessionFence()
+            activeSessionFence.registerCancellation { dmFence.invalidate() }
+            directMessagesController = DirectMessagesController(
+                organisationId = organisationId,
+                transportProvider = {
+                    directOverviewTransport ?: buildMatrixTransport(organisationId, dmFence)?.also {
+                        directOverviewTransport = it
+                    }
+                },
+                fetchDirectory = { orgId ->
+                    core?.memberships?.fetch(orgId)
+                        ?: io.kodera.android.client.MembershipsOutcome.Unavailable(
+                            io.kodera.android.client.MembershipsFailure.ServiceUnavailable
+                        )
+                },
+                mainExecutor = main,
+                workerExecutor = workers,
+                fence = dmFence,
+            )
+        }
+        if (productionInviteController == null) {
+            val inviteFence = SessionFence()
+            activeSessionFence.registerCancellation { inviteFence.invalidate() }
+            productionInviteController = ProductionInviteController(
+                clientProvider = { core?.invitations },
+                mainExecutor = main,
+                workerExecutor = workers,
+                fence = inviteFence,
+                onWorkspaceJoined = {
+                    if (!closed && phase is SessionPhase.SignedIn) retryWorkspace()
+                },
+            )
+        }
+    }
+
+    private fun resetParityControllers() {
+        directMessagesController?.close()
+        directMessagesController = null
+        val overview = directOverviewTransport
+        directOverviewTransport = null
+        if (overview != null) {
+            workers.execute { runCatching { overview.close() } }
+        }
+        productionInviteController?.close()
+        productionInviteController = null
+        cachedTimelineMessages.clear()
     }
 
     /** Provisioned call adapters share the selected audio channel's authenticated transport. */
@@ -3766,6 +3906,8 @@ class SessionController internal constructor(
             CoreWorkspaceClient(requester),
             CoreProximityClient(requester),
             PushWakeupCoordinator(requester),
+            CoreInvitationsClient(requester, DevelopmentBuild.loopback),
+            CoreMembershipsClient(requester),
         )
     }
 
@@ -4373,6 +4515,7 @@ class SessionController internal constructor(
         activeVaultOrganisationId = null
         rotateSessionFence()
         clearReportSenderCache()
+        resetParityControllers()
         invalidateRead(retainPresentation = false)
         stopAllDocsControllers()
         confidentialBoundaryTracker.clear()
@@ -4392,6 +4535,8 @@ class SessionController internal constructor(
         val workspace: CoreWorkspaceClient,
         val proximity: CoreProximityClient,
         val pushWakeup: PushWakeupCoordinator,
+        val invitations: CoreInvitationsClient,
+        val memberships: CoreMembershipsClient,
     )
 
     /** IN_PROGRESS has no notice: another sign-in is already open, and its own outcome will speak. */

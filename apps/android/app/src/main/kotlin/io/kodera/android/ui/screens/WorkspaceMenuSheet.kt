@@ -35,6 +35,8 @@ internal fun WorkspaceMenuSheet(
     onOpenProximity: (() -> Unit)?,
     onSignOutWorkspace: (() -> Unit)?,
     onDismiss: () -> Unit,
+    onInviteWorkspace: (() -> Unit)? = null,
+    onOpenWorkspaceSearch: (() -> Unit)? = null,
 ) {
     val palette = LocalKoderaPalette.current
     KSheet(onDismissRequest = onDismiss, title = stringResource(R.string.workspace_menu_title), skipPartiallyExpanded = true) {
@@ -73,6 +75,30 @@ internal fun WorkspaceMenuSheet(
                     onDismiss()
                 },
             )
+            if (onOpenWorkspaceSearch != null) {
+                KListDivider()
+                KSettingsRow(
+                    title = stringResource(R.string.search_workspace_action),
+                    icon = KIconName.Search,
+                    accessory = KSettingsRowAccessory.Chevron,
+                    onClick = {
+                        onOpenWorkspaceSearch()
+                        onDismiss()
+                    },
+                )
+            }
+            if (isWorkspaceLoaded && onInviteWorkspace != null) {
+                KListDivider()
+                KSettingsRow(
+                    title = stringResource(R.string.prod_invite_sheet_title),
+                    icon = KIconName.PersonPlus,
+                    accessory = KSettingsRowAccessory.Chevron,
+                    onClick = {
+                        onInviteWorkspace()
+                        onDismiss()
+                    },
+                )
+            }
             if (onOpenProximity != null) {
                 KListDivider()
                 KSettingsRow(

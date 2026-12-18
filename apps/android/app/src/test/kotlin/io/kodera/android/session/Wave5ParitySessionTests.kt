@@ -125,9 +125,13 @@ class Wave5ParitySessionTests {
     }
 
     @Test
-    fun signedInShellOffersChannelsProximityAndProfileTabsInIosOrder() {
-        assertEquals(listOf(WorkspaceTab.CHANNELS, WorkspaceTab.PROXIMITY, WorkspaceTab.PROFILE), WorkspaceTab.entries.toList())
+    fun signedInShellOffersChannelsMessagesProximityAndProfileTabsInIosOrder() {
+        assertEquals(
+            listOf(WorkspaceTab.CHANNELS, WorkspaceTab.MESSAGES, WorkspaceTab.PROXIMITY, WorkspaceTab.PROFILE),
+            WorkspaceTab.entries.toList(),
+        )
         assertEquals(R.string.workspace_tab_channels, WorkspaceTab.CHANNELS.label)
+        assertEquals(R.string.workspace_tab_messages, WorkspaceTab.MESSAGES.label)
         assertEquals(R.string.workspace_tab_proximity, WorkspaceTab.PROXIMITY.label)
         assertEquals(R.string.workspace_tab_profile, WorkspaceTab.PROFILE.label)
         // The #proximity quick card on the Channels tab says whether presence is on, and whether peers are near.

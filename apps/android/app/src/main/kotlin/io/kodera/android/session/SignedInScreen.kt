@@ -93,6 +93,7 @@ import io.kodera.android.ui.kit.KBannerTone
 import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.client.ChannelPollSession
 import io.kodera.android.client.DocsWorkspaceSession
+import io.kodera.android.client.MatrixTimelineMessage
 import io.kodera.android.client.SoundPreferencesSession
 import io.kodera.android.client.VoiceAudioRoute
 import io.kodera.android.client.VoiceCallDockSession
@@ -103,6 +104,7 @@ import io.kodera.android.client.WorkspaceChannelLifecycle
 import io.kodera.android.client.WorkspacePreferencesSession
 import io.kodera.android.client.WorkspaceSetupState
 import io.kodera.android.client.WorkspaceState
+import io.kodera.android.domain.DirectSummary
 import io.kodera.android.proximity.ProximityVoluntaryCheckInScreen
 import io.kodera.android.proximity.VoluntaryProximitySessionController
 import io.kodera.android.ui.kit.KButton
@@ -115,9 +117,13 @@ import io.kodera.android.ui.kit.KMarkTileSize
 import io.kodera.android.ui.kit.kHitTarget
 import io.kodera.android.ui.screens.ChannelListScreen
 import io.kodera.android.ui.screens.AppearanceSheet
+import io.kodera.android.ui.screens.DirectMessagesScreen
+import io.kodera.android.ui.screens.IncomingInviteSheet
+import io.kodera.android.ui.screens.InviteSheet
 import io.kodera.android.ui.screens.VoiceCallBar
 import io.kodera.android.ui.screens.VoiceCallEndedBanner
 import io.kodera.android.ui.screens.VoiceCallSheet
+import io.kodera.android.ui.screens.WorkspaceSearchSheet
 import io.kodera.android.ui.screens.YouScreen
 import io.kodera.android.ui.screens.nextVoiceAudioRoute
 import io.kodera.android.ui.theme.CielBadgePill
@@ -128,16 +134,17 @@ import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 import kotlinx.coroutines.delay
 
-/** The three destinations of the signed-in workspace shell. */
+/** The four destinations of the signed-in workspace shell. */
 enum class WorkspaceTab(@param:StringRes val label: Int) {
     CHANNELS(R.string.workspace_tab_channels),
+    MESSAGES(R.string.workspace_tab_messages),
     PROXIMITY(R.string.workspace_tab_proximity),
     PROFILE(R.string.workspace_tab_profile),
 }
 
 /**
- * Current member and organisation channels. Once the member and workspace are known, a three-tab shell
- * (Channels, Proximity, Profile); before that, one blocking view with sign-out.
+ * Current member and organisation channels. Once the member and workspace are known, a four-tab shell
+ * (Channels, Messages, Proximity, Profile); before that, one blocking view with sign-out.
  */
 @Composable
 fun SignedInScreen(
@@ -185,6 +192,10 @@ fun SignedInScreen(
     appRouter: AppRouter? = null,
     onRequestAccountDeletion: ((String?, String,
         (SafetyOutcome<AccountDeletionReceipt>) -> Unit) -> Unit)? = null,
+    directMessagesController: DirectMessagesController? = null,
+    onOpenDirectRoom: ((DirectSummary, String) -> Unit)? = null,
+    productionInviteController: ProductionInviteController? = null,
+    cachedSearchMessages: Map<String, List<MatrixTimelineMessage>> = emptyMap(),
 ) {
     val context = LocalContext.current
     val safetyController = SessionController.safetyController(member, workspace)
@@ -209,19 +220,35 @@ fun SignedInScreen(
     }
     LaunchedEffect(activeConversation) {
         router.synchronizeConversation(activeConversation?.scope?.let {
-            AppRoute.Conversation(it.organisationId, it.channelId)
+            AppRoute.Conversation(
+                organisationId = it.organisationId,
+                channelId = it.channelId,
+                focusEventId = router.conversation?.takeIf { prev ->
+                    prev.organisationId == it.organisationId &&
+                        prev.channelId == it.channelId &&
+                        prev.directRoomId == it.directRoomId
+                }?.focusEventId,
+                directRoomId = it.directRoomId,
+            )
         })
     }
     val selectedTab = when (router.selectedTab) {
         AppTab.CHANNELS -> WorkspaceTab.CHANNELS
+        AppTab.MESSAGES -> WorkspaceTab.MESSAGES
         AppTab.AROUND_ME -> WorkspaceTab.PROXIMITY
         AppTab.YOU -> WorkspaceTab.PROFILE
     }
     fun selectTab(tab: WorkspaceTab) = router.select(when (tab) {
         WorkspaceTab.CHANNELS -> AppTab.CHANNELS
+        WorkspaceTab.MESSAGES -> AppTab.MESSAGES
         WorkspaceTab.PROXIMITY -> AppTab.AROUND_ME
         WorkspaceTab.PROFILE -> AppTab.YOU
     })
+    var workspaceSearchOpen by rememberSaveable { mutableStateOf(false) }
+    var activeInviteChannelId by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeInviteChannelName by rememberSaveable { mutableStateOf<String?>(null) }
+    var inviteSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var pendingSearchFocusEventId by rememberSaveable { mutableStateOf<String?>(null) }
     if (router.route == AppRoute.Appearance) {
         AppearanceSheet(onDismissRequest = { router.back(onCloseChannel ?: {}) })
     }
@@ -293,10 +320,24 @@ fun SignedInScreen(
                             ) {
                                 ChannelConversationScreen(
                                     controller = targetConversation,
-                                    onBack = navigateBack,
+                                    onBack = {
+                                        pendingSearchFocusEventId = null
+                                        navigateBack()
+                                    },
                                     confidentialController = activeConfidentialConversation?.takeIf {
                                         it.scope.key == targetConversation.scope.key
                                     },
+                                    focusEventId = pendingSearchFocusEventId
+                                        ?: (router.route as? AppRoute.Conversation)?.focusEventId,
+                                    onInvite = productionInviteController
+                                        ?.takeIf { !targetConversation.scope.isDirectMessage && targetConversation.scope.canInvite }
+                                        ?.let {
+                                            {
+                                                activeInviteChannelId = targetConversation.scope.channelId
+                                                activeInviteChannelName = targetConversation.scope.channelName
+                                                inviteSheetOpen = true
+                                            }
+                                        },
                                 )
                             }
                         }
@@ -364,6 +405,27 @@ fun SignedInScreen(
                                         },
                                         workspaceSignOutNotice = workspaceSignOutNotice,
                                         isChannelConfidentialOrQuarantined = isChannelConfidentialOrQuarantined,
+                                        onInviteWorkspace = productionInviteController
+                                            ?.takeIf { presentation.workspace.snapshot.effectiveCanInvite }
+                                            ?.let {
+                                                {
+                                                    activeInviteChannelId = null
+                                                    activeInviteChannelName = null
+                                                    inviteSheetOpen = true
+                                                }
+                                            },
+                                        onOpenWorkspaceSearch = { workspaceSearchOpen = true },
+                                    )
+                                }
+                                WorkspaceTab.MESSAGES -> tabState.SaveableStateProvider(WorkspaceTab.MESSAGES.name) {
+                                    DirectMessagesScreen(
+                                        controller = directMessagesController,
+                                        actionsEnabled = actionsEnabled,
+                                        onOpenDirect = { summary ->
+                                            onOpenDirectRoom?.invoke(summary, presentation.workspace.snapshot.organisationId)
+                                        },
+                                        onOpenWorkspaceSearch = { workspaceSearchOpen = true },
+                                        modifier = Modifier.widthIn(max = KoderaTokens.Space.shellDocumentMinWidth),
                                     )
                                 }
                                 WorkspaceTab.PROXIMITY -> tabState.SaveableStateProvider(WorkspaceTab.PROXIMITY.name) {
@@ -430,6 +492,61 @@ fun SignedInScreen(
                         WorkspaceNavigationBar(selected = selectedTab, onSelect = ::selectTab)
                     }
                 }
+            }
+            val loadedSnapshot = presentation.workspace.snapshot
+            if (workspaceSearchOpen) {
+                val allChannels = loadedSnapshot.uncategorisedChannels + loadedSnapshot.categories.flatMap { it.channels }
+                WorkspaceSearchSheet(
+                    channels = allChannels,
+                    directs = directMessagesController?.directs.orEmpty(),
+                    cachedMessagesByScope = cachedSearchMessages,
+                    organisationId = loadedSnapshot.organisationId,
+                    onSelectChannel = { channel ->
+                        onOpenChannel?.invoke(channel, loadedSnapshot.organisationId)
+                    },
+                    onSelectDirect = { dm ->
+                        onOpenDirectRoom?.invoke(dm, loadedSnapshot.organisationId)
+                    },
+                    onSelectMessageHit = { hit ->
+                        pendingSearchFocusEventId = hit.message.eventId
+                        when {
+                            hit.channel != null -> onOpenChannel?.invoke(hit.channel, loadedSnapshot.organisationId)
+                            hit.direct != null -> onOpenDirectRoom?.invoke(hit.direct, loadedSnapshot.organisationId)
+                        }
+                    },
+                    onDismiss = { workspaceSearchOpen = false },
+                )
+            }
+            if (inviteSheetOpen && productionInviteController != null) {
+                val targetChannelId = activeInviteChannelId
+                val allowedToInvite = if (targetChannelId != null) {
+                    (loadedSnapshot.uncategorisedChannels + loadedSnapshot.categories.flatMap { it.channels })
+                        .firstOrNull { it.id == targetChannelId }?.effectiveCanInvite == true
+                } else {
+                    loadedSnapshot.effectiveCanInvite
+                }
+                if (allowedToInvite) {
+                    InviteSheet(
+                        organisationId = loadedSnapshot.organisationId,
+                        channelId = targetChannelId,
+                        channelName = activeInviteChannelName,
+                        canInvite = true,
+                        canManageWorkspace = loadedSnapshot.effectiveCanManageWorkspace,
+                        controller = productionInviteController,
+                        onDismiss = { inviteSheetOpen = false },
+                        onCopyText = onCopyInviteText,
+                    )
+                } else {
+                    inviteSheetOpen = false
+                }
+            }
+            val incomingInvite = router.pendingInviteTarget
+            if (incomingInvite != null && productionInviteController != null) {
+                IncomingInviteSheet(
+                    target = incomingInvite,
+                    controller = productionInviteController,
+                    onDismiss = router::dismissPendingInvite,
+                )
             }
         }
     }
@@ -573,6 +690,7 @@ private fun WorkspaceTabIcon(tab: WorkspaceTab) {
     val tint = LocalContentColor.current
     when (tab) {
         WorkspaceTab.CHANNELS -> Text("#", style = NativeTypography.heading, color = tint, modifier = Modifier.clearAndSetSemantics {})
+        WorkspaceTab.MESSAGES -> KIcon(KIconName.Chat, contentDescription = null, size = KIconSize.Lg, tint = tint)
         WorkspaceTab.PROXIMITY -> Icon(painterResource(R.drawable.around_me_antenna), contentDescription = null,
             modifier = Modifier.size(KoderaTokens.Space.s6), tint = tint)
         WorkspaceTab.PROFILE -> Canvas(modifier = Modifier.size(KoderaTokens.Space.s6)) {

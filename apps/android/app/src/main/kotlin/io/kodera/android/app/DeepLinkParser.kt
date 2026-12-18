@@ -24,9 +24,17 @@ sealed interface DeepLinkOutcome {
 }
 
 sealed interface DeepLinkTarget : DeepLinkOutcome {
-    val organisationSlug: String
+    val organisationSlug: String?
     data class Channel(override val organisationSlug: String, val channelId: String, val eventId: String?) : DeepLinkTarget
     data class JoinWorkspace(override val organisationSlug: String) : DeepLinkTarget
+    data class WorkspaceInvite(val code: String) : DeepLinkTarget {
+        override val organisationSlug: String? = null
+    }
+    data class OrgInvitation(
+        val organisationId: String,
+        override val organisationSlug: String,
+        val token: String,
+    ) : DeepLinkTarget
 }
 
 /** A navigation request only: it carries no issuer, origin, credentials or membership authority. */
@@ -47,6 +55,32 @@ object DeepLinkParser {
         val decodedQuery = uri.rawQuery?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() ?: return null }
         if (decodedQuery?.any { it.code < 32 || it.code >= 127 || it == '\\' } == true) return null
         val parts = path.split('/')
+        // Workspace invite code via `/join#<code>` (matching Web `joinRoute`).
+        if (parts.size == 2 && parts[0].isEmpty() && parts[1] == "join") {
+            val rawCode = uri.rawFragment
+            if (rawCode == null || uri.rawQuery != null || !validInviteCode(rawCode)) return null
+            return DeepLinkTarget.WorkspaceInvite(rawCode)
+        }
+        // Workspace invite code via `/invite/<code>`.
+        if (parts.size == 3 && parts[0].isEmpty() && parts[1] == "invite") {
+            if (!validInviteCode(parts[2]) || uri.rawQuery != null || uri.rawFragment != null) return null
+            return DeepLinkTarget.WorkspaceInvite(parts[2])
+        }
+        // Organisation email invitation via `/invitations/accept/<organisationId>/<slug>#<token>` or `?token=<token>`.
+        if (parts.size == 5 && parts[0].isEmpty() && parts[1] == "invitations" && parts[2] == "accept") {
+            val orgId = parts[3]
+            val slug = parts[4]
+            if (!TrustPolicy.canonicalNonNilUUID(orgId) || !TrustPolicy.canonicalSlug(slug)) return null
+            val token = when {
+                uri.rawFragment != null && uri.rawQuery == null -> uri.rawFragment
+                uri.rawQuery != null && uri.rawFragment == null && uri.rawQuery.startsWith("token=") &&
+                    '&' !in uri.rawQuery && '+' !in uri.rawQuery ->
+                    runCatching { URLDecoder.decode(uri.rawQuery.removePrefix("token="), "UTF-8") }.getOrNull()
+                else -> null
+            } ?: return null
+            if (!validOrgInviteToken(token)) return null
+            return DeepLinkTarget.OrgInvitation(orgId, slug, token)
+        }
         if (parts.size == 3 && parts[0].isEmpty() && parts[1] == "join") {
             if (!TrustPolicy.canonicalSlug(parts[2]) || uri.rawQuery != null || uri.rawFragment != null) return null
             return DeepLinkTarget.JoinWorkspace(parts[2])
@@ -78,18 +112,30 @@ object DeepLinkParser {
 
     fun validEventId(value: String): Boolean = value.length in 2..255 && value.first() == '$' &&
         value.drop(1).all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "_-.~:+/=" }
+
+    fun validInviteCode(value: String): Boolean = value.length in 8..128 &&
+        value.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
+
+    fun validOrgInviteToken(value: String): Boolean = value.length in 32..256 &&
+        value.all { it.code in 0x21..0x7E && it != '\\' }
 }
 
 sealed interface AppRoute {
     data object ChannelList : AppRoute
-    data class Conversation(val organisationId: String, val channelId: String, val focusEventId: String? = null) : AppRoute
+    data object Messages : AppRoute
+    data class Conversation(
+        val organisationId: String,
+        val channelId: String,
+        val focusEventId: String? = null,
+        val directRoomId: String? = null,
+    ) : AppRoute
     data object AroundMe : AppRoute
     data object You : AppRoute
     data object Appearance : AppRoute
     data object Diagnostics : AppRoute
 }
 
-enum class AppTab { CHANNELS, AROUND_ME, YOU }
+enum class AppTab { CHANNELS, MESSAGES, AROUND_ME, YOU }
 
 /** Signed-in navigation only. Authentication is rendered by the Activity outside this router. */
 class AppRouter {
@@ -100,6 +146,8 @@ class AppRouter {
     private var youRoute by mutableStateOf<AppRoute>(AppRoute.You)
     var pendingDeepLink by mutableStateOf<PendingDeepLink?>(null)
         private set
+    var pendingInviteTarget by mutableStateOf<DeepLinkTarget?>(null)
+        private set
     var otherWorkspaceNotice by mutableStateOf(false)
         private set
     var unsupportedNotice by mutableStateOf(false)
@@ -108,7 +156,8 @@ class AppRouter {
     private var organisationId: String? = null
 
     val route: AppRoute get() = when (selectedTab) {
-        AppTab.CHANNELS -> conversation ?: AppRoute.ChannelList
+        AppTab.CHANNELS -> conversation?.takeIf { it.directRoomId == null } ?: AppRoute.ChannelList
+        AppTab.MESSAGES -> conversation?.takeIf { it.directRoomId != null } ?: AppRoute.Messages
         AppTab.AROUND_ME -> AppRoute.AroundMe
         AppTab.YOU -> youRoute
     }
@@ -116,17 +165,23 @@ class AppRouter {
 
     fun dismissDeepLinkNotice() { otherWorkspaceNotice = false; unsupportedNotice = false }
 
+    fun dismissPendingInvite() { pendingInviteTarget = null }
+
     fun select(tab: AppTab) { dismissDeepLinkNotice(); selectedTab = tab }
 
     fun openConversation(target: AppRoute.Conversation) {
         dismissDeepLinkNotice()
         conversation = target
-        selectedTab = AppTab.CHANNELS
+        selectedTab = if (target.directRoomId != null) AppTab.MESSAGES else AppTab.CHANNELS
     }
 
     fun synchronizeConversation(target: AppRoute.Conversation?) {
         if (target == null) conversation = null
-        else if (conversation?.let { it.organisationId == target.organisationId && it.channelId == target.channelId } != true) {
+        else if (conversation?.let {
+                it.organisationId == target.organisationId &&
+                    it.channelId == target.channelId &&
+                    it.directRoomId == target.directRoomId
+            } != true) {
             openConversation(target)
         }
     }
@@ -156,6 +211,7 @@ class AppRouter {
         if (clearPending) {
             dismissDeepLinkNotice()
             pendingDeepLink = null
+            pendingInviteTarget = null
         } else {
             otherWorkspaceNotice = false
         }
@@ -206,6 +262,12 @@ class AppRouter {
     fun consume(workspace: WorkspaceViewState, trustedSlug: String?,
                 openChannel: (WorkspaceChannel, String) -> Boolean) {
         val target = pendingDeepLink?.target ?: return
+        if (target is DeepLinkTarget.WorkspaceInvite || target is DeepLinkTarget.OrgInvitation) {
+            pendingDeepLink = null
+            dismissDeepLinkNotice()
+            pendingInviteTarget = target
+            return
+        }
         val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return
         if (snapshot.state != WorkspaceState.INITIALISED || snapshot.setup.state != WorkspaceSetupState.READY ||
             trustedSlug == null) return
@@ -230,16 +292,34 @@ class AppRouter {
         val Saver = listSaver<AppRouter, String>(
             save = { router ->
                 val target = router.pendingDeepLink?.target
+                val inviteKind = when (target) {
+                    is DeepLinkTarget.WorkspaceInvite -> "ws-invite"
+                    is DeepLinkTarget.OrgInvitation -> "org-invite"
+                    else -> ""
+                }
+                val inviteSecret = when (target) {
+                    is DeepLinkTarget.WorkspaceInvite -> target.code
+                    is DeepLinkTarget.OrgInvitation -> "${target.organisationId}|${target.token}"
+                    else -> ""
+                }
                 listOf(router.selectedTab.name, router.conversation?.organisationId.orEmpty(),
                     router.conversation?.channelId.orEmpty(), router.conversation?.focusEventId.orEmpty(),
                     when (router.youRoute) { AppRoute.Diagnostics -> "diagnostics"; AppRoute.Appearance -> "appearance"; else -> "you" },
                     router.fenceId.orEmpty(), router.organisationId.orEmpty(), router.otherWorkspaceNotice.toString(),
                     target?.organisationSlug.orEmpty(), (target as? DeepLinkTarget.Channel)?.channelId.orEmpty(),
-                    (target as? DeepLinkTarget.Channel)?.eventId.orEmpty(), router.unsupportedNotice.toString())
+                    (target as? DeepLinkTarget.Channel)?.eventId.orEmpty(), router.unsupportedNotice.toString(),
+                    router.conversation?.directRoomId.orEmpty(), inviteKind, inviteSecret)
             },
             restore = { saved -> AppRouter().apply {
                 selectedTab = AppTab.valueOf(saved[0])
-                if (saved[1].isNotEmpty()) conversation = AppRoute.Conversation(saved[1], saved[2], saved[3].ifEmpty { null })
+                if (saved[1].isNotEmpty()) {
+                    conversation = AppRoute.Conversation(
+                        organisationId = saved[1],
+                        channelId = saved[2],
+                        focusEventId = saved[3].ifEmpty { null },
+                        directRoomId = saved.getOrNull(12).orEmpty().ifEmpty { null },
+                    )
+                }
                 youRoute = when (saved[4]) {
                     "diagnostics" -> if (DeveloperDiagnostics.available) AppRoute.Diagnostics else AppRoute.You
                     "appearance" -> AppRoute.Appearance
@@ -249,8 +329,21 @@ class AppRouter {
                 organisationId = saved[6].ifEmpty { null }
                 otherWorkspaceNotice = saved[7].toBoolean()
                 unsupportedNotice = saved.getOrNull(11).toBoolean()
-                if (saved[8].isNotEmpty()) pendingDeepLink = PendingDeepLink(if (saved[9].isEmpty())
-                    DeepLinkTarget.JoinWorkspace(saved[8]) else DeepLinkTarget.Channel(saved[8], saved[9], saved[10].ifEmpty { null }))
+                val inviteKind = saved.getOrNull(13).orEmpty()
+                val inviteSecret = saved.getOrNull(14).orEmpty()
+                if (inviteKind == "ws-invite" && inviteSecret.isNotEmpty()) {
+                    pendingDeepLink = PendingDeepLink(DeepLinkTarget.WorkspaceInvite(inviteSecret))
+                } else if (inviteKind == "org-invite" && '|' in inviteSecret && saved[8].isNotEmpty()) {
+                    val parts = inviteSecret.split('|', limit = 2)
+                    if (parts.size == 2) {
+                        pendingDeepLink = PendingDeepLink(DeepLinkTarget.OrgInvitation(parts[0], saved[8], parts[1]))
+                    }
+                } else if (saved[8].isNotEmpty()) {
+                    pendingDeepLink = PendingDeepLink(
+                        if (saved[9].isEmpty()) DeepLinkTarget.JoinWorkspace(saved[8])
+                        else DeepLinkTarget.Channel(saved[8], saved[9], saved[10].ifEmpty { null })
+                    )
+                }
             } },
         )
     }

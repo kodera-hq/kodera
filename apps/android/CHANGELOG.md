@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add Android mobile parity for server-computed workspace/channel capabilities, ordinary attachment preview/download/save/cancel and DM uploads, Direct Messages with a dedicated Messages tab (pending DM invitations accept/decline and member picker), in-conversation and local workspace message search, and production server-issued workspace and email invitations with incoming invite deep-link confirmation.
 - Add feature-gated confidential channel device management, 8x4 security code verification with screenshot protection, local Ed25519 verification bundle checks, durable peer trust pinning, and rekey remediation on Android (disabled in release builds).
 - Join ordinary voice channels directly from Channels with a persistent voice bar across tabs and open conversations, a call details sheet with live speakers and audio output switching (speaker, earpiece, Bluetooth, headset), pause-and-resume during phone calls, and fail-closed protection on confidential voice channels.
 - Resolve active workspace message authors in memory so the Report message action appears in channel conversations for reportable members, while staying hidden when a sender cannot be verified.

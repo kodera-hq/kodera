@@ -120,7 +120,12 @@ import io.kodera.android.domain.AttachmentMetadataRef
 import io.kodera.android.domain.AttachmentMimeType
 import io.kodera.android.domain.ChannelKind
 import io.kodera.android.domain.ChannelRoomState
+import io.kodera.android.domain.DirectConversations
+import io.kodera.android.domain.DirectSummary
+import io.kodera.android.domain.MessageSearchMatcher
+import io.kodera.android.domain.MessageSearchResult
 import io.kodera.android.domain.ReactionKeyValidator
+import io.kodera.android.domain.SearchableMessage
 import io.kodera.android.domain.TrustPolicy
 import io.kodera.android.domain.UuidV7Identifier
 import io.kodera.android.ui.kit.KAvatar
@@ -138,10 +143,13 @@ import io.kodera.android.ui.kit.KSkeleton
 import io.kodera.android.ui.kit.KToast
 import io.kodera.android.ui.kit.kFormatBadgeCount
 import io.kodera.android.ui.kit.kHitTarget
+import io.kodera.android.ui.screens.AttachmentPreviewSheet
+import io.kodera.android.ui.screens.AttachmentPreviewState
 import io.kodera.android.ui.screens.ConversationDayBucket
 import io.kodera.android.ui.screens.ConversationJumpState
 import io.kodera.android.ui.screens.ConversationTimelineItem
 import io.kodera.android.ui.screens.MessageActionSheet
+import io.kodera.android.ui.kit.KTextField
 import io.kodera.android.ui.screens.acknowledgedKeys
 import io.kodera.android.ui.screens.appendedAcknowledgedCount
 import io.kodera.android.ui.screens.buildConversationTimelineItems
@@ -177,11 +185,19 @@ data class ChannelConversationScope(
     val kind: ChannelKind,
     val roomState: ChannelRoomState,
     val isConfidential: Boolean? = null,
+    val directRoomId: String? = null,
+    val canInvite: Boolean = false,
+    val allowLinkPreviews: Boolean = false,
 ) {
-    val key: String get() = "$organisationId:$channelId"
+    val isDirectMessage: Boolean get() = directRoomId != null
+    val key: String get() = if (directRoomId != null) "$organisationId:dm:$directRoomId" else "$organisationId:$channelId"
 
     companion object {
-        fun fromChannel(organisationId: String, channel: WorkspaceChannel): ChannelConversationScope? {
+        fun fromChannel(
+            organisationId: String,
+            channel: WorkspaceChannel,
+            allowLinkPreviews: Boolean = false,
+        ): ChannelConversationScope? {
             if (!TrustPolicy.canonicalNonNilUUID(organisationId) ||
                 !TrustPolicy.canonicalNonNilUUID(channel.id) ||
                 channel.lifecycle != WorkspaceChannelLifecycle.ACTIVE
@@ -196,6 +212,33 @@ data class ChannelConversationScope(
                 kind = channel.kind,
                 roomState = channel.roomState,
                 isConfidential = channel.isConfidential,
+                directRoomId = null,
+                canInvite = channel.effectiveCanInvite,
+                allowLinkPreviews = allowLinkPreviews,
+            )
+        }
+
+        fun fromDirect(
+            organisationId: String,
+            summary: DirectSummary,
+            allowLinkPreviews: Boolean = false,
+        ): ChannelConversationScope? {
+            if (!TrustPolicy.canonicalNonNilUUID(organisationId) ||
+                !DirectConversations.isMatrixRoomId(summary.roomId)
+            ) {
+                return null
+            }
+            return ChannelConversationScope(
+                organisationId = organisationId,
+                channelId = summary.roomId,
+                channelName = summary.name,
+                channelTopic = "",
+                kind = ChannelKind.TEXT,
+                roomState = ChannelRoomState.READY,
+                isConfidential = false,
+                directRoomId = summary.roomId,
+                canInvite = false,
+                allowLinkPreviews = allowLinkPreviews,
             )
         }
     }
@@ -300,6 +343,8 @@ class ChannelConversationController internal constructor(
     var activeReplyTarget by mutableStateOf<MatrixTimelineMessage?>(null)
         private set
     var stagedAttachments by mutableStateOf<List<AttachmentUploadPayload>>(emptyList())
+        private set
+    var attachmentPreviewState by mutableStateOf<AttachmentPreviewState?>(null)
         private set
     @get:StringRes
     var syncStatusRes by mutableStateOf<Int?>(if (transport == null) R.string.conversation_load_error else R.string.conversation_status_connecting)
@@ -491,6 +536,66 @@ class ChannelConversationController internal constructor(
         }
     }
 
+    /** Resolves and downloads an ordinary attachment with bounded bytes for native in-app preview (`B5`). */
+    fun openAttachmentPreview(ref: AttachmentMetadataRef) {
+        if (isCleared || isConfidential != false || isQuarantined) return
+        val activeTransport = transport
+        if (activeTransport == null) {
+            attachmentPreviewState = AttachmentPreviewState.Failed(ref)
+            return
+        }
+        attachmentPreviewState = AttachmentPreviewState.Loading(ref)
+        workerExecutor.execute {
+            if (isCleared) return@execute
+            val result = runCatching {
+                val metadata = activeTransport.resolveAttachmentDownload(scope.organisationId, ref.id)
+                val bytes = activeTransport.downloadAttachmentBytes(metadata.downloadUrl)
+                metadata to bytes
+            }
+            mainExecutor.execute {
+                if (isCleared) return@execute
+                if (attachmentPreviewState?.attachment?.id != ref.id) return@execute
+                attachmentPreviewState = result.fold(
+                    onSuccess = { (meta, bytes) -> AttachmentPreviewState.Ready(ref, meta, bytes) },
+                    onFailure = { AttachmentPreviewState.Failed(ref) },
+                )
+            }
+        }
+    }
+
+    fun retryAttachmentPreview() {
+        val current = attachmentPreviewState?.attachment ?: return
+        openAttachmentPreview(current)
+    }
+
+    fun dismissAttachmentPreview() {
+        attachmentPreviewState = null
+    }
+
+    /** Cancels a pending uploaded attachment on Core (`DELETE .../attachments/{id}`). */
+    fun cancelPendingAttachmentUpload(attachmentId: String) {
+        if (isCleared) return
+        val activeTransport = transport ?: return
+        workerExecutor.execute {
+            if (isCleared) return@execute
+            runCatching { activeTransport.cancelAttachmentUpload(scope.organisationId, attachmentId) }
+        }
+    }
+
+    /** Client-side search over loaded messages (`B7`), strictly local-only. */
+    fun searchLoadedMessages(query: String): MessageSearchResult<MatrixTimelineMessage> =
+        MessageSearchMatcher.searchMessages(messages, query) { msg ->
+            SearchableMessage(
+                key = msg.key,
+                eventId = msg.eventId,
+                senderDisplayName = msg.senderDisplayName,
+                body = msg.body,
+                attachmentFilenames = msg.attachments.map { it.filename },
+                originServerTs = msg.originServerTs,
+                isRedacted = msg.isRedacted,
+            )
+        }
+
     fun bootstrap() = bootstrap(asMember = false)
 
     /**
@@ -529,7 +634,14 @@ class ChannelConversationController internal constructor(
                 return@execute
             }
             val result = runCatching {
-                transportCall(activeTransport, asMember) { activeTransport.bootstrapRoom(scope.organisationId, scope.channelId, null) }
+                transportCall(activeTransport, asMember) {
+                    val directRoom = scope.directRoomId
+                    if (directRoom != null) {
+                        activeTransport.bootstrapDirectRoom(scope.organisationId, directRoom, null)
+                    } else {
+                        activeTransport.bootstrapRoom(scope.organisationId, scope.channelId, null)
+                    }
+                }
             }
             mainExecutor.execute {
                 val (wasCleared, shouldCatchUpAfterSso) = synchronized(lock) {
@@ -794,6 +906,8 @@ class ChannelConversationController internal constructor(
 
     fun deleteFailedMessage(transactionId: String): Boolean {
         if (isCleared || messages.none { it.transactionId == transactionId && it.deliveryStatus == MatrixDeliveryStatus.FAILED }) return false
+        val failedEntry = storedOutbounds().firstOrNull { it.message.transactionId == transactionId }
+        failedEntry?.uploadedRefs?.forEach { ref -> cancelPendingAttachmentUpload(ref.id) }
         failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
         messages = synchronized(lock) {
             reducer.removeFailedOptimisticSend(transactionId)
@@ -908,6 +1022,7 @@ class ChannelConversationController internal constructor(
         composerText = ""
         activeReplyTarget = null
         stagedAttachments = emptyList()
+        attachmentPreviewState = null
     }
 
     private fun dispatchOutbound(
@@ -938,7 +1053,12 @@ class ChannelConversationController internal constructor(
                 while (remaining.isNotEmpty()) {
                     fence.checkActive()
                     val next = remaining[0]
-                    completedRefs.add(activeTransport.uploadAttachment(scope.organisationId, scope.channelId, next))
+                    val uploaded = if (scope.directRoomId != null) {
+                        activeTransport.uploadRoomAttachment(scope.organisationId, currentRoom, next)
+                    } else {
+                        activeTransport.uploadAttachment(scope.organisationId, scope.channelId, next)
+                    }
+                    completedRefs.add(uploaded)
                     remaining.removeAt(0)
                 }
                 fence.checkActive()
@@ -1066,6 +1186,8 @@ fun ChannelConversationScreen(
     controller: ChannelConversationController,
     onBack: () -> Unit,
     confidentialController: ConfidentialConversationController? = null,
+    focusEventId: String? = null,
+    onInvite: (() -> Unit)? = null,
 ) {
     if (confidentialController != null) {
         ConfidentialConversationScreen(
@@ -1182,6 +1304,30 @@ fun ChannelConversationScreen(
     }
 
     var actionMessageKey by rememberSaveable(scopeKey) { mutableStateOf<String?>(null) }
+    var searchOpen by rememberSaveable(scopeKey) { mutableStateOf(false) }
+    var searchQuery by rememberSaveable(scopeKey) { mutableStateOf("") }
+    var highlightedEventId by remember(scopeKey) { mutableStateOf<String?>(focusEventId) }
+    val searchResult = remember(messages, searchQuery, searchOpen) {
+        if (searchOpen) controller.searchLoadedMessages(searchQuery) else MessageSearchResult(emptyList(), false)
+    }
+    LaunchedEffect(highlightedEventId, timelineItems) {
+        val targetId = highlightedEventId ?: return@LaunchedEffect
+        val idx = timelineItems.indexOfFirst { item ->
+            item is ConversationTimelineItem.Message && item.message.eventId == targetId
+        }
+        if (idx >= 0) {
+            if (reduceMotion) listState.scrollToItem(idx) else listState.animateScrollToItem(idx)
+            delay(2_500L)
+            if (highlightedEventId == targetId) highlightedEventId = null
+        }
+    }
+    controller.attachmentPreviewState?.let { previewState ->
+        AttachmentPreviewSheet(
+            state = previewState,
+            onRetry = controller::retryAttachmentPreview,
+            onDismiss = controller::dismissAttachmentPreview,
+        )
+    }
     var showCopied by remember(controller) { mutableStateOf(false) }
     val accessibility = LocalAccessibilityManager.current
     LaunchedEffect(showCopied) {
@@ -1237,7 +1383,25 @@ fun ChannelConversationScreen(
             ConversationTopBar(
                 controller = controller,
                 onBack = onBack,
+                searchOpen = searchOpen,
+                onToggleSearch = {
+                    searchOpen = !searchOpen
+                    if (!searchOpen) searchQuery = ""
+                },
+                onInvite = onInvite?.takeIf { !controller.scope.isDirectMessage && controller.scope.canInvite },
             )
+            if (searchOpen) {
+                ConversationSearchPanel(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    result = searchResult,
+                    onSelectResult = { target ->
+                        highlightedEventId = target.eventId
+                        searchOpen = false
+                        searchQuery = ""
+                    },
+                )
+            }
             HorizontalDivider(thickness = KoderaTokens.Mobile.Border.hairline, color = palette.borderSoft)
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -1264,7 +1428,13 @@ fun ChannelConversationScreen(
                             )
                         }
                         ConversationTimelineState.EMPTY -> item(key = "state:empty") {
-                            KEmptyState(icon = KIconName.Chat, title = stringResource(R.string.conversation_empty_timeline))
+                            KEmptyState(
+                                icon = KIconName.Chat,
+                                title = stringResource(
+                                    if (controller.scope.isDirectMessage) R.string.direct_messages_empty_timeline
+                                    else R.string.conversation_empty_timeline
+                                ),
+                            )
                         }
                         ConversationTimelineState.UNAVAILABLE, ConversationTimelineState.MESSAGES -> Unit
                     }
@@ -1281,11 +1451,13 @@ fun ChannelConversationScreen(
                             ConversationMessageItem(
                                 message = message,
                                 isGroupedContinuation = item.isGroupedContinuation,
+                                isHighlighted = highlightedEventId != null && message.eventId == highlightedEventId,
                                 canRetrySend = canRetrySend,
                                 canReact = canWriteInChannel && ChannelConversationController.canReact(message),
                                 zoneId = currentZoneId,
                                 failedSendHintRes = controller.failedSendHintRes,
                                 onDeleteSend = controller::deleteFailedMessage,
+                                onOpenAttachment = controller::openAttachmentPreview,
                                 onReply = {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     controller.selectReplyTarget(message)
@@ -1366,6 +1538,9 @@ fun ChannelConversationScreen(
 private fun ConversationTopBar(
     controller: ChannelConversationController,
     onBack: () -> Unit,
+    searchOpen: Boolean = false,
+    onToggleSearch: () -> Unit = {},
+    onInvite: (() -> Unit)? = null,
 ) {
     val palette = LocalKoderaPalette.current
     val scope = controller.scope
@@ -1384,22 +1559,27 @@ private fun ConversationTopBar(
             controller.messagesNotice != MatrixClientError.ACCESS_ENDED
         val showOpenMessagesButton = showHeaderAction &&
             controller.messagesNotice == MatrixClientError.OPEN_MESSAGES_REQUIRED
+        val showSearchButton = showHeaderAction && !showOpenMessagesButton && (controller.messages.isNotEmpty() || searchOpen)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
         ) {
             KIconButton(KIconName.Back, stringResource(R.string.conversation_back), onBack)
-            KIcon(
-                icon = if (scope.kind == ChannelKind.AUDIO) KIconName.Speaker else KIconName.Hash,
-                contentDescription = null, size = KIconSize.Sm, tint = palette.ink3,
-            )
+            if (scope.isDirectMessage) {
+                KAvatar(name = scope.channelName, identity = scope.directRoomId ?: scope.channelId, size = KAvatarSize.Sm, decorative = true)
+            } else {
+                KIcon(
+                    icon = if (scope.kind == ChannelKind.AUDIO) KIconName.Speaker else KIconName.Hash,
+                    contentDescription = null, size = KIconSize.Sm, tint = palette.ink3,
+                )
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     scope.channelName, style = NativeTypography.mobile.headline, color = palette.ink,
                     modifier = Modifier.semantics { heading() },
                     maxLines = if (largeText) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis,
                 )
-                if (!largeText && scope.channelTopic.isNotEmpty()) {
+                if (!largeText && !scope.isDirectMessage && scope.channelTopic.isNotEmpty()) {
                     val expandable = topicTruncated || isTopicExpanded
                     Text(
                         scope.channelTopic,
@@ -1423,6 +1603,21 @@ private fun ConversationTopBar(
                         onTextLayout = { if (!isTopicExpanded) topicTruncated = it.hasVisualOverflow },
                     )
                 }
+            }
+            if (showSearchButton) {
+                KIconButton(
+                    icon = KIconName.Search,
+                    contentDescription = stringResource(R.string.search_conversation_action),
+                    onClick = onToggleSearch,
+                    selected = searchOpen,
+                )
+            }
+            if (onInvite != null) {
+                KIconButton(
+                    icon = KIconName.PersonPlus,
+                    contentDescription = stringResource(R.string.prod_invite_action),
+                    onClick = onInvite,
+                )
             }
             if (showHeaderAction && !(largeText && showOpenMessagesButton)) {
                 if (showOpenMessagesButton) {
@@ -1483,6 +1678,95 @@ private fun ConversationTopBar(
                     .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2)
                     .semantics { liveRegion = LiveRegionMode.Polite },
             )
+        }
+    }
+}
+
+@Composable
+private fun ConversationSearchPanel(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    result: MessageSearchResult<MatrixTimelineMessage>,
+    onSelectResult: (MatrixTimelineMessage) -> Unit,
+) {
+    val palette = LocalKoderaPalette.current
+    val terms = remember(query) { MessageSearchMatcher.queryTerms(query) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface)
+            .padding(horizontal = KoderaTokens.Space.s4, vertical = KoderaTokens.Space.s2),
+        verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+    ) {
+        KTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            placeholder = stringResource(R.string.search_conversation_placeholder),
+            contentDescription = stringResource(R.string.search_conversation_placeholder),
+            clearContentDescription = stringResource(R.string.input_clear),
+            onClear = { onQueryChange("") },
+        )
+        if (terms.isEmpty()) {
+            if (query.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.search_min_query_hint),
+                    style = NativeTypography.mobile.caption,
+                    color = palette.ink3,
+                )
+            }
+        } else if (result.messages.isEmpty()) {
+            Text(
+                text = stringResource(R.string.search_no_results),
+                style = NativeTypography.mobile.footnote,
+                color = palette.ink2,
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 220.dp),
+                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
+            ) {
+                items(result.messages, key = { "search:${it.key}" }) { match ->
+                    val excerptSource = match.body.ifBlank {
+                        match.attachments.joinToString(", ") { it.filename }
+                    }
+                    val shape = RoundedCornerShape(KoderaTokens.Radius.sm)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(palette.muted)
+                            .clickable(role = Role.Button) { onSelectResult(match) }
+                            .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
+                        verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1 / 2),
+                    ) {
+                        Text(
+                            text = match.senderDisplayName,
+                            style = NativeTypography.mobile.caption,
+                            color = palette.accentInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = MessageSearchMatcher.excerptOf(excerptSource),
+                            style = NativeTypography.mobile.footnote,
+                            color = palette.ink,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (result.more) {
+                    item(key = "search:more") {
+                        Text(
+                            text = stringResource(R.string.search_more_results),
+                            style = NativeTypography.mobile.caption,
+                            color = palette.ink3,
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -1610,11 +1894,13 @@ internal fun Modifier.failedMessageRetry(
 private fun ConversationMessageItem(
     message: MatrixTimelineMessage,
     isGroupedContinuation: Boolean,
+    isHighlighted: Boolean = false,
     zoneId: ZoneId,
     canReact: Boolean,
     canRetrySend: Boolean,
     failedSendHintRes: Int?,
     onDeleteSend: (String) -> Boolean,
+    onOpenAttachment: (AttachmentMetadataRef) -> Unit = {},
     onReply: () -> Unit,
     onOpenActions: () -> Unit,
     onSelectEmoji: (String) -> Unit,
@@ -1661,6 +1947,14 @@ private fun ConversationMessageItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(
+                if (isHighlighted) {
+                    Modifier
+                        .clip(RoundedCornerShape(KoderaTokens.Radius.md))
+                        .background(palette.accentSoft)
+                        .padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1)
+                } else Modifier
+            )
             .offset { IntOffset(renderedOffsetPx.roundToInt(), 0) }
             .pointerInput(message.key, canReply) {
                 if (canReply) {
@@ -1759,12 +2053,17 @@ private fun ConversationMessageItem(
                         Text(text = message.body, style = NativeTypography.body, color = palette.ink)
                     }
                     if (message.attachments.isNotEmpty()) {
+                        val openAttachmentLabel = stringResource(R.string.attachment_preview_open)
                         Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1)) {
                             for (ref in message.attachments) {
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(KoderaTokens.Radius.sm))
                                         .background(palette.muted)
+                                        .clickable(
+                                            role = Role.Button,
+                                            onClickLabel = openAttachmentLabel,
+                                        ) { onOpenAttachment(ref) }
                                         .padding(horizontal = KoderaTokens.Space.s3, vertical = KoderaTokens.Space.s2),
                                 ) {
                                     Text(
