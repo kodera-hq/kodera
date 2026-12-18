@@ -262,17 +262,25 @@ class LiveKitMediaEngine(
                 val published = local.setCameraEnabled(true)
                 if (published) {
                     val activeTrack = local.getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
-                    if (activeTrack != null) {
-                        typed.retainedLocalCameraTrack = activeTrack
-                        if (activeTrack.options.position != targetPosition && hasLensForPosition(targetPosition)) {
+                    if (activeTrack == null) {
+                        stopAndUnpublishLocalCamera(typed)
+                        emitVideoFeeds(typed, typed.callbacks)
+                        return@runBlocking false
+                    }
+                    typed.retainedLocalCameraTrack = activeTrack
+                    val facingConfirmed = confirmInitialCameraPosition(
+                        actualPosition = activeTrack.options.position,
+                        targetPosition = targetPosition,
+                        hasTargetLens = hasLensForPosition(targetPosition),
+                        switchAndAwait = {
                             runCatching { activeTrack.switchCamera(position = targetPosition) }
-                            val confirmedPosition = awaitCameraPosition(typed, activeTrack, targetPosition)
-                            if (confirmedPosition != targetPosition) {
-                                stopAndUnpublishLocalCamera(typed)
-                                emitVideoFeeds(typed, typed.callbacks)
-                                return@runBlocking false
-                            }
-                        }
+                            awaitCameraPosition(typed, activeTrack, targetPosition)
+                        },
+                    )
+                    if (!facingConfirmed) {
+                        stopAndUnpublishLocalCamera(typed)
+                        emitVideoFeeds(typed, typed.callbacks)
+                        return@runBlocking false
                     }
                 }
                 emitVideoFeeds(typed, typed.callbacks)
@@ -766,6 +774,17 @@ class LiveKitMediaEngine(
                     runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
                 }
             }
+        }
+
+        internal inline fun confirmInitialCameraPosition(
+            actualPosition: CameraPosition?,
+            targetPosition: CameraPosition,
+            hasTargetLens: Boolean,
+            switchAndAwait: () -> CameraPosition?,
+        ): Boolean {
+            if (actualPosition == targetPosition) return true
+            if (!hasTargetLens) return false
+            return switchAndAwait() == targetPosition
         }
 
         internal fun classifyCameraError(failure: Throwable): VoiceCameraException {

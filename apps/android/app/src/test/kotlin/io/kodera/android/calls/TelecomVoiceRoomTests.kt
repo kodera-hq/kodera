@@ -725,4 +725,64 @@ class TelecomVoiceRoomTests {
         failDowngrade.set(false)
         bridge.endVoiceRoomCall("timeout-fgs-call")
     }
+
+    @Test
+    fun initialCameraPositionFailsClosedWhenRequestedLensUnavailableOrUnconfirmed() {
+        var switchCalls = 0
+        // Rear-only device falls back to BACK when FRONT is requested: must fail closed without switching.
+        assertFalse(
+            LiveKitMediaEngine.confirmInitialCameraPosition(
+                actualPosition = io.livekit.android.room.track.CameraPosition.BACK,
+                targetPosition = io.livekit.android.room.track.CameraPosition.FRONT,
+                hasTargetLens = false,
+                switchAndAwait = {
+                    switchCalls += 1
+                    io.livekit.android.room.track.CameraPosition.FRONT
+                },
+            ),
+        )
+        assertEquals(0, switchCalls)
+
+        // Lens present, switch fails to confirm -> fail closed.
+        assertFalse(
+            LiveKitMediaEngine.confirmInitialCameraPosition(
+                actualPosition = io.livekit.android.room.track.CameraPosition.BACK,
+                targetPosition = io.livekit.android.room.track.CameraPosition.FRONT,
+                hasTargetLens = true,
+                switchAndAwait = {
+                    switchCalls += 1
+                    io.livekit.android.room.track.CameraPosition.BACK
+                },
+            ),
+        )
+        assertEquals(1, switchCalls)
+
+        // Lens present, switch confirms target -> succeeds.
+        assertTrue(
+            LiveKitMediaEngine.confirmInitialCameraPosition(
+                actualPosition = io.livekit.android.room.track.CameraPosition.BACK,
+                targetPosition = io.livekit.android.room.track.CameraPosition.FRONT,
+                hasTargetLens = true,
+                switchAndAwait = {
+                    switchCalls += 1
+                    io.livekit.android.room.track.CameraPosition.FRONT
+                },
+            ),
+        )
+        assertEquals(2, switchCalls)
+
+        // Already on target position -> succeeds without switching.
+        assertTrue(
+            LiveKitMediaEngine.confirmInitialCameraPosition(
+                actualPosition = io.livekit.android.room.track.CameraPosition.FRONT,
+                targetPosition = io.livekit.android.room.track.CameraPosition.FRONT,
+                hasTargetLens = false,
+                switchAndAwait = {
+                    switchCalls += 1
+                    null
+                },
+            ),
+        )
+        assertEquals(2, switchCalls)
+    }
 }
