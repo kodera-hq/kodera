@@ -4,10 +4,10 @@
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path
-        android:fillColor="@android:color/transparent"
+        android:fillColor="@color/kodera_pip_icon_background"
         android:pathData="M9,6a3,3 0,0 1,6 0v4 M9,12v0.5a3,3 0,0 0,3 2.5 M5,11v1a7,7 0,0 0,11.5 5.4 M12,19v3 M9,22h6 M3,3l18,18"
         android:strokeWidth="2"
-        android:strokeColor="@android:color/white"
+        android:strokeColor="@color/kodera_pip_icon_foreground"
         android:strokeLineCap="round"
         android:strokeLineJoin="round" />
 </vector>

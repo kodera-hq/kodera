@@ -28,6 +28,8 @@ import io.kodera.android.client.StoredGrant
 import io.kodera.android.client.TokenStoreException
 import io.kodera.android.client.VoiceCallGrantProvider
 import io.kodera.android.client.VoiceCallProblem
+import io.kodera.android.client.VoiceCameraFacing
+import io.kodera.android.client.VoiceCameraState
 import io.kodera.android.client.VoiceMediaCallbacks
 import io.kodera.android.client.VoiceMediaConnectResult
 import io.kodera.android.client.VoiceMediaEngine
@@ -104,6 +106,8 @@ class VoiceSessionLifecycleTests {
         val connectCalls = AtomicInteger(0)
         val disconnectCalls = AtomicInteger(0)
         val lastGrant = AtomicReference<RoomGrant?>(null)
+        @Volatile var cameraEnabled = false
+        @Volatile var videoSubscriptionsPaused = false
 
         override fun connect(
             grant: RoomGrant,
@@ -117,6 +121,13 @@ class VoiceSessionLifecycleTests {
 
         override fun setMicrophoneEnabled(handle: Any, enabled: Boolean) = true
         override fun setRemoteAudioPaused(handle: Any, paused: Boolean) = Unit
+        override fun setCameraEnabled(handle: Any, enabled: Boolean, facing: VoiceCameraFacing): Boolean {
+            cameraEnabled = enabled
+            return true
+        }
+        override fun setVideoSubscriptionsPaused(handle: Any, paused: Boolean) {
+            videoSubscriptionsPaused = paused
+        }
         override fun disconnect(handle: Any) {
             disconnectCalls.incrementAndGet()
         }
@@ -765,5 +776,66 @@ class VoiceSessionLifecycleTests {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun activityStopOutsidePipTurnsLocalCameraOffWhileConfigChangeAndPipPreserveIt() {
+        val issuer = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/acme-sa")
+        val coreOrigin = url(ConnectionPolicy.HTTPS, "core.kodera.test")
+        val client = "test-client"
+        val config = SignInConfiguration(client, setOf(url(ConnectionPolicy.HTTPS, "auth.kodera.test")), LoopbackPolicy.REFUSE)
+        val service = KoderaSignInService(config, InMemoryTokenStore(), testBackend())
+        val direct = Executor { it.run() }
+        val fakeEngine = RecordingVoiceMediaEngine()
+        val workspaceA = testWorkspace(orgA, listOf(textChan, voiceChan))
+        val controller = SessionController(
+            deployment = Deployment(null, config, coreOrigin, null),
+            backend = null,
+            service = service,
+            main = direct,
+            onMainThread = { true },
+            workers = direct,
+            fetchMember = { MeOutcome.Member(testProfile()) },
+            fetchWorkspace = { _, _ -> WorkspaceOutcome.Loaded(workspaceA) },
+            voiceMediaEngine = fakeEngine,
+            voiceGrantProvider = VoiceCallGrantProvider {
+                RoomAccessOutcome.Granted(RoomGrant("wss://acme-sa.kodera.test", "ephemeral-jwt", listenOnly = false))
+            },
+        )
+
+        controller.onForeground()
+        controller.selectOrganisation(organisationId = orgA)
+        assertTrue(controller.enter(service.signInAccepted(issuer), refreshFirst = false))
+
+        controller.enterVoiceChannel(voiceChan, orgA)
+        waitUntil { controller.voiceCallSnapshot.phase == VoiceSessionPhase.CONNECTED }
+        controller.setVoiceCameraEnabled(true)
+        waitUntil { controller.voiceCallSnapshot.cameraState == VoiceCameraState.ON }
+        assertTrue(fakeEngine.cameraEnabled)
+
+        // Configuration change (rotation) preserves camera & video subscriptions
+        controller.handleActivityStopped(isChangingConfigurations = true, isInPictureInPictureMode = false)
+        assertEquals(VoiceCameraState.ON, controller.voiceCallSnapshot.cameraState)
+        assertTrue(fakeEngine.cameraEnabled)
+        assertFalse(fakeEngine.videoSubscriptionsPaused)
+
+        // Stopping inside Picture-in-Picture preserves active call & remote video subscriptions
+        controller.handleActivityStopped(isChangingConfigurations = false, isInPictureInPictureMode = true)
+        assertEquals(VoiceSessionPhase.CONNECTED, controller.voiceCallSnapshot.phase)
+        assertFalse(fakeEngine.videoSubscriptionsPaused)
+
+        // Stopping outside Picture-in-Picture (e.g. Home / PiP dismissed) MUST turn local camera OFF
+        // and pause remote video subscriptions so camera never captures invisibly in the background!
+        controller.handleActivityStopped(isChangingConfigurations = false, isInPictureInPictureMode = false)
+        waitUntil {
+            controller.voiceCallSnapshot.cameraState == VoiceCameraState.OFF &&
+                !fakeEngine.cameraEnabled &&
+                fakeEngine.videoSubscriptionsPaused
+        }
+        assertFalse("Camera must stop when backgrounded outside PiP", fakeEngine.cameraEnabled)
+        assertTrue("Remote video subscriptions must pause when backgrounded outside PiP", fakeEngine.videoSubscriptionsPaused)
+        assertEquals(VoiceSessionPhase.CONNECTED, controller.voiceCallSnapshot.phase)
+
+        controller.close()
     }
 }

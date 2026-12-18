@@ -95,5 +95,14 @@
             </intent-filter>
         </receiver>
         <activity android:name="androidx.activity.ComponentActivity" android:exported="true" />
+        <service
+            android:name="io.kodera.android.calls.KoderaConnectionService"
+            android:exported="true"
+            android:foregroundServiceType="phoneCall|microphone|camera"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

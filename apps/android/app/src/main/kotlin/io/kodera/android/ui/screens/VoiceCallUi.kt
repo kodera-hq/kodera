@@ -516,7 +516,7 @@ internal fun VideoStage(
                             label = videoFeedLabel(feed, participantNames),
                             isSpeaking = feed.userId in snapshot.activeSpeakers,
                             isPinned = snapshot.pinnedVideoKey == feed.key,
-                            allowMirror = true,
+                            allowMirror = false,
                             onTogglePin = { onPinVideo(feed.key) },
                             videoSurface = videoSurface,
                             compact = true,
@@ -777,8 +777,6 @@ internal fun VoiceCallPipOverlay(
             spotlight?.takeIf { !it.isLocal } ?: feeds.firstOrNull { !it.isLocal }
         }
     }
-    val channelName = snapshot.target?.channelName.orEmpty()
-
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -793,7 +791,7 @@ internal fun VoiceCallPipOverlay(
             val placeholderLabel = if (!snapshot.isActive) {
                 stringResource(R.string.voice_call_error_closed)
             } else {
-                channelName.ifEmpty { pipDescription }
+                stringResource(R.string.voice_pip_audio_only)
             }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,

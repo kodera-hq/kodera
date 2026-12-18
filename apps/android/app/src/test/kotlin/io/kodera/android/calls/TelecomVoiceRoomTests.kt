@@ -575,7 +575,14 @@ class TelecomVoiceRoomTests {
 
     @Test
     fun localCameraShutdownVerifierAndLiveDataSaverMonitorEnforceInvariants() {
-        // P0-02: Any shutdown failure or lingering published state returns false (never silently true)
+        // P0-02 & P1-4: Any shutdown failure (including returning false!) or lingering published state returns false
+        assertFalse(
+            LiveKitMediaEngine.verifyLocalCameraShutdown(
+                disableCamera = { false },
+                tracks = emptyList(),
+                isCameraStillActive = { false },
+            )
+        )
         assertFalse(
             LiveKitMediaEngine.verifyLocalCameraShutdown(
                 disableCamera = { throw IllegalStateException("stop failed") },
@@ -619,5 +626,83 @@ class TelecomVoiceRoomTests {
         app.sendBroadcast(Intent(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED))
         Shadows.shadowOf(app.mainLooper).idle()
         assertEquals("Closed monitor must not fire after teardown", 1, policyChanges.get())
+    }
+
+    @Test
+    fun timedOutFgsPromotionAbandonsLateRunnerAndDowngradePropagatesFailure() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = Shadows.shadowOf(app)
+        shadowApp.grantPermissions(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+
+        val queuedMainTasks = java.util.ArrayDeque<() -> Unit>()
+        var dispatchImmediately = true
+        val cameraStartForegroundCalls = AtomicInteger(0)
+        val failDowngrade = AtomicBoolean(false)
+
+        val bridge = VoiceRoomTelecomBridge(
+            context = app,
+            mainDispatcher = { task ->
+                if (dispatchImmediately) {
+                    task()
+                } else {
+                    synchronized(queuedMainTasks) { queuedMainTasks.addLast(task) }
+                }
+            },
+            foregroundStarter = { service, id, notification, types ->
+                if ((types and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA) != 0) {
+                    cameraStartForegroundCalls.incrementAndGet()
+                } else if (failDowngrade.get()) {
+                    throw IllegalStateException("simulated downgrade failure")
+                }
+                service.startForeground(id, notification, types)
+            },
+            fgsAckTimeoutMs = 30L,
+        )
+
+        bridge.startOutgoingVoiceRoomCall(
+            callId = "timeout-fgs-call",
+            channelName = "Timeout Test",
+            onHeld = {},
+            onUnhold = {},
+            onMuteFromSystem = {},
+            onRouteChanged = { _, _ -> },
+            onEndedFromSystem = {},
+        )
+        val service = Robolectric.setupService(KoderaConnectionService::class.java)
+        val account = PhoneAccountHandle(ComponentName(app, KoderaConnectionService::class.java), "voice-rooms")
+        val extras = Bundle().apply {
+            putString(NativeTelecomRuntime.CALL_ID, "timeout-fgs-call")
+            putBoolean(KoderaConnectionService.EXTRA_VOICE_ROOM, true)
+        }
+        val request = ConnectionRequest(account, Uri.fromParts("tel", "kodera-voice", null), extras)
+        val connection = service.onCreateOutgoingConnection(account, request) as KoderaVoiceRoomConnection
+        val startIntent = Intent(app, KoderaConnectionService::class.java)
+            .putExtra(NativeTelecomRuntime.CALL_ID, "timeout-fgs-call")
+            .putExtra(KoderaConnectionService.EXTRA_VOICE_ROOM, true)
+        service.onStartCommand(startIntent, 0, 1)
+
+        // Stall main dispatcher so promotion times out after 30ms
+        dispatchImmediately = false
+        val timedOut = bridge.setVoiceRoomVideoActive("timeout-fgs-call", true)
+        assertEquals(VoiceFgsCameraResult.UNAVAILABLE, timedOut)
+
+        // Now flush the late queued task: it MUST see abandoned == true and NOT promote FGS or Telecom!
+        while (true) {
+            val next = synchronized(queuedMainTasks) { queuedMainTasks.pollFirst() } ?: break
+            next()
+        }
+        assertEquals("Abandoned timed-out runner must NOT call startForeground with CAMERA", 0, cameraStartForegroundCalls.get())
+        assertEquals(VideoProfile.STATE_AUDIO_ONLY, connection.videoState)
+        assertEquals(0, bridge.lastForegroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+
+        // Now enable normally, then fail downgrade -> must propagate UNAVAILABLE (never blindly GRANTED)
+        dispatchImmediately = true
+        assertEquals(VoiceFgsCameraResult.GRANTED, bridge.setVoiceRoomVideoActive("timeout-fgs-call", true))
+        failDowngrade.set(true)
+        assertEquals(VoiceFgsCameraResult.UNAVAILABLE, bridge.setVoiceRoomVideoActive("timeout-fgs-call", false))
+        assertEquals(VideoProfile.STATE_AUDIO_ONLY, connection.videoState)
+
+        failDowngrade.set(false)
+        bridge.endVoiceRoomCall("timeout-fgs-call")
     }
 }

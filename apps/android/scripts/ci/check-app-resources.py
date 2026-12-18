@@ -174,6 +174,10 @@ LAUNCHER_COLORS = {
     "ic_launcher_foreground": "#EEF3F8",
 }
 WINDOW_COLOR = {"window_background": "#08090A"}
+PIP_ICON_COLORS = {
+    "kodera_pip_icon_foreground": "#EEF3F8",
+    "kodera_pip_icon_background": "#00000000",
+}
 LAUNCHER_ICONS = ("ic_launcher.xml", "ic_launcher_round.xml")
 LAUNCHER_LAYERS = (
     ("background", "@color/ic_launcher_background"),
@@ -883,7 +887,12 @@ def launcher_icon_findings(main):
     declared_colors = {c.get("name"): (c.text or "").strip().upper() for c in entries if c.tag == "color"}
     if (colors.tag != "resources" or len(entries) != len(declared_colors)
             or any(c.tag != "color" or list(c) for c in entries)
-            or declared_colors not in (LAUNCHER_COLORS, {**LAUNCHER_COLORS, **WINDOW_COLOR})):
+            or declared_colors not in (
+                LAUNCHER_COLORS,
+                {**LAUNCHER_COLORS, **WINDOW_COLOR},
+                {**LAUNCHER_COLORS, **PIP_ICON_COLORS},
+                {**LAUNCHER_COLORS, **WINDOW_COLOR, **PIP_ICON_COLORS},
+            )):
         errors.append("res/values/colors.xml must define only the approved Cobalt x Givre launcher palette")
     for extra in sorted((main / "res").glob("values*/colors*.xml")):
         if extra != colors_path:
@@ -1087,6 +1096,9 @@ def merged_findings(path, release=False):
     if not release:
         exported_allowlist["androidx.activity.ComponentActivity"] = ("activity", None, [])
     components = [] if application is None else [c for tag in COMPONENT_TAGS for c in application.findall(tag)]
+    merged_call_services = [c for c in components if c.tag == "service" and c.get(ANDROID + "name") == CALL_SERVICE]
+    if len(merged_call_services) != 1 or merged_call_services[0].get(ANDROID + "foregroundServiceType") != "phoneCall|microphone|camera":
+        errors.append("merged call service must declare exactly phoneCall|microphone|camera foreground ownership")
     for component in components:
         comp_name = component.get(ANDROID + "name")
         if component.tag == "service" and comp_name in ALLOWED_MANIFEST_SERVICE_REMOVALS:
@@ -1099,8 +1111,6 @@ def merged_findings(path, release=False):
             errors.append(f"merged manifest exports {component.tag} {name}, outside the allowlist")
             continue
         tag, permission, allowed = exported_allowlist[name]
-        if name == CALL_SERVICE and component.get(ANDROID + "foregroundServiceType") != "phoneCall|microphone|camera":
-            errors.append("merged call service must declare exactly phoneCall|microphone|camera foreground ownership")
         if component.tag != tag:
             errors.append(f"merged manifest exports {name} as <{component.tag}>, not <{tag}>")
         if component.get(ANDROID + "targetActivity") is not None:

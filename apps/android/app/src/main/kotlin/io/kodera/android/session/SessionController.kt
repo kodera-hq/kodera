@@ -2877,9 +2877,14 @@ class SessionController internal constructor(
         voiceCallSession?.setCameraEnabled(enabled)
     }
 
-    fun setVoiceCameraEnabledForCall(callId: String, callGeneration: Long, enabled: Boolean) {
+    fun setVoiceCameraEnabledForCall(
+        callId: String,
+        callGeneration: Long,
+        connectionEpoch: Long,
+        enabled: Boolean,
+    ) {
         requireMain()
-        voiceCallSession?.setCameraEnabledForCall(callId, callGeneration, enabled)
+        voiceCallSession?.setCameraEnabledForCall(callId, callGeneration, connectionEpoch, enabled)
     }
 
     fun reportVoiceCameraDenied() {
@@ -2887,9 +2892,34 @@ class SessionController internal constructor(
         voiceCallSession?.reportCameraPermissionDenied()
     }
 
-    fun reportVoiceCameraDeniedForCall(callId: String, callGeneration: Long) {
+    fun reportVoiceCameraDeniedForCall(
+        callId: String,
+        callGeneration: Long,
+        connectionEpoch: Long,
+    ) {
         requireMain()
-        voiceCallSession?.reportCameraPermissionDeniedForCall(callId, callGeneration)
+        voiceCallSession?.reportCameraPermissionDeniedForCall(callId, callGeneration, connectionEpoch)
+    }
+
+    /**
+     * Handles Activity `onStop`: outside configuration changes, pauses remote video subscriptions
+     * when not in Picture-in-Picture and stops local camera capture so pressing Home or dismissing
+     * PiP never leaves the camera capturing invisibly in the background.
+     */
+    fun handleActivityStopped(
+        isChangingConfigurations: Boolean,
+        isInPictureInPictureMode: Boolean,
+    ) {
+        requireMain()
+        if (isChangingConfigurations) return
+        setVoiceVideoSubscriptionsPaused(!isInPictureInPictureMode)
+        if (!isInPictureInPictureMode) {
+            val snap = voiceCallSnapshot
+            val callId = snap.callId
+            if (snap.isActive && callId != null && snap.cameraState != io.kodera.android.client.VoiceCameraState.OFF) {
+                setVoiceCameraEnabledForCall(callId, snap.callGeneration, snap.connectionEpoch, false)
+            }
+        }
     }
 
     fun flipVoiceCamera() {

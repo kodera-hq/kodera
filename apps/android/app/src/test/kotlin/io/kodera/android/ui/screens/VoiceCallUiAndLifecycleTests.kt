@@ -213,6 +213,7 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
         }
 
         // Video stage shows shared screen in spotlight automatically, plus video problem banner & camera controls
+        // In spotlight mode, spotlight AND thumbnail strip are both un-mirrored (P2-8: mirroring is grid-only!).
         compose.onNodeWithTag("video-stage").assertIsDisplayed()
         compose.onNodeWithTag("video-spotlight-k-screen").assertIsDisplayed()
         compose.onNodeWithTag("voice-video-problem-banner").assertIsDisplayed()
@@ -221,8 +222,15 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
         compose.runOnIdle {
             assertEquals(1, cameraToggles)
             assertEquals(1, flipCalls)
-            assertEquals(true, renderedMirroredStates["k-local:false"])
+            assertEquals(false, renderedMirroredStates["k-local:false"])
             assertEquals(false, renderedMirroredStates["k-screen:false"])
+        }
+
+        // Remove shared screen -> enters grid mode where local front camera IS mirrored (P2-8)
+        snapshot = snapshot.copy(videos = listOf(remoteCam, localCam), pinnedVideoKey = null)
+        compose.runOnIdle {
+            assertEquals(true, renderedMirroredStates["k-local:false"])
+            assertEquals(false, renderedMirroredStates["k-bob:false"])
         }
 
         // Pin local camera into spotlight: spotlight MUST be un-mirrored (P2-03)
@@ -251,9 +259,12 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
             assertEquals(false, renderedMirroredStates["k-bob:true"])
         }
 
-        // P2-04: When only local camera exists, PiP NEVER falls back to local self-preview
+        // P2-04 & P2-09: When only local camera exists, PiP NEVER falls back to local self-preview
+        // and shows neutral copy (NEVER leaking workspace channel name "Design Sync"!)
         snapshot = snapshot.copy(videos = listOf(localCam), pinnedVideoKey = "k-local")
         compose.onNodeWithTag("voice-pip-audio-placeholder").assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.voice_pip_audio_only)).assertIsDisplayed()
+        compose.onNodeWithText("Design Sync").assertDoesNotExist()
         compose.onNodeWithTag("surface-k-local-pip").assertDoesNotExist()
 
         // P2-04: When call ends while in PiP, renders neutral call-ended placeholder
@@ -291,7 +302,7 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
 
         var visible by mutableStateOf(true)
         var connId by mutableLongStateOf(1L)
-        var trackToken by mutableIntStateOf(101)
+        var bindingId by mutableLongStateOf(101L)
         var bindingLabel by mutableStateOf("track-v1")
         var mirrored by mutableStateOf(true)
 
@@ -299,7 +310,7 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
             if (visible) {
                 KeyedVideoSurfaceHost(
                     connectionId = connId,
-                    identityToken = trackToken,
+                    bindingId = bindingId,
                     binding = bindingLabel,
                     mirrored = mirrored,
                     fitInside = false,
@@ -322,8 +333,8 @@ class VoiceCallUiAndLifecycleTests : DebugComposeTest() {
             assertEquals(false, observedMirrors.last())
         }
 
-        // Same-SID track replacement (identityToken changes) cleanly releases old track and attaches new track
-        trackToken = 202
+        // Same-SID track replacement (monotonic bindingId changes) cleanly releases old track and attaches new track
+        bindingId = 202L
         bindingLabel = "track-v2"
         compose.runOnIdle {
             assertEquals(2, createCount)

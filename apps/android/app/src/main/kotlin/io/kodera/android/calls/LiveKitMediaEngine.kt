@@ -52,6 +52,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,7 +66,7 @@ internal data class LiveKitVideoBinding(
     val connectionId: Long,
     val room: Room,
     val track: VideoTrack,
-    val identityToken: Int = System.identityHashCode(track),
+    val bindingId: Long,
 )
 
 internal data class VideoBindingSnapshot(
@@ -102,14 +103,15 @@ class LiveKitMediaEngine(
     private class ConnectionHandle(
         val connectionId: Long,
         val room: Room,
-        val eventJob: Job,
         val callbacks: VoiceMediaCallbacks,
-        val policyMonitor: AutoCloseable,
     ) {
         val released = AtomicBoolean(false)
+        @Volatile var eventJob: Job? = null
+        @Volatile var policyMonitor: AutoCloseable? = null
         @Volatile var remoteAudioPaused = false
         @Volatile var videoSubscriptionsPaused = false
         @Volatile var retainedLocalCameraTrack: LocalVideoTrack? = null
+        val trackBindingIds = IdentityHashMap<VideoTrack, Long>()
     }
 
     private val appContext = context.applicationContext
@@ -119,6 +121,7 @@ class LiveKitMediaEngine(
     private val lock = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val nextConnectionId = AtomicLong(0L)
+    private val nextTrackBindingId = AtomicLong(0L)
     private val bindingGeneration = AtomicLong(0L)
     private val _videoBindings = MutableStateFlow(VideoBindingSnapshot())
     internal val videoBindings: StateFlow<VideoBindingSnapshot> = _videoBindings.asStateFlow()
@@ -160,26 +163,27 @@ class LiveKitMediaEngine(
         )
 
         val connectionId = nextConnectionId.incrementAndGet()
-        lateinit var handle: ConnectionHandle
-        val collector = scope.launch {
-            created.events.collect { event ->
-                if (!handle.released.get()) {
-                    handleRoomEvent(handle, event, callbacks)
-                }
-            }
-        }
-        val policyMonitor = registerNetworkPolicyMonitor(appContext, connectivity) {
-            if (!handle.released.get()) {
-                callbacks.onVideoSubscriptionPolicyChanged()
-            }
-        }
-        handle = ConnectionHandle(connectionId, created, collector, callbacks, policyMonitor)
+        val handle = ConnectionHandle(connectionId, created, callbacks)
 
         val previousHandle = synchronized(lock) {
             activeHandle.also { activeHandle = handle }
         }
         if (previousHandle != null) {
             releaseHandle(previousHandle)
+        }
+
+        // Attach event collector & network policy monitor AFTER handle is fully initialized (no lateinit race).
+        handle.eventJob = scope.launch {
+            created.events.collect { event ->
+                if (!handle.released.get()) {
+                    handleRoomEvent(handle, event, callbacks)
+                }
+            }
+        }
+        handle.policyMonitor = registerNetworkPolicyMonitor(appContext, connectivity) {
+            if (!handle.released.get()) {
+                callbacks.onVideoSubscriptionPolicyChanged()
+            }
         }
 
         return try {
@@ -254,6 +258,7 @@ class LiveKitMediaEngine(
                         typed.retainedLocalCameraTrack = activeTrack
                         if (activeTrack.options.position != targetPosition && hasLensForPosition(targetPosition)) {
                             runCatching { activeTrack.switchCamera(position = targetPosition) }
+                            awaitCameraPosition(typed, activeTrack, targetPosition)
                         }
                     }
                 }
@@ -285,7 +290,9 @@ class LiveKitMediaEngine(
                     return@runBlocking null
                 }
                 track.switchCamera(position = nextPosition)
-                val confirmedPosition = track.options.position
+                // LiveKit's camera switch completes asynchronously on the capturer thread;
+                // await bounded confirmation of the actual track position before reporting success.
+                val confirmedPosition = awaitCameraPosition(typed, track, nextPosition)
                 if (confirmedPosition != nextPosition) {
                     return@runBlocking null
                 }
@@ -294,6 +301,22 @@ class LiveKitMediaEngine(
                 confirmedPosition.toVoiceFacing()
             }
         }.getOrNull()
+    }
+
+    private suspend fun awaitCameraPosition(
+        typed: ConnectionHandle,
+        track: LocalVideoTrack,
+        expectedPosition: CameraPosition,
+    ): CameraPosition? {
+        var confirmedPosition = track.options.position
+        var waitedMs = 0L
+        while (confirmedPosition != expectedPosition && waitedMs < CAMERA_SWITCH_CONFIRM_TIMEOUT_MS) {
+            delay(CAMERA_SWITCH_POLL_INTERVAL_MS)
+            waitedMs += CAMERA_SWITCH_POLL_INTERVAL_MS
+            if (typed.released.get()) return null
+            confirmedPosition = track.options.position
+        }
+        return confirmedPosition
     }
 
     override fun setVideoSubscriptionsPaused(handle: Any, paused: Boolean) {
@@ -316,8 +339,10 @@ class LiveKitMediaEngine(
 
     private fun releaseHandle(handle: ConnectionHandle) {
         if (!handle.released.compareAndSet(false, true)) return
-        runCatching { handle.policyMonitor.close() }
-        handle.eventJob.cancel()
+        runCatching { handle.policyMonitor?.close() }
+        handle.policyMonitor = null
+        handle.eventJob?.cancel()
+        handle.eventJob = null
         clearBindingsIfOwned(handle.connectionId)
         runCatching {
             runBlocking(Dispatchers.IO) {
@@ -541,7 +566,7 @@ class LiveKitMediaEngine(
         if (handle.released.get()) return
         val current = handle.room
         val feeds = ArrayList<VoiceVideoFeed>()
-        val nextBindings = LinkedHashMap<String, LiveKitVideoBinding>()
+        val nextBindings = LinkedHashMap<String, VideoTrack>()
 
         fun collectParticipantVideos(participant: Participant, isLocal: Boolean) {
             val rawIdentity = participant.identity?.value ?: return
@@ -563,7 +588,7 @@ class LiveKitMediaEngine(
                     ?: "${if (isLocal) "local" else userId}:${source.name}"
                 val isMirrored = isLocal &&
                     source == VoiceVideoSource.CAMERA &&
-                    ((videoTrack as? LocalVideoTrack)?.options?.position ?: CameraPosition.FRONT) == CameraPosition.FRONT
+                    (videoTrack as? LocalVideoTrack)?.options?.position == CameraPosition.FRONT
                 feeds += VoiceVideoFeed(
                     key = key,
                     userId = userId,
@@ -571,11 +596,7 @@ class LiveKitMediaEngine(
                     isLocal = isLocal,
                     isMirrored = isMirrored,
                 )
-                nextBindings[key] = LiveKitVideoBinding(
-                    connectionId = handle.connectionId,
-                    room = current,
-                    track = videoTrack,
-                )
+                nextBindings[key] = videoTrack
             }
         }
 
@@ -586,16 +607,33 @@ class LiveKitMediaEngine(
             }
         }
 
-        synchronized(lock) {
-            if (activeHandle === handle && !handle.released.get()) {
+        val sortedFeeds: List<VoiceVideoFeed>? = synchronized(lock) {
+            if (activeHandle !== handle || handle.released.get()) {
+                null
+            } else {
+                val resolvedBindings = LinkedHashMap<String, LiveKitVideoBinding>(nextBindings.size)
+                for ((key, rawTrack) in nextBindings) {
+                    val bindingId = handle.trackBindingIds.getOrPut(rawTrack) {
+                        nextTrackBindingId.incrementAndGet()
+                    }
+                    resolvedBindings[key] = LiveKitVideoBinding(
+                        connectionId = handle.connectionId,
+                        room = current,
+                        track = rawTrack,
+                        bindingId = bindingId,
+                    )
+                }
                 _videoBindings.value = VideoBindingSnapshot(
                     connectionId = handle.connectionId,
                     generation = bindingGeneration.incrementAndGet(),
-                    tracksByKey = nextBindings.toMap(),
+                    tracksByKey = resolvedBindings.toMap(),
                 )
+                sortVoiceVideoFeeds(feeds)
             }
         }
-        callbacks.onVideoFeedsChanged(sortVoiceVideoFeeds(feeds))
+        if (sortedFeeds != null) {
+            callbacks.onVideoFeedsChanged(sortedFeeds)
+        }
     }
 
     private fun applyRemoteAudioVolume(current: Room, paused: Boolean) {
@@ -626,21 +664,23 @@ class LiveKitMediaEngine(
 
     companion object {
         internal val CELLULAR_CAPTURE_540P_24FPS = VideoCaptureParameter(width = 960, height = 540, maxFps = 24)
+        private const val CAMERA_SWITCH_CONFIRM_TIMEOUT_MS = 500L
+        private const val CAMERA_SWITCH_POLL_INTERVAL_MS = 20L
 
         internal fun isSupportedVideoSource(source: Track.Source): Boolean =
             source == Track.Source.CAMERA || source == Track.Source.SCREEN_SHARE
 
         /**
          * Verifies local camera capture shutdown without swallowing failures.
-         * Returns `true` ONLY when `disableCamera`, every retained/published track's `stopCapture`
-         * and `unpublish` succeeded, AND no camera track remains active/published.
+         * Returns `true` ONLY when `disableCamera` returns `true`, every retained/published track's
+         * `stopCapture` and `unpublish` succeeded, AND no camera track remains active/published.
          */
         internal inline fun verifyLocalCameraShutdown(
             disableCamera: () -> Boolean,
             tracks: List<LocalCameraTrackShutdown>,
             isCameraStillActive: () -> Boolean,
         ): Boolean {
-            var verified = runCatching { disableCamera() }.isSuccess
+            var verified = runCatching { disableCamera() }.getOrDefault(false)
             for (track in tracks) {
                 if (runCatching { track.stopCapture() }.isFailure) verified = false
                 if (runCatching { track.unpublish() }.isFailure) verified = false

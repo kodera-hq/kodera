@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
     private data class CameraPermissionToken(
         val callId: String,
         val callGeneration: Long,
+        val connectionEpoch: Long,
     )
 
     private var pendingVoiceEntry: Pair<io.kodera.android.client.WorkspaceChannel, String>? = null
@@ -116,9 +117,9 @@ class MainActivity : ComponentActivity() {
         pendingCameraPermissionToken = null
         if (token == null) return@registerForActivityResult
         if (granted) {
-            session.setVoiceCameraEnabledForCall(token.callId, token.callGeneration, true)
+            session.setVoiceCameraEnabledForCall(token.callId, token.callGeneration, token.connectionEpoch, true)
         } else {
-            session.reportVoiceCameraDeniedForCall(token.callId, token.callGeneration)
+            session.reportVoiceCameraDeniedForCall(token.callId, token.callGeneration, token.connectionEpoch)
         }
     }
 
@@ -127,22 +128,23 @@ class MainActivity : ComponentActivity() {
         if (!current.isActive) return
         val callId = current.callId ?: return
         val callGen = current.callGeneration
+        val connEpoch = current.connectionEpoch
         if (current.cameraState != VoiceCameraState.OFF) {
             pendingCameraPermissionToken = null
-            session.setVoiceCameraEnabledForCall(callId, callGen, false)
+            session.setVoiceCameraEnabledForCall(callId, callGen, connEpoch, false)
             return
         }
         if (current.isListenOnly) return
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            session.setVoiceCameraEnabledForCall(callId, callGen, true)
+            session.setVoiceCameraEnabledForCall(callId, callGen, connEpoch, true)
             return
         }
-        pendingCameraPermissionToken = CameraPermissionToken(callId, callGen)
+        pendingCameraPermissionToken = CameraPermissionToken(callId, callGen, connEpoch)
         try {
             voiceCameraPermission.launch(Manifest.permission.CAMERA)
         } catch (_: Exception) {
             pendingCameraPermissionToken = null
-            session.reportVoiceCameraDeniedForCall(callId, callGen)
+            session.reportVoiceCameraDeniedForCall(callId, callGen, connEpoch)
         }
     }
 
@@ -527,9 +529,10 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
     override fun onStop() {
-        if (!isChangingConfigurations) {
-            session.setVoiceVideoSubscriptionsPaused(!isInPictureInPictureMode)
+        if (!isChangingConfigurations && !isInPictureInPictureMode) {
+            pendingCameraPermissionToken = null
         }
+        session.handleActivityStopped(isChangingConfigurations, isInPictureInPictureMode)
         session.stopMainActivity(isChangingConfigurations)
         model.deactivate(lifecycleToken)
         super.onStop()

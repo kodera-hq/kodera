@@ -44,6 +44,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /** Install only for a provisioned authenticated call session; never from untrusted intent extras. */
@@ -338,6 +340,7 @@ class VoiceRoomTelecomBridge internal constructor(
     private var activeConnection: KoderaVoiceRoomConnection? = null
     private var foregroundService: Service? = null
     private var accountRegistered = false
+    private val videoOpGeneration = AtomicLong(0L)
     @Volatile internal var lastForegroundServiceType: Int = 0
         private set
 
@@ -400,6 +403,7 @@ class VoiceRoomTelecomBridge internal constructor(
             onEndedFromSystem = onEndedFromSystem,
             onFailedFromSystem = onFailedFromSystem,
         )
+        videoOpGeneration.incrementAndGet()
         synchronized(lock) {
             activeCall = entry
             activeConnection = null
@@ -492,12 +496,18 @@ class VoiceRoomTelecomBridge internal constructor(
     }
 
     override fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean): VoiceFgsCameraResult {
-        return runOnMainAcknowledged {
+        val opGen = videoOpGeneration.incrementAndGet()
+        val abandoned = AtomicBoolean(false)
+        return runOnMainAcknowledged(abandoned) {
+            if (abandoned.get() || videoOpGeneration.get() != opGen) {
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+            }
             val channelName: String
             val connection: KoderaVoiceRoomConnection?
             val service: Service?
             synchronized(lock) {
-                val entry = activeCall?.takeIf { it.callId == callId } ?: return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+                val entry = activeCall?.takeIf { it.callId == callId }
+                    ?: return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
                 channelName = entry.channelName
                 connection = activeConnection
                 service = foregroundService
@@ -507,10 +517,11 @@ class VoiceRoomTelecomBridge internal constructor(
             }
             if (!videoActive) {
                 connection?.applyVideoActive(false)
-                if (service != null) {
+                return@runOnMainAcknowledged if (service != null) {
                     applyForegroundServiceTypes(service, callId, channelName, videoActive = false)
+                } else {
+                    VoiceFgsCameraResult.GRANTED
                 }
-                return@runOnMainAcknowledged VoiceFgsCameraResult.GRANTED
             }
 
             val hasCamera = appContext.checkSelfPermission(Manifest.permission.CAMERA) ==
@@ -521,9 +532,16 @@ class VoiceRoomTelecomBridge internal constructor(
             if (service == null) {
                 return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
             }
+            if (abandoned.get() || videoOpGeneration.get() != opGen) {
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+            }
             val result = applyForegroundServiceTypes(service, callId, channelName, videoActive = true)
             if (result != VoiceFgsCameraResult.GRANTED) {
                 return@runOnMainAcknowledged result
+            }
+            if (abandoned.get() || videoOpGeneration.get() != opGen) {
+                applyForegroundServiceTypes(service, callId, channelName, videoActive = false)
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
             }
             val stillActive = synchronized(lock) {
                 val entry = activeCall?.takeIf { it.callId == callId } ?: return@synchronized false
@@ -540,6 +558,7 @@ class VoiceRoomTelecomBridge internal constructor(
     }
 
     override fun endVoiceRoomCall(callId: String) {
+        videoOpGeneration.incrementAndGet()
         onMain {
             val conn: KoderaVoiceRoomConnection?
             val fg: Service?
@@ -595,8 +614,13 @@ class VoiceRoomTelecomBridge internal constructor(
             return
         }
         try {
-            applyForegroundServiceTypes(service, callId, active.channelName, active.videoActive)
-            synchronized(lock) { foregroundService = service }
+            val attached = applyForegroundServiceTypes(service, callId, active.channelName, active.videoActive)
+            if (attached == VoiceFgsCameraResult.GRANTED) {
+                synchronized(lock) { foregroundService = service }
+            } else {
+                startMinimalForeground(service, callId)
+                KoderaConnectionService.releaseForegroundIfIdle(service)
+            }
         } catch (_: Exception) {
             startMinimalForeground(service, callId)
             KoderaConnectionService.releaseForegroundIfIdle(service)
@@ -832,7 +856,10 @@ class VoiceRoomTelecomBridge internal constructor(
         }
     }
 
-    private fun runOnMainAcknowledged(body: () -> VoiceFgsCameraResult): VoiceFgsCameraResult {
+    private fun runOnMainAcknowledged(
+        abandoned: AtomicBoolean,
+        body: () -> VoiceFgsCameraResult,
+    ): VoiceFgsCameraResult {
         if (mainDispatcher == null && Looper.myLooper() == Looper.getMainLooper()) {
             return body()
         }
@@ -840,13 +867,19 @@ class VoiceRoomTelecomBridge internal constructor(
         val latch = CountDownLatch(1)
         onMain {
             try {
-                result.set(body())
+                if (!abandoned.get()) {
+                    result.set(body())
+                }
             } finally {
                 latch.countDown()
             }
         }
         val completed = runCatching { latch.await(fgsAckTimeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-        return if (completed) result.get() else VoiceFgsCameraResult.UNAVAILABLE
+        if (!completed) {
+            abandoned.set(true)
+            return VoiceFgsCameraResult.UNAVAILABLE
+        }
+        return result.get()
     }
 
     companion object {

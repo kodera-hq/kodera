@@ -57,14 +57,14 @@ internal object LiveKitTextureRendererAdapter : VideoRendererLifecycleAdapter<Te
 @Composable
 internal fun <V : View, B> KeyedVideoSurfaceHost(
     connectionId: Long,
-    identityToken: Int,
+    bindingId: Long,
     binding: B,
     mirrored: Boolean,
     fitInside: Boolean,
     adapter: VideoRendererLifecycleAdapter<V, B>,
     modifier: Modifier = Modifier,
 ) {
-    key(connectionId, identityToken) {
+    key(connectionId, bindingId) {
         AndroidView(
             modifier = modifier,
             factory = { ctx -> adapter.createAndAttach(ctx, binding, mirrored, fitInside) },
@@ -78,9 +78,9 @@ internal fun <V : View, B> KeyedVideoSurfaceHost(
  * Renders a LiveKit [VoiceVideoFeed] into a lifecycle-managed [TextureViewRenderer] backed by
  * [LiveKitMediaEngine.videoBindings]'s atomic immutable snapshot flow.
  *
- * Keying on `(binding.connectionId, binding.identityToken)` ensures same-SID track replacements
- * cleanly detach & release the prior renderer before initializing and attaching the new one, while
- * mirror/scaling transitions (e.g. grid <-> spotlight or PiP) update in place without EGL teardown.
+ * Keying on `(binding.connectionId, binding.bindingId)` (a collision-free monotonic ID per track
+ * instance) ensures same-SID track replacements cleanly detach & release the prior renderer before
+ * initializing and attaching the new one, while mirror/scaling transitions update in place.
  */
 @Composable
 internal fun LiveKitVideoSurface(
@@ -94,7 +94,7 @@ internal fun LiveKitVideoSurface(
     val fitInside = feed.source == VoiceVideoSource.SCREEN_SHARE
     KeyedVideoSurfaceHost(
         connectionId = binding.connectionId,
-        identityToken = binding.identityToken,
+        bindingId = binding.bindingId,
         binding = binding,
         mirrored = mirrored && feed.source == VoiceVideoSource.CAMERA,
         fitInside = fitInside,

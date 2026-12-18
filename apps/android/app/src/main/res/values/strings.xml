@@ -122,6 +122,7 @@
     <string name="voice_call_error_camera_unavailable">Camera unavailable right now.</string>
     <string name="voice_call_error_camera_in_use">Camera is already in use by another app.</string>
     <string name="voice_call_pip_label">Active video call</string>
+    <string name="voice_pip_audio_only">Voice call active</string>
     <string name="workspace_menu_title">Workspace menu</string>
     <string name="workspace_menu_hint">Opens the workspace menu.</string>
     <string name="workspace_channel_count_zero">No channels</string>
