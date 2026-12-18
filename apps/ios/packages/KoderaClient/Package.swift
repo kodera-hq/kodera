@@ -7,7 +7,11 @@ let package = Package(
     products: [.library(name: "KoderaClient", targets: ["KoderaClient"])],
     dependencies: [.package(path: "../KoderaDomain")],
     targets: [
-        .target(name: "KoderaClient", dependencies: ["KoderaDomain"]),
+        .target(
+            name: "KoderaClient",
+            dependencies: ["KoderaDomain"],
+            swiftSettings: [.unsafeFlags(["-Osize"], .when(configuration: .release))]
+        ),
         .testTarget(name: "KoderaClientTests", dependencies: ["KoderaClient"], resources: [.copy("Fixtures")]),
     ]
 )

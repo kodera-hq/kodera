@@ -27,6 +27,8 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
     private var endingCallUUIDs: Set<UUID> = []
     private var lastReportedMuted: Bool?
     private var lastReportedHeld: Bool?
+    private var lastReportedHasVideo: Bool?
+    private var isCameraAudioModeActive = false
     private var pendingSelfActionUUIDs: Set<UUID> = []
     private var userSelectedRoute: VoiceAudioRoute?
     private let requestTransaction: @MainActor (CXTransaction, @escaping @Sendable ((any Error)?) -> Void) -> Void
@@ -53,7 +55,7 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         configuration.maximumCallsPerCallGroup = 1
         configuration.maximumCallGroups = 1
         configuration.supportedHandleTypes = [.generic]
-        configuration.supportsVideo = false
+        configuration.supportsVideo = true
         self.provider = CXProvider(configuration: configuration)
         self.audioSession = audioSession
         self.observerBag = AudioNotificationObserverBag(center: notificationCenter)
@@ -80,6 +82,8 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         endingCallUUIDs.remove(callUUID)
         lastReportedMuted = nil
         lastReportedHeld = nil
+        lastReportedHasVideo = false
+        isCameraAudioModeActive = false
         pendingSelfActionUUIDs.removeAll()
         userSelectedRoute = nil
         let handle = CXHandle(type: .generic, value: channelId)
@@ -164,6 +168,8 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         if activeCallUUID == callUUID {
             lastReportedMuted = nil
             lastReportedHeld = nil
+            lastReportedHasVideo = nil
+            isCameraAudioModeActive = false
             userSelectedRoute = nil
             if reason != .localEnded {
                 activeCallUUID = nil
@@ -194,6 +200,25 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         case .failed:
             endingCallUUIDs.remove(callUUID)
             provider.reportCall(with: callUUID, endedAt: Date(), reason: .failed)
+        }
+    }
+
+    public func setVoiceRoomVideoActive(callId: UUID, active: Bool, cameraActive: Bool) {
+        guard activeCallUUID == callId else { return }
+        if lastReportedHasVideo != active {
+            lastReportedHasVideo = active
+            let update = CXCallUpdate()
+            update.hasVideo = active
+            provider.reportCall(with: callId, updated: update)
+        }
+        if isCameraAudioModeActive != cameraActive {
+            isCameraAudioModeActive = cameraActive
+            configureAudioSessionForVoice()
+            if let explicitRoute = userSelectedRoute {
+                applyRouteInternal(explicitRoute)
+            } else {
+                applyRouteInternal(currentRoute)
+            }
         }
     }
 
@@ -263,6 +288,8 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         endingCallUUIDs.removeAll()
         lastReportedMuted = nil
         lastReportedHeld = nil
+        lastReportedHasVideo = nil
+        isCameraAudioModeActive = false
         pendingSelfActionUUIDs.removeAll()
         userSelectedRoute = nil
         if hadActiveCall {
@@ -289,6 +316,8 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
             activeCallUUID = nil
             lastReportedMuted = nil
             lastReportedHeld = nil
+            lastReportedHasVideo = nil
+            isCameraAudioModeActive = false
             pendingSelfActionUUIDs.removeAll()
             userSelectedRoute = nil
         }
@@ -342,9 +371,10 @@ public final class VoiceCallKitSystemBridge: NSObject, @preconcurrency CXProvide
         // R7: omit `.defaultToSpeaker` so earpiece selection (`overrideOutputAudioPort(.none)`) works
         // reliably; speakerphone default is applied explicitly via `overrideOutputAudioPort(.speaker)`
         // when no headset/Bluetooth accessory is connected and the user has not chosen earpiece.
+        // Switch mode to `.videoChat` while local camera capture is active (`.voiceChat` otherwise).
         try? audioSession.setCategory(
             .playAndRecord,
-            mode: .voiceChat,
+            mode: isCameraAudioModeActive ? .videoChat : .voiceChat,
             options: [.allowBluetoothHFP, .allowBluetoothA2DP]
         )
     }

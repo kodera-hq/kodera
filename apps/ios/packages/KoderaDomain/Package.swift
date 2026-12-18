@@ -6,7 +6,10 @@ let package = Package(
     platforms: [.iOS(.v16), .macOS(.v13)],
     products: [.library(name: "KoderaDomain", targets: ["KoderaDomain"])],
     targets: [
-        .target(name: "KoderaDomain"),
+        .target(
+            name: "KoderaDomain",
+            swiftSettings: [.unsafeFlags(["-Osize"], .when(configuration: .release))]
+        ),
         .testTarget(name: "KoderaDomainTests", dependencies: ["KoderaDomain"])
     ]
 )

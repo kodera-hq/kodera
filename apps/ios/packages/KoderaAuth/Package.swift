@@ -12,11 +12,15 @@ let package = Package(
         .package(path: "../KoderaClient"),
     ],
     targets: [
-        .target(name: "KoderaAuth", dependencies: [
-            .product(name: "AppAuth", package: "AppAuth-iOS"),
-            "KoderaDomain",
-            "KoderaClient",
-        ]),
+        .target(
+            name: "KoderaAuth",
+            dependencies: [
+                .product(name: "AppAuth", package: "AppAuth-iOS"),
+                "KoderaDomain",
+                "KoderaClient",
+            ],
+            swiftSettings: [.unsafeFlags(["-Osize"], .when(configuration: .release))]
+        ),
         .testTarget(name: "KoderaAuthTests", dependencies: ["KoderaAuth"]),
     ]
 )

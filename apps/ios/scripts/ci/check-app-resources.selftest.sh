@@ -793,12 +793,12 @@ fresh; edit_json Resources/Localizable.xcstrings 'd["strings"]["fixture.unused"]
 printf 'let k = "fixture.unused"\n' > "$work/App/DeadFixture.swift"
 expect_clean "a key referenced from release code is not dead"
 
-# InfoPlist.xcstrings is outside the rule: its three keys have no Swift reference and still pass.
+# InfoPlist.xcstrings is outside the rule: its four keys have no Swift reference and still pass.
 fresh
-for key in NSBluetoothAlwaysUsageDescription NSLocalNetworkUsageDescription NSMicrophoneUsageDescription; do
+for key in NSBluetoothAlwaysUsageDescription NSCameraUsageDescription NSLocalNetworkUsageDescription NSMicrophoneUsageDescription; do
   if grep -rqF --include='*.swift' -e "\"$key\"" "$work/App"; then fail "$key gained a Swift reference; the InfoPlist case no longer proves the exemption"; fi
 done
-expect_clean "the three InfoPlist keys pass with no Swift reference"
+expect_clean "the four InfoPlist keys pass with no Swift reference"
 
 # p0-copy R5: the committed allowlist is empty, in canonical form, and the real catalogues still pass.
 python3 - "$here/jargon-allowlist.json" <<'PY_EMPTY' || fail "the committed jargon allowlist is not empty"
@@ -832,6 +832,10 @@ expect_refusal "Universal Link admission drifting from signed hosts" 1 \
 fresh; edit_plist Info.plist 'del d["NSBluetoothAlwaysUsageDescription"]'
 expect_refusal "missing Bluetooth consent description" 1 \
   "Info.plist lacks the foreground proximity permission description NSBluetoothAlwaysUsageDescription"
+
+fresh; edit_plist Info.plist 'del d["NSCameraUsageDescription"]'
+expect_refusal "missing Camera consent description" 1 \
+  "Info.plist lacks the foreground proximity permission description NSCameraUsageDescription"
 
 fresh; edit_plist Info.plist 'd["CFBundleDevelopmentRegion"] = "fr"'
 expect_refusal "CFBundleDevelopmentRegion set to fr with English-source catalogues" 1 \
@@ -2073,6 +2077,6 @@ ln -s "$work/nonexistent-target.framework" "$release_app/Frameworks/Dangling.fra
 expect_unreadable "D-G3 dangling symlink under Frameworks" --release-app "$release_app"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=305
+expected_cases=306
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

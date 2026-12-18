@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import KoderaAuth
@@ -67,6 +68,7 @@ final class AppSessionModel: ObservableObject {
     let proximityRadioSession: VoluntaryProximityRadioSession
     /// App-owned LiveKit voice call session: survives channel switches, tab switches, and backgrounding.
     let voiceCallSession: VoiceCallSession
+    let voiceVideoTrackRegistry: LiveKitVideoTrackRegistry?
     @Published var isPresentingVoiceCallSheet = false
     private let voiceGrantRouter: VoiceGrantRouter
     private var voiceCallTask: Task<Void, Never>?
@@ -298,19 +300,40 @@ final class AppSessionModel: ObservableObject {
          voiceMediaEngine: (any VoiceMediaEngine)? = nil,
          voiceCallSystemBridge: (any VoiceCallSystemBridge)? = nil,
          voiceGrantProvider: VoiceCallSession.GrantProvider? = nil,
+         voiceCameraPermissionProvider: (@MainActor () async -> Bool)? = nil,
          confidentialTrustStoreWipe: ConfidentialTrustStoreWipe? = nil) {
         self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
             gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
         )
         let grantRouter = VoiceGrantRouter()
         self.voiceGrantRouter = grantRouter
-        self.voiceCallSession = VoiceCallSession(
-            engine: voiceMediaEngine ?? LiveKitMediaEngine(),
+        let resolvedLiveKitEngine: LiveKitMediaEngine?
+        let resolvedVoiceEngine: any VoiceMediaEngine
+        if let voiceMediaEngine {
+            resolvedVoiceEngine = voiceMediaEngine
+            resolvedLiveKitEngine = voiceMediaEngine as? LiveKitMediaEngine
+        } else {
+            let liveKitEngine = LiveKitMediaEngine()
+            resolvedVoiceEngine = liveKitEngine
+            resolvedLiveKitEngine = liveKitEngine
+        }
+        self.voiceVideoTrackRegistry = resolvedLiveKitEngine?.videoTrackRegistry
+        let session = VoiceCallSession(
+            engine: resolvedVoiceEngine,
             systemBridge: voiceCallSystemBridge ?? VoiceCallKitSystemBridge(),
             grantProvider: { (target: VoiceCallTarget) async throws(RoomAccessProblem) -> RoomGrant in
                 try await grantRouter.requestGrant(for: target)
+            },
+            cameraPermissionProvider: voiceCameraPermissionProvider ?? {
+                await AppSessionModel.requestSystemCameraAccess()
             }
         )
+        self.voiceCallSession = session
+        resolvedLiveKitEngine?.onNetworkConstrainedChanged = { [weak session] constrained in
+            Task { @MainActor [weak session] in
+                await session?.setLowDataMode(constrained)
+            }
+        }
         self.configuration = configuration
         self.service = service
         self.store = store
@@ -963,8 +986,14 @@ final class AppSessionModel: ObservableObject {
             wasInBackground = true
             foregroundMaintenanceFence?.invalidate()
             foregroundMaintenance?.cancel()
+            Task { @MainActor [weak self] in
+                await self?.voiceCallSession.handleAppDidEnterBackground()
+            }
         } else if returning {
             wasInBackground = false
+            Task { @MainActor [weak self] in
+                await self?.voiceCallSession.handleAppWillEnterForeground()
+            }
         }
         isForegroundActive = interactive
         isSceneVisible = visible
@@ -2192,6 +2221,19 @@ final class AppSessionModel: ObservableObject {
     func openActiveVoiceSheet() {
         guard voiceCallSession.isActive || voiceCallSession.target != nil else { return }
         isPresentingVoiceCallSheet = true
+    }
+
+    static func requestSystemCameraAccess() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            return true
+        case .notDetermined:
+            return await AVCaptureDevice.requestAccess(for: .video)
+        case .denied, .restricted:
+            return false
+        @unknown default:
+            return false
+        }
     }
 
     func disconnectVoiceCallForAccountBoundary() {

@@ -1,0 +1,212 @@
+@preconcurrency import AVKit
+import SwiftUI
+import UIKit
+import KoderaClient
+import KoderaMedia
+
+/// Pure Picture-in-Picture eligibility and privacy policy (unit-tested on simulator).
+enum VoiceCallPiPPolicy {
+    /// Neutral placeholder copy shown when remote video ends while PiP is open.
+    /// Never reveals channel names, workspace names, or local self-preview.
+    static let neutralPlaceholderKey = "voice.pip_placeholder"
+
+    /// PiP auto-starts on background ONLY when a call is active and a qualifying remote video feed exists.
+    static func qualifyingFeed(
+        isCallActive: Bool,
+        feeds: [VoiceVideoFeed],
+        pinnedFeedKey: String?
+    ) -> VoiceVideoFeed? {
+        guard isCallActive else { return nil }
+        let feed = VoiceCallSession.resolvePiPFeed(from: feeds, pinnedFeedKey: pinnedFeedKey)
+        guard let feed, !feed.isLocal else { return nil }
+        return feed
+    }
+
+    static func shouldAutoStart(
+        isCallActive: Bool,
+        feeds: [VoiceVideoFeed],
+        pinnedFeedKey: String?
+    ) -> Bool {
+        qualifyingFeed(isCallActive: isCallActive, feeds: feeds, pinnedFeedKey: pinnedFeedKey) != nil
+    }
+}
+
+/// Manages iOS `AVPictureInPictureController` with `AVPictureInPictureVideoCallViewController`
+/// for active remote video feeds in voice/video calls.
+@MainActor
+final class VoiceCallPiPController: NSObject, @preconcurrency AVPictureInPictureControllerDelegate {
+    private let callViewController: AVPictureInPictureVideoCallViewController
+    private let sampleBufferView: LiveKitSampleBufferPiPView
+    private let placeholderLabel: UILabel
+    private var pipController: AVPictureInPictureController?
+    private weak var callSession: VoiceCallSession?
+    private var onRestoreCallSheet: (() -> Void)?
+
+    override init() {
+        let vc = AVPictureInPictureVideoCallViewController()
+        vc.preferredContentSize = CGSize(width: 192, height: 108)
+        let videoView = LiveKitSampleBufferPiPView()
+        videoView.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.text = NSLocalizedString(VoiceCallPiPPolicy.neutralPlaceholderKey, comment: "")
+        label.textAlignment = .center
+        label.numberOfLines = 2
+        label.adjustsFontForContentSizeCategory = true
+        label.font = UIFont.preferredFont(forTextStyle: .footnote)
+        label.textColor = UIColor(KoderaTokens.dark.onInverse)
+        label.isHidden = true
+
+        self.callViewController = vc
+        self.sampleBufferView = videoView
+        self.placeholderLabel = label
+        super.init()
+
+        vc.view.backgroundColor = UIColor(KoderaTokens.dark.inverse)
+        vc.view.addSubview(label)
+        vc.view.addSubview(videoView)
+        NSLayoutConstraint.activate([
+            videoView.topAnchor.constraint(equalTo: vc.view.topAnchor),
+            videoView.bottomAnchor.constraint(equalTo: vc.view.bottomAnchor),
+            videoView.leadingAnchor.constraint(equalTo: vc.view.leadingAnchor),
+            videoView.trailingAnchor.constraint(equalTo: vc.view.trailingAnchor),
+            label.centerXAnchor.constraint(equalTo: vc.view.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: vc.view.centerYAnchor),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: vc.view.leadingAnchor, constant: KoderaTokens.Space.s2),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: vc.view.trailingAnchor, constant: -KoderaTokens.Space.s2),
+        ])
+    }
+
+    func attach(
+        sourceView: UIView,
+        callSession: VoiceCallSession,
+        onRestoreCallSheet: @escaping () -> Void
+    ) {
+        self.callSession = callSession
+        self.onRestoreCallSheet = onRestoreCallSheet
+
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        if pipController == nil {
+            let contentSource = AVPictureInPictureController.ContentSource(
+                activeVideoCallSourceView: sourceView,
+                contentViewController: callViewController
+            )
+            let controller = AVPictureInPictureController(contentSource: contentSource)
+            controller.delegate = self
+            controller.canStartPictureInPictureAutomaticallyFromInline = false
+            self.pipController = controller
+        }
+    }
+
+    func update(
+        callSession: VoiceCallSession,
+        registry: LiveKitVideoTrackRegistry?
+    ) {
+        self.callSession = callSession
+        let feed = VoiceCallPiPPolicy.qualifyingFeed(
+            isCallActive: callSession.isActive,
+            feeds: callSession.videoFeeds,
+            pinnedFeedKey: callSession.pinnedFeedKey
+        )
+        let hasQualifyingRemote = feed != nil && registry != nil
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = hasQualifyingRemote
+
+        if let feed, let registry {
+            sampleBufferView.bind(
+                registry: registry,
+                feedKey: feed.key,
+                expectedHandle: callSession.activeConnectionHandle,
+                isScreenShare: feed.source == .screenShare
+            )
+            placeholderLabel.isHidden = true
+        } else {
+            sampleBufferView.detach()
+            placeholderLabel.text = NSLocalizedString(VoiceCallPiPPolicy.neutralPlaceholderKey, comment: "")
+            placeholderLabel.isHidden = false
+            if !callSession.isActive, pipController?.isPictureInPictureActive == true {
+                pipController?.stopPictureInPicture()
+            }
+        }
+    }
+
+    func stopIfActive() {
+        sampleBufferView.detach()
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = false
+        if pipController?.isPictureInPictureActive == true {
+            pipController?.stopPictureInPicture()
+        }
+    }
+
+    // MARK: - AVPictureInPictureControllerDelegate
+
+    func pictureInPictureControllerDidStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        Task { @MainActor [weak self] in
+            await self?.callSession?.setPiPActive(true)
+        }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        Task { @MainActor [weak self] in
+            await self?.callSession?.setPiPActive(false)
+        }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: any Error
+    ) {
+        Task { @MainActor [weak self] in
+            await self?.callSession?.setPiPActive(false)
+        }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        onRestoreCallSheet?()
+        completionHandler(true)
+    }
+}
+
+/// Invisible UIKit source-view host mounted inside `SignedInView` while a voice/video call is active
+/// so inline Picture-in-Picture stays anchored across tab switches and background transitions.
+struct VoiceCallPiPSourceHost: UIViewRepresentable {
+    @ObservedObject var callSession: VoiceCallSession
+    let registry: LiveKitVideoTrackRegistry?
+    let onRestoreCallSheet: () -> Void
+
+    func makeCoordinator() -> VoiceCallPiPController {
+        VoiceCallPiPController()
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        context.coordinator.attach(
+            sourceView: view,
+            callSession: callSession,
+            onRestoreCallSheet: onRestoreCallSheet
+        )
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.attach(
+            sourceView: uiView,
+            callSession: callSession,
+            onRestoreCallSheet: onRestoreCallSheet
+        )
+        context.coordinator.update(callSession: callSession, registry: registry)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: VoiceCallPiPController) {
+        coordinator.stopIfActive()
+    }
+}

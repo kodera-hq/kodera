@@ -60,6 +60,8 @@
 	<array>
 		<string>_kodera-prox._udp</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Use your camera only when you turn it on during a call.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Use your microphone only when you answer or join a call.</string>
 	<key>UIBackgroundModes</key>

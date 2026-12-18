@@ -41,4 +41,59 @@ final class KoderaMediaTests: XCTestCase {
         await engine.disconnect()
         await engine.disconnect()
     }
+
+    func testAdaptiveCaptureProfilePolicy() {
+        let lowPower = LiveKitMediaEngine.resolveCaptureProfile(
+            isLowPowerMode: true,
+            isConstrained: false,
+            isExpensive: false
+        )
+        XCTAssertEqual(lowPower.dimensions, .h360_169)
+        XCTAssertEqual(lowPower.fps, 24)
+
+        let cellular = LiveKitMediaEngine.resolveCaptureProfile(
+            isLowPowerMode: false,
+            isConstrained: false,
+            isExpensive: true
+        )
+        XCTAssertEqual(cellular.dimensions, .h540_169)
+        XCTAssertEqual(cellular.fps, 24)
+
+        let constrained = LiveKitMediaEngine.resolveCaptureProfile(
+            isLowPowerMode: false,
+            isConstrained: true,
+            isExpensive: false
+        )
+        XCTAssertEqual(constrained.dimensions, .h540_169)
+        XCTAssertEqual(constrained.fps, 24)
+
+        let wifi = LiveKitMediaEngine.resolveCaptureProfile(
+            isLowPowerMode: false,
+            isConstrained: false,
+            isExpensive: false
+        )
+        XCTAssertEqual(wifi.dimensions, .h720_169)
+        XCTAssertEqual(wifi.fps, 30)
+    }
+
+    @MainActor
+    func testVideoTrackRegistryFencesByHandleAndMonotonicBindingId() {
+        let registry = LiveKitVideoTrackRegistry()
+        let handleA = UUID()
+        let handleB = UUID()
+
+        XCTAssertEqual(registry.bindingId, 0)
+        registry.update(handle: handleA, tracks: [:])
+        XCTAssertEqual(registry.bindingId, 1)
+        XCTAssertEqual(registry.activeHandle, handleA)
+
+        // Clearing with a stale handle never clobbers the active handle.
+        registry.clear(forHandle: handleB)
+        XCTAssertEqual(registry.activeHandle, handleA)
+        XCTAssertEqual(registry.bindingId, 1)
+
+        registry.clear(forHandle: handleA)
+        XCTAssertNil(registry.activeHandle)
+        XCTAssertEqual(registry.bindingId, 2)
+    }
 }

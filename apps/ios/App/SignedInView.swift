@@ -83,13 +83,26 @@ struct SignedInView: View {
                     onExpand: session.openActiveVoiceSheet,
                     onOpenRoutePicker: session.openActiveVoiceSheet
                 )
+                .background {
+                    VoiceCallPiPSourceHost(
+                        callSession: voiceCallSession,
+                        registry: session.voiceVideoTrackRegistry,
+                        onRestoreCallSheet: session.openActiveVoiceSheet
+                    )
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
             }
         }
         // The shell stays mounted across channel pushes and tab switches.
         .onDisappear { session.leaveProximitySession() }
         .sheet(isPresented: $session.isPresentingVoiceCallSheet) {
-            VoiceCallSheet(callSession: voiceCallSession)
-                .kSheetChrome(detents: [.medium, .large])
+            VoiceCallSheet(
+                callSession: voiceCallSession,
+                videoTrackRegistry: session.voiceVideoTrackRegistry
+            )
+            .kSheetChrome(detents: [.medium, .large])
         }
         .sheet(item: $session.confidentialUnsupportedPrompt) { prompt in
             ConfidentialUnsupportedSheet(reason: prompt.reason, channelName: prompt.channelName)
