@@ -168,7 +168,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             if let previousProxy {
                 previousRoom.remove(delegate: previousProxy)
             }
-            let cleanupProxy: RoomDelegateProxy? = if let prevHandle = previousHandle, let prevDriver = previousDriver {
+            let cleanupProxy: RoomDelegateProxy? = if let prevHandle = previousHandle, let prevDriver = previousDriver as? LiveKitRoomCameraDriver {
                 installCleanupDelegate(on: previousRoom, handle: prevHandle, driver: prevDriver)
             } else {
                 nil
@@ -262,6 +262,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
             )
         } catch {
             if activeHandle == handle, self.room === newRoom {
+                _ = cameraCoordinator.beginRetiringStop(handle: handle, explicitRoom: newDriver)
                 newRoom.remove(delegate: proxy)
                 self.room = nil
                 self.roomDriver = nil
@@ -468,6 +469,10 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         emitVideoFeedsSnapshot(for: activeRoom, expectedHandle: handle)
     }
 
+    public func awaitPendingCameraShutdowns() async -> Bool {
+        await cameraCoordinator.awaitPendingCameraShutdowns()
+    }
+
     public func disconnect(handle: UUID?) async {
         if let handle, activeHandle != handle {
             // Stop ONLY any retained track owned by this stale handle; surface unverified stop failure!
@@ -589,12 +594,17 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
     private func installCleanupDelegate(
         on retiredRoom: Room,
         handle: UUID,
-        driver: any CameraDriverRoom
+        driver: LiveKitRoomCameraDriver
     ) -> RoomDelegateProxy {
         let cleanupProxy = RoomDelegateProxy { [weak self] event in
-            guard case .localCameraPublishedOrUnmuted = event else { return }
+            guard case let .localCameraPublishedOrUnmuted(trackBox) = event else { return }
             Task { @MainActor [weak self] in
-                self?.cameraCoordinator.handleUnexpectedLocalCameraActivity(handle: handle, room: driver)
+                let observedTrack = trackBox.track.map { driver.wrapTrack($0) }
+                self?.cameraCoordinator.handleUnexpectedLocalCameraActivity(
+                    handle: handle,
+                    room: driver,
+                    observedTrack: observedTrack
+                )
             }
         }
         retiredRoom.add(delegate: cleanupProxy)
@@ -772,8 +782,13 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
                 room.remove(delegate: cleanupProxy)
                 self?.endRetiringAudioSuppression(audioToken)
             }
-        case .localCameraPublishedOrUnmuted:
-            cameraCoordinator.handleUnexpectedLocalCameraActivity(handle: eventHandle, room: driver)
+        case let .localCameraPublishedOrUnmuted(trackBox):
+            let observedTrack = trackBox.track.map { driver.wrapTrack($0) }
+            cameraCoordinator.handleUnexpectedLocalCameraActivity(
+                handle: eventHandle,
+                room: driver,
+                observedTrack: observedTrack
+            )
         case .remoteTrackPublished:
             Task { @MainActor [weak self] in
                 guard let self, self.activeHandle == eventHandle, let activeRoom = self.room else { return }
@@ -827,7 +842,12 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
            let cameraPub = Self.cameraPublication(for: room.localParticipant),
            !cameraPub.isMuted,
            let driver = roomDriver {
-            cameraCoordinator.handleUnexpectedLocalCameraActivity(handle: expectedHandle, room: driver)
+            let observedTrack = (cameraPub.track as? LocalVideoTrack).map { driver.wrapTrack($0) }
+            cameraCoordinator.handleUnexpectedLocalCameraActivity(
+                handle: expectedHandle,
+                room: driver,
+                observedTrack: observedTrack
+            )
         }
 
         var feeds: [VoiceVideoFeed] = []
@@ -1160,6 +1180,10 @@ private final class LiveKitRoomCameraDriver: CameraDriverRoom {
     var isConnected: Bool { room.connectionState == .connected }
     var isCameraEnabled: Bool { room.localParticipant.isCameraEnabled() }
 
+    func wrapTrack(_ localTrack: LocalVideoTrack) -> any CameraDriverTrack {
+        LiveKitCameraDriverTrack(localTrack: localTrack, optionsBuilder: optionsBuilder)
+    }
+
     var currentCameraTrack: (any CameraDriverTrack)? {
         guard let localTrack = LiveKitMediaEngine.cameraPublication(for: room.localParticipant)?.track as? LocalVideoTrack else {
             return nil
@@ -1205,13 +1229,17 @@ private final class LiveKitRoomCameraDriver: CameraDriverRoom {
     }
 }
 
+private struct UncheckedLocalVideoTrackBox: @unchecked Sendable {
+    let track: LocalVideoTrack?
+}
+
 /// Sendable `RoomDelegate` bridge forwarding LiveKit events back to `LiveKitMediaEngine` on `@MainActor`.
 private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendable {
     enum Event: Sendable {
         case reconnecting
         case reconnected
         case roomMoved
-        case localCameraPublishedOrUnmuted
+        case localCameraPublishedOrUnmuted(UncheckedLocalVideoTrackBox)
         case remoteTrackPublished
         case remoteVideoSubscribed
         case videoTracksUpdated
@@ -1273,7 +1301,7 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     func room(_ room: Room, participant: LocalParticipant, didPublishTrack publication: LocalTrackPublication) {
         if publication.source == .camera {
             // Detached SDK republication emits didPublishTrack without didUpdateIsMuted — guard both!
-            emit(.localCameraPublishedOrUnmuted)
+            emit(.localCameraPublishedOrUnmuted(UncheckedLocalVideoTrackBox(track: publication.track as? LocalVideoTrack)))
         } else if publication.kind == .video {
             emit(.videoTracksUpdated)
         }
@@ -1298,7 +1326,7 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
             emit(.participantsUpdated)
         } else if trackPublication.kind == .video {
             if participant is LocalParticipant && trackPublication.source == .camera && !isMuted {
-                emit(.localCameraPublishedOrUnmuted)
+                emit(.localCameraPublishedOrUnmuted(UncheckedLocalVideoTrackBox(track: trackPublication.track as? LocalVideoTrack)))
             } else {
                 emit(.videoTracksUpdated)
             }

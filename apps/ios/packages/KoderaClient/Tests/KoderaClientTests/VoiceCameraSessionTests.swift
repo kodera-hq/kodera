@@ -28,6 +28,11 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
     var flipError: (any Error)?
     var currentFacing: VoiceCameraFacing = .front
     var onDuringConnect: (@MainActor (CameraTestMediaEngine) -> Void)?
+    var suspendConnect = false
+    var connectContinuation: CheckedContinuation<Void, Never>?
+    var suspendPendingCameraShutdowns = false
+    var pendingCameraShutdownsContinuation: CheckedContinuation<Bool, Never>?
+    var pendingCameraShutdownsResult: Bool = true
     var suspendCameraOff = false
     var cameraOffContinuation: CheckedContinuation<Bool, Never>?
     var suspendMicOff = false
@@ -69,6 +74,15 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
         ops.append(.connect(handle, startVideoSubscriptionsPaused))
         onOp?(.connect(handle, startVideoSubscriptionsPaused))
         onDuringConnect?(self)
+        if suspendConnect {
+            suspendConnect = false
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                connectContinuation = cont
+            }
+            guard activeHandle == handle else {
+                throw CancellationError()
+            }
+        }
         let local = VoiceParticipant(id: "@me:community.kodera.example", displayName: "Me", isLocal: true, isMuted: effectiveMuted)
         onEvent?(.connected(participants: [local], localMuted: effectiveMuted))
         return handle
@@ -156,6 +170,26 @@ private final class CameraTestMediaEngine: VoiceMediaEngine {
         activeHandle = nil
         ops.append(.disconnect(handle))
         onOp?(.disconnect(handle))
+        // If connect(...) was suspended while this disconnect ran, unblock connect so it throws CancellationError!
+        let pendingConnect = connectContinuation
+        connectContinuation = nil
+        pendingConnect?.resume()
+    }
+
+    func awaitPendingCameraShutdowns() async -> Bool {
+        if suspendPendingCameraShutdowns {
+            suspendPendingCameraShutdowns = false
+            return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                pendingCameraShutdownsContinuation = cont
+            }
+        }
+        return pendingCameraShutdownsResult
+    }
+
+    func resumePendingCameraShutdowns(_ verified: Bool) {
+        let cont = pendingCameraShutdownsContinuation
+        pendingCameraShutdownsContinuation = nil
+        cont?.resume(returning: verified)
     }
 
     func resumeCameraOff(_ stopped: Bool) {
@@ -1119,6 +1153,63 @@ final class VoiceCameraSessionTests: XCTestCase {
         XCTAssertEqual(session.videoProblem, .cameraUnavailable)
         let connectsAfterResume = engine.ops.filter { if case .connect = $0 { return true }; return false }.count
         XCTAssertEqual(connectsAfterResume, 1, "C must never connect after cameraShutdownFailed during A teardown")
+    }
+
+    @MainActor
+    func testInterruptedConnectWithSuspendedEngineCameraShutdownBlocksReplacementUntilVerified() async {
+        // Case A: initial connect(roomA) suspends AFTER engine ownership starts (before VoiceCallSession
+        // receives a handle!), unexpected engine camera shutdown is suspended, replacement join(roomB)
+        // interrupts -> transport disconnects immediately, roomB CANNOT connect while engine shutdown is
+        // pending, and unverified shutdown (`false`) fails closed without connecting roomB!
+        let engineA = CameraTestMediaEngine()
+        let sessionA = makeSession(engine: engineA, bridge: CameraTestSystemBridge())
+        engineA.suspendConnect = true
+
+        let joinA = Task { await sessionA.join(roomA) }
+        await waitUntil { engineA.connectContinuation != nil }
+        XCTAssertEqual(sessionA.phase, .joining)
+
+        engineA.suspendPendingCameraShutdowns = true
+        let switchToB = Task { await sessionA.join(roomB) }
+        await waitUntil { engineA.pendingCameraShutdownsContinuation != nil }
+
+        // Transport disconnect already fired immediately; roomB MUST NOT connect yet!
+        XCTAssertTrue(engineA.ops.contains(.disconnect(nil)), "Transport disconnect must fire immediately even with nil session handle")
+        let connectsBeforeResumeA = engineA.ops.filter { if case .connect = $0 { return true }; return false }.count
+        XCTAssertEqual(connectsBeforeResumeA, 1, "Replacement roomB must wait for engine pending camera shutdown")
+
+        engineA.resumePendingCameraShutdowns(false)
+        await joinA.value
+        await switchToB.value
+
+        XCTAssertEqual(sessionA.phase, .ended, "Unverified engine camera shutdown during interrupted connect must fail closed")
+        XCTAssertEqual(sessionA.videoProblem, .cameraUnavailable)
+        let connectsAfterFailA = engineA.ops.filter { if case .connect = $0 { return true }; return false }.count
+        XCTAssertEqual(connectsAfterFailA, 1, "RoomB must never connect when interrupted connect's camera shutdown fails")
+
+        // Case B: same interrupted connect -> engine pending camera shutdown positively verifies `true` ->
+        // replacement roomB connects cleanly ONLY AFTER verification completes!
+        let engineB = CameraTestMediaEngine()
+        let sessionB = makeSession(engine: engineB, bridge: CameraTestSystemBridge())
+        engineB.suspendConnect = true
+
+        let joinA2 = Task { await sessionB.join(roomA) }
+        await waitUntil { engineB.connectContinuation != nil }
+
+        engineB.suspendPendingCameraShutdowns = true
+        let switchToB2 = Task { await sessionB.join(roomB) }
+        await waitUntil { engineB.pendingCameraShutdownsContinuation != nil }
+
+        let connectsBeforeResumeB = engineB.ops.filter { if case .connect = $0 { return true }; return false }.count
+        XCTAssertEqual(connectsBeforeResumeB, 1, "RoomB must not connect before engine camera shutdown verifies")
+
+        engineB.resumePendingCameraShutdowns(true)
+        await joinA2.value
+        await switchToB2.value
+
+        XCTAssertEqual(sessionB.phase, .connected, "RoomB must connect cleanly once engine pending camera shutdown verifies true")
+        XCTAssertEqual(sessionB.target?.channelId, roomB.channelId)
+        await sessionB.leave()
     }
 
     @MainActor

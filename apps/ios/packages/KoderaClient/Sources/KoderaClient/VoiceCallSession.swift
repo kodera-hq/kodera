@@ -428,6 +428,11 @@ public protocol VoiceMediaEngine: AnyObject {
     /// Cleanly disconnects from the media server and releases local capture.
     /// When `handle` is non-nil, tears down ONLY if that handle is still the active connection.
     func disconnect(handle: UUID?) async
+
+    /// Awaits any in-flight engine-owned retiring camera shutdowns (for example, a connection detached
+    /// before `connect(...)` returned a handle to the session) and returns `true` ONLY when all pending
+    /// engine camera shutdowns positively verified stopped and no unverified hardware tracks remain.
+    func awaitPendingCameraShutdowns() async -> Bool
 }
 
 public extension VoiceMediaEngine {
@@ -464,6 +469,10 @@ public extension VoiceMediaEngine {
     }
 
     func setVideoSubscriptionsPaused(_ handle: UUID, paused: Bool) async {}
+
+    func awaitPendingCameraShutdowns() async -> Bool {
+        true
+    }
 }
 
 /// System-level call and audio-session actions forwarded from CallKit / AVAudioSession.
@@ -1876,37 +1885,51 @@ public final class VoiceCallSession: VoiceCallObservable {
         let handleToDisconnect = activeEngineHandle
         activeEngineHandle = nil
 
-        // Always include engine-owned camera shutdown verification in `pendingCameraShutdownTask`
-        // whenever a handle was active — even when the session believes camera was `.off` — so any
-        // engine-owned unexpected-camera shutdown is strictly awaited and verified before replacement joins!
-        // Runs concurrently so a blocked/suspended camera op NEVER delays audio suppression or disconnect.
+        // Always include engine-owned camera shutdown verification in `pendingCameraShutdownTask`:
+        // - When `handleToDisconnect != nil`, chain `setCameraEnabled(handle, false)` + `awaitPendingCameraShutdowns()`
+        //   concurrently so transport disconnect is never blocked behind camera cleanup.
+        // - When `handleToDisconnect == nil` (e.g. a `connect(...)` interrupted before returning a handle
+        //   to the session), disconnect transport immediately and chain `awaitPendingCameraShutdowns()`
+        //   so replacement joins MUST await positive verification of any engine-owned camera cleanup!
         let priorStopTask = pendingCameraShutdownTask
-        let stopTaskForThisTeardown: Task<Bool, Never>?
+        pendingCameraShutdownId &+= 1
+        let awaitedStopId = pendingCameraShutdownId
+        let stopTaskForThisTeardown: Task<Bool, Never>
         if let handle = handleToDisconnect {
-            pendingCameraShutdownId &+= 1
             let task = Task<Bool, Never> { @MainActor [engine] in
                 let priorOk = await priorStopTask?.value ?? true
                 let currentOk = (try? await engine.setCameraEnabled(handle, enabled: false, facing: previousFacing)) ?? false
-                return priorOk && currentOk
+                let pendingOk = await engine.awaitPendingCameraShutdowns()
+                return priorOk && currentOk && pendingOk
             }
             pendingCameraShutdownTask = task
             stopTaskForThisTeardown = task
+            // Disconnect transport IMMEDIATELY without awaiting `setMicrophone(enabled: false)` (which shares
+            // LiveKit's `_publishSerialRunner` with `setCamera` and would block behind a suspended camera op);
+            // `engine.disconnect(handle:)` suppresses outgoing audio non-blockingly on the exact retired room!
+            await engine.disconnect(handle: handle)
         } else {
-            stopTaskForThisTeardown = priorStopTask
+            let disconnectTask = Task { @MainActor [engine] in
+                await engine.disconnect(handle: nil)
+            }
+            let task = Task<Bool, Never> { @MainActor [engine] in
+                let priorOk = await priorStopTask?.value ?? true
+                await disconnectTask.value
+                let pendingOk = await engine.awaitPendingCameraShutdowns()
+                return priorOk && pendingOk
+            }
+            pendingCameraShutdownTask = task
+            stopTaskForThisTeardown = task
+            await disconnectTask.value
         }
-        let awaitedStopId = pendingCameraShutdownId
 
-        // Disconnect transport IMMEDIATELY without awaiting `setMicrophone(enabled: false)` (which shares
-        // LiveKit's `_publishSerialRunner` with `setCamera` and would block behind a suspended camera op);
-        // `engine.disconnect(handle:)` suppresses outgoing audio non-blockingly on the exact retired room!
-        await engine.disconnect(handle: handleToDisconnect)
         if let callUUID {
             systemBridge.setVoiceRoomVideoActive(callId: callUUID, active: false, cameraActive: false)
             systemBridge.reportEnded(callUUID: callUUID, reason: endReason)
         }
 
         // Now wait for camera hardware stop verification and preserve any unverified shutdown failure!
-        let cameraStoppedVerified = await stopTaskForThisTeardown?.value ?? true
+        let cameraStoppedVerified = await stopTaskForThisTeardown.value
         if pendingCameraShutdownId == awaitedStopId {
             pendingCameraShutdownTask = nil
         }

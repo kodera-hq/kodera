@@ -615,15 +615,105 @@ final class KoderaMediaTests: XCTestCase {
         room.activeTrack = nil
         room.isCameraEnabled = false
 
-        // Resume ordinary stop -> verifies ONLY track A and must remove ONLY track A (NOT wipe track B!).
+        // Resume ordinary stop -> verifies track A, drains concurrently retained track B (NOT wiping it!),
+        // and BOTH ordinary stop and retiring stop fail closed when B refuses to stop!
         room.resumeUnpublish()
         let ordinaryResult = try await ordinaryStopTask.value
         let retiringResult = await retiringTask.value
 
-        XCTAssertTrue(ordinaryResult, "Ordinary stop verified track A cleanly")
+        XCTAssertFalse(ordinaryResult, "Ordinary stop must also drain newly retained track B and fail closed when B refuses to stop")
         XCTAssertTrue(trackA.isCapturerStopped)
-        XCTAssertFalse(retiringResult, "Retiring stop must still find and verify concurrently retained track B and propagate false")
+        XCTAssertFalse(retiringResult, "Retiring stop must still observe unverified track B and propagate false")
+        XCTAssertGreaterThanOrEqual(trackB.stopCaptureCallCount, 8)
+    }
+
+    @MainActor
+    func testCoalescedRetiringStopRetainingTrackBWhileFirstRetiringStopSuspendedInUnpublishDrainsAndPropagatesFailure() async throws {
+        let resolver = FakeCameraDeviceResolver()
+        let room = FakeCameraDriverRoom()
+        let coordinator = CameraLifecycleCoordinator(deviceResolver: resolver)
+        let handle = UUID()
+        coordinator.bindConnection(handle: handle, room: room, listenOnly: false, pausedForHold: false)
+
+        // Start camera -> physical track A is published and stops cleanly.
+        let started = try await coordinator.setCameraEnabled(handle: handle, enabled: true, facing: .front)
+        XCTAssertTrue(started)
+        let trackA = try XCTUnwrap(room.activeTrack)
+        trackA.stopsCleanly = true
+
+        // Suspend FIRST retiring stop inside `unpublishCameraPublication()`.
+        room.suspendNextUnpublish = true
+        let retiringTask1 = coordinator.beginRetiringStop(handle: handle, explicitRoom: room)
+        await waitUntil { room.unpublishContinuation != nil }
+
+        // Distinct physical track B appears on room; SECOND retiring stop coalesces onto retiringTask1
+        // and synchronously retains track B; then room publication for B disappears before unpublish resumes!
+        let trackB = FakeCameraDriverTrack(facing: .front, stopsCleanly: false)
+        room.activeTrack = trackB
+        room.isCameraEnabled = true
+
+        let retiringTask2 = coordinator.beginRetiringStop(handle: handle, explicitRoom: room)
+        XCTAssertEqual(coordinator.retiringStopCoalesceCount, 1)
+        _ = coordinator.detachActiveConnection(expectedHandle: handle)
+
+        room.activeTrack = nil
+        room.isCameraEnabled = false
+
+        // Resume unpublish -> bounded drain loop must verify track A, then drain newly retained track B,
+        // and BOTH coalesced retiring callers must observe `false` with a single 8-attempt pass on B!
+        room.resumeUnpublish()
+        let result1 = await retiringTask1.value
+        let result2 = await retiringTask2.value
+
+        XCTAssertTrue(trackA.isCapturerStopped)
+        XCTAssertFalse(result1, "First retiring stop must drain coalesced track B before returning")
+        XCTAssertFalse(result2, "Second coalesced retiring stop must also observe false")
         XCTAssertEqual(trackB.stopCaptureCallCount, 8)
+    }
+
+    @MainActor
+    func testUnexpectedLocalCameraActivitySynchronouslyRetainsTrackWhileFIFOBlockedAndEmitsScopedFailure() async throws {
+        let resolver = FakeCameraDeviceResolver()
+        let room = FakeCameraDriverRoom()
+        let coordinator = CameraLifecycleCoordinator(deviceResolver: resolver)
+        let handle = UUID()
+        coordinator.bindConnection(handle: handle, room: room, listenOnly: false, pausedForHold: false)
+
+        var events: [CameraLifecycleCoordinator.Event] = []
+        var failCont: CheckedContinuation<Void, Never>?
+        coordinator.onEvent = { event in
+            events.append(event)
+            if event == .unexpectedLocalCameraActive(handle: handle) {
+                failCont?.resume()
+                failCont = nil
+            }
+        }
+
+        // Block the camera FIFO queue inside `resolveDeviceId`, then disable camera intent (via hold)
+        // so `desiredCameraEnabled == false` while the FIFO remains blocked!
+        resolver.suspendNextResolve = true
+        let blockedStart = Task { try await coordinator.setCameraEnabled(handle: handle, enabled: true, facing: .front) }
+        await waitUntil { resolver.resolveContinuation != nil }
+        coordinator.updatePausedForHold(true)
+
+        // Inject unexpected local camera activity while FIFO is blocked, then remove room publication
+        // BEFORE the FIFO unblocks — synchronously retained track MUST still be stopped & emit scoped failure!
+        let rogueTrack = FakeCameraDriverTrack(facing: .front, stopsCleanly: false)
+        room.activeTrack = rogueTrack
+        room.isCameraEnabled = true
+        coordinator.handleUnexpectedLocalCameraActivity(handle: handle, room: room, observedTrack: rogueTrack)
+
+        room.activeTrack = nil
+        room.isCameraEnabled = false
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            failCont = cont
+            resolver.resumeResolve("front-cam")
+        }
+        _ = try? await blockedStart.value
+
+        XCTAssertTrue(events.contains(.unexpectedLocalCameraActive(handle: handle)))
+        XCTAssertEqual(rogueTrack.stopCaptureCallCount, 8)
     }
 
     @MainActor

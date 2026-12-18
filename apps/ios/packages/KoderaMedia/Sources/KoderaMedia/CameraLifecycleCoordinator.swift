@@ -314,7 +314,11 @@ internal final class CameraLifecycleCoordinator {
 
     /// Independent unexpected-camera defense: triggered by EITHER `didPublishTrack` (local camera)
     /// OR `didUpdateIsMuted(false)` OR snapshot observation whenever `!desiredCameraEnabled` or handle retired.
-    func handleUnexpectedLocalCameraActivity(handle: UUID, room: any CameraDriverRoom) {
+    func handleUnexpectedLocalCameraActivity(
+        handle: UUID,
+        room: any CameraDriverRoom,
+        observedTrack: (any CameraDriverTrack)? = nil
+    ) {
         let isAuthorized = (activeHandle == handle && activeRoom === room && desiredCameraEnabled && !isListenOnly && !isPausedForHold)
         guard !isAuthorized else {
             onEvent?(.feedsNeedRefresh(handle))
@@ -324,11 +328,20 @@ internal final class CameraLifecycleCoordinator {
             desiredCameraEnabled = false
             cameraIntentVersion &+= 1
         }
+        // SYNCHRONOUSLY retain the observed physical track (or live room camera track) BEFORE
+        // scheduling async cleanup so removing the publication while the FIFO is blocked NEVER loses it!
+        if let track = observedTrack ?? room.currentCameraTrack {
+            retainTrack(track, for: handle)
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let stopped = await self.enqueue { [weak self] in
                 guard let self else { return false }
-                return await self.stopOwnedTrackVerified(expectedHandle: handle, explicitRoom: room)
+                return await self.stopOwnedTrackVerified(
+                    expectedHandle: handle,
+                    explicitRoom: room,
+                    fallbackTrack: observedTrack
+                )
             }
             if !stopped {
                 if self.activeHandle == handle {
@@ -394,6 +407,26 @@ internal final class CameraLifecycleCoordinator {
     @discardableResult
     func stopForTeardown(handle: UUID, explicitRoom: (any CameraDriverRoom)?) async -> Bool {
         await beginRetiringStop(handle: handle, explicitRoom: explicitRoom).value
+    }
+
+    /// Awaits ALL active retiring camera-shutdown verification tasks and queued FIFO cleanups,
+    /// returning `true` ONLY when every pending cleanup positively verified stopped and no
+    /// unverified hardware tracks remain.
+    func awaitPendingCameraShutdowns() async -> Bool {
+        var allVerified = true
+        while !retiringStopTasksByHandle.isEmpty {
+            let tasks = Array(retiringStopTasksByHandle.values)
+            for task in tasks {
+                let ok = await task.value
+                if !ok {
+                    allVerified = false
+                }
+            }
+        }
+        if let tail = operationTail {
+            await tail.value
+        }
+        return allVerified && !hasAnyUnverifiedTrack()
     }
 
     // MARK: - Private Serialized Workers
@@ -636,87 +669,122 @@ internal final class CameraLifecycleCoordinator {
         let isCurrentHandle = (activeHandle == expectedHandle)
         let targetRoom: (any CameraDriverRoom)? = explicitRoom ?? (isCurrentHandle ? activeRoom : nil)
 
-        // Strictly fence retained track lookup by owning handle so stale handle A NEVER touches handle B!
-        var distinctTracks: [ObjectIdentifier: any CameraDriverTrack] = retainedTracksByHandle[expectedHandle] ?? [:]
-        if let fallbackTrack {
-            distinctTracks[fallbackTrack.trackIdentifier] = fallbackTrack
-        }
-        // Capture & retain publication's physical track BEFORE calling unpublish(publication:)!
-        if let preUnpublishRoomTrack = targetRoom?.currentCameraTrack {
-            distinctTracks[preUnpublishRoomTrack.trackIdentifier] = preUnpublishRoomTrack
-        }
-        for (trackId, track) in distinctTracks {
-            retainedTracksByHandle[expectedHandle, default: [:]][trackId] = track
-        }
+        var overallHardwareStopError = false
+        var overallUnpublishSignalingError = false
+        var everHadTrackEvidence = false
+        var remainingDrainPasses = 4
 
-        var unpublishSignalingError = false
-        var hardwareStopError = false
+        // Bounded drain loop: if a coalesced retiring stop or unexpected-camera callback retains a
+        // distinct physical track B while `unpublishCameraPublication()` is suspended, drain and
+        // verify B before returning (and fail closed if any track remains retained/unverified).
+        while remainingDrainPasses > 0 {
+            remainingDrainPasses -= 1
 
-        if let targetRoom {
-            if targetRoom.hasPublishedCameraTrack() {
+            // Strictly fence retained track lookup by owning handle so stale handle A NEVER touches handle B!
+            var distinctTracks: [ObjectIdentifier: any CameraDriverTrack] = retainedTracksByHandle[expectedHandle] ?? [:]
+            if let fallbackTrack {
+                distinctTracks[fallbackTrack.trackIdentifier] = fallbackTrack
+            }
+            // Capture & retain publication's physical track BEFORE calling unpublish(publication:)!
+            if let preUnpublishRoomTrack = targetRoom?.currentCameraTrack {
+                distinctTracks[preUnpublishRoomTrack.trackIdentifier] = preUnpublishRoomTrack
+            }
+            for (trackId, track) in distinctTracks {
+                retainedTracksByHandle[expectedHandle, default: [:]][trackId] = track
+            }
+
+            var unpublishSignalingError = false
+            var hardwareStopError = false
+
+            if let targetRoom {
+                if targetRoom.hasPublishedCameraTrack() {
+                    do {
+                        try await targetRoom.unpublishCameraPublication()
+                    } catch {
+                        unpublishSignalingError = true
+                    }
+                }
                 do {
-                    try await targetRoom.unpublishCameraPublication()
+                    try await targetRoom.disableCameraFlag()
                 } catch {
                     unpublishSignalingError = true
                 }
             }
-            do {
-                try await targetRoom.disableCameraFlag()
-            } catch {
-                unpublishSignalingError = true
+
+            // Also capture any late/replaced post-unpublish room track!
+            if let postTrack = targetRoom?.currentCameraTrack {
+                distinctTracks[postTrack.trackIdentifier] = postTrack
+                retainTrack(postTrack, for: expectedHandle)
             }
-        }
 
-        // Also capture any late/replaced post-unpublish room track!
-        if let postTrack = targetRoom?.currentCameraTrack {
-            distinctTracks[postTrack.trackIdentifier] = postTrack
-            retainTrack(postTrack, for: expectedHandle)
-        }
+            if !distinctTracks.isEmpty {
+                everHadTrackEvidence = true
+            }
 
-        var unverifiedTracks: [ObjectIdentifier: any CameraDriverTrack] = [:]
-        for (trackId, track) in distinctTracks {
-            var trackStopErrored = false
-            var remainingStops = 8
-            while !track.isCapturerStopped && remainingStops > 0 {
-                remainingStops -= 1
-                do {
-                    try await track.stopCaptureOnce()
-                } catch {
-                    trackStopErrored = true
-                    hardwareStopError = true
-                    break
+            var unverifiedTracks: [ObjectIdentifier: any CameraDriverTrack] = [:]
+            for (trackId, track) in distinctTracks {
+                var trackStopErrored = false
+                var remainingStops = 8
+                while !track.isCapturerStopped && remainingStops > 0 {
+                    remainingStops -= 1
+                    do {
+                        try await track.stopCaptureOnce()
+                    } catch {
+                        trackStopErrored = true
+                        hardwareStopError = true
+                        break
+                    }
+                }
+                if trackStopErrored || !track.isCapturerStopped || track.isCaptureSessionRunning {
+                    unverifiedTracks[trackId] = track
                 }
             }
-            if trackStopErrored || !track.isCapturerStopped || track.isCaptureSessionRunning {
-                unverifiedTracks[trackId] = track
-            }
-        }
 
-        // Remove ONLY the exact physical tracks individually verified stopped in this pass so any
-        // distinct physical track retained concurrently (e.g. by `beginRetiringStop` while
-        // `unpublishCameraPublication()` was suspended) is NEVER wiped out!
-        for trackId in distinctTracks.keys where unverifiedTracks[trackId] == nil {
-            retainedTracksByHandle[expectedHandle]?.removeValue(forKey: trackId)
-            unverifiedTracksByHandle[expectedHandle]?.removeValue(forKey: trackId)
-        }
-        for (trackId, track) in unverifiedTracks {
-            retainedTracksByHandle[expectedHandle, default: [:]][trackId] = track
-            unverifiedTracksByHandle[expectedHandle, default: [:]][trackId] = track
-        }
-        if retainedTracksByHandle[expectedHandle]?.isEmpty == true {
-            retainedTracksByHandle.removeValue(forKey: expectedHandle)
-        }
-        if unverifiedTracksByHandle[expectedHandle]?.isEmpty == true {
-            unverifiedTracksByHandle.removeValue(forKey: expectedHandle)
+            // Remove ONLY the exact physical tracks individually verified stopped in this pass so any
+            // distinct physical track retained concurrently (e.g. by `beginRetiringStop` while
+            // `unpublishCameraPublication()` was suspended) is NEVER wiped out!
+            for trackId in distinctTracks.keys where unverifiedTracks[trackId] == nil {
+                retainedTracksByHandle[expectedHandle]?.removeValue(forKey: trackId)
+                unverifiedTracksByHandle[expectedHandle]?.removeValue(forKey: trackId)
+            }
+            for (trackId, track) in unverifiedTracks {
+                retainedTracksByHandle[expectedHandle, default: [:]][trackId] = track
+                unverifiedTracksByHandle[expectedHandle, default: [:]][trackId] = track
+            }
+            if retainedTracksByHandle[expectedHandle]?.isEmpty == true {
+                retainedTracksByHandle.removeValue(forKey: expectedHandle)
+            }
+            if unverifiedTracksByHandle[expectedHandle]?.isEmpty == true {
+                unverifiedTracksByHandle.removeValue(forKey: expectedHandle)
+            }
+
+            overallHardwareStopError = overallHardwareStopError || hardwareStopError
+            overallUnpublishSignalingError = overallUnpublishSignalingError || unpublishSignalingError
+
+            // Continue draining ONLY if newly retained or newly published tracks appeared that have
+            // not already been evaluated as unverified in a prior pass!
+            let remainingRetained = retainedTracksByHandle[expectedHandle] ?? [:]
+            let unverifiedForHandle = unverifiedTracksByHandle[expectedHandle] ?? [:]
+            let hasNewlyRetainedPendingTracks = remainingRetained.keys.contains { unverifiedForHandle[$0] == nil }
+            let hasNewLiveTrack = targetRoom?.currentCameraTrack.map { unverifiedForHandle[$0.trackIdentifier] == nil } ?? false
+            if !hasNewlyRetainedPendingTracks && !hasNewLiveTrack {
+                break
+            }
         }
 
         // Decide stop verification on positive hardware evidence across EVERY distinct physical track!
+        let hasRemainingRetained = !(retainedTracksByHandle[expectedHandle]?.isEmpty ?? true)
+        let hasRemainingUnverified = !(unverifiedTracksByHandle[expectedHandle]?.isEmpty ?? true)
         let roomStillEnabled = targetRoom?.isCameraEnabled ?? false
-        let hadNoTrackEvidenceAndSignalingFailed = distinctTracks.isEmpty
-            && unpublishSignalingError
+        let hadNoTrackEvidenceAndSignalingFailed = !everHadTrackEvidence
+            && overallUnpublishSignalingError
             && (targetRoom?.hasPublishedCameraTrack() ?? false)
 
-        if hardwareStopError || !unverifiedTracks.isEmpty || roomStillEnabled || hadNoTrackEvidenceAndSignalingFailed {
+        if overallHardwareStopError
+            || hasRemainingRetained
+            || hasRemainingUnverified
+            || roomStillEnabled
+            || hadNoTrackEvidenceAndSignalingFailed {
             return false
         }
 
