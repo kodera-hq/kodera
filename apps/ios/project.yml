@@ -81,6 +81,8 @@ targets:
           OTHER_LDFLAGS: "$(inherited) -Wl,-dead_strip_dylibs"
     dependencies:
       - package: KoderaDomain
+      - package: KoderaDomain
+        product: KoderaDomainCore
       - package: KoderaNotificationSession
       - package: KoderaClient
       - package: KoderaMedia
@@ -137,6 +139,8 @@ targets:
     dependencies:
       - target: Kodera
       - package: KoderaDomain
+      - package: KoderaDomain
+        product: KoderaDomainCore
       - package: KoderaNotificationSession
       - package: KoderaClient
       - package: KoderaAuth
