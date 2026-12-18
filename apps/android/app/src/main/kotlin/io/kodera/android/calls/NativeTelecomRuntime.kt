@@ -37,11 +37,15 @@ import io.kodera.android.client.NativeCallPresenter
 import io.kodera.android.client.NativeCallWakeData
 import io.kodera.android.client.VoiceAudioRoute
 import io.kodera.android.client.VoiceCallSession
+import io.kodera.android.client.VoiceFgsCameraResult
 import io.kodera.android.client.VoiceSystemCallBridge
 import io.kodera.android.domain.NativeRingPhase
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /** Install only for a provisioned authenticated call session; never from untrusted intent extras. */
@@ -294,9 +298,14 @@ class NativeTelecomRuntime(private val context: Context, val coordinator: Native
  *   (`requestCallEndpointChange` / `setAudioRoute`); falls back to `AudioManager` only when
  *   Telecom is unavailable.
  */
-class VoiceRoomTelecomBridge(
+class VoiceRoomTelecomBridge internal constructor(
     context: Context,
+    private val mainDispatcher: ((() -> Unit) -> Unit)? = null,
+    private val foregroundStarter: ((Service, Int, Notification, Int) -> Unit)? = null,
+    private val fgsAckTimeoutMs: Long = FGS_ACK_TIMEOUT_MS,
 ) : VoiceSystemCallBridge {
+
+    constructor(context: Context) : this(context, null, null, FGS_ACK_TIMEOUT_MS)
 
     private val appContext = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -323,6 +332,7 @@ class VoiceRoomTelecomBridge(
         var markedActive: Boolean = false,
         var telecomHeld: Boolean = false,
         var telecomRequested: Boolean = false,
+        var videoActive: Boolean = false,
     )
 
     private val lock = Any()
@@ -330,6 +340,9 @@ class VoiceRoomTelecomBridge(
     private var activeConnection: KoderaVoiceRoomConnection? = null
     private var foregroundService: Service? = null
     private var accountRegistered = false
+    private val videoOpGeneration = AtomicLong(0L)
+    @Volatile internal var lastForegroundServiceType: Int = 0
+        private set
 
     private val focusRequest: AudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
         .setAudioAttributes(
@@ -390,6 +403,7 @@ class VoiceRoomTelecomBridge(
             onEndedFromSystem = onEndedFromSystem,
             onFailedFromSystem = onFailedFromSystem,
         )
+        videoOpGeneration.incrementAndGet()
         synchronized(lock) {
             activeCall = entry
             activeConnection = null
@@ -481,7 +495,72 @@ class VoiceRoomTelecomBridge(
         }
     }
 
+    override fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean): VoiceFgsCameraResult {
+        val opGen = videoOpGeneration.incrementAndGet()
+        val abandoned = AtomicBoolean(false)
+        // Downgrades (videoActive == false) are never abandoned on timeout so camera FGS/Telecom
+        // ownership can never remain stuck on after a delayed main-thread dispatch.
+        return runOnMainAcknowledged(abandoned, cancellable = videoActive) {
+            if (videoActive && (abandoned.get() || videoOpGeneration.get() != opGen)) {
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+            }
+            val channelName: String
+            val connection: KoderaVoiceRoomConnection?
+            val service: Service?
+            synchronized(lock) {
+                val entry = activeCall?.takeIf { it.callId == callId }
+                    ?: return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+                channelName = entry.channelName
+                connection = activeConnection
+                service = foregroundService
+                if (!videoActive) {
+                    entry.videoActive = false
+                }
+            }
+            if (!videoActive) {
+                connection?.applyVideoActive(false)
+                return@runOnMainAcknowledged if (service != null) {
+                    applyForegroundServiceTypes(service, callId, channelName, videoActive = false)
+                } else {
+                    VoiceFgsCameraResult.GRANTED
+                }
+            }
+
+            val hasCamera = appContext.checkSelfPermission(Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!hasCamera) {
+                return@runOnMainAcknowledged VoiceFgsCameraResult.DENIED
+            }
+            if (service == null) {
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+            }
+            if (abandoned.get() || videoOpGeneration.get() != opGen) {
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+            }
+            val result = applyForegroundServiceTypes(service, callId, channelName, videoActive = true)
+            if (result != VoiceFgsCameraResult.GRANTED) {
+                return@runOnMainAcknowledged result
+            }
+            if (abandoned.get() || videoOpGeneration.get() != opGen) {
+                applyForegroundServiceTypes(service, callId, channelName, videoActive = false)
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+            }
+            val stillActive = synchronized(lock) {
+                val entry = activeCall?.takeIf { it.callId == callId } ?: return@synchronized false
+                entry.videoActive = true
+                true
+            }
+            if (!stillActive) {
+                applyForegroundServiceTypes(service, callId, channelName, videoActive = false)
+                return@runOnMainAcknowledged VoiceFgsCameraResult.UNAVAILABLE
+            }
+            connection?.applyVideoActive(true)
+            VoiceFgsCameraResult.GRANTED
+        }
+    }
+
     override fun endVoiceRoomCall(callId: String) {
+        videoOpGeneration.incrementAndGet()
         onMain {
             val conn: KoderaVoiceRoomConnection?
             val fg: Service?
@@ -493,6 +572,7 @@ class VoiceRoomTelecomBridge(
                 fg = foregroundService
                 foregroundService = null
             }
+            lastForegroundServiceType = 0
             conn?.apply {
                 setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
                 destroy()
@@ -501,6 +581,10 @@ class VoiceRoomTelecomBridge(
             releaseVoiceAudioFocus()
             KoderaConnectionService.releaseForegroundIfIdle(fg)
         }
+    }
+
+    internal fun isVoiceRoomVideoActive(callId: String): Boolean = synchronized(lock) {
+        activeCall?.takeIf { it.callId == callId }?.videoActive == true
     }
 
     internal fun attachOutgoingConnection(callId: String, connection: KoderaVoiceRoomConnection): VoiceRoomAttachState {
@@ -532,24 +616,62 @@ class VoiceRoomTelecomBridge(
             return
         }
         try {
-            ensureNotificationChannel()
-            val notification = ongoingNotification(callId, active.channelName)
-            if (Build.VERSION.SDK_INT >= 30) {
-                val hasMic = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                    PackageManager.PERMISSION_GRANTED
-                val types = if (hasMic) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-                }
-                service.startForeground(callId.hashCode(), notification, types)
+            val attached = applyForegroundServiceTypes(service, callId, active.channelName, active.videoActive)
+            if (attached == VoiceFgsCameraResult.GRANTED) {
+                synchronized(lock) { foregroundService = service }
             } else {
-                service.startForeground(callId.hashCode(), notification)
+                startMinimalForeground(service, callId)
+                KoderaConnectionService.releaseForegroundIfIdle(service)
             }
-            synchronized(lock) { foregroundService = service }
         } catch (_: Exception) {
             startMinimalForeground(service, callId)
             KoderaConnectionService.releaseForegroundIfIdle(service)
+        }
+    }
+
+    private fun applyForegroundServiceTypes(
+        service: Service,
+        callId: String,
+        channelName: String,
+        videoActive: Boolean,
+    ): VoiceFgsCameraResult {
+        ensureNotificationChannel()
+        val notification = ongoingNotification(callId, channelName)
+        return if (Build.VERSION.SDK_INT >= 30) {
+            val hasMic = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            val hasCamera = appContext.checkSelfPermission(Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            if (videoActive && !hasCamera) {
+                return VoiceFgsCameraResult.DENIED
+            }
+            val types = computeForegroundServiceTypes(
+                hasMicPermission = hasMic,
+                hasCameraPermission = hasCamera,
+                videoActive = videoActive,
+            )
+            try {
+                if (foregroundStarter != null) {
+                    foregroundStarter.invoke(service, callId.hashCode(), notification, types)
+                } else {
+                    service.startForeground(callId.hashCode(), notification, types)
+                }
+                lastForegroundServiceType = types
+                VoiceFgsCameraResult.GRANTED
+            } catch (_: SecurityException) {
+                VoiceFgsCameraResult.DENIED
+            } catch (_: Exception) {
+                VoiceFgsCameraResult.UNAVAILABLE
+            }
+        } else {
+            try {
+                service.startForeground(callId.hashCode(), notification)
+                VoiceFgsCameraResult.GRANTED
+            } catch (_: SecurityException) {
+                VoiceFgsCameraResult.DENIED
+            } catch (_: Exception) {
+                VoiceFgsCameraResult.UNAVAILABLE
+            }
         }
     }
 
@@ -727,17 +849,84 @@ class VoiceRoomTelecomBridge(
     }
 
     private fun onMain(body: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) body() else main.post(body)
+        if (mainDispatcher != null) {
+            mainDispatcher.invoke(body)
+        } else if (Looper.myLooper() == Looper.getMainLooper()) {
+            body()
+        } else {
+            main.post(body)
+        }
+    }
+
+    private fun runOnMainAcknowledged(
+        abandoned: AtomicBoolean,
+        cancellable: Boolean,
+        body: () -> VoiceFgsCameraResult,
+    ): VoiceFgsCameraResult {
+        if (mainDispatcher == null && Looper.myLooper() == Looper.getMainLooper()) {
+            return body()
+        }
+        val result = AtomicReference(VoiceFgsCameraResult.UNAVAILABLE)
+        val latch = CountDownLatch(1)
+        onMain {
+            try {
+                if (!cancellable || !abandoned.get()) {
+                    result.set(body())
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+        val completed = runCatching { latch.await(fgsAckTimeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!completed) {
+            if (cancellable) {
+                abandoned.set(true)
+            }
+            return VoiceFgsCameraResult.UNAVAILABLE
+        }
+        return result.get()
     }
 
     companion object {
         internal val current = AtomicReference<VoiceRoomTelecomBridge?>()
+        internal const val ACTION_PIP_TOGGLE_MUTE = "io.kodera.android.calls.PIP_TOGGLE_MUTE"
+        internal const val ACTION_PIP_LEAVE = "io.kodera.android.calls.PIP_LEAVE"
+        private const val FGS_ACK_TIMEOUT_MS = 2_000L
         private const val VOICE_ROOM_ACCOUNT_ID = "voice-rooms"
         private const val CHANNEL = "voice-room-calls"
+
+        @Volatile internal var pipToggleMuteHandler: ((String) -> Unit)? = null
+        @Volatile internal var pipLeaveHandler: ((String) -> Unit)? = null
+
+        internal fun currentCallId(): String? = current.get()?.let { bridge ->
+            synchronized(bridge.lock) { bridge.activeCall?.callId }
+        }
 
         internal fun hasActiveCall(): Boolean = current.get()?.let { bridge ->
             synchronized(bridge.lock) { bridge.activeCall != null }
         } == true
+
+        /**
+         * Android 14+ (API 34+) FGS invariant:
+         * - Initial call ownership uses `PHONE_CALL` (plus `MICROPHONE` only when `RECORD_AUDIO` is granted).
+         * - `FOREGROUND_SERVICE_TYPE_CAMERA` is included ONLY when `videoActive == true` AND runtime
+         *   `Manifest.permission.CAMERA` is actually granted; passing `CAMERA` without granted permission
+         *   throws `SecurityException` on API 34+.
+         */
+        internal fun computeForegroundServiceTypes(
+            hasMicPermission: Boolean,
+            hasCameraPermission: Boolean,
+            videoActive: Boolean,
+        ): Int {
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            if (hasMicPermission) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (videoActive && hasCameraPermission) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            return types
+        }
 
         /**
          * Satisfies Android's `startForegroundService()` -> `startForeground()` contract even if
@@ -769,6 +958,24 @@ class VoiceRoomTelecomBridge(
 /** Explicit immutable PendingIntents are the only external route to this non-exported receiver. */
 class NativeCallActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        when (intent.action) {
+            VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE -> {
+                val expectedId = VoiceRoomTelecomBridge.currentCallId() ?: return
+                val incomingId = intent.getStringExtra(NativeTelecomRuntime.CALL_ID) ?: return
+                if (incomingId == expectedId) {
+                    VoiceRoomTelecomBridge.pipToggleMuteHandler?.invoke(incomingId)
+                }
+                return
+            }
+            VoiceRoomTelecomBridge.ACTION_PIP_LEAVE -> {
+                val expectedId = VoiceRoomTelecomBridge.currentCallId() ?: return
+                val incomingId = intent.getStringExtra(NativeTelecomRuntime.CALL_ID) ?: return
+                if (incomingId == expectedId) {
+                    VoiceRoomTelecomBridge.pipLeaveHandler?.invoke(incomingId)
+                }
+                return
+            }
+        }
         val id = intent.getStringExtra(NativeTelecomRuntime.CALL_ID) ?: return
         if (intent.action == "end" && VoiceRoomTelecomBridge.current.get()?.endFromNotification(id) == true) {
             return

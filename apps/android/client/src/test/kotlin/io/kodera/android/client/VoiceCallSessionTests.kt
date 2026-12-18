@@ -604,11 +604,570 @@ class VoiceCallSessionTests {
         session.close()
     }
 
+    @Test
+    fun cameraStartsOffAndIsNeverCarriedAcrossRooms() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget(id = "ch-1", name = "Room 1"))
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceCameraFacing.FRONT, session.snapshot().cameraFacing)
+        assertFalse(media.cameraEnabled)
+
+        // Camera enabled on Room 1 -> flip to BACK -> switch to Room 2 resets OFF & FRONT
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+        assertTrue(media.cameraEnabled)
+        assertEquals(listOf(true), bridge.videoActiveUpdates)
+
+        // Flip to back camera
+        session.flipCamera()
+        assertEquals(VoiceCameraFacing.BACK, session.snapshot().cameraFacing)
+        assertEquals(VoiceCameraFacing.BACK, media.cameraFacing)
+
+        // Switch to Room 2: camera MUST reset to OFF and front lens, and old handle camera stopped!
+        session.join(ordinaryTarget(id = "ch-2", name = "Room 2"))
+        assertEquals(VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceCameraFacing.FRONT, session.snapshot().cameraFacing)
+        assertFalse("Camera must NEVER carry across rooms", media.cameraEnabled)
+        assertTrue("Old room camera capture must stop on room switch", media.cameraDisableCalls >= 1)
+        assertFalse(bridge.videoActiveUpdates.last())
+
+        // Leave also stops camera cleanly
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+        session.leave()
+        assertEquals(VoiceSessionPhase.IDLE, session.snapshot().phase)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertFalse(media.cameraEnabled)
+        session.close()
+    }
+
+    @Test
+    fun listenOnlyRefusesCameraAndRevokingPublishPermissionStopsActiveCamera() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        var listenOnly = true
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = listenOnly)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        // Listen-only grant refuses camera enable fail-closed
+        session.join(ordinaryTarget(id = "ch-ro", name = "Town Hall"))
+        assertTrue(session.snapshot().isListenOnly)
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertFalse(media.cameraEnabled)
+
+        // Join writable room, enable camera, then server revokes canPublish mid-call
+        listenOnly = false
+        session.join(ordinaryTarget(id = "ch-rw", name = "Team"))
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+        assertTrue(media.cameraEnabled)
+
+        media.callbacks?.onPublishPermissionChanged(canPublish = false)
+        assertTrue(session.snapshot().isListenOnly)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertFalse("Revoking publish rights must stop camera capture immediately", media.cameraEnabled)
+        assertFalse(bridge.videoActiveUpdates.last())
+        session.close()
+    }
+
+    @Test
+    fun videoFeedSortingSpotlightAndPinningMatchWebContract() {
+        val media = FakeVoiceMediaEngine()
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget())
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+        val localCam = VoiceVideoFeed("k-local", "@alice:team.kodera.io", VoiceVideoSource.CAMERA, isLocal = true, isMirrored = true)
+        val remoteCamB = VoiceVideoFeed("k-bob", "@bob:team.kodera.io", VoiceVideoSource.CAMERA, isLocal = false, isMirrored = false)
+        val remoteCamC = VoiceVideoFeed("k-carol", "@carol:team.kodera.io", VoiceVideoSource.CAMERA, isLocal = false, isMirrored = false)
+        val remoteScreen = VoiceVideoFeed("k-screen", "@bob:team.kodera.io", VoiceVideoSource.SCREEN_SHARE, isLocal = false, isMirrored = false)
+
+        // Feed sort order: shared screens first -> remote cameras -> local camera last
+        media.callbacks?.onVideoFeedsChanged(listOf(localCam, remoteCamC, remoteScreen, remoteCamB))
+        assertEquals(
+            listOf("k-screen", "k-bob", "k-carol", "k-local"),
+            session.snapshot().videos.map { it.key },
+        )
+        assertTrue(session.snapshot().hasActiveRemoteVideo)
+        // Spotlight defaults to first shared screen when nothing is pinned
+        assertEquals("k-screen", session.snapshot().spotlightFeed?.key)
+
+        // Pinning another feed overrides spotlight
+        session.setPinnedVideo("k-carol")
+        assertEquals("k-carol", session.snapshot().spotlightFeed?.key)
+
+        // Removing pinned feed clears pinnedVideoKey and falls back to shared screen
+        media.callbacks?.onVideoFeedsChanged(listOf(localCam, remoteScreen, remoteCamB))
+        assertNull(session.snapshot().pinnedVideoKey)
+        assertEquals("k-screen", session.snapshot().spotlightFeed?.key)
+
+        // Removing shared screen returns to grid mode (spotlight == null)
+        media.callbacks?.onVideoFeedsChanged(listOf(localCam, remoteCamB))
+        assertNull(session.snapshot().spotlightFeed)
+        session.close()
+    }
+
+    @Test
+    fun cameraErrorsAndVideoSubscriptionPauseAreHandledCleanly() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget())
+
+        // Permission denied surfaces CAMERA_DENIED banner without crashing
+        session.reportCameraPermissionDenied()
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceVideoProblem.CAMERA_DENIED, session.snapshot().videoProblem)
+
+        // Hardware CAMERA_IN_USE reverts camera to OFF and downgrades Telecom video state
+        media.cameraException = VoiceCameraException(VoiceVideoProblem.CAMERA_IN_USE)
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceVideoProblem.CAMERA_IN_USE, session.snapshot().videoProblem)
+        assertFalse(bridge.videoActiveUpdates.last())
+
+        // Video subscription pause/resume forwards to media engine
+        session.setVideoSubscriptionsPaused(true)
+        assertTrue(media.videoSubscriptionsPaused)
+        session.setVideoSubscriptionsPaused(false)
+        assertFalse(media.videoSubscriptionsPaused)
+        session.close()
+    }
+
+    @Test
+    fun connectionLostRejoinResetsCameraOffAndDowngradesFgs() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        var scheduledAction: (() -> Unit)? = null
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+            scheduleDelay = { _, action ->
+                scheduledAction = action
+                AutoCloseable { scheduledAction = null }
+            },
+        )
+
+        session.join(ordinaryTarget())
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+        assertEquals(1, media.cameraEnableCalls)
+        assertEquals(listOf(true), bridge.videoActiveUpdates)
+
+        // Simulate actual media disconnect (CONNECTION_LOST)
+        media.callbacks?.onDisconnected(VoiceMediaDisconnectReason.CONNECTION_LOST)
+        assertEquals(VoiceSessionPhase.RECONNECTING, session.snapshot().phase)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceCameraFacing.FRONT, session.snapshot().cameraFacing)
+        assertFalse("FGS must be downgraded immediately on CONNECTION_LOST", bridge.videoActiveUpdates.last())
+
+        // Execute scheduled reconnect -> replacement connection MUST land with camera OFF!
+        val reconnect = scheduledAction
+        assertTrue("Reconnect must be scheduled", reconnect != null)
+        reconnect!!.invoke()
+
+        assertEquals(VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertFalse("Camera must NEVER auto-republish on rejoin", media.cameraEnabled)
+        assertEquals("0 automatic camera starts allowed on rejoin", 1, media.cameraEnableCalls)
+        session.close()
+    }
+
+    @Test
+    fun failedCameraDisableFailsClosedByDisconnectingHandle() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget())
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+
+        // Engine fails to verify camera hardware shutdown
+        media.failDisableCamera = true
+        session.setCameraEnabled(false)
+
+        assertEquals(VoiceSessionPhase.ENDED, session.snapshot().phase)
+        assertEquals(VoiceCallProblem.UNAVAILABLE, session.snapshot().problem)
+        assertEquals(VoiceVideoProblem.CAMERA_UNAVAILABLE, session.snapshot().videoProblem)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals("Handle must be disconnected immediately on unverified camera shutdown", 1, media.disconnectCalls)
+        assertFalse(bridge.videoActiveUpdates.last())
+        session.close()
+    }
+
+    @Test
+    fun leaveAndHoldMidReconciliationAbortCameraStart() {
+        // Case 1: leave() arrives mid-reconciliation (during microphone sync) -> 0 camera starts
+        val mediaLeave = FakeVoiceMediaEngine()
+        lateinit var sessionLeave: VoiceCallSession
+        sessionLeave = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = mediaLeave,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+        sessionLeave.join(ordinaryTarget())
+        mediaLeave.onSetMicCall = {
+            mediaLeave.onSetMicCall = null
+            sessionLeave.leave()
+        }
+        sessionLeave.setCameraEnabled(true)
+        assertEquals(VoiceSessionPhase.IDLE, sessionLeave.snapshot().phase)
+        assertEquals("leave() mid-reconciliation must prevent camera start", 0, mediaLeave.cameraEnableCalls)
+        sessionLeave.close()
+
+        // Case 2: GSM onHold() arrives mid-reconciliation (during microphone sync) -> 0 camera starts
+        val mediaHold = FakeVoiceMediaEngine()
+        lateinit var sessionHold: VoiceCallSession
+        sessionHold = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = mediaHold,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+        sessionHold.join(ordinaryTarget())
+        mediaHold.onSetMicCall = {
+            mediaHold.onSetMicCall = null
+            sessionHold.onHold()
+        }
+        sessionHold.setCameraEnabled(true)
+        assertEquals(VoiceSessionPhase.HELD, sessionHold.snapshot().phase)
+        assertEquals(VoiceCameraState.OFF, sessionHold.snapshot().cameraState)
+        assertEquals("GSM hold mid-reconciliation must prevent camera start", 0, mediaHold.cameraEnableCalls)
+        sessionHold.close()
+    }
+
+    @Test
+    fun permissionRevocationDuringConnectIsNotOverwrittenByWritableGrant() {
+        val media = FakeVoiceMediaEngine()
+        media.onBeforeConnectReturn = {
+            // Live SDK revokes publish permission synchronously before connect() returns!
+            media.callbacks?.onPublishPermissionChanged(canPublish = false)
+        }
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget())
+        assertEquals(VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+        assertTrue("SDK revocation during connect must not be overwritten by writable grant", session.snapshot().isListenOnly)
+        assertTrue(session.snapshot().isMuted)
+        assertFalse(media.micEnabled)
+
+        // Subsequent camera enable must be rejected with 0 captures
+        session.setCameraEnabled(true)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(0, media.cameraEnableCalls)
+        session.close()
+    }
+
+    @Test
+    fun rejectedFgsCameraPromotionPreventsHardwareCapture() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge().apply { nextVideoActiveResult = VoiceFgsCameraResult.DENIED }
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget())
+        session.setCameraEnabled(true)
+
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(VoiceVideoProblem.CAMERA_DENIED, session.snapshot().videoProblem)
+        assertEquals("Hardware camera must NEVER start when FGS promotion is denied", 0, media.cameraEnableCalls)
+        session.close()
+    }
+
+    @Test
+    fun stalePipActionsAndCameraPermissionTokensCannotAffectNewCall() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        var seq = 0
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+            callIdGenerator = { "call-${++seq}" },
+        )
+
+        session.join(ordinaryTarget(id = "ch-1", name = "Room 1"))
+        val call1Id = session.snapshot().callId!!
+        val call1Gen = session.snapshot().callGeneration
+        val call1Epoch = session.snapshot().connectionEpoch
+
+        // Switch to Room 2 (call-2)
+        session.join(ordinaryTarget(id = "ch-2", name = "Room 2"))
+        val call2Id = session.snapshot().callId!!
+        assertTrue(call1Id != call2Id)
+
+        // Stale PiP mute & leave for call-1 must NOT touch call-2
+        session.toggleMuteForCall(call1Id)
+        assertFalse("Stale PiP mute for call-1 must not mute call-2", session.snapshot().isMuted)
+        session.leaveCall(call1Id)
+        assertEquals("Stale PiP leave for call-1 must not end call-2", VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+
+        // Stale camera permission grant & denial from call-1 must NOT touch call-2
+        session.setCameraEnabledForCall(call1Id, call1Gen, call1Epoch, true)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertEquals(0, media.cameraEnableCalls)
+
+        session.reportCameraPermissionDeniedForCall(call1Id, call1Gen, call1Epoch)
+        assertNull("Stale camera denial from call-1 must not show banner on call-2", session.snapshot().videoProblem)
+
+        // Valid call-2 PiP mute & leave work cleanly
+        session.toggleMuteForCall(call2Id)
+        assertTrue(session.snapshot().isMuted)
+        session.leaveCall(call2Id)
+        assertEquals(VoiceSessionPhase.IDLE, session.snapshot().phase)
+        session.close()
+    }
+
+    @Test
+    fun midMuteReconciliationInvalidationStopsAlreadyRunningCameraAndNormalMuteDoesNotRepromote() {
+        fun verifyMidMuteInvalidation(trigger: (VoiceCallSession, FakeVoiceMediaEngine) -> Unit) {
+            val media = FakeVoiceMediaEngine()
+            val bridge = FakeVoiceBridge()
+            val session = VoiceCallSession(
+                grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+                mediaEngine = media,
+                systemBridge = bridge,
+                workerExecutor = directExecutor,
+                mediaExecutor = directExecutor,
+            )
+            session.join(ordinaryTarget())
+            session.setCameraEnabled(true)
+            assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+            assertTrue(media.cameraEnabled)
+            val enableCallsBeforeMute = media.cameraEnableCalls
+            val fgsUpdatesBeforeMute = bridge.videoActiveUpdates.size
+
+            // Normal unrelated mute reconciliation must NOT re-call setCameraEnabled(true) or re-promote FGS!
+            session.setMuted(true)
+            assertEquals("Mute toggle must not re-enable already active camera", enableCallsBeforeMute, media.cameraEnableCalls)
+            assertEquals("Mute toggle must not re-promote already active FGS", fgsUpdatesBeforeMute, bridge.videoActiveUpdates.size)
+            assertEquals(VoiceCameraState.ON, session.snapshot().cameraState)
+            assertTrue(media.cameraEnabled)
+
+            // Now deliver the invalidation trigger mid-reconciliation (during microphone sync) while camera is ALREADY ON!
+            val disablesBefore = media.cameraDisableCalls
+            media.onSetMicCall = {
+                media.onSetMicCall = null
+                trigger(session, media)
+            }
+            session.setMuted(false)
+            assertTrue("Already-running camera MUST invoke disableCamera when invalidated mid-reconciliation", media.cameraDisableCalls > disablesBefore)
+            assertFalse("Engine camera must be OFF after mid-reconciliation invalidation", media.cameraEnabled)
+            assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+            assertFalse("FGS must be downgraded after mid-reconciliation invalidation", bridge.videoActiveUpdates.last())
+            session.close()
+        }
+
+        // 1. GSM hold arrives mid-mute-reconciliation while camera is ON
+        verifyMidMuteInvalidation { session, _ -> session.onHold() }
+        // 2. Explicit camera OFF arrives mid-mute-reconciliation while camera is ON
+        verifyMidMuteInvalidation { session, _ -> session.setCameraEnabled(false) }
+        // 3. Server publish revocation arrives mid-mute-reconciliation while camera is ON
+        verifyMidMuteInvalidation { _, media -> media.callbacks?.onPublishPermissionChanged(canPublish = false) }
+        // 4. Camera permission denial arrives mid-mute-reconciliation while camera is ON
+        verifyMidMuteInvalidation { session, _ -> session.reportCameraPermissionDenied() }
+    }
+
+    @Test
+    fun cameraPermissionTokenIsInvalidatedAcrossConnectionLostAndRejoin() {
+        val media = FakeVoiceMediaEngine()
+        val bridge = FakeVoiceBridge()
+        var scheduledAction: (() -> Unit)? = null
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            systemBridge = bridge,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+            scheduleDelay = { _, action ->
+                scheduledAction = action
+                AutoCloseable { scheduledAction = null }
+            },
+        )
+
+        session.join(ordinaryTarget())
+        // Capture permission token before CONNECTION_LOST
+        val snapBeforeDisconnect = session.snapshot()
+        val callId = snapBeforeDisconnect.callId!!
+        val callGen = snapBeforeDisconnect.callGeneration
+        val epochBeforeDisconnect = snapBeforeDisconnect.connectionEpoch
+
+        // Simulate CONNECTION_LOST
+        media.callbacks?.onDisconnected(VoiceMediaDisconnectReason.CONNECTION_LOST)
+        assertEquals(VoiceSessionPhase.RECONNECTING, session.snapshot().phase)
+        assertTrue(session.snapshot().connectionEpoch > epochBeforeDisconnect)
+
+        // Deliver original pre-disconnect camera permission grant while reconnecting
+        session.setCameraEnabledForCall(callId, callGen, epochBeforeDisconnect, true)
+
+        // Complete rejoin -> MUST land with camera OFF and 0 engine camera starts!
+        scheduledAction!!.invoke()
+        assertEquals(VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+        assertEquals(VoiceCameraState.OFF, session.snapshot().cameraState)
+        assertFalse(media.cameraEnabled)
+        assertEquals("Pre-disconnect camera permission token must produce 0 camera starts", 0, media.cameraEnableCalls)
+        session.close()
+    }
+
+    @Test
+    fun lateVideoFeedsFromOldConnectionHandleCannotInjectLocalFeedAndOffResetsFacing() {
+        val media = FakeVoiceMediaEngine()
+        var scheduledAction: (() -> Unit)? = null
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+            scheduleDelay = { _, action ->
+                scheduledAction = action
+                AutoCloseable { scheduledAction = null }
+            },
+        )
+
+        session.join(ordinaryTarget())
+        val oldCallbacks = media.callbacks!!
+        session.setCameraEnabled(true)
+        session.flipCamera()
+        assertEquals(VoiceCameraFacing.BACK, session.snapshot().cameraFacing)
+
+        // Turning camera OFF resets cameraFacing back to FRONT
+        session.setCameraEnabled(false)
+        assertEquals(VoiceCameraFacing.FRONT, session.snapshot().cameraFacing)
+
+        // Reconnect onto replacement handle (camera OFF)
+        media.callbacks?.onDisconnected(VoiceMediaDisconnectReason.CONNECTION_LOST)
+        scheduledAction!!.invoke()
+        assertEquals(VoiceSessionPhase.CONNECTED, session.snapshot().phase)
+        assertTrue(session.snapshot().videos.isEmpty())
+
+        // Late onVideoFeedsChanged from old connection handle MUST NOT inject any feed!
+        val staleLocalFeed = VoiceVideoFeed("stale-cam", "@alice:team.kodera.io", VoiceVideoSource.CAMERA, isLocal = true, isMirrored = true)
+        oldCallbacks.onVideoFeedsChanged(listOf(staleLocalFeed))
+        assertTrue("Stale handle video callback must be fenced", session.snapshot().videos.isEmpty())
+        session.close()
+    }
+
+    @Test
+    fun toggleMuteForCallIsIgnoredDuringGsmHold() {
+        val media = FakeVoiceMediaEngine()
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget())
+        val callId = session.snapshot().callId!!
+        session.setMuted(true)
+        assertTrue(session.snapshot().isMuted)
+
+        // GSM hold -> PiP mute toggle while HELD must NOT flip localMuted back to false!
+        session.onHold()
+        assertEquals(VoiceSessionPhase.HELD, session.snapshot().phase)
+        session.toggleMuteForCall(callId)
+        session.onUnhold()
+        assertTrue("PiP mute toggle during GSM hold must not unmute a muted user", session.snapshot().isMuted)
+        assertFalse(media.micEnabled)
+        session.close()
+    }
+
+    @Test
+    fun liveDataSaverPolicyChangeReconcilesSubscriptionsAndFlipRequiresHardwareConfirmation() {
+        val media = FakeVoiceMediaEngine()
+        val session = VoiceCallSession(
+            grantProvider = { RoomAccessOutcome.Granted(RoomGrant("wss://team.kodera.io", "jwt", listenOnly = false)) },
+            mediaEngine = media,
+            workerExecutor = directExecutor,
+            mediaExecutor = directExecutor,
+        )
+
+        session.join(ordinaryTarget())
+        val initialSubCalls = media.videoSubscriptionCalls
+
+        // Live Data Saver change triggers serialized subscription refresh even when paused flag is unchanged
+        media.callbacks?.onVideoSubscriptionPolicyChanged()
+        assertEquals(initialSubCalls + 1, media.videoSubscriptionCalls)
+
+        // Flip camera when hardware cannot confirm switch -> facing stays FRONT
+        session.setCameraEnabled(true)
+        media.confirmFlip = false
+        session.flipCamera()
+        assertEquals(VoiceCameraFacing.FRONT, session.snapshot().cameraFacing)
+
+        // Flip camera when hardware confirms BACK -> facing updates to BACK
+        media.confirmFlip = true
+        session.flipCamera()
+        assertEquals(VoiceCameraFacing.BACK, session.snapshot().cameraFacing)
+        session.close()
+    }
+
     private class FakeVoiceMediaEngine : VoiceMediaEngine {
         var connectCalls = 0
         var disconnectCalls = 0
         var micEnabled = false
         var pausedRemoteAudio = false
+        var cameraEnabled = false
+        var cameraFacing = VoiceCameraFacing.FRONT
+        var cameraEnableCalls = 0
+        var cameraDisableCalls = 0
+        var failDisableCamera = false
+        var confirmFlip = true
+        var videoSubscriptionsPaused = false
+        var videoSubscriptionCalls = 0
+        var cameraException: VoiceCameraException? = null
         var callbacks: VoiceMediaCallbacks? = null
         var lastHandle: Any? = null
         val activeHandles = LinkedHashSet<Any>()
@@ -630,6 +1189,8 @@ class VoiceCallSessionTests {
             activeHandles += handle
             micEnabled = false
             pausedRemoteAudio = false
+            cameraEnabled = false
+            cameraFacing = VoiceCameraFacing.FRONT
             this.callbacks = callbacks
             onBeforeConnectReturn?.invoke()
             return VoiceMediaConnectResult(handle = handle, microphonePublished = false)
@@ -649,12 +1210,40 @@ class VoiceCallSessionTests {
             pausedRemoteAudio = paused
         }
 
+        override fun setCameraEnabled(handle: Any, enabled: Boolean, facing: VoiceCameraFacing): Boolean {
+            if (!activeHandles.contains(handle)) return !enabled
+            if (!enabled) {
+                cameraDisableCalls++
+                if (failDisableCamera) return false
+                cameraEnabled = false
+                return true
+            }
+            cameraEnableCalls++
+            cameraException?.let { throw it }
+            cameraFacing = facing
+            cameraEnabled = true
+            return true
+        }
+
+        override fun flipCamera(handle: Any): VoiceCameraFacing? {
+            if (!activeHandles.contains(handle) || !cameraEnabled || !confirmFlip) return null
+            cameraFacing = if (cameraFacing == VoiceCameraFacing.FRONT) VoiceCameraFacing.BACK else VoiceCameraFacing.FRONT
+            return cameraFacing
+        }
+
+        override fun setVideoSubscriptionsPaused(handle: Any, paused: Boolean) {
+            if (!activeHandles.contains(handle)) return
+            videoSubscriptionCalls++
+            videoSubscriptionsPaused = paused
+        }
+
         override fun disconnect(handle: Any) {
             if (!activeHandles.remove(handle)) return
             disconnectCalls++
             if (lastHandle === handle) {
                 micEnabled = false
                 pausedRemoteAudio = false
+                cameraEnabled = false
             }
         }
     }
@@ -664,6 +1253,8 @@ class VoiceCallSessionTests {
         val activeCalls = mutableListOf<String>()
         val endedCalls = mutableListOf<String>()
         val requestedRoutes = mutableListOf<VoiceAudioRoute>()
+        val videoActiveUpdates = mutableListOf<Boolean>()
+        var nextVideoActiveResult = VoiceFgsCameraResult.GRANTED
         var lastOnHeld: (() -> Unit)? = null
         var lastOnUnhold: (() -> Unit)? = null
         var lastOnRouteChanged: ((VoiceAudioRoute, Set<VoiceAudioRoute>) -> Unit)? = null
@@ -692,6 +1283,11 @@ class VoiceCallSessionTests {
 
         override fun setVoiceRoomAudioRoute(callId: String, route: VoiceAudioRoute) {
             requestedRoutes += route
+        }
+
+        override fun setVoiceRoomVideoActive(callId: String, videoActive: Boolean): VoiceFgsCameraResult {
+            videoActiveUpdates += videoActive
+            return if (videoActive) nextVideoActiveResult else VoiceFgsCameraResult.GRANTED
         }
 
         override fun endVoiceRoomCall(callId: String) {

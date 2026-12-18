@@ -6,4 +6,8 @@
     <color name="ic_launcher_foreground">#EEF3F8</color>
     <!-- @kodera/design-tokens color.theme-dark.page (color.noir.950): launch window and system bars -->
     <color name="window_background">#08090A</color>
+    <!-- @kodera/design-tokens color.frost.100: Picture-in-Picture action icon foreground -->
+    <color name="kodera_pip_icon_foreground">#EEF3F8</color>
+    <!-- Transparent vector fill for Picture-in-Picture action icons -->
+    <color name="kodera_pip_icon_background">#00000000</color>
 </resources>

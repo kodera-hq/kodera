@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add Camera V1 in ordinary voice channels with opt-in local camera publishing (front/back switch, always starting off and never carried across channels), adaptive video stage grid and spotlight/pinning, pinch-to-zoom for received screen shares, Android Picture-in-Picture with mute/leave actions, background/Data Saver video pause, and Android 14+ runtime camera foreground-service gating.
 - Add Android mobile parity for server-computed workspace/channel capabilities, ordinary attachment preview/download/save/cancel and DM uploads, Direct Messages with a dedicated Messages tab (pending DM invitations accept/decline and member picker), in-conversation and local workspace message search, and production server-issued workspace and email invitations with incoming invite deep-link confirmation.
 - Add feature-gated confidential channel device management, 8x4 security code verification with screenshot protection, local Ed25519 verification bundle checks, durable peer trust pinning, and rekey remediation on Android (disabled in release builds).
 - Join ordinary voice channels directly from Channels with a persistent voice bar across tabs and open conversations, a call details sheet with live speakers and audio output switching (speaker, earpiece, Bluetooth, headset), pause-and-resume during phone calls, and fail-closed protection on confidential voice channels.

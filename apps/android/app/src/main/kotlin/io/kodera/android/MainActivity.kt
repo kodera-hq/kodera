@@ -1,11 +1,18 @@
 package io.kodera.android
 
 import android.Manifest
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.Icon
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -32,6 +39,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
@@ -42,6 +51,12 @@ import io.kodera.android.app.DeepLinkOutcome
 import io.kodera.android.app.SignInBackHandler
 import io.kodera.android.app.rememberAppRouter
 import io.kodera.android.auth.carriesAuthorizationResult
+import io.kodera.android.calls.LiveKitVideoSurface
+import io.kodera.android.calls.NativeCallActionReceiver
+import io.kodera.android.calls.NativeTelecomRuntime
+import io.kodera.android.calls.VoiceRoomTelecomBridge
+import io.kodera.android.client.VoiceCallSnapshot
+import io.kodera.android.client.VoiceCameraState
 import io.kodera.android.entry.OrganisationEntryScreen
 import io.kodera.android.entry.OrganisationEntryViewModel
 import io.kodera.android.entry.SignInPanel
@@ -53,6 +68,8 @@ import io.kodera.android.session.WorkspaceViewState
 import io.kodera.android.settings.UiPreferencesRepository
 import io.kodera.android.ui.kit.KBanner
 import io.kodera.android.ui.kit.KBannerTone
+import io.kodera.android.ui.screens.VoiceCallPipOverlay
+import io.kodera.android.ui.screens.VoiceVideoSurfaceRenderer
 import io.kodera.android.ui.theme.KoderaTheme
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.LocalUiPreferences
@@ -76,13 +93,136 @@ class MainActivity : ComponentActivity() {
         session.onProximityPermissionResult()
         completeProximityPermissionWhenResumed()
     }
+    private data class CameraPermissionToken(
+        val callId: String,
+        val callGeneration: Long,
+        val connectionEpoch: Long,
+    )
+
     private var pendingVoiceEntry: Pair<io.kodera.android.client.WorkspaceChannel, String>? = null
+    private var pendingCameraPermissionToken: CameraPermissionToken? = null
+    private var lastPipCallId: String? = null
+    private var activePipPendingIntents: List<PendingIntent> = emptyList()
+    private var inPipMode by mutableStateOf(false)
+    private var expandVoiceSheetRequest by mutableIntStateOf(0)
     private val voiceMicPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val pending = pendingVoiceEntry
         pendingVoiceEntry = null
         if (pending != null) {
             session.enterVoiceChannel(pending.first, pending.second, microphoneDenied = !granted)
         }
+    }
+    private val voiceCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val token = pendingCameraPermissionToken
+        pendingCameraPermissionToken = null
+        if (token == null) return@registerForActivityResult
+        if (granted) {
+            session.setVoiceCameraEnabledForCall(token.callId, token.callGeneration, token.connectionEpoch, true)
+        } else {
+            session.reportVoiceCameraDeniedForCall(token.callId, token.callGeneration, token.connectionEpoch)
+        }
+    }
+
+    private fun toggleVoiceCameraWithPermissionCheck() {
+        val current = session.voiceCallSnapshot
+        if (!current.isActive) return
+        val callId = current.callId ?: return
+        val callGen = current.callGeneration
+        val connEpoch = current.connectionEpoch
+        if (current.cameraState != VoiceCameraState.OFF) {
+            pendingCameraPermissionToken = null
+            session.setVoiceCameraEnabledForCall(callId, callGen, connEpoch, false)
+            return
+        }
+        if (current.isListenOnly) return
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            session.setVoiceCameraEnabledForCall(callId, callGen, connEpoch, true)
+            return
+        }
+        pendingCameraPermissionToken = CameraPermissionToken(callId, callGen, connEpoch)
+        try {
+            voiceCameraPermission.launch(Manifest.permission.CAMERA)
+        } catch (_: Exception) {
+            pendingCameraPermissionToken = null
+            session.reportVoiceCameraDeniedForCall(callId, callGen, connEpoch)
+        }
+    }
+
+    private fun cancelObsoletePipPendingIntents() {
+        for (pending in activePipPendingIntents) {
+            runCatching { pending.cancel() }
+        }
+        activePipPendingIntents = emptyList()
+    }
+
+    private fun buildPipParams(snapshot: VoiceCallSnapshot): PictureInPictureParams {
+        val callId = snapshot.callId?.takeIf { snapshot.isActive }
+        if (callId != lastPipCallId) {
+            cancelObsoletePipPendingIntents()
+            lastPipCallId = callId
+        }
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+
+        if (callId == null) {
+            builder.setActions(emptyList())
+            if (Build.VERSION.SDK_INT >= 31) {
+                builder.setAutoEnterEnabled(false)
+            }
+            return builder.build()
+        }
+
+        val muteLabel = getString(if (snapshot.isMuted) R.string.voice_call_unmute else R.string.voice_call_mute)
+        val muteIntent = Intent(this, NativeCallActionReceiver::class.java)
+            .setPackage(packageName)
+            .setAction(VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE)
+            .setData(Uri.parse("kodera-pip://action/${VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE}/$callId"))
+            .putExtra(NativeTelecomRuntime.CALL_ID, callId)
+        val mutePending = PendingIntent.getBroadcast(
+            this,
+            ("${VoiceRoomTelecomBridge.ACTION_PIP_TOGGLE_MUTE}|$callId").hashCode(),
+            muteIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val muteAction = RemoteAction(
+            Icon.createWithResource(this, if (snapshot.isMuted) R.drawable.ic_pip_mic_off else R.drawable.ic_pip_mic),
+            muteLabel,
+            muteLabel,
+            mutePending,
+        ).apply {
+            isEnabled = !snapshot.isListenOnly
+        }
+
+        val leaveLabel = getString(R.string.voice_call_leave)
+        val leaveIntent = Intent(this, NativeCallActionReceiver::class.java)
+            .setPackage(packageName)
+            .setAction(VoiceRoomTelecomBridge.ACTION_PIP_LEAVE)
+            .setData(Uri.parse("kodera-pip://action/${VoiceRoomTelecomBridge.ACTION_PIP_LEAVE}/$callId"))
+            .putExtra(NativeTelecomRuntime.CALL_ID, callId)
+        val leavePending = PendingIntent.getBroadcast(
+            this,
+            ("${VoiceRoomTelecomBridge.ACTION_PIP_LEAVE}|$callId").hashCode(),
+            leaveIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val leaveAction = RemoteAction(
+            Icon.createWithResource(this, R.drawable.ic_pip_call_end),
+            leaveLabel,
+            leaveLabel,
+            leavePending,
+        )
+        activePipPendingIntents = listOf(mutePending, leavePending)
+
+        builder.setActions(listOf(muteAction, leaveAction))
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setAutoEnterEnabled(snapshot.hasActiveRemoteVideo)
+        }
+        return builder.build()
+    }
+
+    private fun updatePipParams(snapshot: VoiceCallSnapshot) {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        runCatching { setPictureInPictureParams(buildPipParams(snapshot)) }
     }
 
     private fun enterVoiceChannelWithPermissionCheck(
@@ -203,6 +343,36 @@ class MainActivity : ComponentActivity() {
                             router.consumeEntryJoin { slug -> model.updateSlug(slug); joinPrefillCount++ }
                         }
                     }
+                    val voiceSnapshot = session.voiceCallSnapshot
+                    val videoSurface: VoiceVideoSurfaceRenderer? = remember(session) {
+                        session.liveKitMediaEngine?.let { engine ->
+                            { feed, mirrored, modifier ->
+                                LiveKitVideoSurface(
+                                    engine = engine,
+                                    feed = feed,
+                                    mirrored = mirrored,
+                                    modifier = modifier,
+                                )
+                            }
+                        }
+                    }
+                    LaunchedEffect(
+                        voiceSnapshot.isActive,
+                        voiceSnapshot.callId,
+                        voiceSnapshot.hasActiveRemoteVideo,
+                        voiceSnapshot.isMuted,
+                        voiceSnapshot.isListenOnly,
+                    ) {
+                        updatePipParams(voiceSnapshot)
+                    }
+                    // Exclusive PiP-safe composition: while in Picture-in-Picture, NEVER fall
+                    // through to ordinary workspace UI even if the call ends or remote video stops.
+                    if (inPipMode) {
+                        VoiceCallPipOverlay(
+                            snapshot = voiceSnapshot,
+                            videoSurface = videoSurface,
+                        )
+                    } else {
                     SignInBackHandler(session.phase, session::cancelSignIn)
                     when (session.phase) {
                         SessionPhase.Restoring -> RestoringScreen()
@@ -236,9 +406,14 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onOpenChannel = session::openChannel,
                                     onCloseChannel = session::closeChannel,
-                                    voiceCall = session.voiceCallSnapshot,
+                                    voiceCall = voiceSnapshot,
                                     onEnterVoiceChannel = ::enterVoiceChannelWithPermissionCheck,
                                     onToggleVoiceMute = session::toggleVoiceMute,
+                                    onToggleVoiceCamera = ::toggleVoiceCameraWithPermissionCheck,
+                                    onFlipVoiceCamera = session::flipVoiceCamera,
+                                    onPinCallVideo = session::pinCallVideo,
+                                    voiceVideoSurface = videoSurface,
+                                    expandVoiceSheetRequest = expandVoiceSheetRequest,
                                     onSelectVoiceAudioRoute = session::setVoiceAudioRoute,
                                     onLeaveVoiceChannel = session::leaveVoiceChannel,
                                     onDismissVoiceEndedNotice = session::dismissVoiceEndedNotice,
@@ -303,6 +478,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                    }
                 }
             }
         }
@@ -312,24 +488,64 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         receiveDeepLink(intent)
     }
-    override fun onStart() { super.onStart(); model.activate(lifecycleToken) }
+    override fun onStart() {
+        super.onStart()
+        model.activate(lifecycleToken)
+        session.setVoiceVideoSubscriptionsPaused(false)
+    }
     // Exactly one current /me→channels chain for each resumed entry; obsolete answers cannot publish.
     override fun onResume() {
         super.onResume()
+        session.setVoiceVideoSubscriptionsPaused(false)
         session.resumeMainActivity()
     }
     // Lifecycle RESUMED is delivered after onResume; never bootstrap from a STARTED result callback.
     override fun onPostResume() { super.onPostResume(); completeProximityPermissionWhenResumed() }
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < 31 &&
+            session.voiceCallSnapshot.isActive &&
+            session.voiceCallSnapshot.hasActiveRemoteVideo &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            runCatching { enterPictureInPictureMode(buildPipParams(session.voiceCallSnapshot)) }
+        }
+    }
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        val wasInPip = inPipMode
+        inPipMode = isInPictureInPictureMode
+        if (isInPictureInPictureMode) {
+            session.setVoiceVideoSubscriptionsPaused(false)
+        } else if (wasInPip) {
+            val isAtLeastStarted = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (!isAtLeastStarted) {
+                pendingCameraPermissionToken = null
+            }
+            if (session.handlePipModeExited(isAtLeastStarted)) {
+                expandVoiceSheetRequest++
+            }
+        }
+    }
     override fun onPause() {
         session.pauseMainActivity(isChangingConfigurations)
         super.onPause()
     }
     override fun onStop() {
+        if (!isChangingConfigurations && !isInPictureInPictureMode) {
+            pendingCameraPermissionToken = null
+        }
+        session.handleActivityStopped(isChangingConfigurations, isInPictureInPictureMode)
         session.stopMainActivity(isChangingConfigurations)
         model.deactivate(lifecycleToken)
         super.onStop()
     }
     override fun onDestroy() {
+        cancelObsoletePipPendingIntents()
+        pendingCameraPermissionToken = null
         session.destroyMainActivity(isChangingConfigurations, presenter)
         super.onDestroy()
     }

@@ -126,15 +126,19 @@ ALLOWED_PERMISSIONS = ["android.permission.INTERNET", "android.permission.BLUETO
     "android.permission.RECORD_AUDIO", "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.MODIFY_AUDIO_SETTINGS", "android.permission.POST_NOTIFICATIONS",
     "android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
-    "android.permission.FOREGROUND_SERVICE_MICROPHONE"]
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE", "android.permission.CAMERA",
+    "android.permission.FOREGROUND_SERVICE_CAMERA"]
 ALLOWED_MANIFEST_PERMISSION_REMOVALS = {
-    "android.permission.CAMERA",
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
     "android.permission.BLUETOOTH",
 }
 ALLOWED_MANIFEST_SERVICE_REMOVALS = {
     "io.livekit.android.room.track.screencapture.ScreenCaptureService",
 }
+REQUIRED_MERGED_CAMERA_PERMISSIONS = (
+    "android.permission.CAMERA",
+    "android.permission.FOREGROUND_SERVICE_CAMERA",
+)
 JITPACK_AUDIOSWITCH_BLOCK = (
     'maven {\n'
     '            url = uri("https://jitpack.io")\n'
@@ -170,6 +174,10 @@ LAUNCHER_COLORS = {
     "ic_launcher_foreground": "#EEF3F8",
 }
 WINDOW_COLOR = {"window_background": "#08090A"}
+PIP_ICON_COLORS = {
+    "kodera_pip_icon_foreground": "#EEF3F8",
+    "kodera_pip_icon_background": "#00000000",
+}
 LAUNCHER_ICONS = ("ic_launcher.xml", "ic_launcher_round.xml")
 LAUNCHER_LAYERS = (
     ("background", "@color/ic_launcher_background"),
@@ -707,11 +715,15 @@ def findings(root):
     for removal in removed_permissions:
         name = removal.get(ANDROID + "name")
         allowed_attrs = {ANDROID + "name", TOOLS + "node"}
-        if (name == "android.permission.CAMERA"
-                and removal.get(TOOLS + "ignore") == "PermissionImpliesUnsupportedChromeOsHardware"):
-            allowed_attrs.add(TOOLS + "ignore")
         if name not in ALLOWED_MANIFEST_PERMISSION_REMOVALS or set(removal.attrib) != allowed_attrs:
             errors.append(f"AndroidManifest.xml declares unreviewed tools:node=\"remove\" permission ({name})")
+    removed_permission_names = {p.get(ANDROID + "name") for p in removed_permissions}
+    if not ALLOWED_MANIFEST_PERMISSION_REMOVALS.issubset(removed_permission_names):
+        errors.append('AndroidManifest.xml must keep tools:node="remove" for forbidden permissions')
+    camera_features = [f for f in manifest.findall("uses-feature")
+                       if f.get(ANDROID + "name") == "android.hardware.camera"]
+    if len(camera_features) != 1 or camera_features[0].get(ANDROID + "required") != "false":
+        errors.append('AndroidManifest.xml must declare <uses-feature android:name="android.hardware.camera" android:required="false"/>')
     for declaration in manifest.findall("uses-permission"):
         if declaration.get(TOOLS + "node") == "remove":
             continue
@@ -729,6 +741,8 @@ def findings(root):
             or len(main_activities[0].findall("intent-filter")) != 2
             or sum(verified_workspace_filter(f) for f in main_activities[0].findall("intent-filter")) != 1):
         errors.append("AndroidManifest.xml must declare the exact verified workspace App Link on MainActivity")
+    if len(main_activities) == 1 and main_activities[0].get(ANDROID + "supportsPictureInPicture") != "true":
+        errors.append('AndroidManifest.xml MainActivity must set android:supportsPictureInPicture="true"')
     for intent_filter in manifest.iter("intent-filter"):
         if any(intent_filter in list(receiver) for receiver in receivers):
             continue
@@ -761,9 +775,12 @@ def findings(root):
                 errors.append(f"AndroidManifest.xml exports a {tag} ({component.get(ANDROID + 'name')})")
 
     services = list(manifest.iter("service"))
+    removed_service_names = {c.get(ANDROID + "name") for c in services if c.get(TOOLS + "node") == "remove"}
+    if not ALLOWED_MANIFEST_SERVICE_REMOVALS.issubset(removed_service_names):
+        errors.append('AndroidManifest.xml must keep tools:node="remove" for ScreenCaptureService')
     call_services = [c for c in services if c.get(ANDROID + "name") == ".calls.KoderaConnectionService"]
-    if len(call_services) != 1 or call_services[0].get(ANDROID + "foregroundServiceType") != "phoneCall|microphone":
-        errors.append("Call service must declare exactly phoneCall|microphone foreground ownership")
+    if len(call_services) != 1 or call_services[0].get(ANDROID + "foregroundServiceType") != "phoneCall|microphone|camera":
+        errors.append("Call service must declare exactly phoneCall|microphone|camera foreground ownership")
     errors += backup_findings(main)
     errors += launcher_icon_findings(main)
     errors += network_findings(src)
@@ -870,7 +887,12 @@ def launcher_icon_findings(main):
     declared_colors = {c.get("name"): (c.text or "").strip().upper() for c in entries if c.tag == "color"}
     if (colors.tag != "resources" or len(entries) != len(declared_colors)
             or any(c.tag != "color" or list(c) for c in entries)
-            or declared_colors not in (LAUNCHER_COLORS, {**LAUNCHER_COLORS, **WINDOW_COLOR})):
+            or declared_colors not in (
+                LAUNCHER_COLORS,
+                {**LAUNCHER_COLORS, **WINDOW_COLOR},
+                {**LAUNCHER_COLORS, **PIP_ICON_COLORS},
+                {**LAUNCHER_COLORS, **WINDOW_COLOR, **PIP_ICON_COLORS},
+            )):
         errors.append("res/values/colors.xml must define only the approved Cobalt x Givre launcher palette")
     for extra in sorted((main / "res").glob("values*/colors*.xml")):
         if extra != colors_path:
@@ -1026,6 +1048,13 @@ def merged_findings(path, release=False):
     for name in permissions:
         if name not in MERGED_PERMISSIONS:
             errors.append(f"merged manifest asks for {name}, outside the allowlist")
+    for required_perm in REQUIRED_MERGED_CAMERA_PERMISSIONS:
+        if required_perm not in permissions:
+            errors.append(f"merged manifest is missing required camera permission {required_perm}")
+    camera_features = [f for f in manifest.findall("uses-feature")
+                       if f.get(ANDROID + "name") == "android.hardware.camera"]
+    if len(camera_features) != 1 or camera_features[0].get(ANDROID + "required") != "false":
+        errors.append('merged manifest must declare <uses-feature android:name="android.hardware.camera" android:required="false"/>')
     for declaration in manifest.findall("uses-permission"):
         name = declaration.get(ANDROID + "name")
         if name in PROXIMITY_LOCATION_FREE and declaration.get(ANDROID + "usesPermissionFlags") != "neverForLocation":
@@ -1061,11 +1090,20 @@ def merged_findings(path, release=False):
             or len(main_activities[0].findall("intent-filter")) != 2
             or sum(verified_workspace_filter(f) for f in main_activities[0].findall("intent-filter")) != 1):
         errors.append("merged manifest must retain the exact verified workspace App Link on MainActivity")
+    if len(main_activities) == 1 and main_activities[0].get(ANDROID + "supportsPictureInPicture") != "true":
+        errors.append('merged manifest MainActivity must set android:supportsPictureInPicture="true"')
     exported_allowlist = dict(MERGED_EXPORTED)
     if not release:
         exported_allowlist["androidx.activity.ComponentActivity"] = ("activity", None, [])
     components = [] if application is None else [c for tag in COMPONENT_TAGS for c in application.findall(tag)]
+    merged_call_services = [c for c in components if c.tag == "service" and c.get(ANDROID + "name") == CALL_SERVICE]
+    if len(merged_call_services) != 1 or merged_call_services[0].get(ANDROID + "foregroundServiceType") != "phoneCall|microphone|camera":
+        errors.append("merged call service must declare exactly phoneCall|microphone|camera foreground ownership")
     for component in components:
+        comp_name = component.get(ANDROID + "name")
+        if component.tag == "service" and comp_name in ALLOWED_MANIFEST_SERVICE_REMOVALS:
+            errors.append(f"merged manifest retains forbidden service {comp_name}")
+            continue
         if not exposed(component):
             continue
         name = component.get(ANDROID + "name")
@@ -1073,8 +1111,6 @@ def merged_findings(path, release=False):
             errors.append(f"merged manifest exports {component.tag} {name}, outside the allowlist")
             continue
         tag, permission, allowed = exported_allowlist[name]
-        if name == CALL_SERVICE and component.get(ANDROID + "foregroundServiceType") != "phoneCall|microphone":
-            errors.append("merged call service must declare exactly phoneCall|microphone foreground ownership")
         if component.tag != tag:
             errors.append(f"merged manifest exports {name} as <{component.tag}>, not <{tag}>")
         if component.get(ANDROID + "targetActivity") is not None:

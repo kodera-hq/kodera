@@ -2854,9 +2854,100 @@ class SessionController internal constructor(
         )
     }
 
+    internal val liveKitMediaEngine: LiveKitMediaEngine?
+        get() = voiceMediaEngine as? LiveKitMediaEngine
+
     fun toggleVoiceMute() {
         requireMain()
         voiceCallSession?.toggleMute()
+    }
+
+    fun toggleVoiceMuteForCall(callId: String) {
+        requireMain()
+        voiceCallSession?.toggleMuteForCall(callId)
+    }
+
+    fun leaveVoiceChannelForCall(callId: String) {
+        requireMain()
+        voiceCallSession?.leaveCall(callId)
+    }
+
+    fun setVoiceCameraEnabled(enabled: Boolean) {
+        requireMain()
+        voiceCallSession?.setCameraEnabled(enabled)
+    }
+
+    fun setVoiceCameraEnabledForCall(
+        callId: String,
+        callGeneration: Long,
+        connectionEpoch: Long,
+        enabled: Boolean,
+    ) {
+        requireMain()
+        voiceCallSession?.setCameraEnabledForCall(callId, callGeneration, connectionEpoch, enabled)
+    }
+
+    fun reportVoiceCameraDenied() {
+        requireMain()
+        voiceCallSession?.reportCameraPermissionDenied()
+    }
+
+    fun reportVoiceCameraDeniedForCall(
+        callId: String,
+        callGeneration: Long,
+        connectionEpoch: Long,
+    ) {
+        requireMain()
+        voiceCallSession?.reportCameraPermissionDeniedForCall(callId, callGeneration, connectionEpoch)
+    }
+
+    /**
+     * Handles Activity `onStop`: outside configuration changes, pauses remote video subscriptions
+     * when not in Picture-in-Picture and stops local camera capture so pressing Home or dismissing
+     * PiP never leaves the camera capturing invisibly in the background.
+     */
+    fun handleActivityStopped(
+        isChangingConfigurations: Boolean,
+        isInPictureInPictureMode: Boolean,
+    ) {
+        requireMain()
+        if (isChangingConfigurations) return
+        setVoiceVideoSubscriptionsPaused(!isInPictureInPictureMode)
+        if (!isInPictureInPictureMode) {
+            // Stop local camera unconditionally when backgrounded outside PiP; never gate OFF
+            // on a potentially stale UI snapshot epoch.
+            voiceCallSession?.setCameraEnabled(false)
+        }
+    }
+
+    /**
+     * Handles exiting Picture-in-Picture mode.
+     * On real Android PiP dismissal, `onStop` fires while `isInPictureInPictureMode == true` and
+     * `onPictureInPictureModeChanged(false)` fires afterward in `CREATED` (`!isAtLeastStarted`).
+     * Returns `true` when the user expanded PiP back to the foreground and the call sheet should open.
+     */
+    fun handlePipModeExited(isAtLeastStarted: Boolean): Boolean {
+        requireMain()
+        if (!isAtLeastStarted) {
+            handleActivityStopped(isChangingConfigurations = false, isInPictureInPictureMode = false)
+            return false
+        }
+        return voiceCallSnapshot.isActive
+    }
+
+    fun flipVoiceCamera() {
+        requireMain()
+        voiceCallSession?.flipCamera()
+    }
+
+    fun pinCallVideo(feedKey: String?) {
+        requireMain()
+        voiceCallSession?.setPinnedVideo(feedKey)
+    }
+
+    fun setVoiceVideoSubscriptionsPaused(paused: Boolean) {
+        requireMain()
+        voiceCallSession?.setVideoSubscriptionsPaused(paused)
     }
 
     fun setVoiceAudioRoute(route: VoiceAudioRoute) {
@@ -2887,6 +2978,8 @@ class SessionController internal constructor(
             workerExecutor = workers,
         )
         voiceCallSession = session
+        VoiceRoomTelecomBridge.pipToggleMuteHandler = { callId -> main.execute { if (!closed) toggleVoiceMuteForCall(callId) } }
+        VoiceRoomTelecomBridge.pipLeaveHandler = { callId -> main.execute { if (!closed) leaveVoiceChannelForCall(callId) } }
         voiceCallObserver = session.observe {
             val publishLatest = {
                 if (!closed && voiceCallSession === session) {
@@ -4635,6 +4728,8 @@ class SessionController internal constructor(
         }
         detached.forEach { accepted -> workers.execute { accepted.signOut() } }
         // Close voice call session cleanly before shutting down Core/background resources.
+        VoiceRoomTelecomBridge.pipToggleMuteHandler = null
+        VoiceRoomTelecomBridge.pipLeaveHandler = null
         activeVoiceGrantContext = null
         runCatching { voiceCallObserver?.close() }
         voiceCallObserver = null

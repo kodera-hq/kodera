@@ -1180,15 +1180,15 @@ fresh; replace $M/AndroidManifest.xml 'android:roundIcon="@mipmap/ic_launcher_ro
 expect_refusal "an unapproved round launcher icon reference" 1 'AndroidManifest.xml does not set android:roundIcon="@mipmap/ic_launcher_round"'
 
 fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET"/></manifest>\n' > "$work/$M/AndroidManifest.xml"
-expect_refusal "a manifest with no application element" 12 'AndroidManifest.xml does not set android:allowBackup="false"'
+expect_refusal "a manifest with no application element" 15 'AndroidManifest.xml does not set android:allowBackup="false"'
 
-fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.CAMERA"/><application'
+fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/><application'
 expect_refusal "an extra permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
 
 fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" tools:node="remove"/><application'
 expect_refusal "an unreviewed tools:node=remove permission" 1 'AndroidManifest.xml declares unreviewed tools:node="remove" permission (android.permission.ACCESS_FINE_LOCATION)'
 
-fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission-sdk-23 android:name="android.permission.CAMERA"/><application'
+fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission-sdk-23 android:name="android.permission.ACCESS_FINE_LOCATION"/><application'
 expect_refusal "an extra API 23+ permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
 
 fresh; replace $M/AndroidManifest.xml 'android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"' 'android:name="android.permission.BLUETOOTH_SCAN"'
@@ -1762,9 +1762,9 @@ if printf '%s\n' "$_out" | grep -q '::error'; then fail "--merged: a finding on 
 [ "$_status" -eq 0 ] || fail "--merged: the fixture passed but exited $_status"
 cases=$((cases + 1)); printf '  ok  --merged: the fixture passes\n'
 
-merged_fresh; replace $F '<application' '<uses-permission android:name="android.permission.CAMERA" /><application'
+merged_fresh; replace $F '<application' '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" /><application'
 expect_merged_refusal "a permission a dependency added" 1 \
-  "merged manifest asks for android.permission.CAMERA, outside the allowlist"
+  "merged manifest asks for android.permission.ACCESS_FINE_LOCATION, outside the allowlist"
 
 merged_fresh; replace $F '<application' '<uses-permission-sdk-23 android:name="android.permission.READ_CONTACTS" /><application'
 expect_merged_refusal "an API 23+ permission a dependency added" 1 \
@@ -1865,7 +1865,7 @@ expect_merged_refusal "an unexpected merged application attribute" 1 'merged man
 
 # Every application guard speaks; there are no components to read.
 merged_fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET" /></manifest>\n' > "$work/merged.xml"
-expect_merged_refusal "a manifest with no application element" 9 'merged manifest does not set android:allowBackup="false"'
+expect_merged_refusal "a manifest with no application element" 13 'merged manifest does not set android:allowBackup="false"'
 
 # AppAuth's redirect receiver: exactly VIEW + DEFAULT + BROWSABLE and the one scheme.
 RA="net.openid.appauth.RedirectUriReceiverActivity"
@@ -2007,8 +2007,8 @@ fresh; replace $M/AndroidManifest.xml 'android.permission.BIND_TELECOM_CONNECTIO
 expect_refusal "a call service with a weaker binder permission" 2 "AndroidManifest.xml exports a service"
 fresh; replace $M/AndroidManifest.xml 'android.telecom.ConnectionService' 'android.intent.action.VIEW'
 expect_refusal "a call service accepting another intent" 1 "Call service must carry only the Telecom binder action"
-fresh; replace $M/AndroidManifest.xml 'phoneCall|microphone' 'location'
-expect_refusal "a call service with unrelated foreground ownership" 1 "Call service must declare exactly phoneCall|microphone"
+fresh; replace $M/AndroidManifest.xml 'phoneCall|microphone|camera' 'location'
+expect_refusal "a call service with unrelated foreground ownership" 1 "Call service must declare exactly phoneCall|microphone|camera"
 
 # The native action receiver cannot be opened to arbitrary applications.
 fresh; replace $M/AndroidManifest.xml 'android:name=".calls.NativeCallActionReceiver" android:exported="false"' 'android:name=".calls.NativeCallActionReceiver" android:exported="true"'
@@ -2016,17 +2016,49 @@ expect_refusal "an exported call action receiver" 1 "AndroidManifest.xml exports
 
 call_merged() {
   merged_fresh
-  replace $F '</application>' '<service android:name="io.kodera.android.calls.KoderaConnectionService" android:exported="true" android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE" android:foregroundServiceType="phoneCall|microphone"><intent-filter><action android:name="android.telecom.ConnectionService" /></intent-filter></service></application>'
 }
 call_merged; run_merged
 [ "$_status" -eq 0 ] || fail "the approved merged call service was refused: $_out"
 cases=$((cases + 1)); printf '  ok  --merged: approved native call service\n'
 call_merged; replace $F 'android.permission.BIND_TELECOM_CONNECTION_SERVICE' 'android.permission.INTERNET'
 expect_merged_refusal "a call service without its system binder permission" 1 "merged manifest exports io.kodera.android.calls.KoderaConnectionService without requiring android.permission.BIND_TELECOM_CONNECTION_SERVICE"
-call_merged; replace $F 'phoneCall|microphone' 'location'
-expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
+call_merged; replace $F 'phoneCall|microphone|camera' 'location'
+expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone|camera"
+call_merged; replace $F 'android:name="io.kodera.android.calls.KoderaConnectionService"' 'android:name="io.kodera.android.calls.OtherService"'; replace $F 'android:exported="true"
+            android:foregroundServiceType="phoneCall|microphone|camera"' 'android:exported="false"
+            android:foregroundServiceType="phoneCall|microphone|camera"'
+expect_merged_refusal "merged manifest missing KoderaConnectionService" 1 "merged call service must declare exactly phoneCall|microphone|camera"
+call_merged; replace $F 'android:exported="true"
+            android:foregroundServiceType="phoneCall|microphone|camera"' 'android:exported="false"
+            android:foregroundServiceType="location"'; replace $F '<intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>' ''
+expect_merged_refusal "non-exported merged KoderaConnectionService with wrong foregroundServiceType" 1 "merged call service must declare exactly phoneCall|microphone|camera"
+
+# Camera V1 source & merged manifest pins (optional camera feature, PiP opt-in, ScreenCaptureService removal).
+fresh; replace $M/AndroidManifest.xml '<uses-feature android:name="android.hardware.camera" android:required="false"/>' ''
+expect_refusal "missing optional camera uses-feature" 1 'AndroidManifest.xml must declare <uses-feature android:name="android.hardware.camera" android:required="false"/>'
+fresh; replace $M/AndroidManifest.xml '<uses-feature android:name="android.hardware.camera" android:required="false"/>' '<uses-feature android:name="android.hardware.camera" android:required="true"/>'
+expect_refusal "required camera uses-feature" 1 'AndroidManifest.xml must declare <uses-feature android:name="android.hardware.camera" android:required="false"/>'
+fresh; replace $M/AndroidManifest.xml 'android:supportsPictureInPicture="true"' 'android:supportsPictureInPicture="false"'
+expect_refusal "MainActivity without PiP opt-in" 1 'AndroidManifest.xml MainActivity must set android:supportsPictureInPicture="true"'
+fresh; replace $M/AndroidManifest.xml '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" tools:node="remove"/>' ''
+expect_refusal "missing forbidden permission removal in source manifest" 1 'AndroidManifest.xml must keep tools:node="remove" for forbidden permissions'
+fresh; replace $M/AndroidManifest.xml 'io.livekit.android.room.track.screencapture.ScreenCaptureService' 'io.kodera.android.UnusedService'
+expect_refusal "missing ScreenCaptureService removal in source manifest" 2 'AndroidManifest.xml must keep tools:node="remove" for ScreenCaptureService'
+
+merged_fresh; replace $F '<uses-permission android:name="android.permission.CAMERA" />' ''
+expect_merged_refusal "merged manifest missing CAMERA permission" 1 "merged manifest is missing required camera permission android.permission.CAMERA"
+merged_fresh; replace $F '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />' ''
+expect_merged_refusal "merged manifest missing FOREGROUND_SERVICE_CAMERA permission" 1 "merged manifest is missing required camera permission android.permission.FOREGROUND_SERVICE_CAMERA"
+merged_fresh; replace $F '<uses-feature android:name="android.hardware.camera" android:required="false" />' '<uses-feature android:name="android.hardware.camera" android:required="true" />'
+expect_merged_refusal "merged manifest with required camera feature" 1 'merged manifest must declare <uses-feature android:name="android.hardware.camera" android:required="false"/>'
+merged_fresh; replace $F 'android:supportsPictureInPicture="true"' ''
+expect_merged_refusal "merged manifest MainActivity without PiP opt-in" 1 'merged manifest MainActivity must set android:supportsPictureInPicture="true"'
+merged_fresh; replace $F '</application>' '<service android:name="io.livekit.android.room.track.screencapture.ScreenCaptureService" android:exported="false" /></application>'
+expect_merged_refusal "merged manifest retaining non-exported ScreenCaptureService" 1 "merged manifest retains forbidden service io.livekit.android.room.track.screencapture.ScreenCaptureService"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=262
+expected_cases=274
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

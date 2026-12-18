@@ -4,13 +4,20 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -19,12 +26,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -34,13 +48,20 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import io.kodera.android.R
 import io.kodera.android.client.VoiceAudioRoute
 import io.kodera.android.client.VoiceCallProblem
 import io.kodera.android.client.VoiceCallSnapshot
+import io.kodera.android.client.VoiceCameraState
 import io.kodera.android.client.VoiceParticipant
 import io.kodera.android.client.VoiceSessionPhase
+import io.kodera.android.client.VoiceVideoFeed
+import io.kodera.android.client.VoiceVideoProblem
+import io.kodera.android.client.VoiceVideoSource
+import io.kodera.android.client.sortVoiceVideoFeeds
+import io.kodera.android.client.spotlightOf
 import io.kodera.android.ui.kit.KBanner
 import io.kodera.android.ui.kit.KBannerTone
 import io.kodera.android.ui.kit.KButton
@@ -54,6 +75,17 @@ import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
 import kotlinx.coroutines.delay
+
+/**
+ * Renders the video surface for a single [VoiceVideoFeed].
+ * `mirrored` is `true` ONLY for confirmed local front-facing camera tiles in the grid (never in
+ * pinned spotlight and never in Picture-in-Picture).
+ */
+internal typealias VoiceVideoSurfaceRenderer = @Composable (
+    feed: VoiceVideoFeed,
+    mirrored: Boolean,
+    modifier: Modifier,
+) -> Unit
 
 /**
  * Persistent bottom voice bar anchored above `WorkspaceNavigationBar` whenever a voice call is
@@ -118,8 +150,13 @@ internal fun VoiceCallBar(
                         VoiceSessionPhase.HELD, VoiceSessionPhase.RECONNECTING -> palette.warnInk
                         else -> palette.accentInk
                     }
+                    val leadingIcon = if (snapshot.videos.isNotEmpty() || snapshot.cameraState == VoiceCameraState.ON) {
+                        KIconName.Video
+                    } else {
+                        KIconName.Speaker
+                    }
                     KIcon(
-                        icon = KIconName.Speaker,
+                        icon = leadingIcon,
                         contentDescription = null,
                         size = KIconSize.Md,
                         tint = statusTint,
@@ -202,7 +239,8 @@ internal fun VoiceCallEndedBanner(
 }
 
 /**
- * Expanded voice call modal sheet showing participants, active speaker indicators, audio output
+ * Expanded voice + video call modal sheet showing VideoStage (grid / spotlight / pinch-to-zoom
+ * received screen share), camera toggle + front/back flip controls, participants, audio output
  * route picker, mute toggle, and leave action.
  */
 @Composable
@@ -212,6 +250,10 @@ internal fun VoiceCallSheet(
     onSelectAudioRoute: (VoiceAudioRoute) -> Unit,
     onLeave: () -> Unit,
     onDismiss: () -> Unit,
+    onToggleCamera: () -> Unit = {},
+    onFlipCamera: () -> Unit = {},
+    onPinVideo: (String?) -> Unit = {},
+    videoSurface: VoiceVideoSurfaceRenderer? = null,
 ) {
     val target = snapshot.target ?: return
     val palette = LocalKoderaPalette.current
@@ -234,7 +276,9 @@ internal fun VoiceCallSheet(
         skipPartiallyExpanded = true,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().testTag("voice-call-sheet"),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("voice-call-sheet"),
             verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4),
         ) {
             if (statusText.isNotEmpty()) {
@@ -264,6 +308,67 @@ internal fun VoiceCallSheet(
                     tone = KBannerTone.Warn,
                     modifier = Modifier.fillMaxWidth(),
                 )
+            }
+            snapshot.videoProblem?.let { activeVideoProblem ->
+                KBanner(
+                    message = stringResource(voiceVideoProblemMessageRes(activeVideoProblem)),
+                    tone = KBannerTone.Warn,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("voice-video-problem-banner")
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+
+            // Video stage (only shown when at least one video or screen share feed is active)
+            if (snapshot.videos.isNotEmpty()) {
+                VideoStage(
+                    snapshot = snapshot,
+                    onPinVideo = onPinVideo,
+                    videoSurface = videoSurface,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            // Camera controls (strictly hidden for listen-only members)
+            if (!snapshot.isListenOnly) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val cameraLabelRes = when (snapshot.cameraState) {
+                        VoiceCameraState.OFF -> R.string.voice_call_camera_on
+                        VoiceCameraState.STARTING -> R.string.voice_call_camera_starting
+                        VoiceCameraState.ON -> R.string.voice_call_camera_off
+                    }
+                    KButton(
+                        label = stringResource(cameraLabelRes),
+                        onClick = onToggleCamera,
+                        enabled = snapshot.phase != VoiceSessionPhase.HELD &&
+                            snapshot.cameraState != VoiceCameraState.STARTING,
+                        variant = if (snapshot.cameraState == VoiceCameraState.ON) {
+                            KButtonVariant.Primary
+                        } else {
+                            KButtonVariant.Secondary
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("voice-sheet-camera-toggle"),
+                    )
+                    if (snapshot.cameraState == VoiceCameraState.ON) {
+                        val flipLabel = stringResource(R.string.voice_call_flip_camera)
+                        VoiceBarCircleButton(
+                            icon = KIconName.CameraFlip,
+                            contentDescription = flipLabel,
+                            containerColor = palette.surface,
+                            iconTint = palette.ink,
+                            enabled = snapshot.phase != VoiceSessionPhase.HELD,
+                            onClick = onFlipCamera,
+                            testTag = "voice-sheet-camera-flip",
+                        )
+                    }
+                }
             }
 
             // Participants section
@@ -353,6 +458,380 @@ internal fun VoiceCallSheet(
                 )
             }
         }
+    }
+}
+
+/**
+ * Adaptive video stage (matching Web `VideoStage.tsx`):
+ * - Feed ordering: shared screens first -> remote cameras -> local camera last.
+ * - Spotlight rule: pinned feed if still active, else first shared screen, else grid mode.
+ * - Adaptive grid for 1 / 2 / 4 / 6 tiles.
+ * - Receive-only screen share supports pinch-to-zoom (`1f..4f`) with bounded pan and reset.
+ */
+@Composable
+internal fun VideoStage(
+    snapshot: VoiceCallSnapshot,
+    onPinVideo: (String?) -> Unit,
+    videoSurface: VoiceVideoSurfaceRenderer?,
+    modifier: Modifier = Modifier,
+) {
+    val feeds = remember(snapshot.videos) { sortVoiceVideoFeeds(snapshot.videos) }
+    if (feeds.isEmpty()) return
+    val spotlight = spotlightOf(feeds, snapshot.pinnedVideoKey)
+    val participantNames = remember(snapshot.participants) {
+        snapshot.participants.associate { it.userId to it.displayName }
+    }
+
+    Column(
+        modifier = modifier.testTag("video-stage"),
+        verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+    ) {
+        if (spotlight != null) {
+            VideoFeedTile(
+                feed = spotlight,
+                label = videoFeedLabel(spotlight, participantNames),
+                isSpeaking = spotlight.userId in snapshot.activeSpeakers,
+                isPinned = snapshot.pinnedVideoKey == spotlight.key,
+                allowMirror = false,
+                onTogglePin = {
+                    onPinVideo(if (snapshot.pinnedVideoKey == spotlight.key) null else spotlight.key)
+                },
+                videoSurface = videoSurface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .testTag("video-spotlight-${spotlight.key}"),
+            )
+            val others = feeds.filterNot { it.key == spotlight.key }
+            if (others.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                ) {
+                    for (feed in others) {
+                        VideoFeedTile(
+                            feed = feed,
+                            label = videoFeedLabel(feed, participantNames),
+                            isSpeaking = feed.userId in snapshot.activeSpeakers,
+                            isPinned = snapshot.pinnedVideoKey == feed.key,
+                            allowMirror = false,
+                            onTogglePin = { onPinVideo(feed.key) },
+                            videoSurface = videoSurface,
+                            compact = true,
+                            modifier = Modifier
+                                .width(144.dp)
+                                .aspectRatio(16f / 9f),
+                        )
+                    }
+                }
+            }
+        } else {
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val columns = when {
+                    feeds.size <= 1 -> 1
+                    feeds.size > 4 && maxWidth >= 560.dp -> 3
+                    else -> 2
+                }
+                val rows = feeds.chunked(columns)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                ) {
+                    for (rowFeeds in rows) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+                        ) {
+                            for (feed in rowFeeds) {
+                                VideoFeedTile(
+                                    feed = feed,
+                                    label = videoFeedLabel(feed, participantNames),
+                                    isSpeaking = feed.userId in snapshot.activeSpeakers,
+                                    isPinned = snapshot.pinnedVideoKey == feed.key,
+                                    allowMirror = true,
+                                    onTogglePin = { onPinVideo(feed.key) },
+                                    videoSurface = videoSurface,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .aspectRatio(16f / 9f),
+                                )
+                            }
+                            repeat(columns - rowFeeds.size) {
+                                Box(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoFeedTile(
+    feed: VoiceVideoFeed,
+    label: String,
+    isSpeaking: Boolean,
+    isPinned: Boolean,
+    allowMirror: Boolean,
+    onTogglePin: () -> Unit,
+    videoSurface: VoiceVideoSurfaceRenderer?,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    val palette = LocalKoderaPalette.current
+    val shape = RoundedCornerShape(KoderaTokens.Radius.md)
+    val borderColor = if (isSpeaking && feed.source == VoiceVideoSource.CAMERA) {
+        palette.okInk
+    } else {
+        palette.borderSoft
+    }
+    val pinActionLabel = stringResource(if (isPinned) R.string.voice_call_unpin_video else R.string.voice_call_pin_video)
+
+    // Pinch-to-zoom state for receive-only screen share feeds (bounded 1f..4f).
+    var zoomScale by remember(feed.key) { mutableFloatStateOf(1f) }
+    var panOffset by remember(feed.key) { mutableStateOf(Offset.Zero) }
+    var tileSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val zoomModifier = if (feed.source == VoiceVideoSource.SCREEN_SHARE && !compact) {
+        val zoomHint = stringResource(R.string.voice_call_screen_zoom_hint)
+        Modifier
+            .onSizeChanged { tileSize = it }
+            .pointerInput(feed.key) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    val nextScale = (zoomScale * zoom).coerceIn(1f, 4f)
+                    val maxX = (tileSize.width * (nextScale - 1f)) / 2f
+                    val maxY = (tileSize.height * (nextScale - 1f)) / 2f
+                    zoomScale = nextScale
+                    panOffset = if (nextScale <= 1.01f) {
+                        Offset.Zero
+                    } else {
+                        Offset(
+                            x = (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                            y = (panOffset.y + pan.y).coerceIn(-maxY, maxY),
+                        )
+                    }
+                }
+            }
+            .semantics { this.contentDescription = "$label · $zoomHint" }
+    } else {
+        Modifier
+    }
+
+    Surface(
+        color = palette.inverse,
+        shape = shape,
+        border = BorderStroke(if (isSpeaking && feed.source == VoiceVideoSource.CAMERA) 2.dp else 1.dp, borderColor),
+        modifier = modifier
+            .clip(shape)
+            .testTag("video-tile-${feed.key}")
+            .clickable(onClickLabel = pinActionLabel, role = Role.Button, onClick = onTogglePin),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
+                .then(zoomModifier),
+        ) {
+            // Avatar fallback beneath the video renderer
+            val initial = label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.inverse),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    color = palette.surface,
+                    shape = CircleShape,
+                    modifier = Modifier.size(if (compact) 32.dp else 44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = initial,
+                            style = NativeTypography.mobile.author,
+                            color = palette.ink,
+                        )
+                    }
+                }
+            }
+
+            if (videoSurface != null) {
+                val transformModifier = if (feed.source == VoiceVideoSource.SCREEN_SHARE && !compact) {
+                    Modifier.graphicsLayer {
+                        scaleX = zoomScale
+                        scaleY = zoomScale
+                        translationX = panOffset.x
+                        translationY = panOffset.y
+                    }
+                } else {
+                    Modifier
+                }
+                val effectiveMirrored = allowMirror && feed.isMirrored && feed.source == VoiceVideoSource.CAMERA
+                videoSurface(
+                    feed,
+                    effectiveMirrored,
+                    Modifier
+                        .fillMaxSize()
+                        .then(transformModifier),
+                )
+            }
+
+            // Label pill at bottom-start
+            Surface(
+                color = palette.inverse.copy(alpha = 0.8f),
+                shape = RoundedCornerShape(KoderaTokens.Radius.sm),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(KoderaTokens.Space.s1),
+            ) {
+                Text(
+                    text = label,
+                    style = NativeTypography.mobile.caption,
+                    color = palette.onInverse,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
+                )
+            }
+
+            // Pin indicator / button at top-end
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(KoderaTokens.Space.s1)
+                    .testTag("video-pin-${feed.key}")
+                    .semantics {
+                        this.contentDescription = pinActionLabel
+                        this.selected = isPinned
+                    },
+            ) {
+                Surface(
+                    color = if (isPinned) palette.accentInk else palette.inverse.copy(alpha = 0.72f),
+                    shape = CircleShape,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        KIcon(
+                            icon = KIconName.Pin,
+                            contentDescription = null,
+                            size = KIconSize.Sm,
+                            tint = palette.onInverse,
+                        )
+                    }
+                }
+            }
+
+            // Reset zoom button when screen share is zoomed in
+            if (feed.source == VoiceVideoSource.SCREEN_SHARE && !compact && zoomScale > 1.05f) {
+                val resetLabel = stringResource(R.string.voice_call_reset_zoom)
+                Surface(
+                    color = palette.inverse.copy(alpha = 0.85f),
+                    shape = RoundedCornerShape(KoderaTokens.Radius.sm),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(KoderaTokens.Space.s1)
+                        .testTag("video-zoom-reset")
+                        .clickable(role = Role.Button) {
+                            zoomScale = 1f
+                            panOffset = Offset.Zero
+                        },
+                ) {
+                    Text(
+                        text = resetLabel,
+                        style = NativeTypography.mobile.caption,
+                        color = palette.onInverse,
+                        modifier = Modifier.padding(horizontal = KoderaTokens.Space.s2, vertical = KoderaTokens.Space.s1),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Exclusive, clutter-free full-bleed Picture-in-Picture surface.
+ *
+ * Security & privacy invariants:
+ * - Renders ONLY qualifying remote video feeds (never falls back to local self-preview).
+ * - Always renders un-mirrored (`mirrored = false`); system PiP owns Mute & Leave RemoteActions.
+ * - When remote feeds disappear or the call ends while in PiP, renders a neutral placeholder so
+ *   signed-in workspace UI is NEVER exposed inside the PiP window.
+ */
+@Composable
+internal fun VoiceCallPipOverlay(
+    snapshot: VoiceCallSnapshot,
+    videoSurface: VoiceVideoSurfaceRenderer?,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalKoderaPalette.current
+    val pipDescription = stringResource(R.string.voice_call_pip_label)
+    val feeds = remember(snapshot.videos) { sortVoiceVideoFeeds(snapshot.videos) }
+    val remoteFeed = remember(feeds, snapshot.pinnedVideoKey, snapshot.isActive) {
+        if (!snapshot.isActive) {
+            null
+        } else {
+            val spotlight = spotlightOf(feeds, snapshot.pinnedVideoKey)
+            spotlight?.takeIf { !it.isLocal } ?: feeds.firstOrNull { !it.isLocal }
+        }
+    }
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(palette.inverse)
+            .testTag("voice-call-pip-overlay")
+            .semantics { contentDescription = pipDescription },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (remoteFeed != null && videoSurface != null) {
+            videoSurface(remoteFeed, false, Modifier.fillMaxSize())
+        } else {
+            val placeholderLabel = if (!snapshot.isActive) {
+                stringResource(R.string.voice_call_error_closed)
+            } else {
+                stringResource(R.string.voice_pip_audio_only)
+            }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
+                modifier = Modifier
+                    .padding(KoderaTokens.Space.s2)
+                    .testTag(if (!snapshot.isActive) "voice-pip-ended-placeholder" else "voice-pip-audio-placeholder"),
+            ) {
+                KIcon(
+                    icon = if (snapshot.isActive) KIconName.Speaker else KIconName.PhoneEnd,
+                    contentDescription = null,
+                    size = KIconSize.Lg,
+                    tint = palette.onInverse,
+                )
+                Text(
+                    text = placeholderLabel,
+                    style = NativeTypography.mobile.caption,
+                    color = palette.onInverse,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun videoFeedLabel(
+    feed: VoiceVideoFeed,
+    participantNames: Map<String, String>,
+): String {
+    if (feed.isLocal) {
+        return stringResource(R.string.voice_call_your_camera)
+    }
+    val displayName = participantNames[feed.userId]
+        ?: feed.userId.removePrefix("@").substringBefore(':')
+    return if (feed.source == VoiceVideoSource.SCREEN_SHARE) {
+        stringResource(R.string.voice_call_screen_of, displayName)
+    } else {
+        displayName
     }
 }
 
@@ -477,6 +956,13 @@ internal fun voiceProblemMessageRes(problem: VoiceCallProblem): Int = when (prob
     VoiceCallProblem.ELSEWHERE -> R.string.voice_call_error_elsewhere
     VoiceCallProblem.CONNECTION_LOST -> R.string.voice_call_error_connection_lost
     VoiceCallProblem.MICROPHONE_DENIED, VoiceCallProblem.MICROPHONE_UNAVAILABLE -> R.string.voice_call_error_microphone
+}
+
+@StringRes
+internal fun voiceVideoProblemMessageRes(problem: VoiceVideoProblem): Int = when (problem) {
+    VoiceVideoProblem.CAMERA_DENIED -> R.string.voice_call_error_camera_denied
+    VoiceVideoProblem.CAMERA_UNAVAILABLE -> R.string.voice_call_error_camera_unavailable
+    VoiceVideoProblem.CAMERA_IN_USE -> R.string.voice_call_error_camera_in_use
 }
 
 internal fun nextVoiceAudioRoute(snapshot: VoiceCallSnapshot): VoiceAudioRoute {

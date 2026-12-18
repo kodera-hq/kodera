@@ -12,6 +12,7 @@ import android.telecom.ConnectionRequest
 import android.telecom.ConnectionService
 import android.telecom.DisconnectCause
 import android.telecom.PhoneAccountHandle
+import android.telecom.VideoProfile
 import io.kodera.android.client.VoiceAudioRoute
 import io.kodera.android.client.VoiceCallSession
 import java.util.concurrent.Executor
@@ -77,6 +78,7 @@ class KoderaConnectionService : ConnectionService() {
         connection.connectionCapabilities =
             Connection.CAPABILITY_HOLD or Connection.CAPABILITY_SUPPORT_HOLD or Connection.CAPABILITY_MUTE
         connection.audioModeIsVoip = true
+        connection.applyVideoActive(bridge.isVoiceRoomVideoActive(id))
         if (attachState == VoiceRoomAttachState.ALREADY_ACTIVE) {
             connection.setActive()
         } else {
@@ -229,6 +231,12 @@ internal class KoderaVoiceRoomConnection(
                 .ifEmpty { setOf(VoiceAudioRoute.SPEAKER, VoiceAudioRoute.EARPIECE) }
             bridge.onConnectionRouteChanged(id, current, available)
         }
+    }
+
+    internal fun applyVideoActive(videoActive: Boolean) {
+        setVideoState(
+            if (videoActive) VideoProfile.STATE_BIDIRECTIONAL else VideoProfile.STATE_AUDIO_ONLY
+        )
     }
 
     internal fun applyRoute(route: VoiceAudioRoute, executor: Executor) {
