@@ -1254,17 +1254,39 @@ class AndroidPushTests {
                 onFgSession2(fgSession)
                 assertTrue(matrixDeletes.isEmpty())
 
-                // 2. Endpoint rotation provisions B (validUpEndpoint2) on telecomCoordinator BEFORE onSessionEstablished runs!
+                // 2. Seed a previously queued pending deletion for B (validUpEndpoint2), then rotate to B!
+                val staleCleanupBId = io.kodera.android.client.PendingPushCleanup.deterministicId(
+                    appId = NativePushValidation.DEFAULT_APP_ID,
+                    pushkey = validUpEndpoint2,
+                    coreDeviceId = null,
+                    issuer = issuerCommunity,
+                    matrixHomeserverOrigin = fgSession.homeserverOrigin,
+                )
+                cleanupStore2.enqueue(
+                    io.kodera.android.client.PendingPushCleanup(
+                        id = staleCleanupBId,
+                        appId = NativePushValidation.DEFAULT_APP_ID,
+                        pushkey = validUpEndpoint2,
+                        coreDeviceId = null,
+                        issuer = issuerCommunity,
+                        organisationId = orgCommunityId,
+                        matrixHomeserverOrigin = fgSession.homeserverOrigin,
+                        matrixAccessToken = fgSession.accessToken,
+                        corePending = false,
+                        matrixPending = true,
+                    )
+                )
                 controller2.telecomCoordinator.provisionMatrixPusher(
                     MatrixPusherRegistration.forCoreGateway(coreOrigin, validUpEndpoint2, organisationId = null)
                 )
-                // 3. onSessionEstablished runs first, registers B, displaces A -> MUST delete A!
+                // 3. onSessionEstablished runs first, registers B, supersedes stale B cleanup BEFORE replaying displaced A!
                 onFgSession2(fgSession)
                 assertEquals(
-                    "Displaced older activeMatrixPusher A must be deleted when onSessionEstablished registers B",
+                    "ONLY displaced older activeMatrixPusher A must be deleted; newly registered B must NOT be deleted",
                     listOf(validUpEndpoint),
                     matrixDeletes.toList(),
                 )
+                assertTrue("Stale pending deletion for B must be superseded cleanly", cleanupStore2.pending().isEmpty())
             } finally {
                 controller2.close()
             }

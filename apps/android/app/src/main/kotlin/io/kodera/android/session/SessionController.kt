@@ -7359,16 +7359,17 @@ class SessionController internal constructor(
                                                     prev.pushkey != record.pushkey)
                                             ) prev else null
                                         }
-                                        if (displaced != null) {
-                                            enqueueAndReplayMatrixPusherCleanup(displaced, owner)
-                                        }
-                                        // Supersede any deferred Matrix pusher cleanup for this exact restored pusher!
+                                        // Supersede any deferred Matrix pusher cleanup for the newly active pusher B
+                                        // BEFORE replaying displaced pusher A's cleanup so replay cannot revoke B!
                                         runCatching {
                                             pushCleanupStore?.supersedeMatrixCleanup(
                                                 homeserverOrigin = established.homeserverOrigin,
                                                 pushkey = scopedPusher.pushkey,
                                                 appId = scopedPusher.appId,
                                             )
+                                        }
+                                        if (displaced != null) {
+                                            enqueueAndReplayMatrixPusherCleanup(displaced, owner)
                                         }
                                         pushReconcileNeeded.set(false)
                                     } else {
