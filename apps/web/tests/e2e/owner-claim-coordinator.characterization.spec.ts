@@ -56,7 +56,7 @@ const CANONICAL_NAME = 'kodera-test-owner-claim-coordinator'
 const SPLIT_NAME = 'kodera-test-owner-claim-coordinator-split'
 const MARKER_NAME = 'kodera.test.owner-claim.arm.v1'
 const STATIC_SCRIPT = fileURLToPath(new URL('../../server/static.mjs', import.meta.url))
-const LOCKED_PLAYWRIGHT_VERSION = '1.65.1' as const
+const LOCKED_PLAYWRIGHT_VERSION = '1.66.1' as const
 // Resolve through the test runner's own dependency chain. npm may place that
 // chain inside this workspace instead of hoisting playwright-core to the root.
 const testRequire = createRequire(import.meta.url)

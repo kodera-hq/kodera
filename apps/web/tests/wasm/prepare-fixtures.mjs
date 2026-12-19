@@ -20,7 +20,7 @@ const need = (value, reason) => {
 need(root && fs.realpathSync(root) === root, 'private root')
 need(
   playwrightManifests.every(
-    (name) => JSON.parse(fs.readFileSync(name, 'utf8')).version === '1.65.1'
+    (name) => JSON.parse(fs.readFileSync(name, 'utf8')).version === '1.66.1'
   ),
   'locked browser package versions'
 )
@@ -559,7 +559,7 @@ const receipt = {
   httpHostOracleOnly: true,
   httpFixtureSources,
   typescript: ts.version,
-  playwright: '1.65.1',
+  playwright: '1.66.1',
   browserManifestSha256: hash(fs.readFileSync(browserManifest)),
   mutantGlueSha256: hash(Buffer.from(mutantGlue)),
 }
