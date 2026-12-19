@@ -1,21 +1,4 @@
 {
   "$comment": "The explicit allowlist for scripts/check-lockfile-direction.mjs. A package whose version moves BACKWARDS between the base branch and the tree that would land fails the gate unless it is listed here; so does a package that crosses a MAJOR without package.json declaring that crossing. A backwards move is never declared by package.json: a manifest range going backwards is the same regression one level up, so a downgrade has exactly one route through this gate, and it is this file. Each entry is bound to the path, the kind of move, and both versions — `id` is the lockfile path, `kind` is `backwards` or `major`, and `from` and `to` are the two exact versions — so an entry cannot silently cover a later, different move: a different version on either side, or a move of the other kind, is refused with the mismatch named rather than quietly inheriting the old reason. There is no version range and no wildcard, because a range would let one ruling cover a move nobody decided on. An entry naming a path that makes no move here is stale and fails the gate, unless the base tree already sits at the entry's `to`, in which case the move it describes has landed and the entry is reported spent and can be deleted. An entry that names a move package.json declares is refused too: the declaration is the record, and a second one would outlive it. `reason` is mandatory and is what a reviewer reads; `decision` is mandatory and names what would let the entry be deleted. Adding an entry is a dependency decision, not a build fix: the header of scripts/check-lockfile-direction.mjs says what the gate reads and what it cannot see.",
-  "downgrades": [
-    {
-      "id": "node_modules/@matrix-org/matrix-sdk-crypto-wasm",
-      "kind": "major",
-      "from": "18.9.2",
-      "to": "19.1.0",
-      "reason": "Transitive dependency required by the declared matrix-js-sdk 45.2.0 -> 45.3.0 upgrade in apps/web/package.json. Kodera never calls initRustCrypto/getCrypto or initializes matrix-sdk-crypto-wasm (confidential E2EE runs solely on kodera-rs WASM under apps/web/src/features/confidential/), so no IndexedDB crypto store migration or rollback incompatibility occurs.",
-      "decision": "Intentional transitive upgrade accompanying matrix-js-sdk 45.3.0; remove once the base lockfile contains 19.1.0."
-    },
-    {
-      "id": "node_modules/sdp-transform",
-      "kind": "major",
-      "from": "2.15.0",
-      "to": "3.0.0",
-      "reason": "Transitive dependency required by the declared livekit-client 2.25.0 -> 2.26.3 upgrade in apps/web/package.json; exercised by LiveKit WebRTC call unit suites and the real-service two-person audio CI job.",
-      "decision": "Intentional transitive upgrade accompanying livekit-client 2.26.3; remove once the base lockfile contains 3.0.0."
-    }
-  ]
+  "downgrades": []
 }
