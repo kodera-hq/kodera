@@ -8,17 +8,21 @@ import { coreApi } from '../../api/client'
 import { PUSH_COPY_CACHE } from '../../auth/localSession'
 import {
   PUSH_DEVICE_KEY,
+  detectClientPlatform,
   hasStoredPushDeviceKey,
   pushSupported,
   readStoredPushDeviceId,
+  type ClientPlatform,
 } from './pushState'
 
 export {
   PUSH_COPY_CACHE,
   PUSH_DEVICE_KEY,
+  detectClientPlatform,
   hasStoredPushDeviceKey,
   pushSupported,
   readStoredPushDeviceId,
+  type ClientPlatform,
 }
 const WORKER = 'push-sw.js'
 const SIGN_OUT_PUSH_WAIT_MS = 3_000
@@ -115,7 +119,7 @@ export async function enablePush(copy: { title: string; body: string }): Promise
   }
   const { response } = await coreApi().PUT('/push/subscriptions/{device_id}', {
     params: { path: { device_id: deviceId() } },
-    body: { ...keys, platform: 'web' },
+    body: { ...keys, platform: detectClientPlatform() },
   })
   if (!response.ok) {
     await subscription.unsubscribe()

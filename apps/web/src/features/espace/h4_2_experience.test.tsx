@@ -953,4 +953,85 @@ describe('H4.2 Experience & S6 Attachment Previews', () => {
     expect(revokedUrls).toHaveLength(count - MAX_INLINE_CACHE_ENTRIES)
     expect(createdUrls.length - revokedUrls.length).toBe(MAX_INLINE_CACHE_ENTRIES)
   })
+
+  it('surfaces load errors with retry recovery, distinct mutation errors, and isolates state across organisation switches', async () => {
+    const user = userEvent.setup()
+    const OTHER_ORG_ID = '0192f3a4-5b6c-7d8e-9f01-23456789ffff'
+    let listAttempts = 0
+    const reminderRow = {
+      id: '0192f3a4-5b6c-7d8e-9f01-23456789ab99',
+      channelId: CHANNEL_ID,
+      roomId: ROOM_ID,
+      targetEventId: '$evt-rem-err',
+      note: 'Relancer le contrat',
+      remindAt: new Date(Date.now() + 3_600_000).toISOString(),
+      state: 'pending' as const,
+      notificationId: null,
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    }
+    server.use(
+      http.get('*/organisations/:organisation_id/workspace/preferences', () =>
+        HttpResponse.json({
+          labsFlags: { personal_reminders: true },
+          waitingRoomAmbience: false,
+        })
+      ),
+      http.get('*/organisations/:organisation_id/workspace/reminders', ({ params }) => {
+        if (params['organisation_id'] === OTHER_ORG_ID) {
+          return HttpResponse.json({ title: 'Other org unavailable' }, { status: 503 })
+        }
+        listAttempts += 1
+        if (listAttempts === 1) {
+          return HttpResponse.json({ title: 'Server error' }, { status: 503 })
+        }
+        return HttpResponse.json({ items: [reminderRow] })
+      }),
+      http.patch('*/organisations/:organisation_id/workspace/reminders/:reminder_id', () =>
+        HttpResponse.json({ title: 'Conflict' }, { status: 500 })
+      ),
+      http.delete('*/organisations/:organisation_id/workspace/reminders/:reminder_id', () =>
+        HttpResponse.json({ title: 'Conflict' }, { status: 500 })
+      )
+    )
+
+    const { rerender } = render(<RemindersPanel organisationId={ORG_ID} plaintextPermitted />)
+    const trigger = await screen.findByTestId('reminders-panel-trigger')
+    await user.click(trigger)
+
+    // Initial load failure surfaces alert + retry button, with no empty list element.
+    const loadAlert = await screen.findByRole('alert')
+    expect(loadAlert).toHaveTextContent(/Impossible de charger vos rappels/i)
+    expect(screen.queryByRole('list')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Réessayer' }))
+    await screen.findByText('Relancer le contrat')
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // Failing snooze surfaces alert; closing and reopening clears stale actionError.
+    await user.click(screen.getByRole('button', { name: '+1 h' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Impossible de mettre à jour/i)
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByTestId('reminders-panel-trigger'))
+    await screen.findByText('Relancer le contrat')
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // Failing complete surfaces fresh alert; closing clears it again.
+    await user.click(screen.getByRole('button', { name: 'Terminé' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Impossible de mettre à jour/i)
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByTestId('reminders-panel-trigger'))
+    await screen.findByText('Relancer le contrat')
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // Failing delete surfaces fresh alert.
+    await user.click(screen.getByRole('button', { name: 'Supprimer' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Impossible de mettre à jour/i)
+
+    // Switching organisations never leaks previous org's reminders when the next org fails to load.
+    rerender(<RemindersPanel organisationId={OTHER_ORG_ID} plaintextPermitted />)
+    await waitFor(() => {
+      expect(screen.queryByText('Relancer le contrat')).toBeNull()
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Impossible de charger vos rappels/i)
+  })
 })

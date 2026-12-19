@@ -213,6 +213,9 @@ it('scrubs profile and user-namespaced muted-channel keys, resets module singlet
       status: 'loading',
       items: [],
       unread: 0,
+      hasMore: false,
+      loadingMore: false,
+      loadMoreFailed: false,
     })
     expect(unfurlCache.card('org-1', 'https://kodera.io/spec')).toBeUndefined()
 
@@ -223,6 +226,9 @@ it('scrubs profile and user-namespaced muted-channel keys, resets module singlet
       status: 'unavailable',
       items: [],
       unread: 0,
+      hasMore: false,
+      loadingMore: false,
+      loadMoreFailed: false,
     })
 
     // Second consecutive sign-out still invokes module-level cleanup listeners (including fallback memory).
@@ -394,12 +400,26 @@ it('fences NotificationFeed.markRead rollback across reset so pre-logout notific
   expect(feed.getSnapshot().unread).toBe(0)
 
   feed.reset()
-  expect(feed.getSnapshot()).toEqual({ status: 'loading', items: [], unread: 0 })
+  expect(feed.getSnapshot()).toEqual({
+    status: 'loading',
+    items: [],
+    unread: 0,
+    hasMore: false,
+    loadingMore: false,
+    loadMoreFailed: false,
+  })
 
   rejectMarkRead(new Error('network failure after sign-out'))
   await markPromise
 
-  expect(feed.getSnapshot()).toEqual({ status: 'loading', items: [], unread: 0 })
+  expect(feed.getSnapshot()).toEqual({
+    status: 'loading',
+    items: [],
+    unread: 0,
+    hasMore: false,
+    loadingMore: false,
+    loadMoreFailed: false,
+  })
 })
 
 it('fences UnfurlCache in-flight requests across reset so pre-logout responses cannot populate a later user request', async () => {

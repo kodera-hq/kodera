@@ -2188,6 +2188,9 @@ the template cards and their starter-content previews.
 | `console.workspace.notifications.action-open` | Notifications |
 | `console.workspace.notifications.action-open-unread` | Notifications, {count} unread |
 | `console.workspace.notifications.action-mark-read` | Mark all as read |
+| `console.workspace.notifications.action-load-more` | Load older notifications |
+| `console.workspace.notifications.action-loading-more` | Loading… |
+| `console.workspace.notifications.problem-load-more` | Could not load older notifications. Try again. |
 | `console.workspace.notifications.empty` | No notifications yet. |
 | `console.workspace.notifications.problem-unavailable` | Notifications cannot be reached right now. They will update within a minute. |
 | `console.workspace.notifications.label-unread` | (unread) |

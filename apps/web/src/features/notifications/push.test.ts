@@ -1,17 +1,37 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   applicationServerKey,
+  detectClientPlatform,
   disablePush,
+  enablePush,
   PUSH_COPY_CACHE,
   PUSH_DEVICE_KEY,
   PushRefused,
   subscriptionKeys,
 } from './push'
 
+const ORIGINAL_CORE_API_URL = import.meta.env['VITE_CORE_API_URL']
+const ORIGINAL_SERVICE_WORKER = Object.getOwnPropertyDescriptor(window.navigator, 'serviceWorker')
+const ORIGINAL_TAURI_INTERNALS = Object.getOwnPropertyDescriptor(window, '__TAURI_INTERNALS__')
+
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
-  Reflect.deleteProperty(window.navigator, 'serviceWorker')
+  if (ORIGINAL_TAURI_INTERNALS === undefined) {
+    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
+  } else {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', ORIGINAL_TAURI_INTERNALS)
+  }
+  if (ORIGINAL_CORE_API_URL === undefined) {
+    delete import.meta.env['VITE_CORE_API_URL']
+  } else {
+    import.meta.env['VITE_CORE_API_URL'] = ORIGINAL_CORE_API_URL
+  }
+  if (ORIGINAL_SERVICE_WORKER === undefined) {
+    Reflect.deleteProperty(window.navigator, 'serviceWorker')
+  } else {
+    Object.defineProperty(window.navigator, 'serviceWorker', ORIGINAL_SERVICE_WORKER)
+  }
 })
 
 function base64url(bytes: Uint8Array): string {
@@ -229,5 +249,66 @@ describe('disablePush teardown', () => {
     expect(unsubscribe).toHaveBeenCalledOnce()
     expect(deleteCache).toHaveBeenCalledWith(PUSH_COPY_CACHE)
     expect(fetchSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('detectClientPlatform & enablePush platform', () => {
+  it('detects web by default and desktop when __TAURI_INTERNALS__ is present, forwarding it on enablePush', async () => {
+    expect(detectClientPlatform()).toBe('web')
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      configurable: true,
+      value: {},
+    })
+    expect(detectClientPlatform()).toBe('desktop')
+
+    import.meta.env['VITE_CORE_API_URL'] = 'https://core-desktop-push.example.test/api/v1'
+    const vapidKey = base64url(point())
+    const p256dh = base64url(point())
+    const auth = base64url(crypto.getRandomValues(new Uint8Array(16)))
+    const postMessage = vi.fn()
+    vi.stubGlobal('PushManager', class {})
+    vi.stubGlobal('Notification', {
+      permission: 'granted',
+      requestPermission: vi.fn(async () => 'granted'),
+    })
+    const reg = {
+      pushManager: {
+        subscribe: vi.fn(async () => ({
+          toJSON: () => ({
+            endpoint: 'https://push.exemple.fr/send/desktop-1',
+            keys: { p256dh, auth },
+          }),
+          unsubscribe: vi.fn(async () => true),
+        })),
+      },
+      active: { postMessage },
+    }
+    Object.defineProperty(window.navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        register: vi.fn(async () => reg),
+        getRegistration: vi.fn(async () => reg),
+        ready: Promise.resolve(reg),
+      },
+    })
+
+    let putBody: Record<string, unknown> | null = null
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const req = input as Request
+        if (req.method === 'GET') {
+          return new Response(JSON.stringify({ publicKey: vapidKey, payloadMode: 'empty' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        putBody = (await req.json()) as Record<string, unknown>
+        return new Response(null, { status: 204 })
+      })
+    )
+
+    await enablePush({ title: 'Kodera', body: 'New activity' })
+    expect(putBody).toMatchObject({ platform: 'desktop' })
   })
 })

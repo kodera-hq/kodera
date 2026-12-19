@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { coreApi } from '../../api/client'
 import type { AuthLifetime } from '../../auth/authLifetimeContext'
+import { detectClientPlatform } from '../notifications/pushState'
 
 const RENEW_MS = 30_000
 
@@ -18,7 +19,7 @@ export function useForegroundPresence(
     let lease: { deviceId: string; controller: AbortController; pending: Promise<unknown> } | null =
       null
     let timer: ReturnType<typeof setTimeout> | undefined
-    const platform = '__TAURI_INTERNALS__' in window ? 'desktop' : 'web'
+    const platform = detectClientPlatform()
     const eligible = () =>
       !disposed &&
       document.visibilityState === 'visible' &&

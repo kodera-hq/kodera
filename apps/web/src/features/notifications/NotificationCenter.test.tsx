@@ -151,4 +151,50 @@ describe('the notification inbox', () => {
     await user.keyboard('{Escape}')
     await waitFor(() => expect(bell).toHaveFocus())
   })
+
+  it('shows a load-more button, surfaces load-more errors with retry, and appends older items', async () => {
+    const user = userEvent.setup()
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: [
+          {
+            id: '0195a000-0000-7000-8000-000000000021',
+            kind: 'mention',
+            resourceId: '0195a000-0000-7000-8000-000000000022',
+            createdAt: '2026-11-12T09:00:00Z',
+            readAt: null,
+          },
+        ],
+        has_more: true,
+        next_cursor: 'page-2',
+      })
+      .mockRejectedValueOnce(new Error('transient'))
+      .mockResolvedValueOnce({
+        data: [
+          {
+            id: '0195a000-0000-7000-8000-000000000023',
+            kind: 'document',
+            resourceId: '0195a000-0000-7000-8000-000000000024',
+            createdAt: '2026-11-11T09:00:00Z',
+            readAt: null,
+          },
+        ],
+        has_more: false,
+        next_cursor: null,
+      })
+    const source = new NotificationFeed(list)
+    render(<NotificationCenter source={source} />)
+    await waitFor(() => expect(source.getSnapshot().unread).toBe(1))
+    await user.click(screen.getByRole('button', { name: /Notifications, 1/u }))
+    const loadMoreBtn = await screen.findByTestId('notifications-load-more')
+    await user.click(loadMoreBtn)
+    expect(
+      await screen.findByText(/Impossible de charger les notifications plus anciennes/i)
+    ).toBeVisible()
+    await user.click(screen.getByTestId('notifications-load-more'))
+    await waitFor(() => expect(source.getSnapshot().items).toHaveLength(2))
+    expect(screen.queryByTestId('notifications-load-more')).toBeNull()
+    expect(screen.queryByText(/Impossible de charger les notifications plus anciennes/i)).toBeNull()
+  })
 })
