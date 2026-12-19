@@ -15,6 +15,8 @@ The published baseline archives are:
 
 Both baseline VCS records identify OpenMLS commit `3a3e35de3feeca8f6605143c464d5452ae584d43`. The modern implementation basis is immutable upstream commit [`6100df3fb1d8c3eeab53e349fcbd621f98c44fe2`](https://github.com/openmls/openmls/tree/6100df3fb1d8c3eeab53e349fcbd621f98c44fe2).
 
+`security/backports/openmls_provenance.json` pins the exact SHA-256 digest of every on-disk file in both provider directories alongside their workspace exclusion, `[patch.crates-io]` path overrides, locked direct dependency-crate name sets (each verified as a crates.io registry entry with checksum in the workspace root `Cargo.lock`, the sole Cargo lockfile in the repository), and strict refusal of legacy `crypto-bigint 0.5.*` / `elliptic-curve 0.13.*`. Local documentation divergence from upstream: `openmls_rust_crypto-0.6.0/README.md` replaces the broken monorepo-relative `../traits/README.md` link with `https://docs.rs/openmls_traits`. Run `python3 security/backports/verify_openmls.py` (and `--selftest`) to verify source integrity.
+
 Imported implementation changes are checked ECDSA private-key conversion, modern ECDSA/Ed25519 generation, modern RNG initialization, checked AEAD nonce conversion and SEC1 verification. The optional obsolete RNG shim is removed because the provider now uses `rand_core 0.10` directly. The key-pair private/public/scheme layout, bare-byte serde compatibility, TLS encoding, redacted debug output, storage identifiers and original test modules remain unchanged. The published optional `hpke_seal_psk_resolved_aad` callback and feature tables remain; no newer upstream trait method is substituted.
 
 ## Dependency and runtime boundary

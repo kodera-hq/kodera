@@ -1,6 +1,6 @@
 # Rust Crypto Backend
 
-This crate implements the [OpenMLS traits](../traits/README.md) using the following rust crates: [hkdf], [hpke-rs], [sha2], [p256], [p384], [x25519-dalek], [ed25519-dalek] [chacha20poly1305], [aes-gcm].
+This crate implements the [OpenMLS traits](https://docs.rs/openmls_traits) using the following rust crates: [hkdf], [hpke-rs], [sha2], [p256], [p384], [x25519-dalek], [ed25519-dalek] [chacha20poly1305], [aes-gcm].
 
 [hkdf]: https://docs.rs/hkdf
 [hpke-rs]: https://docs.rs/hpke-rs
