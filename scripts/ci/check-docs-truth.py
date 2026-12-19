@@ -26,6 +26,7 @@ be verified and a listing git could not produce are refusals too.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import stat
@@ -499,6 +500,116 @@ STALE_COLLABORATION_STATUS = re.compile(
     r"|^- \[ \] (?:Direct messages, file and image upload|Camera video and screen sharing|Public community rooms|Community self-signup|Native Docs:))"
 )
 
+CORE_OPENAPI_CONTRACT = "apps/server/contracts/core-api.openapi.yaml"
+DESIGN_TOKENS_PACKAGE = "packages/design-tokens/package.json"
+VERSION_DOCS = (
+    "README.md",
+    "ROADMAP.md",
+    "ARCHITECTURE.md",
+    "docs/specs/collaboration-status.md",
+    "apps/server/README.md",
+    "apps/web/README.md",
+)
+SEMVER_RE = re.compile(r"\d+\.\d+\.\d+")
+VERSION_TOKEN = (
+    r"\d+\.\d+\.\d+"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+CURRENT_CORE_API_VERSION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(rf"\bOpenAPI\s+`({VERSION_TOKEN})`"),
+    re.compile(rf"`OpenAPI\s+({VERSION_TOKEN})`"),
+    re.compile(rf"\b(?:Bearer Request \(|Typed |Status:[^;\n]*;\s*)OpenAPI\s+({VERSION_TOKEN})(?![0-9A-Za-z+-])"),
+    re.compile(
+        rf"\bOpenAPI\s+3\.1\s+(?:contract(?:-first\s+control\s+plane)?|Specs|specifications)\s*\(`?({VERSION_TOKEN})`?"
+    ),
+    re.compile(rf"\bcurrent contract\s+`?({VERSION_TOKEN})`?"),
+    re.compile(rf"\bControl plane API\s*\(`?({VERSION_TOKEN})`?"),
+    re.compile(rf"\bkey-backup endpoints\s*\(`?({VERSION_TOKEN})`?"),
+    re.compile(rf"core-api\.openapi\.yaml\)\s*\(`?({VERSION_TOKEN})`?"),
+    re.compile(rf"packages/api-contract/README\.md\)\s*\(`?({VERSION_TOKEN})`?"),
+)
+CURRENT_DESIGN_TOKENS_VERSION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(rf"@kodera/design-tokens`?(?:\]\([^)]+\))?\s*\(`?({VERSION_TOKEN})`?"),
+    re.compile(rf"@kodera/design-tokens\s+({VERSION_TOKEN})(?![0-9A-Za-z+-])"),
+    re.compile(rf"`?packages/design-tokens`?\s*\(`?({VERSION_TOKEN})`?"),
+    re.compile(rf"packages/design-tokens.*?\bSingle source of truth\s*\(`?({VERSION_TOKEN})`?"),
+)
+HISTORICAL_ARROW_SUFFIX_RE = re.compile(r"\s*→")
+
+
+def _read_core_openapi_version(tree: Tree) -> tuple[str | None, list[str]]:
+    if CORE_OPENAPI_CONTRACT not in tree.files:
+        return None, [f"{CORE_OPENAPI_CONTRACT}: missing Core OpenAPI contract: cannot verify documented versions"]
+    text = tree.read(CORE_OPENAPI_CONTRACT)
+    if text is None:
+        return None, [f"{CORE_OPENAPI_CONTRACT}: not UTF-8 text: cannot read Core API version"]
+    in_info = False
+    for line in text.splitlines():
+        if line == "info:":
+            in_info = True
+            continue
+        if in_info:
+            if line and not line.startswith(" "):
+                break
+            match = re.fullmatch(r"  version:\s*([0-9]+\.[0-9]+\.[0-9]+)\s*", line)
+            if match is not None:
+                return match.group(1), []
+    return None, [f"{CORE_OPENAPI_CONTRACT}: could not parse unquoted semver info.version"]
+
+
+def _read_design_tokens_version(tree: Tree) -> tuple[str | None, list[str]]:
+    if DESIGN_TOKENS_PACKAGE not in tree.files:
+        return None, [f"{DESIGN_TOKENS_PACKAGE}: missing design-tokens manifest: cannot verify documented versions"]
+    text = tree.read(DESIGN_TOKENS_PACKAGE)
+    if text is None:
+        return None, [f"{DESIGN_TOKENS_PACKAGE}: not UTF-8 text: cannot read design-tokens version"]
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None, [f"{DESIGN_TOKENS_PACKAGE}: invalid JSON: cannot read design-tokens version"]
+    version = payload.get("version") if isinstance(payload, dict) else None
+    if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
+        return None, [f"{DESIGN_TOKENS_PACKAGE}: missing or invalid semver 'version'"]
+    return version, []
+
+
+def check_versions(tree: Tree) -> list[str]:
+    core_version, errors = _read_core_openapi_version(tree)
+    tokens_version, token_errors = _read_design_tokens_version(tree)
+    errors.extend(token_errors)
+    reported: set[tuple[str, int, str, str]] = set()
+    for path in VERSION_DOCS:
+        if path not in tree.files:
+            continue
+        text = tree.read(path)
+        if text is None:
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            if core_version is not None:
+                for pattern in CURRENT_CORE_API_VERSION_PATTERNS:
+                    for match in pattern.finditer(line):
+                        found = match.group(1)
+                        key = (path, number, "core", found)
+                        if found != core_version and key not in reported:
+                            reported.add(key)
+                            errors.append(
+                                f"{path}:{number}: stale version: Core OpenAPI is {core_version}, found {found}"
+                            )
+            if tokens_version is not None:
+                for pattern in CURRENT_DESIGN_TOKENS_VERSION_PATTERNS:
+                    for match in pattern.finditer(line):
+                        if HISTORICAL_ARROW_SUFFIX_RE.match(line[match.end():]):
+                            continue
+                        found = match.group(1)
+                        key = (path, number, "tokens", found)
+                        if found != tokens_version and key not in reported:
+                            reported.add(key)
+                            errors.append(
+                                f"{path}:{number}: stale version: @kodera/design-tokens is {tokens_version}, found {found}"
+                            )
+    return errors
+
 
 def check_wording(tree: Tree, sources: tuple[str, ...] = SOURCES) -> list[str]:
     errors: list[str] = []
@@ -527,7 +638,13 @@ def check_wording(tree: Tree, sources: tuple[str, ...] = SOURCES) -> list[str]:
 
 def check(root: Path) -> list[str]:
     tree = survey(root)
-    return check_readable(tree) + check_links(tree) + check_adr_index(tree) + check_wording(tree)
+    return (
+        check_readable(tree)
+        + check_links(tree)
+        + check_adr_index(tree)
+        + check_wording(tree)
+        + check_versions(tree)
+    )
 
 
 def selftest() -> None:
@@ -548,6 +665,8 @@ def selftest() -> None:
         "apps/server/docs/adr/0001-first.md": "# ADR-0001: First | decision\n",
         "apps/web/docs/adr/0001-console.md": "# ADR-0001: Console\n",
         "packages/design-tokens/docs/adr/0001-tokens.md": "# ADR-0001: Tokens\n",
+        CORE_OPENAPI_CONTRACT: "openapi: 3.1.0\ninfo:\n  title: Kodera Core API\n  version: 0.78.0\n",
+        DESIGN_TOKENS_PACKAGE: '{"name": "@kodera/design-tokens", "version": "0.9.0"}\n',
         ADR_INDEX: f"# Decisions\n\n{ADR_TABLE_START}\n{ADR_TABLE_END}\n",
     }
     organisation = "DIN" + "UM"
@@ -740,6 +859,66 @@ def selftest() -> None:
         ("retired wording in a package README matched by a wildcard source",
          {"packages/example/README.md": "# Example\n\nThe " + "official" + " Kodera connector.\n"},
          "packages/example/README.md:3: retired wording: an extension presented as official"),
+        ("stale Core OpenAPI version in README.md",
+         {"README.md": readme + "\nOpenAPI `0.73.0` control plane.\n"},
+         "README.md:13: stale version: Core OpenAPI is 0.78.0, found 0.73.0"),
+        ("stale Core OpenAPI 3.1 contract phrasing in README.md",
+         {"README.md": readme + "\nOpenAPI 3.1 contract (`0.73.0`, Agent API `0.14.0`).\n"},
+         "README.md:13: stale version: Core OpenAPI is 0.78.0, found 0.73.0"),
+        ("stale current contract phrasing in ROADMAP.md",
+         {"ROADMAP.md": "# Roadmap\n\nRelay (introduced in `0.47.0`; current contract `0.73.0`).\n"},
+         "ROADMAP.md:3: stale version: Core OpenAPI is 0.78.0, found 0.73.0"),
+        ("stale key-backup endpoints phrasing in ARCHITECTURE.md",
+         {"ARCHITECTURE.md": architecture + "\nAnd key-backup endpoints (`0.73.0`).\n"},
+         "ARCHITECTURE.md:7: stale version: Core OpenAPI is 0.78.0, found 0.73.0"),
+        ("stale Typed OpenAPI Client phrasing in apps/web/README.md",
+         {"apps/web/README.md": "# Web\n\nTyped OpenAPI 0.73.0 Client.\n"},
+         "apps/web/README.md:3: stale version: Core OpenAPI is 0.78.0, found 0.73.0"),
+        ("stale @kodera/design-tokens version in apps/web/README.md",
+         {"apps/web/README.md": "# Web\n\nUses `@kodera/design-tokens` (`0.8.0`).\n"},
+         "apps/web/README.md:3: stale version: @kodera/design-tokens is 0.9.0, found 0.8.0"),
+        ("stale packages/design-tokens diagram version in README.md",
+         {"README.md": readme + "\nTOK[\"packages/design-tokens (0.8.0)\"]\n"},
+         "README.md:13: stale version: @kodera/design-tokens is 0.9.0, found 0.8.0"),
+        ("stale design-tokens table row version in README.md",
+         {"README.md": readme + "\n| `packages/design-tokens` | `@kodera/design-tokens` | Single source of truth (`0.8.0`) |\n"},
+         "README.md:13: stale version: @kodera/design-tokens is 0.9.0, found 0.8.0"),
+        ("missing Core OpenAPI contract source of truth",
+         {CORE_OPENAPI_CONTRACT: None},
+         f"{CORE_OPENAPI_CONTRACT}: missing Core OpenAPI contract"),
+        ("unparseable quoted Core OpenAPI info.version",
+         {CORE_OPENAPI_CONTRACT: 'openapi: 3.1.0\ninfo:\n  version: "0.78.0"\n'},
+         f"{CORE_OPENAPI_CONTRACT}: could not parse unquoted semver info.version"),
+        ("Core OpenAPI version placed outside info section",
+         {CORE_OPENAPI_CONTRACT: "openapi: 3.1.0\ninfo:\n  title: Kodera\nother:\n  version: 0.78.0\n"},
+         f"{CORE_OPENAPI_CONTRACT}: could not parse unquoted semver info.version"),
+        ("missing design-tokens package manifest",
+         {DESIGN_TOKENS_PACKAGE: None},
+         f"{DESIGN_TOKENS_PACKAGE}: missing design-tokens manifest"),
+        ("invalid JSON in design-tokens package manifest",
+         {DESIGN_TOKENS_PACKAGE: "{not-json}\n"},
+         f"{DESIGN_TOKENS_PACKAGE}: invalid JSON"),
+        ("non-semver version in design-tokens package manifest",
+         {DESIGN_TOKENS_PACKAGE: '{"name": "@kodera/design-tokens", "version": "next"}\n'},
+         f"{DESIGN_TOKENS_PACKAGE}: missing or invalid semver 'version'"),
+        ("prerelease Core OpenAPI inline version in README.md",
+         {"README.md": readme + "\nOpenAPI `0.77.0-rc.1` control plane.\n"},
+         "README.md:13: stale version: Core OpenAPI is 0.78.0, found 0.77.0-rc.1"),
+        ("prerelease Core OpenAPI 3.1 contract version in README.md",
+         {"README.md": readme + "\nOpenAPI 3.1 contract (`0.78.0-rc.1`).\n"},
+         "README.md:13: stale version: Core OpenAPI is 0.78.0, found 0.78.0-rc.1"),
+        ("prerelease @kodera/design-tokens version in apps/web/README.md",
+         {"apps/web/README.md": "# Web\n\nUses `@kodera/design-tokens` (`0.9.0-rc.1`).\n"},
+         "apps/web/README.md:3: stale version: @kodera/design-tokens is 0.9.0, found 0.9.0-rc.1"),
+        ("combined prerelease and build metadata inline Core OpenAPI version",
+         {"README.md": readme + "\nOpenAPI `0.78.0-rc.1+build.42` control plane.\n"},
+         "README.md:13: stale version: Core OpenAPI is 0.78.0, found 0.78.0-rc.1+build.42"),
+        ("combined prerelease and build metadata Typed OpenAPI Client version",
+         {"apps/web/README.md": "# Web\n\nTyped OpenAPI 0.78.0-rc.1+build.42 Client.\n"},
+         "apps/web/README.md:3: stale version: Core OpenAPI is 0.78.0, found 0.78.0-rc.1+build.42"),
+        ("combined prerelease and build metadata design-tokens version",
+         {"apps/web/README.md": "# Web\n\n@kodera/design-tokens 0.9.0-rc.1+build.42 (Tailwind 4 Preset)\n"},
+         "apps/web/README.md:3: stale version: @kodera/design-tokens is 0.9.0, found 0.9.0-rc.1+build.42"),
     ])
     for label, changes, expected in cases:
         got = run(changes)
@@ -768,6 +947,23 @@ def selftest() -> None:
     if wildcard_package:
         failures.append(f"a clean package README must pass while single-segment '*' ignores deeper paths (got {wildcard_package})")
 
+    historical_versions = run({
+        "README.md": readme + "\nOpenAPI 3.1 contract (`0.78.0`, Agent API `0.14.0`).\n",
+        "ROADMAP.md": "# Roadmap\n\nRelay (introduced in `0.47.0`/`0.51.0`; current contract `0.78.0`).\n",
+        "docs/specs/collaboration-status.md": (
+            "# Status\n\nStatus: In progress; OpenAPI 0.78.0, implemented.\n\n"
+            "Merged work in #169 and OpenAPI 0.60.0 implements quarantine; releases (`0.67.0`–`0.78.0`).\n"
+        ),
+        "apps/web/README.md": (
+            "# Web\n\n"
+            "Consumes [`@kodera/design-tokens`](../../packages/design-tokens/package.json) (`WEB-ADR-0004`).\n"
+            "Migrated `@kodera/design-tokens` (`0.8.12` → `0.9.0`), `@kodera/design-tokens 0.9.0-rc.1→0.9.0`, "
+            "and `@kodera/design-tokens 0.9.0-rc.1+build.42 → 0.9.0`.\n"
+        ),
+    })
+    if historical_versions:
+        failures.append(f"current versions and historical citations must pass without false positives (got {historical_versions})")
+
     # A checkout whose files git cannot list is a failure, not an empty repository.
     with tempfile.TemporaryDirectory(prefix="docs-truth-selftest-") as tmp:
         build(Path(tmp), base)
@@ -780,7 +976,7 @@ def selftest() -> None:
             failures.append("a checkout git cannot list must be refused")
     if failures:
         sys.exit("check-docs-truth selftest FAILED:\n  " + "\n  ".join(failures))
-    print(f"OK: check-docs-truth selftest, {len(cases) + 1} refusals named and 5 accepted cases")
+    print(f"OK: check-docs-truth selftest, {len(cases) + 1} refusals named and 6 accepted cases")
 
 
 def main() -> None:
