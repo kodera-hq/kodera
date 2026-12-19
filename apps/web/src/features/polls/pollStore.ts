@@ -49,6 +49,7 @@ class PollRuntimeStore {
   #localPolls = new Map<string, readonly ChannelPoll[]>()
   #overrides = new Map<string, Map<string, readonly number[]>>()
   #closed = new Set<string>()
+  #closeOps = new Map<string, symbol>()
   #pendingVotes = new Map<string, Map<string, readonly number[]>>()
   #pendingCloses = new Set<string>()
   #requiresClientId = new Set<string>()
@@ -80,7 +81,10 @@ class PollRuntimeStore {
     readonly createdAt?: number
     readonly requireClientPollId?: boolean
   }): ChannelPoll {
-    const id = `local-poll-${++this.#serial}-${Date.now()}`
+    const id =
+      typeof params.payload.clientPollId === 'string' && params.payload.clientPollId.trim() !== ''
+        ? params.payload.clientPollId.trim()
+        : `local-poll-${++this.#serial}-${Date.now()}`
     if (params.requireClientPollId === true) {
       this.#requiresClientId.add(id)
     }
@@ -96,7 +100,7 @@ class PollRuntimeStore {
       createdAt: params.createdAt ?? Date.now(),
     })
     const existing = this.#localPolls.get(params.roomId) ?? EMPTY_POLLS
-    this.#localPolls.set(params.roomId, [...existing, poll])
+    this.#localPolls.set(params.roomId, [...existing.filter((entry) => entry.id !== id), poll])
     this.#emit()
     return poll
   }
@@ -110,6 +114,7 @@ class PollRuntimeStore {
     }
     this.#overrides.delete(pollId)
     this.#closed.delete(pollId)
+    this.#closeOps.delete(pollId)
     this.#pendingVotes.delete(pollId)
     this.#pendingCloses.delete(pollId)
     this.#requiresClientId.delete(pollId)
@@ -151,7 +156,9 @@ class PollRuntimeStore {
     const base = this.#applyOverrides(poll)
     if (!actorMayClose) return base
     const next = closeChannelPoll(base)
+    const op = Symbol('poll-close')
     this.#closed.add(poll.id)
+    this.#closeOps.set(poll.id, op)
     this.#syncLocal(next)
 
     if (poll.id.startsWith('local-poll-')) {
@@ -162,7 +169,13 @@ class PollRuntimeStore {
           'm.relates_to': { rel_type: 'm.reference', event_id: poll.id },
           pollId: poll.id,
         })
-        .catch(() => undefined)
+        .catch(() => {
+          if (this.#closeOps.get(poll.id) === op) {
+            this.#closeOps.delete(poll.id)
+            this.#closed.delete(poll.id)
+            this.#emit()
+          }
+        })
     }
 
     this.#emit()
@@ -175,6 +188,7 @@ class PollRuntimeStore {
       for (const local of locals) {
         this.#overrides.delete(local.id)
         this.#closed.delete(local.id)
+        this.#closeOps.delete(local.id)
         this.#pendingVotes.delete(local.id)
         this.#pendingCloses.delete(local.id)
         this.#requiresClientId.delete(local.id)
@@ -190,6 +204,7 @@ class PollRuntimeStore {
       this.#localPolls.size === 0 &&
       this.#overrides.size === 0 &&
       this.#closed.size === 0 &&
+      this.#closeOps.size === 0 &&
       this.#pendingVotes.size === 0 &&
       this.#pendingCloses.size === 0 &&
       this.#knownEvents.size === 0
@@ -199,6 +214,7 @@ class PollRuntimeStore {
     this.#localPolls.clear()
     this.#overrides.clear()
     this.#closed.clear()
+    this.#closeOps.clear()
     this.#pendingVotes.clear()
     this.#pendingCloses.clear()
     this.#requiresClientId.clear()
@@ -283,29 +299,49 @@ class PollRuntimeStore {
         if (localOverrides !== undefined) this.#overrides.set(msg.eventId, localOverrides)
         this.#overrides.delete(matchedLocal.id)
         if (this.#closed.delete(matchedLocal.id)) this.#closed.add(msg.eventId)
+        const pendingCloseOp = this.#closeOps.get(matchedLocal.id)
+        if (pendingCloseOp !== undefined) {
+          this.#closeOps.delete(matchedLocal.id)
+          this.#closeOps.set(msg.eventId, pendingCloseOp)
+        }
 
         const pendingVotes = this.#pendingVotes.get(matchedLocal.id)
         if (pendingVotes !== undefined) {
           this.#pendingVotes.delete(matchedLocal.id)
           if (options?.sink?.sendEvent !== undefined) {
-            for (const optionIndexes of pendingVotes.values()) {
+            for (const [voterId, optionIndexes] of pendingVotes.entries()) {
               void options.sink
                 .sendEvent(roomId, POLL_RESPONSE_EVENT, {
                   'm.relates_to': { rel_type: 'm.reference', event_id: msg.eventId },
                   pollId: msg.eventId,
                   optionIndexes,
                 })
-                .catch(() => undefined)
+                .catch(() => {
+                  const currentByVoter = this.#overrides.get(msg.eventId)
+                  if (currentByVoter?.get(voterId) === optionIndexes) {
+                    currentByVoter.delete(voterId)
+                    if (currentByVoter.size === 0) this.#overrides.delete(msg.eventId)
+                    this.#emit()
+                  }
+                })
             }
           }
         }
         if (this.#pendingCloses.delete(matchedLocal.id) && options?.sink?.sendEvent !== undefined) {
+          const deferredCloseOp = this.#closeOps.get(msg.eventId) ?? Symbol('poll-close-deferred')
+          this.#closeOps.set(msg.eventId, deferredCloseOp)
           void options.sink
             .sendEvent(roomId, POLL_END_EVENT, {
               'm.relates_to': { rel_type: 'm.reference', event_id: msg.eventId },
               pollId: msg.eventId,
             })
-            .catch(() => undefined)
+            .catch(() => {
+              if (this.#closeOps.get(msg.eventId) === deferredCloseOp) {
+                this.#closeOps.delete(msg.eventId)
+                this.#closed.delete(msg.eventId)
+                this.#emit()
+              }
+            })
         }
         if (roomLocals.length === 0) this.#localPolls.delete(roomId)
         else this.#localPolls.set(roomId, [...roomLocals])
@@ -344,7 +380,10 @@ class PollRuntimeStore {
       }
     }
     if (byVoter?.size === 0) this.#overrides.delete(poll.id)
-    if (poll.closed) this.#closed.delete(poll.id)
+    if (poll.closed) {
+      this.#closed.delete(poll.id)
+      this.#closeOps.delete(poll.id)
+    }
     return this.#closed.has(poll.id) ? closeChannelPoll(current) : current
   }
 

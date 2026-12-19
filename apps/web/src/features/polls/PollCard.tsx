@@ -1,4 +1,4 @@
-import { useId, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '../../ui/Button/Button'
 import { cssProperty } from '../../ui/cssom'
@@ -36,18 +36,31 @@ export function PollCard({
   const headingId = useId()
   const bodyId = useId()
   const [copiedMarkdown, setCopiedMarkdown] = useState<string | null>(null)
+  const [copyOutcome, setCopyOutcome] = useState<'idle' | 'copied' | 'manual'>('idle')
+  const copyOpRef = useRef(0)
   const [isCollapsed, setIsCollapsed] = useState<boolean>(defaultCollapsed)
   const summary = computePollSummary(poll)
 
   const handleCopySummary = () => {
+    const op = ++copyOpRef.current
     const markdown = formatPollMarkdownForDocs(poll, resolvedLocale)
     setCopiedMarkdown(markdown)
+    setCopyOutcome('idle')
     if (
       typeof navigator !== 'undefined' &&
       navigator.clipboard &&
       typeof navigator.clipboard.writeText === 'function'
     ) {
-      void navigator.clipboard.writeText(markdown).catch(() => {})
+      void navigator.clipboard
+        .writeText(markdown)
+        .then(() => {
+          if (copyOpRef.current === op) setCopyOutcome('copied')
+        })
+        .catch(() => {
+          if (copyOpRef.current === op) setCopyOutcome('manual')
+        })
+    } else {
+      setCopyOutcome('manual')
     }
     onCopyDocsSummary?.(poll.id, markdown)
   }
@@ -82,7 +95,7 @@ export function PollCard({
           variant="tertiary"
           data-testid="poll-collapse-toggle"
           aria-expanded={!isCollapsed}
-          aria-controls={bodyId}
+          aria-controls={isCollapsed ? undefined : bodyId}
           onClick={() => setIsCollapsed((prev) => !prev)}
         >
           {isCollapsed ? copy.expand : copy.collapse}
@@ -158,12 +171,15 @@ export function PollCard({
             </div>
 
             <div role="status" aria-live="polite">
-              {copiedMarkdown !== null ? (
+              {copiedMarkdown !== null && copyOutcome !== 'idle' ? (
                 <span
                   data-testid="poll-docs-copied-status"
-                  className="font-mono text-xs font-medium text-c-ok-ink"
+                  className={cx(
+                    'font-mono text-xs font-medium',
+                    copyOutcome === 'copied' ? 'text-c-ok-ink' : 'text-c-ink-2'
+                  )}
                 >
-                  {copy.copiedStatus}
+                  {copyOutcome === 'copied' ? copy.copiedStatus : copy.copiedManualStatus}
                 </span>
               ) : null}
             </div>

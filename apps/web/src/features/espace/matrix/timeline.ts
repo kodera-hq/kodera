@@ -208,6 +208,7 @@ function collectRelations(events: readonly TimelineEvent[]) {
     if (isRedacted(event)) continue
     const rel = relation(event)
     if (event.type === POLL_RESPONSE_EVENT) {
+      if (event.local === 'failed') continue
       const targetId =
         typeof rel?.event_id === 'string'
           ? rel.event_id
@@ -229,6 +230,7 @@ function collectRelations(events: readonly TimelineEvent[]) {
       continue
     }
     if (event.type === POLL_END_EVENT) {
+      if (event.local === 'failed') continue
       const targetId =
         typeof rel?.event_id === 'string'
           ? rel.event_id
