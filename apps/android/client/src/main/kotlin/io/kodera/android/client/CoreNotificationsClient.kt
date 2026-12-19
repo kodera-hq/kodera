@@ -5,7 +5,7 @@ import okhttp3.Response
 import java.time.DateTimeException
 import java.time.LocalDate
 
-enum class CoreNotificationKind { Mention, Invitation, Moderation, Document }
+enum class CoreNotificationKind { Mention, Invitation, Moderation, Document, Reminder }
 
 data class CoreNotificationItem(
     val id: String,
@@ -125,6 +125,7 @@ class CoreNotificationsClient(private val requester: CoreRequester) {
                     "invitation" -> CoreNotificationKind.Invitation
                     "moderation" -> CoreNotificationKind.Moderation
                     "document" -> CoreNotificationKind.Document
+                    "reminder" -> CoreNotificationKind.Reminder
                     else -> return@mapNotNull null
                 }
                 CoreNotificationItem(id, knownKind, resourceId, createdAt, readAt)

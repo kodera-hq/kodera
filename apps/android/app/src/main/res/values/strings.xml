@@ -482,6 +482,8 @@
     <string name="notifications_moderation_subtitle">There is an update about workspace rules or access.</string>
     <string name="notifications_document_title">A document needs your attention</string>
     <string name="notifications_document_subtitle">There is an update about a document.</string>
+    <string name="notifications_reminder_title">A reminder is due</string>
+    <string name="notifications_reminder_subtitle">You set a reminder in your workspace.</string>
 
     <!-- Confidential conversations -->
     <string name="kit_channel_confidential">Confidential channel</string>

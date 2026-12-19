@@ -482,6 +482,8 @@
     <string name="notifications_moderation_subtitle">Les règles ou les accès de votre espace ont été mis à jour.</string>
     <string name="notifications_document_title">Un document requiert votre attention</string>
     <string name="notifications_document_subtitle">Il y a du nouveau dans un document.</string>
+    <string name="notifications_reminder_title">Un rappel est arrivé à échéance</string>
+    <string name="notifications_reminder_subtitle">Vous avez programmé un rappel dans votre espace.</string>
 
     <!-- Confidential conversations -->
     <string name="kit_channel_confidential">Salon confidentiel</string>

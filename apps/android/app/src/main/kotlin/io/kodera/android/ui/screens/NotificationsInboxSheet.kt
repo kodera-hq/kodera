@@ -203,6 +203,7 @@ internal fun NotificationsInboxSheet(actions: NotificationsActions, onDismissReq
                         CoreNotificationKind.Invitation -> R.string.notifications_invitation_title to R.string.notifications_invitation_subtitle
                         CoreNotificationKind.Moderation -> R.string.notifications_moderation_title to R.string.notifications_moderation_subtitle
                         CoreNotificationKind.Document -> R.string.notifications_document_title to R.string.notifications_document_subtitle
+                        CoreNotificationKind.Reminder -> R.string.notifications_reminder_title to R.string.notifications_reminder_subtitle
                     }
                     KSettingsRow(
                         title = stringResource(title),

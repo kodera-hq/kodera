@@ -67,11 +67,11 @@ final class CoreNotificationsClientTests: XCTestCase {
 
     func testKindsUnknownKindAndOptionalFields() async throws {
         let client = try client()
-        let kinds = ["mention", "invitation", "moderation", "document", "future-kind"]
+        let kinds = ["mention", "invitation", "moderation", "document", "reminder", "future-kind"]
         let items = kinds.map { item.replacingOccurrences(of: "\"mention\"", with: "\"\($0)\"") }
         URLProtocolFixture.install(response(200, try page(items.joined(separator: ","))))
         let result = try await client.listNotifications().get()
-        XCTAssertEqual(result.items.map(\.kind), [.mention, .invitation, .moderation, .document])
+        XCTAssertEqual(result.items.map(\.kind), [.mention, .invitation, .moderation, .document, .reminder])
         let read = item.replacingOccurrences(of: "\"readAt\":null", with: "\"readAt\":\"2026-01-02T13:00:00.123+01:00\"")
         URLProtocolFixture.install(response(200, "{\"data\":[\(read)],\"has_more\":true}"))
         let withoutCursor = try await client.listNotifications().get()

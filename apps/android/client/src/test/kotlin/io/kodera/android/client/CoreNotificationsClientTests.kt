@@ -33,7 +33,7 @@ class CoreNotificationsClientTests {
         }
 
     @Test fun listSendsDefaultLimitAndDecodesEveryKnownKind() {
-        val entries = listOf("mention", "invitation", "moderation", "document").joinToString(",") {
+        val entries = listOf("mention", "invitation", "moderation", "document", "reminder").joinToString(",") {
             item.replace("\"mention\"", "\"$it\"")
         }
         val (outcome, requests) = exchange(wireReply = { reply(body = page(entries)) }) { it.listNotifications() }
