@@ -195,12 +195,12 @@ pub fn verify_desktop_csp_for_host(
     let expected_exact: [(&str, &[&str]); 12] = [
         ("default-src", &["'self'"]),
         ("script-src-attr", &["'none'"]),
-        ("img-src", &["'self'", "data:", "blob:"]),
+        ("img-src", &["'self'", "blob:"]),
         ("media-src", &["'self'", "blob:"]),
         ("worker-src", &["'self'", "blob:"]),
         ("style-src", &["'self'"]),
         ("style-src-attr", &["'none'"]),
-        ("font-src", &["'self'", "data:"]),
+        ("font-src", &["'self'"]),
         ("object-src", &["'none'"]),
         ("base-uri", &["'none'"]),
         ("form-action", &["'self'"]),
@@ -591,7 +591,7 @@ mod tests {
             })
             .collect();
 
-        for directive in ["script-src-attr", "style-src-attr"] {
+        for directive in ["script-src-attr", "style-src-attr", "img-src", "font-src"] {
             let prefix = format!("\"{directive} ");
             let web_line = WEB_STATIC_MJS
                 .lines()
