@@ -825,7 +825,7 @@ function MessageComposerView({
             key={attempt.id}
             role="alert"
             data-testid="composer-send-error"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-bad/40 bg-c-sunken px-3 py-2 text-xs text-c-bad-ink"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-bad bg-c-sunken px-3 py-2 text-xs text-c-bad-ink"
           >
             <span>{attempt.error}</span>
             <div className="flex items-center gap-2">
@@ -1227,7 +1227,7 @@ export const ThreadComposer = memo(function ThreadComposer({
           key={attempt.id}
           role="alert"
           data-testid="thread-send-error"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-bad/40 bg-c-sunken px-3 py-2 text-xs text-c-bad-ink"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-bad bg-c-sunken px-3 py-2 text-xs text-c-bad-ink"
         >
           <span>{attempt.error}</span>
           <div className="flex items-center gap-2">
