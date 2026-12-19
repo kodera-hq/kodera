@@ -2,7 +2,7 @@
   "console.common.a11y-copied": "{{field}} copied to the clipboard.",
   "console.common.a11y-loading": "Loading",
   "console.common.a11y-notification": "Notification",
-  "console.common.a11y-notifications-region": "Notifications",
+  "console.common.a11y-notifications-region": "Status notifications",
   "console.common.a11y-opens-new-tab": "Opens in a new tab",
   "console.common.a11y-page-loaded": "{{title}} page loaded.",
   "console.common.action-back": "Back",
