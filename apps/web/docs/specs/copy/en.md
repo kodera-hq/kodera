@@ -60,7 +60,7 @@ translates it key for key. CI fails when a key exists in one file and not the ot
 | `console.common.body-area-pending` | This page is not available yet. |
 | `console.common.a11y-loading` | Loading |
 | `console.common.a11y-notification` | Notification |
-| `console.common.a11y-notifications-region` | Notifications |
+| `console.common.a11y-notifications-region` | Status notifications |
 | `console.common.app-title` | Kodera |
 | `console.common.product-name` | Kodera |
 

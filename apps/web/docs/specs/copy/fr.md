@@ -65,7 +65,7 @@ when a key is present here and missing there, or present in one language and not
 | `console.common.body-area-pending` | Cette page n'est pas encore disponible. |
 | `console.common.a11y-loading` | Chargement |
 | `console.common.a11y-notification` | Notification |
-| `console.common.a11y-notifications-region` | Notifications |
+| `console.common.a11y-notifications-region` | Notifications temporaires |
 | `console.common.app-title` | Kodera |
 | `console.common.product-name` | Kodera |
 
