@@ -102,7 +102,7 @@ fn same_update_origin(feed_url: &str, archive_url: &str) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn codesign_verify_args(path: &Path) -> [&std::ffi::OsStr; 6] {
+fn codesign_verify_args(path: &std::path::Path) -> [&std::ffi::OsStr; 6] {
     [
         "--verify".as_ref(),
         "--deep".as_ref(),
@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn codesign_verify_pins_apple_team_designated_requirement() {
-        let path = Path::new("/tmp/Kodera.app");
+        let path = std::path::Path::new("/tmp/Kodera.app");
         let args = codesign_verify_args(path);
         assert_eq!(args[0], "--verify");
         assert_eq!(args[1], "--deep");
