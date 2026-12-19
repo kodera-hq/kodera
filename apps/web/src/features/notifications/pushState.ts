@@ -3,6 +3,12 @@
 
 export const PUSH_DEVICE_KEY = 'kodera.web.push-device'
 
+export type ClientPlatform = 'desktop' | 'web'
+
+export function detectClientPlatform(): ClientPlatform {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window ? 'desktop' : 'web'
+}
+
 export function pushSupported(): boolean {
   return (
     typeof navigator !== 'undefined' &&

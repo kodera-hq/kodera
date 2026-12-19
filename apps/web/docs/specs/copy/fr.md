@@ -2202,6 +2202,9 @@ the template cards and their starter-content previews.
 | `console.workspace.notifications.action-open` | Notifications |
 | `console.workspace.notifications.action-open-unread` | Notifications, {count} non lues |
 | `console.workspace.notifications.action-mark-read` | Tout marquer comme lu |
+| `console.workspace.notifications.action-load-more` | Charger les notifications plus anciennes |
+| `console.workspace.notifications.action-loading-more` | Chargement… |
+| `console.workspace.notifications.problem-load-more` | Impossible de charger les notifications plus anciennes. Réessayez. |
 | `console.workspace.notifications.empty` | Aucune notification pour l’instant. |
 | `console.workspace.notifications.problem-unavailable` | Les notifications ne sont pas joignables pour l’instant. Elles seront mises à jour d’ici une minute. |
 | `console.workspace.notifications.label-unread` | (non lue) |

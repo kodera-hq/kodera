@@ -69,6 +69,10 @@ const fr = {
     errConfidential: 'Les rappels serveur sont désactivés dans les salons confidentiels.',
     errPast: 'Choisissez une échéance dans le futur.',
     errGeneric: 'Impossible d’enregistrer ce rappel. Réessayez.',
+    errLoad: 'Impossible de charger vos rappels pour le moment.',
+    errAction: 'Impossible de mettre à jour ce rappel. Réessayez.',
+    loading: 'Chargement des rappels…',
+    retryAction: 'Réessayer',
   },
   labs: {
     intro:
@@ -177,6 +181,10 @@ const en: ExperienceCopy = {
     errConfidential: 'Server reminders are disabled in confidential rooms.',
     errPast: 'Pick a reminder time in the future.',
     errGeneric: 'Could not save this reminder. Please try again.',
+    errLoad: 'Could not load your reminders right now.',
+    errAction: 'Could not update this reminder. Please try again.',
+    loading: 'Loading reminders…',
+    retryAction: 'Retry',
   },
   labs: {
     intro:

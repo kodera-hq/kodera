@@ -232,8 +232,29 @@ export function NotificationCenter({
   const isEnglish = i18n.resolvedLanguage?.startsWith('en') === true
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const listRef = useRef<HTMLUListElement | null>(null)
+  const restoreFocusIndexRef = useRef<number | null>(null)
   usePolling(source)
   const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot)
+  useEffect(() => {
+    if (!open) {
+      restoreFocusIndexRef.current = null
+      return
+    }
+    if (snapshot.loadingMore || restoreFocusIndexRef.current === null) return
+    const prevCount = restoreFocusIndexRef.current
+    restoreFocusIndexRef.current = null
+    if (!snapshot.hasMore && !snapshot.loadMoreFailed) {
+      const list = listRef.current
+      if (list) {
+        const items = list.querySelectorAll('li')
+        const firstNew = items.item(prevCount)
+        const focusable = firstNew?.querySelector<HTMLElement>('button')
+        if (focusable) focusable.focus()
+        else list.focus()
+      }
+    }
+  }, [open, snapshot.loadingMore, snapshot.hasMore, snapshot.loadMoreFailed, snapshot.items.length])
   const matrix = useSyncExternalStore(
     store?.subscribe ?? subscribeToNone,
     store?.getSnapshot ?? noSnapshot
@@ -324,12 +345,36 @@ export function NotificationCenter({
         snapshot.status === 'ready' ? (
           <p className="text-sm text-c-ink-2">{t('console.workspace.notifications.empty')}</p>
         ) : (
-          <ul className="max-h-[320px] divide-y divide-c-border-soft overflow-y-auto">
+          <ul
+            ref={listRef}
+            tabIndex={-1}
+            className="max-h-[320px] divide-y divide-c-border-soft overflow-y-auto focus:outline-hidden"
+          >
             {snapshot.items.map((item) => (
               <NotificationItem key={item.id} item={item} onOpen={openNotification} />
             ))}
           </ul>
         )}
+        {snapshot.loadMoreFailed ? (
+          <p role="status" className="text-xs text-c-bad-ink">
+            {t('console.workspace.notifications.problem-load-more')}
+          </p>
+        ) : null}
+        {snapshot.hasMore ? (
+          <Button
+            type="button"
+            variant="tertiary"
+            size="sm"
+            loading={snapshot.loadingMore}
+            data-testid="notifications-load-more"
+            onClick={() => {
+              restoreFocusIndexRef.current = snapshot.items.length
+              void source.loadMore()
+            }}
+          >
+            {t('console.workspace.notifications.action-load-more')}
+          </Button>
+        ) : null}
         {onOpenRoom !== undefined ||
         onOpenNotification !== undefined ||
         onOpenUnifiedInbox !== undefined ? (

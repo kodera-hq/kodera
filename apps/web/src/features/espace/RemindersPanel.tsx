@@ -1,7 +1,7 @@
 // Personal Reminders dialog (opened from MessageRow) and RemindersPanel popover (in EspaceChannelHeader).
 // Strictly hidden and refused whenever the room boundary does not permit plaintext.
 
-import { useEffect, useId, useState, useSyncExternalStore, type FormEvent } from 'react'
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ApiProblem } from '../../api/client'
 import { formatTime } from '../../i18n/format'
@@ -205,6 +205,22 @@ export function ReminderCreateDialog({
   )
 }
 
+interface RemindersPanelState {
+  orgId: string | null
+  completedKey: string | null
+  items: readonly PersonalReminderItem[]
+  loadError: string | null
+  actionError: string | null
+}
+
+const EMPTY_REMINDERS_STATE: RemindersPanelState = {
+  orgId: null,
+  completedKey: null,
+  items: [],
+  loadError: null,
+  actionError: null,
+}
+
 export function RemindersPanel({
   organisationId,
   plaintextPermitted,
@@ -222,38 +238,95 @@ export function RemindersPanel({
     getRemindersRevision(organisationId)
   )
   const [open, setOpen] = useState(false)
-  const [items, setItems] = useState<readonly PersonalReminderItem[]>([])
+  const [state, setState] = useState<RemindersPanelState>(EMPTY_REMINDERS_STATE)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [retryNonce, setRetryNonce] = useState(0)
+  const [openNonce, setOpenNonce] = useState(0)
+  const headingRef = useRef<HTMLParagraphElement | null>(null)
+  const retryFocusRef = useRef(false)
+  const mutationEpochRef = useRef(0)
+
+  const enabled =
+    Boolean(organisationId) && plaintextPermitted && prefs.labsFlags.personal_reminders
+  const loadKey =
+    enabled && (open || revision > 0)
+      ? `${organisationId}:${revision}:${openNonce}:${retryNonce}`
+      : null
 
   useEffect(() => {
-    if (!organisationId || !plaintextPermitted || !prefs.labsFlags.personal_reminders) return
-    if (!open && revision === 0) return
+    if (!organisationId || loadKey === null) return
     let live = true
+    const startMutationEpoch = mutationEpochRef.current
     void listPersonalReminders(organisationId)
       .then((rows) => {
-        if (live) setItems(rows)
+        if (!live || mutationEpochRef.current !== startMutationEpoch) return
+        const recoverFocus = retryFocusRef.current
+        retryFocusRef.current = false
+        setState({
+          orgId: organisationId,
+          completedKey: loadKey,
+          items: rows,
+          loadError: null,
+          actionError: null,
+        })
+        if (recoverFocus) {
+          queueMicrotask(() => headingRef.current?.focus())
+        }
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!live || mutationEpochRef.current !== startMutationEpoch) return
+        retryFocusRef.current = false
+        setState((prev) =>
+          prev.orgId === organisationId
+            ? { ...prev, completedKey: loadKey, loadError: copy.errLoad }
+            : {
+                orgId: organisationId,
+                completedKey: loadKey,
+                items: [],
+                loadError: copy.errLoad,
+                actionError: null,
+              }
+        )
+      })
     return () => {
       live = false
     }
-  }, [organisationId, plaintextPermitted, prefs.labsFlags.personal_reminders, open, revision])
+  }, [organisationId, loadKey, copy.errLoad])
 
-  if (!organisationId || !plaintextPermitted || !prefs.labsFlags.personal_reminders) {
+  if (!organisationId || !enabled) {
     return null
   }
+
+  const isCurrentOrg = state.orgId === organisationId
+  const items = isCurrentOrg ? state.items : []
+  const loading = loadKey !== null && state.completedKey !== loadKey
+  const loadError = isCurrentOrg ? state.loadError : null
+  const actionError = isCurrentOrg ? state.actionError : null
 
   const label = items.length > 0 ? copy.headerButtonCount(items.length) : copy.headerButton
 
   async function handleSnooze(item: PersonalReminderItem) {
     if (!organisationId || busyId !== null) return
+    const targetOrgId = organisationId
+    mutationEpochRef.current += 1
     setBusyId(item.id)
+    setState((prev) => (prev.orgId === targetOrgId ? { ...prev, actionError: null } : prev))
     try {
-      const updated = await updatePersonalReminder(organisationId, item.id, {
+      const updated = await updatePersonalReminder(targetOrgId, item.id, {
         remindAt: new Date(Date.now() + 3_600_000).toISOString(),
         state: 'snoozed',
       })
-      setItems((prev) => prev.map((r) => (r.id === item.id ? updated : r)))
+      setState((prev) =>
+        prev.orgId === targetOrgId
+          ? { ...prev, items: prev.items.map((r) => (r.id === item.id ? updated : r)) }
+          : prev
+      )
+    } catch {
+      setState((prev) =>
+        prev.orgId === targetOrgId
+          ? { ...prev, completedKey: loadKey, actionError: copy.errAction }
+          : prev
+      )
     } finally {
       setBusyId(null)
     }
@@ -261,10 +334,23 @@ export function RemindersPanel({
 
   async function handleComplete(item: PersonalReminderItem) {
     if (!organisationId || busyId !== null) return
+    const targetOrgId = organisationId
+    mutationEpochRef.current += 1
     setBusyId(item.id)
+    setState((prev) => (prev.orgId === targetOrgId ? { ...prev, actionError: null } : prev))
     try {
-      await updatePersonalReminder(organisationId, item.id, { state: 'completed' })
-      setItems((prev) => prev.filter((r) => r.id !== item.id))
+      await updatePersonalReminder(targetOrgId, item.id, { state: 'completed' })
+      setState((prev) =>
+        prev.orgId === targetOrgId
+          ? { ...prev, items: prev.items.filter((r) => r.id !== item.id) }
+          : prev
+      )
+    } catch {
+      setState((prev) =>
+        prev.orgId === targetOrgId
+          ? { ...prev, completedKey: loadKey, actionError: copy.errAction }
+          : prev
+      )
     } finally {
       setBusyId(null)
     }
@@ -272,10 +358,23 @@ export function RemindersPanel({
 
   async function handleDelete(item: PersonalReminderItem) {
     if (!organisationId || busyId !== null) return
+    const targetOrgId = organisationId
+    mutationEpochRef.current += 1
     setBusyId(item.id)
+    setState((prev) => (prev.orgId === targetOrgId ? { ...prev, actionError: null } : prev))
     try {
-      await deletePersonalReminder(organisationId, item.id)
-      setItems((prev) => prev.filter((r) => r.id !== item.id))
+      await deletePersonalReminder(targetOrgId, item.id)
+      setState((prev) =>
+        prev.orgId === targetOrgId
+          ? { ...prev, items: prev.items.filter((r) => r.id !== item.id) }
+          : prev
+      )
+    } catch {
+      setState((prev) =>
+        prev.orgId === targetOrgId
+          ? { ...prev, completedKey: loadKey, actionError: copy.errAction }
+          : prev
+      )
     } finally {
       setBusyId(null)
     }
@@ -284,7 +383,14 @@ export function RemindersPanel({
   return (
     <Popover
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={(next) => {
+        if (next) {
+          setOpenNonce((n) => n + 1)
+        } else {
+          setState((prev) => (prev.actionError !== null ? { ...prev, actionError: null } : prev))
+        }
+        setOpen(next)
+      }}
       align="end"
       label={copy.panelHeading}
       trigger={
@@ -299,10 +405,47 @@ export function RemindersPanel({
       }
     >
       <div data-testid="reminders-panel" className="flex w-[288px] flex-col gap-3 text-c-ink">
-        <p className="text-xs font-semibold text-c-ink-2">{copy.panelHeading}</p>
-        {items.length === 0 ? (
+        <p
+          ref={headingRef}
+          tabIndex={-1}
+          className="text-xs font-semibold text-c-ink-2 focus:outline-hidden"
+        >
+          {copy.panelHeading}
+        </p>
+        {loadError !== null ? (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 text-xs text-c-bad-ink"
+          >
+            <span>{loadError}</span>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              loading={loading}
+              onClick={() => {
+                retryFocusRef.current = true
+                setRetryNonce((n) => n + 1)
+              }}
+            >
+              {copy.retryAction}
+            </Button>
+          </div>
+        ) : null}
+        {actionError !== null ? (
+          <p role="alert" className="text-xs text-c-bad-ink">
+            {actionError}
+          </p>
+        ) : null}
+        {loading && items.length === 0 && loadError === null ? (
+          <p role="status" className="text-xs text-c-ink-3">
+            {copy.loading}
+          </p>
+        ) : null}
+        {!loading && items.length === 0 && loadError === null ? (
           <p className="text-xs text-c-ink-3">{copy.empty}</p>
-        ) : (
+        ) : null}
+        {items.length > 0 ? (
           <ul className="flex max-h-[256px] flex-col gap-2 overflow-y-auto">
             {items.map((item) => (
               <li
@@ -362,7 +505,7 @@ export function RemindersPanel({
               </li>
             ))}
           </ul>
-        )}
+        ) : null}
       </div>
     </Popover>
   )
