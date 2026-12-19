@@ -937,10 +937,13 @@ class SessionStorageTests {
             assertTrue("Sibling issuer B untouched across cold retirement recovery", store3.hasStoredGrant(issuerB))
             assertEquals(0, backingB.destroyed)
 
-            // 4. Re-saving an issuer atomically clears any leftover .vault-retire marker, and
-            //    sweepPendingKeyRetires() returns false if a .key-retire remains beside a live .bin.
+            // 4. Plain save() (token refresh) must NOT erase pending .retire/.vault-retire markers,
+            //    whereas committed saveAndActivate() atomically clears them; sweepPendingKeyRetires()
+            //    returns false if a .key-retire remains beside a live .bin.
             assertTrue(store3.markPendingVaultRetirement(issuerA, orgA))
             assertTrue(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.vault-retire").isFile)
+            store3.save(issuerA, """{"version":1,"issuer":"$issuerA","state":"a-refreshed"}""".toByteArray())
+            assertTrue("Plain save() must never erase pending .vault-retire marker", File(SessionStorage.oidcIssuersDirectory(root), "$hashA.vault-retire").isFile)
             store3.saveAndActivate(issuerA, """{"version":1,"issuer":"$issuerA","state":"a-fresh"}""".toByteArray())
             assertFalse(File(SessionStorage.oidcIssuersDirectory(root), "$hashA.vault-retire").exists())
             assertTrue(store3.pendingVaultRetirements().isEmpty())

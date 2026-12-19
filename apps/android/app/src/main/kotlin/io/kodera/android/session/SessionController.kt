@@ -739,12 +739,21 @@ class SessionController internal constructor(
             val retriedVaultSucceeded = ArrayList<String>()
             var vaultRetryComplete = true
             val vault = rustSessionVault
+            val persistedPendingVaultIssuers = runCatching {
+                svc?.oidcStore?.pendingVaultRetirements().orEmpty().keys
+            }.getOrDefault(emptySet())
             for ((failedIssuer, orgIds) in failedVaultEntries) {
                 val activeLiveCanon = svc?.captureAcceptedOwner()?.takeUnless { it.isRetired }
                     ?.session?.issuer?.let(::canonicalIssuerOf)
-                // Protect BOTH the currently active issuer AND any freshly reauthenticated sibling
-                // issuer (hasStoredGrant already excludes pendingRetireIssuers!).
-                if (activeLiveCanon == failedIssuer || svc?.hasStoredGrant(failedIssuer) == true) {
+                // saveAndActivate() atomically deletes `<hash>.vault-retire` on every fresh
+                // interactive sign-in. Skip wiping if this issuer is currently active OR has a
+                // live stored grant whose durable `.vault-retire` marker was already cleared by
+                // re-authentication. If the durable `.vault-retire` marker is STILL present on
+                // a non-active issuer (e.g., crash between pre-revocation mark and signOutIssuer),
+                // proceed with vault retirement!
+                val reauthenticatedLive = activeLiveCanon == failedIssuer ||
+                    (svc?.hasStoredGrant(failedIssuer) == true && failedIssuer !in persistedPendingVaultIssuers)
+                if (reauthenticatedLive) {
                     val cleared = runCatching { svc?.oidcStore?.clearPendingVaultRetirement(failedIssuer) != false }.getOrDefault(false)
                     if (cleared) retriedVaultSucceeded += failedIssuer else vaultRetryComplete = false
                     continue
@@ -2240,7 +2249,7 @@ class SessionController internal constructor(
                 return@execute
             }
             var shared = false
-            val sealed = try { runCatching {
+            val sealedPair = try { runCatching {
                 fun slugFor(target: MemberOrganisation): String = matrixSessionExchange.client?.store?.let { store ->
                     rememberedTenant(owner, exchangeTenantKey(owner.session.issuer, subject, target.id), target.id, store) {
                         exchangeScopeFor(owner)
@@ -2248,7 +2257,7 @@ class SessionController internal constructor(
                 } ?: target.slug
                 val slug = slugFor(org)
                 shared = organisations.any { it.id != org.id && slugFor(it) == slug }
-                if (shared) return@runCatching true
+                if (shared) return@runCatching (true to false)
                 val server = "$slug.$domain"
                 val account = exchangeAccount(owner, subject, org.id, server)
                 val binding = SessionVaultBinding(owner.session.issuer, VaultAccount(server, "@$subject:$server"), org.id, loadOrCreateVaultDeviceId())
@@ -2262,6 +2271,7 @@ class SessionController internal constructor(
                     stopWorkspaceMessages()
                     workspaceMessages = WorkspaceMessagesState.Failed(MatrixClientError.ACCESS_ENDED)
                 } }
+                var vaultWipeFailed = false
                 var removed = false
                 account.endAccess {
                     for (admission in intents.admissions(owner.session.issuer).filter { it.subject == subject && it.serverName == server }) {
@@ -2279,16 +2289,17 @@ class SessionController internal constructor(
                 }
                 if (retireDedicatedIssuer && removed) {
                     runCatching { vault.retireAndWipe(owner.session.issuer, listOf(org.id), synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {} }
-                        .onFailure { removed = false }
+                        .onFailure { vaultWipeFailed = true }
                 }
-                removed
-            }.getOrDefault(false) } finally { release() }
-            if (retireDedicatedIssuer && !shared) {
-                if (!sealed) {
-                    // Persist durable retirement fences BEFORE any crash window so a failed
-                    // dedicated-issuer vault retirement survives process termination.
+                removed to vaultWipeFailed
+            }.getOrDefault(false to false) } finally { release() }
+            val (sealed, dedicatedVaultWipeFailed) = sealedPair
+            if (retireDedicatedIssuer && !shared && sealed) {
+                // Only after removeSessionIfActive sealed the SignOutIntent: persist durable
+                // .vault-retire BEFORE synchronous OIDC revocation if retireAndWipe failed.
+                // Never write .retire here (only signOutIssuer / OidcSessionStore.wipe owns .retire).
+                if (dedicatedVaultWipeFailed) {
                     runCatching { service?.oidcStore?.markPendingVaultRetirement(issuerCanonical, organisationId) }
-                    runCatching { service?.oidcStore?.markPendingRetireIssuer(issuerCanonical) }
                 } else {
                     runCatching { service?.oidcStore?.clearPendingVaultRetirement(issuerCanonical) }
                 }
@@ -2315,8 +2326,11 @@ class SessionController internal constructor(
                     pendingWorkspaceSignOuts.remove(targetSpaceKey)
                 }
                 if (shared) workspaceSignOutNotice = R.string.workspace_sign_out_shared
-                if (!oidcRetired) {
-                    if (retireDedicatedIssuer && sealed && !shared) {
+                if (dedicatedVaultWipeFailed && retireDedicatedIssuer && sealed && !shared) {
+                    pendingFailedIssuerVaultCleanups.getOrPut(issuerCanonical) { LinkedHashSet() }.add(organisationId)
+                }
+                if (!oidcRetired || dedicatedVaultWipeFailed) {
+                    if (!oidcRetired && retireDedicatedIssuer && sealed && !shared) {
                         pendingFailedIssuerOidcCleanups += issuerCanonical
                     }
                     notice = R.string.session_not_wiped
@@ -2331,7 +2345,7 @@ class SessionController internal constructor(
                         issuerCanonical = issuerCanonical,
                         originEpoch = originEpoch,
                         signOutGen = signOutGen,
-                        preserveNotWipedNotice = !oidcRetired,
+                        preserveNotWipedNotice = !oidcRetired || dedicatedVaultWipeFailed,
                     )
                 } else if (multiIssuer && sealed && !shared) {
                     val key = "$issuerCanonical|$organisationId"

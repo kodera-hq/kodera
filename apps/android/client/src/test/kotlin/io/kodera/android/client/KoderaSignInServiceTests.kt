@@ -1575,10 +1575,14 @@ class KoderaSignInServiceTests {
         assertEquals(IssuerSwitchOutcome.ReauthRequired, service2.switchIssuerResult(issuer) { true })
         assertTrue("Healthy sibling issuer B remains available", service2.hasStoredGrant(issuerB))
 
-        // Once wipe recovers, cold restart sweeps and deletes issuer A without touching issuer B.
+        // Once wipe recovers, cold restart sweeps and deletes issuer A AND restores healthy sibling issuer B
+        // even if read-only hasStoredGrant() ran before restoreAccepted()!
         failWipeIssuerA = false
         val service3 = KoderaSignInService(configuration(), flakyStore, backend)
-        assertTrue(service3.retryPendingRetireIssuer(issuer))
+        assertFalse(service3.hasStoredGrant(issuer))
+        val restored = service3.restoreAccepted()
+        assertNotNull("Cold restore must fall through to healthy sibling after clearing cold-seeded retirement", restored)
+        assertEquals(issuerB, restored?.session?.issuer)
         assertTrue(backing.pendingRetireIssuers().isEmpty())
         assertNull(backing.load(issuer))
         assertNotNull(backing.load(issuerB))
