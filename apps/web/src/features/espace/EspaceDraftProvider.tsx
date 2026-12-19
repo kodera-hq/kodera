@@ -271,6 +271,23 @@ export class DraftMemory {
     return this.vaultPromise
   }
 
+  private readonly writeRevisions = new Map<string, number>()
+
+  private bumpWriteRevision(roomId: string): number {
+    const next = (this.writeRevisions.get(roomId) ?? 0) + 1
+    this.writeRevisions.set(roomId, next)
+    return next
+  }
+
+  private writeStale(owner: Owner, roomId: string, revision: number): boolean {
+    return (
+      owner !== this.owner ||
+      this.terminal(owner) ||
+      !this.accepted() ||
+      this.writeRevisions.get(roomId) !== revision
+    )
+  }
+
   private persist(roomId: string, store: EspaceStoreLike) {
     const key = this.storageKey
     if (key === null) return
@@ -290,9 +307,10 @@ export class DraftMemory {
         this.deleteEncryptedRoom(key, owner, roomId)
         return
       }
+      const revision = this.bumpWriteRevision(roomId)
       const text = draft.text.slice(0, MAX_DRAFT_CHARS)
       const threadText = draft.threadText.slice(0, MAX_DRAFT_CHARS)
-      void this.writeEncryptedRoom(key, owner, roomId, text, threadText, store)
+      void this.writeEncryptedRoom(key, owner, roomId, text, threadText, store, revision)
     }
     this.pendingWrites.set(roomId, { timer: setTimeout(write, 300), write })
   }
@@ -303,12 +321,13 @@ export class DraftMemory {
     roomId: string,
     text: string,
     threadText: string,
-    store: EspaceStoreLike
+    store: EspaceStoreLike,
+    revision: number
   ): Promise<void> {
     try {
       if (vaultSupported(this.idb)) {
         const vault = await this.ensureVault(owner)
-        if (vault === null || owner !== this.owner || this.terminal(owner) || !this.accepted()) {
+        if (vault === null || this.writeStale(owner, roomId, revision)) {
           return
         }
         const currentBoundary = store.getRoomBoundary?.(roomId)
@@ -322,7 +341,7 @@ export class DraftMemory {
 
       const keyRecord = getOrCreateSessionDraftKey(owner.ownerKey)
       const cryptoKey = await keyRecord.keyPromise
-      if (!keyRecord.active || owner !== this.owner || this.terminal(owner) || !this.accepted()) {
+      if (!keyRecord.active || this.writeStale(owner, roomId, revision)) {
         return
       }
       const currentBoundary = store.getRoomBoundary?.(roomId)
@@ -350,9 +369,7 @@ export class DraftMemory {
         )
         if (
           !keyRecord.active ||
-          owner !== this.owner ||
-          this.terminal(owner) ||
-          !this.accepted() ||
+          this.writeStale(owner, roomId, revision) ||
           !isVerifiedPlaintextBoundary(store.getRoomBoundary?.(roomId))
         ) {
           return
@@ -398,6 +415,7 @@ export class DraftMemory {
   }
 
   private deleteEncryptedRoom(storageKey: string, owner: Owner | null, roomId: string): void {
+    this.bumpWriteRevision(roomId)
     this.deleteSessionEncryptedRoom(storageKey, roomId)
     if (owner !== null && vaultSupported(this.idb)) {
       void this.ensureVault(owner).then((vault) =>
@@ -415,6 +433,7 @@ export class DraftMemory {
   }
 
   private discardStoredRoom(roomId: string) {
+    this.bumpWriteRevision(roomId)
     const timer = this.pendingWrites.get(roomId)
     if (timer) clearTimeout(timer.timer)
     this.pendingWrites.delete(roomId)

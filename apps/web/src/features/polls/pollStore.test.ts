@@ -203,3 +203,58 @@ it('refuses unseen paginated historical polls when correlated by clientPollId or
     '$newer-echo',
   ])
 })
+
+it('rolls back rejected poll closure and rejected deferred vote/closure overrides', async () => {
+  pollStore.clearAll()
+  const payload = {
+    question: 'Ship?',
+    options: ['Yes', 'No'],
+    allowMultiple: false,
+    anonymous: false,
+  }
+  const openMsg: TimelinePollMessage = {
+    eventId: '$poll-live',
+    sender: '@creator',
+    ts: 1000,
+    redacted: false,
+    poll: payload,
+  }
+  const [live] = pollStore.derivePolls('r', [openMsg], 'Creator')
+  const rejectSink = { sendEvent: vi.fn().mockRejectedValue(new Error('network')) }
+
+  pollStore.close(live!, rejectSink, true)
+  expect(pollStore.derivePolls('r', [openMsg], 'Creator')[0]?.closed).toBe(true)
+
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(pollStore.derivePolls('r', [openMsg], 'Creator')[0]?.closed).toBe(false)
+
+  // Deferred vote & deferred closure on a local poll also roll back if sink rejects after echo.
+  const local = pollStore.recordLocalPoll({
+    roomId: 'r2',
+    createdBy: '@creator',
+    createdByName: 'Creator',
+    createdAt: 5000,
+    payload,
+    requireClientPollId: true,
+  })
+  pollStore.vote(local, local.options[0]!.id, '@alice')
+  pollStore.close(local)
+  const echo: TimelinePollMessage = {
+    eventId: '$echo-fail',
+    sender: '@creator',
+    ts: 5001,
+    redacted: false,
+    poll: { ...payload, clientPollId: local.id },
+  }
+  const rejectSink2 = { sendEvent: vi.fn().mockRejectedValue(new Error('forbidden')) }
+  const afterEcho = pollStore.derivePolls('r2', [echo], 'Creator', { sink: rejectSink2 })
+  expect(afterEcho[0]?.closed).toBe(true)
+  expect(afterEcho[0]?.options[0]?.voterIds).toContain('@alice')
+
+  await Promise.resolve()
+  await Promise.resolve()
+  const afterReject = pollStore.derivePolls('r2', [echo], 'Creator', { sink: rejectSink2 })
+  expect(afterReject[0]?.closed).toBe(false)
+  expect(afterReject[0]?.options[0]?.voterIds).not.toContain('@alice')
+})

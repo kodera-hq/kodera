@@ -8,6 +8,18 @@ import type { MatrixRefreshOptions } from '@/auth/matrix'
 // the device (`timelineCache.ts`): sent message views only, no token, wiped at sign-out.
 
 import { reportWorkspaceMatrixActivity } from './activity'
+import {
+  getSendErrorClientTxnId,
+  isOutboxQueuedError,
+  isTimelineFailedError,
+  markOutboxQueuedError,
+  markTimelineFailedError,
+  setSendErrorClientTxnId,
+} from './sendErrors'
+
+export { getSendErrorClientTxnId, isOutboxQueuedError, isTimelineFailedError }
+export const markOutboxQueuedErrorForTest = markOutboxQueuedError
+export const markTimelineFailedErrorForTest = markTimelineFailedError
 
 import {
   ATTACHMENTS_FIELD,
@@ -2816,13 +2828,26 @@ export class EspaceStore {
     }
 
     try {
-      await this.#client.sendMessage(roomId, content as never, clientTxnId)
+      const existingUnsent = this.#unsent(roomId, clientTxnId)
+      if (existingUnsent !== null) {
+        await this.#client.resendEvent(existingUnsent.event, existingUnsent.room)
+      } else {
+        const room = this.#client.getRoom(roomId)
+        const sendTxnId =
+          room !== null && room.getEventForTxnId(clientTxnId) !== undefined
+            ? this.#client.makeTxnId()
+            : clientTxnId
+        await this.#client.sendMessage(roomId, content as never, sendTxnId)
+      }
       this.#outbox.delete(clientTxnId)
       this.#outboxOutcomes.delete(clientTxnId)
       if (persistedToVault && vault !== undefined) {
         void vault.deleteOutbox(clientTxnId)
       }
     } catch (error: unknown) {
+      if (typeof error === 'object' && error !== null) {
+        setSendErrorClientTxnId(error, clientTxnId)
+      }
       const isUnauthorizedSession =
         error instanceof MatrixError &&
         (error.errcode === 'M_UNKNOWN_TOKEN' || error.httpStatus === 401)
@@ -2839,6 +2864,7 @@ export class EspaceStore {
         (error.httpStatus === 403 || error.errcode === 'M_FORBIDDEN')
       if (isForbidden) {
         this.#outbox.delete(clientTxnId)
+        this.#cancelSdkPendingByTxnId(roomId, clientTxnId)
         this.#recordOutboxOutcome(clientTxnId, roomId, 'refused', 'membership-revoked', queuedAt)
         this.#scrubForbiddenRoom(roomId)
         this.#dirty.add(roomId)
@@ -2856,6 +2882,13 @@ export class EspaceStore {
         this.#outbox.delete(clientTxnId)
         if (persistedToVault && vault !== undefined) {
           void vault.deleteOutbox(clientTxnId)
+        }
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          this.#unsent(roomId, clientTxnId) !== null
+        ) {
+          markTimelineFailedError(error)
         }
         throw error
       }
@@ -2902,6 +2935,15 @@ export class EspaceStore {
         }
         this.#dirty.add(roomId)
         this.#schedule()
+        if (typeof error === 'object' && error !== null) {
+          markOutboxQueuedError(error)
+        }
+      }
+      if (typeof error === 'object' && error !== null) {
+        setSendErrorClientTxnId(error, clientTxnId)
+        if (!canQueueOutbox && this.#unsent(roomId, clientTxnId) !== null) {
+          markTimelineFailedError(error)
+        }
       }
       throw error
     }
@@ -3125,9 +3167,19 @@ export class EspaceStore {
         }
 
         item.state = 'replaying'
-        this.#cancelSdkPendingByTxnId(item.roomId, item.clientTxnId)
+        const existingUnsent = this.#unsent(item.roomId, item.clientTxnId)
         try {
-          await this.#client.sendMessage(item.roomId, item.content as never, item.clientTxnId)
+          if (existingUnsent !== null) {
+            await this.#client.resendEvent(existingUnsent.event, existingUnsent.room)
+          } else {
+            this.#cancelSdkPendingByTxnId(item.roomId, item.clientTxnId)
+            const room = this.#client.getRoom(item.roomId)
+            const replayTxnId =
+              room !== null && room.getEventForTxnId(item.clientTxnId) !== undefined
+                ? this.#client.makeTxnId()
+                : item.clientTxnId
+            await this.#client.sendMessage(item.roomId, item.content as never, replayTxnId)
+          }
           this.#outbox.delete(item.clientTxnId)
           this.#outboxOutcomes.delete(item.clientTxnId)
           void this.#vault?.deleteOutbox(item.clientTxnId)
@@ -3218,7 +3270,13 @@ export class EspaceStore {
       throw new Error('Unsupported custom room event type.')
     }
     this.#requireUnmutedPlaintextRoom(roomId)
-    await this.#client.sendEvent(roomId, eventType as never, content as never)
+    const txnId = this.#client.makeTxnId()
+    try {
+      await this.#client.sendEvent(roomId, eventType as never, content as never, txnId)
+    } catch (error) {
+      this.#cancelSdkPendingByTxnId(roomId, txnId)
+      throw error
+    }
   }
 
   /**

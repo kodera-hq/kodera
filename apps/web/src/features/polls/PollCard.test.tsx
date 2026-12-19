@@ -409,4 +409,85 @@ describe('Localized PollCard, /poll composer integration, and live call poll ove
     clearMatrixSession()
     expect(pollStore.derivePolls(ROOM, [], 'Alice')).toEqual([])
   })
+
+  it('omits aria-controls when collapsed and surfaces manual-copy status when clipboard rejects', async () => {
+    const user = userEvent.setup()
+    const poll = createChannelPoll({
+      id: '$poll-a11y-1',
+      roomId: ROOM,
+      question: 'Clipboard test?',
+      options: ['Alpha', 'Beta'],
+      createdBy: VIEWER,
+      createdByName: 'Alice',
+      createdAt: 1_762_510_800_000,
+    })
+
+    const originalClipboard = navigator.clipboard
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockRejectedValue(new Error('denied')) },
+    })
+
+    try {
+      render(
+        <PollCard
+          poll={poll}
+          currentUserId={VIEWER}
+          locale="en"
+          onVote={() => undefined}
+          onClosePoll={() => undefined}
+        />
+      )
+
+      const toggle = screen.getByTestId('poll-collapse-toggle')
+      expect(toggle).toHaveAttribute('aria-expanded', 'true')
+      expect(toggle).toHaveAttribute('aria-controls')
+
+      await user.click(toggle)
+      expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      expect(toggle).not.toHaveAttribute('aria-controls')
+
+      await user.click(toggle)
+      await user.click(screen.getByTestId('poll-copy-docs-btn'))
+
+      await waitFor(() =>
+        expect(screen.getByTestId('poll-docs-copied-status')).toHaveTextContent(/manual copy/i)
+      )
+      expect(screen.getByTestId('poll-docs-markdown-preview')).toHaveTextContent('Clipboard test?')
+
+      // Out-of-order clipboard settlement: earlier resolving promise must not overwrite newer manual failure.
+      let resolveOld!: () => void
+      let rejectNew!: (err: Error) => void
+      const writeText = vi
+        .fn()
+        .mockReturnValueOnce(
+          new Promise<void>((res) => {
+            resolveOld = res
+          })
+        )
+        .mockReturnValueOnce(
+          new Promise<void>((_res, rej) => {
+            rejectNew = rej
+          })
+        )
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      })
+      await user.click(screen.getByTestId('poll-copy-docs-btn'))
+      await user.click(screen.getByTestId('poll-copy-docs-btn'))
+      rejectNew(new Error('denied'))
+      await waitFor(() =>
+        expect(screen.getByTestId('poll-docs-copied-status')).toHaveTextContent(/manual copy/i)
+      )
+      resolveOld()
+      await Promise.resolve()
+      expect(screen.getByTestId('poll-docs-copied-status')).toHaveTextContent(/manual copy/i)
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      })
+    }
+  })
 })

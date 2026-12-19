@@ -44,6 +44,11 @@ import {
   sameItems,
   type EspaceStoreLike,
 } from './liveViewModel'
+import {
+  getSendErrorClientTxnId,
+  isOutboxQueuedError,
+  isTimelineFailedError,
+} from './matrix/sendErrors'
 import type { MemberView, SendOptions } from './matrix/store'
 import type { MessageView } from './matrix/timeline'
 import { MentionInput } from './MentionInput'
@@ -248,6 +253,141 @@ export function mentioning(text: string, members: readonly MentionCandidate[]): 
   }
 }
 
+interface FailedSendAttempt {
+  id: number
+  roomId: string
+  threadRootId?: string | undefined
+  body: string
+  submittedText: string
+  restoredDraftRev?: number | undefined
+  options: SendOptions
+  error: string
+  retryable: boolean
+}
+
+const NO_FAILED_SENDS: readonly FailedSendAttempt[] = []
+
+interface FailedSendBucket {
+  seq: number
+  draftRev: number
+  threadDraftRev: number
+  byScope: Map<string, readonly FailedSendAttempt[]>
+  listeners: Set<() => void>
+}
+
+const failedSendBuckets = new WeakMap<object, FailedSendBucket>()
+
+function bucketFor(store: EspaceStoreLike): FailedSendBucket {
+  let bucket = failedSendBuckets.get(store)
+  if (bucket === undefined) {
+    bucket = { seq: 0, draftRev: 0, threadDraftRev: 0, byScope: new Map(), listeners: new Set() }
+    failedSendBuckets.set(store, bucket)
+  }
+  return bucket
+}
+
+function notifyBucket(bucket: FailedSendBucket): void {
+  for (const listener of [...bucket.listeners]) {
+    if (bucket.listeners.has(listener)) listener()
+  }
+}
+
+function subscribeFailedSends(store: EspaceStoreLike, listener: () => void): () => void {
+  const bucket = bucketFor(store)
+  bucket.listeners.add(listener)
+  return () => {
+    bucket.listeners.delete(listener)
+  }
+}
+
+function readFailedSends(store: EspaceStoreLike, scopeKey: string): readonly FailedSendAttempt[] {
+  return bucketFor(store).byScope.get(scopeKey) ?? NO_FAILED_SENDS
+}
+
+function nextFailedSendId(store: EspaceStoreLike): number {
+  const bucket = bucketFor(store)
+  bucket.seq += 1
+  return bucket.seq
+}
+
+function upsertFailedSend(
+  store: EspaceStoreLike,
+  scopeKey: string,
+  attempt: FailedSendAttempt
+): void {
+  const bucket = bucketFor(store)
+  const list = bucket.byScope.get(scopeKey) ?? NO_FAILED_SENDS
+  bucket.byScope.set(scopeKey, [...list.filter((entry) => entry.id !== attempt.id), attempt])
+  notifyBucket(bucket)
+}
+
+function updateFailedSend(
+  store: EspaceStoreLike,
+  scopeKey: string,
+  attemptId: number,
+  patch: Partial<FailedSendAttempt>
+): void {
+  const bucket = bucketFor(store)
+  const list = bucket.byScope.get(scopeKey)
+  if (!list) return
+  bucket.byScope.set(
+    scopeKey,
+    list.map((entry) => (entry.id === attemptId ? { ...entry, ...patch } : entry))
+  )
+  notifyBucket(bucket)
+}
+
+function removeFailedSend(store: EspaceStoreLike, scopeKey: string, attemptId: number): void {
+  const bucket = bucketFor(store)
+  const list = bucket.byScope.get(scopeKey)
+  if (!list || list.length === 0) return
+  const remaining = list.filter((entry) => entry.id !== attemptId)
+  if (remaining.length === list.length) return
+  if (remaining.length === 0) bucket.byScope.delete(scopeKey)
+  else bucket.byScope.set(scopeKey, remaining)
+  notifyBucket(bucket)
+}
+
+function makeClientTxnId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `kodera-${crypto.randomUUID()}`
+  }
+  return `kodera-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function isRetryableSendFailure(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : ''
+  return !/archived|maximum offline outbox size|forbidden|M_FORBIDDEN/i.test(raw)
+}
+
+const SEND_FAILURE_COPY = {
+  fr: {
+    oversized: 'Message trop long pour l’envoi (limite 64 Kio). Votre brouillon a été conservé.',
+    outboxFull: 'File hors ligne pleine (32 messages en attente). Votre brouillon a été conservé.',
+    archived: 'Ce salon est archivé. Aucun message n’a été envoyé.',
+    generic: 'Impossible d’envoyer le message. Votre brouillon a été conservé.',
+    retry: 'Réessayer',
+    discard: 'Supprimer',
+  },
+  en: {
+    oversized: 'Message exceeds the 64 KiB send limit. Your draft was preserved.',
+    outboxFull: 'Offline queue is full (32 pending messages). Your draft was preserved.',
+    archived: 'This channel is archived. No message was sent.',
+    generic: 'Could not send message. Your draft was preserved.',
+    retry: 'Retry',
+    discard: 'Delete',
+  },
+} as const
+
+function formatSendFailure(error: unknown, locale: 'fr' | 'en'): string {
+  const copy = SEND_FAILURE_COPY[locale]
+  const raw = error instanceof Error ? error.message : ''
+  if (/maximum offline outbox size/i.test(raw)) return copy.oversized
+  if (/outbox capacity/i.test(raw)) return copy.outboxFull
+  if (/archived/i.test(raw)) return copy.archived
+  return copy.generic
+}
+
 const textOf = (draft: ChannelDraft) => draft.text
 const replyOf = (draft: ChannelDraft) => draft.replyTo
 const editOf = (draft: ChannelDraft) => draft.editing
@@ -332,6 +472,39 @@ function MessageComposerView({
   const demoCopy = demoMessages[locale]
   const organisationId = useMessagingOrganisation()
   const [pollError, setPollError] = useState<string | null>(null)
+  const [retryingIds, setRetryingIds] = useState<ReadonlySet<number>>(() => new Set())
+  const mountedRef = useRef(true)
+  const activeRoomRef = useRef(roomId)
+  const pollRetryRef = useRef<{
+    roomId: string
+    text: string
+    clientTxnId: string
+    clientPollId: string
+  } | null>(null)
+  useEffect(() => {
+    activeRoomRef.current = roomId
+  }, [roomId])
+  useEffect(() => {
+    const bucket = bucketFor(store)
+    const unsub = draft.subscribe(() => {
+      bucket.draftRev += 1
+    })
+    return () => {
+      unsub()
+      bucket.draftRev += 1
+    }
+  }, [draft, store])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const roomFailureScope = `room:${roomId}`
+  const roomFailedSends = useSyncExternalStore(
+    useCallback((listener) => subscribeFailedSends(store, listener), [store]),
+    useCallback(() => readFailedSends(store, roomFailureScope), [store, roomFailureScope])
+  )
   const roomBoundary = store.getRoomBoundary?.(roomId)
   const plaintextPermitted = roomBoundary === undefined || permitsPlaintext(roomBoundary)
   const resolvedScope = resolveAttachmentScope(roomId, store.getSnapshot().channels)
@@ -423,24 +596,59 @@ function MessageComposerView({
         store.getOwnProfile?.()?.displayName ??
         members.find((m) => m.userId === viewerId)?.label ??
         viewerId
+      const submittedPollText = composerText
+      const matchingPollRetry =
+        pollRetryRef.current !== null &&
+        pollRetryRef.current.roomId === roomId &&
+        pollRetryRef.current.text === submittedPollText
+          ? pollRetryRef.current
+          : null
+      const pollRetryTxnId = matchingPollRetry?.clientTxnId
+      const pollRetryClientId = matchingPollRetry?.clientPollId
+      pollRetryRef.current = null
       draft.command(
         () => {
           const optimistic = pollStore.recordLocalPoll({
             roomId,
-            payload,
+            payload:
+              pollRetryClientId === undefined
+                ? payload
+                : { ...payload, clientPollId: pollRetryClientId },
             createdBy: viewerId,
             createdByName: authorName,
             requireClientPollId: true,
           })
           const wirePayload: PollWirePayload = { ...payload, clientPollId: optimistic.id }
-          Promise.resolve(
-            store.send(roomId, pollFallbackBody(payload), { poll: wirePayload })
-          ).catch(() => {
-            pollStore.removeLocalPoll(roomId, optimistic.id)
-            const sendErr = pollMessages[locale].errSendFailed
-            setPollError(sendErr)
-            onAnnounce(sendErr)
-          })
+          const pollSendOptions: SendOptions =
+            pollRetryTxnId === undefined
+              ? { poll: wirePayload }
+              : { poll: wirePayload, clientTxnId: pollRetryTxnId }
+          Promise.resolve(store.send(roomId, pollFallbackBody(payload), pollSendOptions)).catch(
+            (error: unknown) => {
+              if (isOutboxQueuedError(error)) return
+              const failedTxnId = pollRetryTxnId ?? getSendErrorClientTxnId(error)
+              if (failedTxnId !== undefined) {
+                ;(store as { cancel?: (targetRoom: string, key: string) => void }).cancel?.(
+                  roomId,
+                  failedTxnId
+                )
+              }
+              pollStore.removeLocalPoll(roomId, optimistic.id)
+              if (!mountedRef.current) return
+              pollRetryRef.current = {
+                roomId,
+                text: submittedPollText,
+                clientTxnId: makeClientTxnId(),
+                clientPollId: optimistic.id,
+              }
+              if (activeRoomRef.current === roomId && draft.read().text === '') {
+                draft.update({ text: submittedPollText })
+              }
+              const sendErr = pollMessages[locale].errSendFailed
+              setPollError(sendErr)
+              onAnnounce(sendErr)
+            }
+          )
         },
         { replyTo: null, text: '' }
       )
@@ -457,12 +665,116 @@ function MessageComposerView({
     if (replyBannerTarget !== undefined) {
       options.replyTo = replyBannerTarget.eventId
     }
+    const submittedText = composerText
+    const attemptId = nextFailedSendId(store)
+    const attemptScope = `room:${roomId}`
     draft.command(
       () => {
-        void store.send(roomId, trimmed, options)
+        Promise.resolve(store.send(roomId, trimmed, options))
+          .then(() => {
+            removeFailedSend(store, attemptScope, attemptId)
+          })
+          .catch((error: unknown) => {
+            if (isOutboxQueuedError(error) || isTimelineFailedError(error)) return
+            const message = formatSendFailure(error, locale)
+            let restoredDraftRev: number | undefined
+            if (
+              mountedRef.current &&
+              activeRoomRef.current === roomId &&
+              submittedText !== '' &&
+              draft.read().text === ''
+            ) {
+              draft.update({ text: submittedText })
+              restoredDraftRev = bucketFor(store).draftRev
+            }
+            const retryOptions: SendOptions = {
+              ...options,
+              clientTxnId:
+                options.clientTxnId ?? getSendErrorClientTxnId(error) ?? makeClientTxnId(),
+            }
+            upsertFailedSend(store, attemptScope, {
+              id: attemptId,
+              roomId,
+              body: trimmed,
+              submittedText,
+              ...(restoredDraftRev === undefined ? {} : { restoredDraftRev }),
+              options: retryOptions,
+              error: message,
+              retryable: isRetryableSendFailure(error),
+            })
+          })
       },
       { replyTo: null, text: '' }
     )
+  }
+
+  function retryFailedSend(attempt: FailedSendAttempt) {
+    if (
+      navigationUnsettled ||
+      attempt.roomId !== roomId ||
+      !attempt.retryable ||
+      retryingIds.has(attempt.id)
+    ) {
+      return
+    }
+    const attemptScope = `room:${attempt.roomId}`
+    setRetryingIds((prev) => {
+      const next = new Set(prev)
+      next.add(attempt.id)
+      return next
+    })
+    const clearRetrying = () =>
+      setRetryingIds((prev) => {
+        if (!prev.has(attempt.id)) return prev
+        const next = new Set(prev)
+        next.delete(attempt.id)
+        return next
+      })
+    Promise.resolve(store.send(attempt.roomId, attempt.body, attempt.options))
+      .then(() => {
+        if (
+          mountedRef.current &&
+          activeRoomRef.current === attempt.roomId &&
+          attempt.restoredDraftRev !== undefined &&
+          bucketFor(store).draftRev === attempt.restoredDraftRev
+        ) {
+          draft.update({ text: '' })
+        }
+        removeFailedSend(store, attemptScope, attempt.id)
+        if (mountedRef.current) clearRetrying()
+      })
+      .catch((error: unknown) => {
+        if (isOutboxQueuedError(error) || isTimelineFailedError(error)) {
+          if (
+            mountedRef.current &&
+            activeRoomRef.current === attempt.roomId &&
+            attempt.restoredDraftRev !== undefined &&
+            bucketFor(store).draftRev === attempt.restoredDraftRev
+          ) {
+            draft.update({ text: '' })
+          }
+          removeFailedSend(store, attemptScope, attempt.id)
+          if (mountedRef.current) clearRetrying()
+          return
+        }
+        const message = formatSendFailure(error, locale)
+        updateFailedSend(store, attemptScope, attempt.id, {
+          error: message,
+          retryable: isRetryableSendFailure(error),
+        })
+        if (mountedRef.current) clearRetrying()
+      })
+  }
+
+  function discardFailedSend(attempt: FailedSendAttempt) {
+    if (attempt.roomId !== roomId) return
+    if (
+      attempt.restoredDraftRev !== undefined &&
+      bucketFor(store).draftRev === attempt.restoredDraftRev
+    ) {
+      draft.update({ text: '' })
+    }
+    removeFailedSend(store, `room:${attempt.roomId}`, attempt.id)
   }
 
   /** `ArrowUp` in the empty channel composer: the newest own message, edited. */
@@ -507,6 +819,40 @@ function MessageComposerView({
             {pollError}
           </p>
         ) : null}
+        {roomFailedSends.map((attempt) => (
+          <div
+            key={attempt.id}
+            role="alert"
+            data-testid="composer-send-error"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-bad bg-c-sunken px-3 py-2 text-xs text-c-bad-ink"
+          >
+            <span>{attempt.error}</span>
+            <div className="flex items-center gap-2">
+              {attempt.retryable ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="composer-send-retry"
+                  disabled={retryingIds.has(attempt.id)}
+                  onClick={() => retryFailedSend(attempt)}
+                >
+                  {SEND_FAILURE_COPY[locale].retry}
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                variant="tertiary"
+                size="sm"
+                data-testid="composer-send-discard"
+                disabled={retryingIds.has(attempt.id)}
+                onClick={() => discardFailedSend(attempt)}
+              >
+                {SEND_FAILURE_COPY[locale].discard}
+              </Button>
+            </div>
+          </div>
+        ))}
         {editingEventId !== null ? (
           <div className="flex items-center justify-between gap-2 rounded-md bg-c-sunken px-3 py-2 text-xs text-c-ink-2">
             <span>{t('console.workspace.composer.edit-label')}</span>
@@ -716,8 +1062,36 @@ export const ThreadComposer = memo(function ThreadComposer({
   onMentionStart,
 }: ThreadComposerProps) {
   const { t, i18n } = useTranslation()
-  const demoCopy = demoMessages[i18n.resolvedLanguage === 'en' ? 'en' : 'fr']
+  const locale: 'fr' | 'en' = i18n.resolvedLanguage === 'en' ? 'en' : 'fr'
+  const demoCopy = demoMessages[locale]
   const threadText = useDraftSlice(draft, threadTextOf)
+  const threadKey = `thread:${roomId}\n${rootEventId}`
+  const [retryingThreadIds, setRetryingThreadIds] = useState<ReadonlySet<number>>(() => new Set())
+  const mountedRef = useRef(true)
+  const activeThreadKeyRef = useRef(threadKey)
+  useEffect(() => {
+    activeThreadKeyRef.current = threadKey
+  }, [threadKey])
+  useEffect(() => {
+    const bucket = bucketFor(store)
+    const unsub = draft.subscribe(() => {
+      bucket.threadDraftRev += 1
+    })
+    return () => {
+      unsub()
+      bucket.threadDraftRev += 1
+    }
+  }, [draft, store])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const activeThreadFailures = useSyncExternalStore(
+    useCallback((listener) => subscribeFailedSends(store, listener), [store]),
+    useCallback(() => readFailedSends(store, threadKey), [store, threadKey])
+  )
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -726,50 +1100,194 @@ export const ThreadComposer = memo(function ThreadComposer({
     const trimmed = transformOutsideCode(typed, replaceShortcodes)
     if (trimmed === '') return
     if (navigationUnsettled) return
+    const submittedText = threadText
+    const attemptKey = threadKey
+    const attemptId = nextFailedSendId(store)
+    const sendOptions: SendOptions = {
+      ...mentioning(typed, members),
+      threadRootId: rootEventId,
+    }
     draft.command(
       () => {
-        void store.send(roomId, trimmed, {
-          ...mentioning(typed, members),
-          threadRootId: rootEventId,
-        })
+        Promise.resolve(store.send(roomId, trimmed, sendOptions))
+          .then(() => {
+            removeFailedSend(store, attemptKey, attemptId)
+          })
+          .catch((error: unknown) => {
+            if (isOutboxQueuedError(error) || isTimelineFailedError(error)) return
+            let restoredDraftRev: number | undefined
+            if (
+              mountedRef.current &&
+              activeThreadKeyRef.current === attemptKey &&
+              submittedText !== '' &&
+              draft.read().threadText === ''
+            ) {
+              draft.update({ threadText: submittedText })
+              restoredDraftRev = bucketFor(store).threadDraftRev
+            }
+            const retrySendOptions: SendOptions = {
+              ...sendOptions,
+              clientTxnId:
+                sendOptions.clientTxnId ?? getSendErrorClientTxnId(error) ?? makeClientTxnId(),
+            }
+            upsertFailedSend(store, attemptKey, {
+              id: attemptId,
+              roomId,
+              threadRootId: rootEventId,
+              body: trimmed,
+              submittedText,
+              ...(restoredDraftRev === undefined ? {} : { restoredDraftRev }),
+              options: retrySendOptions,
+              error: formatSendFailure(error, locale),
+              retryable: isRetryableSendFailure(error),
+            })
+          })
       },
       { threadText: '' }
     )
   }
 
-  return (
-    <form onSubmit={submit} className="flex items-center gap-2 pt-2">
-      <label htmlFor={inputId} className="sr-only">
-        {t('console.workspace.thread.composer-label')}
-      </label>
-      <MentionInput
-        id={inputId}
-        value={threadText}
-        onValueChange={(next) => draft.update({ threadText: next })}
-        members={members}
-        listLabel={t('console.workspace.composer.label-mention-list')}
-        emojiListLabel={t('console.workspace.composer.label-emoji-list')}
-        onMentionStart={onMentionStart}
-        placeholder={
-          simulation ? demoCopy.placeholder : t('console.workspace.thread.composer-placeholder')
+  function retryThreadSend(attempt: FailedSendAttempt) {
+    if (
+      navigationUnsettled ||
+      attempt.roomId !== roomId ||
+      attempt.threadRootId !== rootEventId ||
+      !attempt.retryable ||
+      retryingThreadIds.has(attempt.id)
+    ) {
+      return
+    }
+    const attemptKey = `thread:${attempt.roomId}\n${attempt.threadRootId}`
+    setRetryingThreadIds((prev) => {
+      const next = new Set(prev)
+      next.add(attempt.id)
+      return next
+    })
+    const clearRetrying = () =>
+      setRetryingThreadIds((prev) => {
+        if (!prev.has(attempt.id)) return prev
+        const next = new Set(prev)
+        next.delete(attempt.id)
+        return next
+      })
+    Promise.resolve(store.send(attempt.roomId, attempt.body, attempt.options))
+      .then(() => {
+        if (
+          mountedRef.current &&
+          activeThreadKeyRef.current === attemptKey &&
+          attempt.restoredDraftRev !== undefined &&
+          bucketFor(store).threadDraftRev === attempt.restoredDraftRev
+        ) {
+          draft.update({ threadText: '' })
         }
-        aria-describedby={simulation ? guidanceId : undefined}
-        disabled={navigationUnsettled}
-        className={cx(
-          'min-w-0 flex-1 rounded-lg border border-c-border-input bg-c-muted px-3 py-2 text-md text-c-ink',
-          'focus-visible:ring focus-visible:outline-hidden',
-          'disabled:cursor-not-allowed disabled:bg-c-disabled disabled:text-c-on-disabled'
-        )}
-      />
-      <Button
-        type="submit"
-        variant="primary"
-        size="sm"
-        icon={<SendIcon />}
-        iconOnly
-        aria-label={t('console.workspace.thread.action-reply')}
-        disabled={navigationUnsettled}
-      />
-    </form>
+        removeFailedSend(store, attemptKey, attempt.id)
+        if (mountedRef.current) clearRetrying()
+      })
+      .catch((error: unknown) => {
+        if (isOutboxQueuedError(error) || isTimelineFailedError(error)) {
+          if (
+            mountedRef.current &&
+            activeThreadKeyRef.current === attemptKey &&
+            attempt.restoredDraftRev !== undefined &&
+            bucketFor(store).threadDraftRev === attempt.restoredDraftRev
+          ) {
+            draft.update({ threadText: '' })
+          }
+          removeFailedSend(store, attemptKey, attempt.id)
+          if (mountedRef.current) clearRetrying()
+          return
+        }
+        updateFailedSend(store, attemptKey, attempt.id, {
+          error: formatSendFailure(error, locale),
+          retryable: isRetryableSendFailure(error),
+        })
+        if (mountedRef.current) clearRetrying()
+      })
+  }
+
+  function discardThreadSend(attempt: FailedSendAttempt) {
+    if (attempt.roomId !== roomId || attempt.threadRootId !== rootEventId) {
+      return
+    }
+    const attemptKey = `thread:${attempt.roomId}\n${attempt.threadRootId}`
+    if (
+      attempt.restoredDraftRev !== undefined &&
+      bucketFor(store).threadDraftRev === attempt.restoredDraftRev
+    ) {
+      draft.update({ threadText: '' })
+    }
+    removeFailedSend(store, attemptKey, attempt.id)
+  }
+
+  return (
+    <div className="flex flex-col gap-2 pt-2">
+      {activeThreadFailures.map((attempt) => (
+        <div
+          key={attempt.id}
+          role="alert"
+          data-testid="thread-send-error"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-bad bg-c-sunken px-3 py-2 text-xs text-c-bad-ink"
+        >
+          <span>{attempt.error}</span>
+          <div className="flex items-center gap-2">
+            {attempt.retryable ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="thread-send-retry"
+                disabled={retryingThreadIds.has(attempt.id)}
+                onClick={() => retryThreadSend(attempt)}
+              >
+                {SEND_FAILURE_COPY[locale].retry}
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              variant="tertiary"
+              size="sm"
+              data-testid="thread-send-discard"
+              disabled={retryingThreadIds.has(attempt.id)}
+              onClick={() => discardThreadSend(attempt)}
+            >
+              {SEND_FAILURE_COPY[locale].discard}
+            </Button>
+          </div>
+        </div>
+      ))}
+      <form onSubmit={submit} className="flex items-center gap-2">
+        <label htmlFor={inputId} className="sr-only">
+          {t('console.workspace.thread.composer-label')}
+        </label>
+        <MentionInput
+          id={inputId}
+          value={threadText}
+          onValueChange={(next) => draft.update({ threadText: next })}
+          members={members}
+          listLabel={t('console.workspace.composer.label-mention-list')}
+          emojiListLabel={t('console.workspace.composer.label-emoji-list')}
+          onMentionStart={onMentionStart}
+          placeholder={
+            simulation ? demoCopy.placeholder : t('console.workspace.thread.composer-placeholder')
+          }
+          aria-describedby={simulation ? guidanceId : undefined}
+          disabled={navigationUnsettled}
+          className={cx(
+            'min-w-0 flex-1 rounded-lg border border-c-border-input bg-c-muted px-3 py-2 text-md text-c-ink',
+            'focus-visible:ring focus-visible:outline-hidden',
+            'disabled:cursor-not-allowed disabled:bg-c-disabled disabled:text-c-on-disabled'
+          )}
+        />
+        <Button
+          type="submit"
+          variant="primary"
+          size="sm"
+          icon={<SendIcon />}
+          iconOnly
+          aria-label={t('console.workspace.thread.action-reply')}
+          disabled={navigationUnsettled}
+        />
+      </form>
+    </div>
   )
 })
