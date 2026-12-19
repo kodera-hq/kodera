@@ -582,7 +582,7 @@ export function HostingOfferPanel({
                     <div
                       role="alert"
                       data-testid="monetization-overview-error"
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-bad/40 bg-c-bad-soft p-2 text-xs text-c-bad-ink"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-bad bg-c-bad-soft p-2 text-xs text-c-bad-ink"
                     >
                       <span>{overviewError}</span>
                       <Button
@@ -602,7 +602,7 @@ export function HostingOfferPanel({
                     <p
                       role="alert"
                       data-testid="monetization-action-error"
-                      className="rounded-md border border-c-bad/40 bg-c-bad-soft p-2 text-xs text-c-bad-ink"
+                      className="rounded-md border border-c-bad bg-c-bad-soft p-2 text-xs text-c-bad-ink"
                     >
                       {actionError}
                     </p>

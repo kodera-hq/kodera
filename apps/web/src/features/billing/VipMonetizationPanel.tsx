@@ -229,7 +229,7 @@ export function VipMonetizationPanel({
           <p
             role="alert"
             data-testid="vip-monetization-error"
-            className="rounded-md border border-c-bad/40 bg-c-bad-soft p-2 text-xs text-c-bad-ink"
+            className="rounded-md border border-c-bad bg-c-bad-soft p-2 text-xs text-c-bad-ink"
           >
             {actionError}
           </p>
