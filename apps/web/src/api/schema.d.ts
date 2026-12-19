@@ -7071,7 +7071,7 @@ export interface components {
             /** Format: uuid */
             id: string;
             /** @enum {string} */
-            kind: "mention" | "invitation" | "moderation" | "document";
+            kind: "mention" | "invitation" | "moderation" | "document" | "reminder";
             /** Format: uuid */
             resourceId: string;
             /** Format: date-time */

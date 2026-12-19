@@ -605,3 +605,8 @@ the error and label-refusal assertions. Every remaining override has a deletion 
   `receiveMatrixPushNotify` (`POST /push/gateway/notify`, mounted at `/_matrix/push/v1/notify`),
   a Sygnal-compatible Matrix Push Gateway endpoint authenticated fail-closed via bearer shared
   secret with strict zero-plaintext (`DEC-3`) wakeup relay and `{"rejected": [...]}` pruning.
+- `core-api.openapi.yaml` 0.77.0 → 0.78.0, closed-enum response expansion (`contract:breaking`):
+  adds `reminder` to `Notification.kind` (`mention` | `invitation` | `moderation` | `document` |
+  `reminder`) so fired `PersonalReminder` inbox notifications match the published Core contract.
+  The web client decodes and renders `reminder` in this release; native iOS and Android client
+  decoder alignment follows separately.

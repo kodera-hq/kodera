@@ -160,13 +160,30 @@ export function buildUnifiedInboxItems(options: {
     })
   }
 
+  // Defensive deduplication when reminders share Core PersonalReminder UUIDs.
+  const activeReminderIds = new Set(
+    reminders.filter((reminder) => reminder.completedAt === null).map((reminder) => reminder.id)
+  )
+  const notificationDisplay: Record<
+    Notification['kind'],
+    { readonly category: Exclude<UnifiedInboxCategory, 'all'>; readonly badge: string }
+  > = {
+    mention: { category: 'mentions', badge: copy.badges.mention },
+    invitation: { category: 'mentions', badge: copy.badges.invitation },
+    moderation: { category: 'mentions', badge: copy.badges.moderation },
+    document: { category: 'docs', badge: copy.badges.docs },
+    reminder: { category: 'reminders', badge: copy.badges.reminder },
+  }
+
   for (const notification of notifications) {
-    const category: Exclude<UnifiedInboxCategory, 'all'> =
-      notification.kind === 'document' ? 'docs' : 'mentions'
+    if (notification.kind === 'reminder' && activeReminderIds.has(notification.resourceId)) {
+      continue
+    }
+    const { category, badge } = notificationDisplay[notification.kind]
     items.push({
       id: `notification:${notification.id}`,
       category,
-      badge: notification.kind === 'mention' ? copy.badges.mention : copy.badges.docs,
+      badge,
       title: notificationLabelOf(notification.kind),
       snippet: '',
       timestampMs: Date.parse(notification.createdAt) || 0,

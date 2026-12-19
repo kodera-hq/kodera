@@ -16,6 +16,7 @@ export interface UnifiedInboxCopy {
   }
   readonly badges: {
     readonly mention: string
+    readonly moderation: string
     readonly thread: string
     readonly reminder: string
     readonly docs: string
@@ -54,6 +55,7 @@ const COPY: Readonly<Record<'fr' | 'en', UnifiedInboxCopy>> = {
     },
     badges: {
       mention: 'Mention @',
+      moderation: 'Modération',
       thread: 'Fil',
       reminder: 'Rappel',
       docs: 'Docs',
@@ -92,6 +94,7 @@ const COPY: Readonly<Record<'fr' | 'en', UnifiedInboxCopy>> = {
     },
     badges: {
       mention: 'Mention',
+      moderation: 'Moderation',
       thread: 'Thread',
       reminder: 'Reminder',
       docs: 'Docs',

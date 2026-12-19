@@ -1,7 +1,7 @@
 // The bell beside the organisation's name: the member's notifications, how many are unread, and
 // this browser's Web Push switch (docs/specs/messaging-media-and-notifications.md).
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '../../ui/Button/Button'
 import { cx } from '../../ui/cx'
@@ -125,6 +125,7 @@ function NotificationItem({
     invitation: t('console.workspace.notifications.kind-invitation'),
     moderation: t('console.workspace.notifications.kind-moderation'),
     document: t('console.workspace.notifications.kind-document'),
+    reminder: t('console.workspace.notifications.kind-reminder'),
   }[item.kind]
   const content = (
     <>
@@ -230,6 +231,7 @@ export function NotificationCenter({
   const { t, i18n } = useTranslation()
   const isEnglish = i18n.resolvedLanguage?.startsWith('en') === true
   const [open, setOpen] = useState(false)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
   usePolling(source)
   const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot)
   const matrix = useSyncExternalStore(
@@ -254,6 +256,7 @@ export function NotificationCenter({
       ? undefined
       : (item: Notification) => {
           setOpen(false)
+          triggerRef.current?.focus()
           void source.markRead([item.id])
           onOpenNotification(item)
         }
@@ -269,6 +272,7 @@ export function NotificationCenter({
       align="start"
       trigger={
         <button
+          ref={triggerRef}
           type="button"
           aria-label={label}
           className={cx(
@@ -335,6 +339,7 @@ export function NotificationCenter({
             data-testid="open-unified-inbox-button"
             onClick={() => {
               setOpen(false)
+              triggerRef.current?.focus()
               if (onOpenUnifiedInbox) onOpenUnifiedInbox()
               else window.dispatchEvent(new CustomEvent('kodera:open-unified-inbox'))
             }}

@@ -2,7 +2,7 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.77.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.78.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
@@ -22,6 +22,10 @@ Every `409`, `429` and `503` carries a required `Retry-After`. Its four
 problem types, `account-not-ready`, `access-ended`, `exchange-unavailable` and `header-too-large`,
 are registered in their own table of `apps/server/docs/api/CONVENTIONS.md` §14, not in §6. Neither
 the Core nor the Agent API changes.
+
+## Personal reminder notification kind 0.78.0
+
+Adds `reminder` to the `Notification.kind` enum (`mention`, `invitation`, `moderation`, `document`, `reminder`), aligning the published Core API schema with the server `PersonalReminder` inbox notifications emitted by `reminder_dispatcher`. Because this expands a closed response enum (`contract:breaking`), strict pre-0.78 consumers that reject unknown kinds must adopt `0.78.0` (Web inbox decoding and rendering are updated in this release; iOS and Android client decoder updates follow in a dedicated mobile change).
 
 ## Sygnal-compatible Matrix Push Gateway & Native Push Subscriptions 0.77.0
 

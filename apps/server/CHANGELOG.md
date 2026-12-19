@@ -4,6 +4,12 @@ Status: Active
 
 ## Unreleased
 
+- Core API 0.78.0 (`contract:breaking` closed-enum response expansion) adds `reminder` to
+  `Notification.kind` (`mention`, `invitation`, `moderation`, `document`, `reminder`), aligning the
+  OpenAPI contract with `PersonalReminder` inbox notifications emitted by `reminder_dispatcher` and
+  enforcing schema-to-model enum parity in server contract tests. Strict pre-0.78 consumers that
+  reject unknown `Notification.kind` values should update to 0.78.0.
+
 - Core API 0.77.0 adds the outbox-backed Sygnal-compatible Matrix Push Gateway
   (`POST /_matrix/push/v1/notify`, contract operation `receiveMatrixPushNotify`, security scheme
   `pushGatewayBearer`) and sealed native mobile push subscriptions (`apns`, `fcm`, `unifiedpush`)

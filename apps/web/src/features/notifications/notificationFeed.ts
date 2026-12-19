@@ -9,7 +9,17 @@ import type { components } from '../../api/schema'
 
 export type Notification = components['schemas']['Notification']
 
-export const NOTIFICATION_KINDS = ['mention', 'invitation', 'moderation', 'document'] as const
+const NOTIFICATION_KIND_RECORD = {
+  mention: true,
+  invitation: true,
+  moderation: true,
+  document: true,
+  reminder: true,
+} as const satisfies Record<Notification['kind'], true>
+
+export const NOTIFICATION_KINDS = Object.keys(
+  NOTIFICATION_KIND_RECORD
+) as readonly Notification['kind'][]
 export const POLL_MS = 60_000
 const PAGE = 50
 

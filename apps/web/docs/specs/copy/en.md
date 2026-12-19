@@ -2195,6 +2195,7 @@ the template cards and their starter-content previews.
 | `console.workspace.notifications.kind-invitation` | You received an invitation |
 | `console.workspace.notifications.kind-moderation` | A moderation decision concerns you |
 | `console.workspace.notifications.kind-document` | A document was shared with you |
+| `console.workspace.notifications.kind-reminder` | A reminder is due |
 | `console.workspace.notifications.push-label` | Notifications on this device |
 | `console.workspace.notifications.push-hint` | Your messages never pass through your browser’s notification service: only the fact that something arrived is signalled. |
 | `console.workspace.notifications.push-unsupported` | This browser does not receive background notifications. |
