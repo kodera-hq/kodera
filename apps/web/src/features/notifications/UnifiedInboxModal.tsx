@@ -30,6 +30,7 @@ export interface UnifiedInboxModalProps {
   readonly channelsById?: ReadonlyMap<string, ConfidentialChannelFlags> | undefined
   readonly returnFocusTo?: RefObject<HTMLElement | null> | undefined
   readonly open: boolean
+  readonly initialTab?: UnifiedInboxCategory | undefined
   readonly onOpenChange: (open: boolean) => void
   readonly source?: NotificationFeed | undefined
   readonly remindersStore?: RemindersStore | undefined
@@ -48,6 +49,7 @@ export function UnifiedInboxModal({
   channelsById,
   returnFocusTo,
   open,
+  initialTab = 'all',
   onOpenChange,
   source = defaultNotificationFeed,
   remindersStore = defaultRemindersStore,
@@ -61,7 +63,7 @@ export function UnifiedInboxModal({
 }: UnifiedInboxModalProps) {
   const { t, i18n } = useTranslation()
   const copy = getUnifiedInboxCopy(i18n.resolvedLanguage)
-  const [tab, setTab] = useState<UnifiedInboxCategory>('all')
+  const [tab, setTab] = useState<UnifiedInboxCategory>(initialTab)
   const tabsId = useId()
   const tabRefs = useRef(new Map<UnifiedInboxCategory, HTMLButtonElement>())
   const [query, setQuery] = useState('')
@@ -100,6 +102,7 @@ export function UnifiedInboxModal({
           invitation: t('console.workspace.notifications.kind-invitation'),
           moderation: t('console.workspace.notifications.kind-moderation'),
           document: t('console.workspace.notifications.kind-document'),
+          reminder: t('console.workspace.notifications.kind-reminder'),
         })[kind],
     })
   }, [
@@ -129,6 +132,10 @@ export function UnifiedInboxModal({
   const activateItem = (item: UnifiedInboxItem) => {
     if (item.notification) {
       void source.markRead([item.notification.id])
+      if (item.notification.kind === 'reminder') {
+        setTab('reminders')
+        return
+      }
       if (onOpenNotification) {
         onOpenChange(false)
         onOpenNotification(item.notification)

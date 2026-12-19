@@ -362,6 +362,7 @@
   "console.workspace.notifications.kind-invitation": "Vous avez reçu une invitation",
   "console.workspace.notifications.kind-mention": "Quelqu’un vous a mentionné",
   "console.workspace.notifications.kind-moderation": "Une décision de modération vous concerne",
+  "console.workspace.notifications.kind-reminder": "Un rappel est arrivé à échéance",
   "console.workspace.notifications.label-mentioned-rooms": "Salons où vous êtes mentionné",
   "console.workspace.notifications.label-unread": "(non lue)",
   "console.workspace.notifications.mention-room": "{{channel}} — mentions : {{count}}",

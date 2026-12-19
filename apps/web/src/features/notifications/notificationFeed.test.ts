@@ -11,11 +11,12 @@ const item = (overrides: Record<string, unknown> = {}) => ({
 })
 
 describe('the notification feed', () => {
-  it('counts the unread ones and drops what Core should never send', async () => {
+  it('counts the unread ones, accepts every contract kind including reminder, and drops what Core should never send', async () => {
+    const contractKinds = ['mention', 'invitation', 'moderation', 'document', 'reminder'] as const
     const feed = new NotificationFeed(async () => ({
       data: [
-        item(),
-        item({ readAt: '2026-11-12T10:00:00Z' }),
+        ...contractKinds.map((kind) => item({ kind })),
+        item({ kind: 'mention', readAt: '2026-11-12T10:00:00Z' }),
         item({ kind: 'payment' }),
         item({ createdAt: 'never' }),
         item({ id: 4 }),
@@ -23,8 +24,14 @@ describe('the notification feed', () => {
       ],
     }))
     await feed.refresh()
-    expect(feed.getSnapshot()).toMatchObject({ status: 'ready', unread: 1 })
-    expect(feed.getSnapshot().items).toHaveLength(2)
+    expect(feed.getSnapshot()).toMatchObject({ status: 'ready', unread: 5 })
+    expect(feed.getSnapshot().items).toHaveLength(6)
+    expect(
+      feed
+        .getSnapshot()
+        .items.slice(0, 5)
+        .map((entry) => entry.kind)
+    ).toEqual(contractKinds)
   })
 
   it('says when Core cannot be reached, keeping what it showed', async () => {

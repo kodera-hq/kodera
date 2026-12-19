@@ -422,3 +422,178 @@ it.each(['', 'true', 'plaintext-only'])(
     expect(isUnifiedInboxShortcut(event, false)).toBe(false)
   }
 )
+
+it('categorizes all five Core notification kinds with distinct categories and badges', () => {
+  const copy = getUnifiedInboxCopy('en')
+  const items = buildUnifiedInboxItems({
+    reminders: [],
+    docComments: [],
+    notifications: [
+      {
+        id: '0190a1b2-0000-7000-8000-000000000010',
+        kind: 'reminder',
+        resourceId: '0190a1b2-0000-7000-8000-000000000011',
+        createdAt: '2026-12-19T09:00:00Z',
+        readAt: null,
+      },
+      {
+        id: '0190a1b2-0000-7000-8000-000000000012',
+        kind: 'invitation',
+        resourceId: '0190a1b2-0000-7000-8000-000000000013',
+        createdAt: '2026-12-19T09:05:00Z',
+        readAt: null,
+      },
+      {
+        id: '0190a1b2-0000-7000-8000-000000000014',
+        kind: 'mention',
+        resourceId: '0190a1b2-0000-7000-8000-000000000015',
+        createdAt: '2026-12-19T09:10:00Z',
+        readAt: null,
+      },
+      {
+        id: '0190a1b2-0000-7000-8000-000000000016',
+        kind: 'moderation',
+        resourceId: '0190a1b2-0000-7000-8000-000000000017',
+        createdAt: '2026-12-19T09:15:00Z',
+        readAt: null,
+      },
+      {
+        id: '0190a1b2-0000-7000-8000-000000000018',
+        kind: 'document',
+        resourceId: '0190a1b2-0000-7000-8000-000000000019',
+        createdAt: '2026-12-19T09:20:00Z',
+        readAt: null,
+      },
+    ],
+    notificationLabelOf: (kind) =>
+      ({
+        mention: 'Someone mentioned you',
+        invitation: 'You received an invitation',
+        moderation: 'A moderation decision concerns you',
+        document: 'A document was shared with you',
+        reminder: 'A reminder is due',
+      })[kind],
+    copy,
+  })
+  expect(
+    items.find((entry) => entry.id === 'notification:0190a1b2-0000-7000-8000-000000000010')
+  ).toMatchObject({
+    category: 'reminders',
+    badge: copy.badges.reminder,
+    title: 'A reminder is due',
+    unread: true,
+  })
+  expect(
+    items.find((entry) => entry.id === 'notification:0190a1b2-0000-7000-8000-000000000012')
+  ).toMatchObject({
+    category: 'mentions',
+    badge: copy.badges.invitation,
+    title: 'You received an invitation',
+    unread: true,
+  })
+  expect(
+    items.find((entry) => entry.id === 'notification:0190a1b2-0000-7000-8000-000000000014')
+  ).toMatchObject({
+    category: 'mentions',
+    badge: copy.badges.mention,
+    title: 'Someone mentioned you',
+    unread: true,
+  })
+  expect(
+    items.find((entry) => entry.id === 'notification:0190a1b2-0000-7000-8000-000000000016')
+  ).toMatchObject({
+    category: 'mentions',
+    badge: copy.badges.moderation,
+    title: 'A moderation decision concerns you',
+    unread: true,
+  })
+  expect(
+    items.find((entry) => entry.id === 'notification:0190a1b2-0000-7000-8000-000000000018')
+  ).toMatchObject({
+    category: 'docs',
+    badge: copy.badges.docs,
+    title: 'A document was shared with you',
+    unread: true,
+  })
+})
+
+it('deduplicates Core reminder notifications against active reminders with the same resourceId', () => {
+  const copy = getUnifiedInboxCopy('en')
+  const items = buildUnifiedInboxItems({
+    reminders: [
+      {
+        id: '0190a1b2-0000-7000-8000-0000000000aa',
+        title: 'Follow up with legal',
+        dueAt: '2026-12-19T09:00:00Z',
+        createdAt: '2026-12-19T08:00:00Z',
+        completedAt: null,
+        channelLabel: 'general',
+      },
+      {
+        id: '0190a1b2-0000-7000-8000-0000000000bb',
+        title: 'Already completed reminder',
+        dueAt: '2026-12-19T07:00:00Z',
+        createdAt: '2026-12-19T06:00:00Z',
+        completedAt: '2026-12-19T07:05:00Z',
+        channelLabel: 'general',
+      },
+    ],
+    docComments: [],
+    notifications: [
+      {
+        id: '0190a1b2-0000-7000-8000-0000000000c1',
+        kind: 'reminder',
+        resourceId: '0190a1b2-0000-7000-8000-0000000000aa',
+        createdAt: '2026-12-19T09:00:00Z',
+        readAt: null,
+      },
+      {
+        id: '0190a1b2-0000-7000-8000-0000000000c2',
+        kind: 'reminder',
+        resourceId: '0190a1b2-0000-7000-8000-0000000000bb',
+        createdAt: '2026-12-19T09:05:00Z',
+        readAt: null,
+      },
+    ],
+    notificationLabelOf: () => 'A reminder is due',
+    copy,
+  })
+  const reminderItems = items.filter((entry) => entry.category === 'reminders')
+  expect(reminderItems.map((entry) => entry.id)).toEqual([
+    'notification:0190a1b2-0000-7000-8000-0000000000c2',
+    'reminder:0190a1b2-0000-7000-8000-0000000000aa',
+  ])
+})
+
+it('marks a Core reminder notification read and focuses the reminders tab without closing', async () => {
+  const user = userEvent.setup()
+  const onOpenChange = vi.fn()
+  const onOpenNotification = vi.fn()
+  const markRead = vi.fn(() => Promise.resolve())
+  const reminderNotification = {
+    id: '0190a1b2-0000-7000-8000-0000000000d1',
+    kind: 'reminder',
+    resourceId: '0190a1b2-0000-7000-8000-0000000000d2',
+    createdAt: '2026-12-19T09:30:00Z',
+    readAt: null,
+  }
+  const source = new NotificationFeed(
+    () => Promise.resolve({ data: [reminderNotification] }),
+    markRead
+  )
+  await source.refresh()
+  render(
+    <UnifiedInboxModal
+      open
+      onOpenChange={onOpenChange}
+      source={source}
+      onOpenNotification={onOpenNotification}
+    />
+  )
+  const item = await screen.findByRole('button', { name: /Un rappel est arrivé à échéance/u })
+  await user.click(item)
+  expect(markRead).toHaveBeenCalledWith([reminderNotification.id])
+  expect(onOpenChange).not.toHaveBeenCalledWith(false)
+  expect(onOpenNotification).not.toHaveBeenCalled()
+  expect(screen.getByTestId('unified-inbox-tab-reminders')).toHaveAttribute('aria-selected', 'true')
+})

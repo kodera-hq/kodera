@@ -52,6 +52,7 @@ import {
 import type { ChannelDoc } from '../docs/ChannelDocsEditor'
 import { MessagingOrganisation } from '../messaging/organisationContext'
 import type { Notification } from '../notifications/notificationFeed'
+import type { UnifiedInboxCategory } from '../notifications/unifiedInboxModel'
 import { isPlaceholderName } from '../profile/passport'
 import { PassportContext } from '../profile/passportContext'
 import type { MemberProfile } from '../profile/UserProfilePopover'
@@ -1143,12 +1144,18 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   })
 
   const [inboxOpen, setInboxOpen] = useState(false)
+  const [inboxInitialTab, setInboxInitialTab] = useState<UnifiedInboxCategory>('all')
   const inboxOpenerRef = useRef<HTMLElement | null>(null)
-  const openUnifiedInbox = useStableHandler(() => {
-    if (simulation || signedOut || inboxOpen) return
+  const openUnifiedInbox = useStableHandler((category: UnifiedInboxCategory = 'all') => {
+    if (simulation || signedOut) return
+    setInboxInitialTab(category)
+    if (inboxOpen) return
     inboxOpenerRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null
     setInboxOpen(true)
+  })
+  const openUnifiedInboxDefault = useStableHandler(() => {
+    openUnifiedInbox('all')
   })
   const channelsByRoomId = useMemo<ReadonlyMap<string, ConfidentialChannelFlags>>(() => {
     const map = new Map<string, ConfidentialChannelFlags>()
@@ -1180,7 +1187,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   })
 
   useEffect(() => {
-    const openInbox = openUnifiedInbox
+    const openInbox = openUnifiedInboxDefault
     const shortcut = (event: globalThis.KeyboardEvent) => {
       if (
         (event.metaKey || event.ctrlKey) &&
@@ -1203,7 +1210,14 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
       window.removeEventListener('keydown', shortcut)
       window.removeEventListener('kodera:open-unified-inbox', openInbox)
     }
-  }, [handleToggleUiMode, signedOut, simulation, inboxOpen, openUnifiedInbox])
+  }, [
+    handleToggleUiMode,
+    signedOut,
+    simulation,
+    inboxOpen,
+    openUnifiedInbox,
+    openUnifiedInboxDefault,
+  ])
 
   const openFromSearch = useStableHandler((entry: ChannelSearchEntry): HTMLElement | null => {
     if (entry.kind === 'text') {
@@ -1794,6 +1808,10 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     )
   })
   const openNotification = useStableHandler((item: Notification) => {
+    if (item.kind === 'reminder') {
+      openUnifiedInbox('reminders')
+      return
+    }
     if (item.kind === 'moderation') {
       window.dispatchEvent(
         new CustomEvent(WORKSPACE_COMMAND_EVENT, {
@@ -2040,7 +2058,9 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
       {inboxOpen && !simulation && !signedOut ? (
         <Suspense fallback={null}>
           <LazyUnifiedInboxModal
+            key={inboxInitialTab}
             open
+            initialTab={inboxInitialTab}
             onOpenChange={setInboxOpen}
             orgSlug={org}
             documents={documents}
@@ -2084,7 +2104,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
           onChangeCanvasMode={onChangeCanvasMode ? changeCanvas : undefined}
           uiMode={uiMode}
           onToggleUiMode={handleToggleUiMode}
-          onOpenUnifiedInbox={simulation || signedOut ? undefined : openUnifiedInbox}
+          onOpenUnifiedInbox={simulation || signedOut ? undefined : openUnifiedInboxDefault}
           dynamicEntries={dynamicEntries}
           simulation={simulation}
           snapshot={snapshot}

@@ -1,3 +1,4 @@
+import { useRef, useState } from 'react'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
@@ -6,6 +7,7 @@ import type { EspaceStoreLike } from '../espace/liveViewModel'
 import type { RoomSummary } from '../espace/matrix/store'
 import { NotificationCenter } from './NotificationCenter'
 import { NotificationFeed } from './notificationFeed'
+import { UnifiedInboxModal } from './UnifiedInboxModal'
 
 const ITEM = {
   id: '0190a1b2-0000-7000-8000-000000000001',
@@ -79,5 +81,74 @@ describe('the notification inbox', () => {
     await screen.findByText('Quelqu’un vous a mentionné')
     expect(screen.queryByRole('button', { name: /mentionné/u })).toBeNull()
     expect(screen.queryByText(/général/u)).toBeNull()
+  })
+
+  it('renders due reminder notifications from Core with localized copy', async () => {
+    const user = userEvent.setup()
+    const reminderItem = {
+      ...ITEM,
+      id: '0190a1b2-0000-7000-8000-000000000002',
+      kind: 'reminder',
+    }
+    const source = new NotificationFeed(
+      () => Promise.resolve({ data: [reminderItem] }),
+      () => Promise.resolve()
+    )
+    render(<NotificationCenter source={source} />)
+    await waitFor(() => expect(source.getSnapshot().unread).toBe(1))
+    await user.click(screen.getByRole('button', { name: /Notifications, 1/u }))
+    await screen.findByText('Un rappel est arrivé à échéance')
+  })
+
+  it('restores keyboard focus to the bell trigger after opening a reminder modal and pressing Escape', async () => {
+    const user = userEvent.setup()
+    const reminderItem = {
+      ...ITEM,
+      id: '0190a1b2-0000-7000-8000-000000000003',
+      kind: 'reminder',
+    }
+    const source = new NotificationFeed(
+      () => Promise.resolve({ data: [reminderItem] }),
+      () => Promise.resolve()
+    )
+    function Harness() {
+      const [inboxOpen, setInboxOpen] = useState(false)
+      const openerRef = useRef<HTMLElement | null>(null)
+      return (
+        <>
+          <NotificationCenter
+            source={source}
+            onOpenNotification={(item) => {
+              if (item.kind === 'reminder') {
+                openerRef.current =
+                  document.activeElement instanceof HTMLElement ? document.activeElement : null
+                setInboxOpen(true)
+              }
+            }}
+          />
+          {inboxOpen ? (
+            <UnifiedInboxModal
+              open
+              initialTab="reminders"
+              onOpenChange={setInboxOpen}
+              returnFocusTo={openerRef}
+              source={source}
+            />
+          ) : null}
+        </>
+      )
+    }
+    render(<Harness />)
+    await waitFor(() => expect(source.getSnapshot().unread).toBe(1))
+    const bell = screen.getByRole('button', { name: /Notifications, 1/u })
+    bell.focus()
+    await user.keyboard('{Enter}')
+    const item = await screen.findByRole('button', { name: /Un rappel est arrivé à échéance/u })
+    item.focus()
+    await user.keyboard('{Enter}')
+    const remindersTab = await screen.findByTestId('unified-inbox-tab-reminders')
+    expect(remindersTab).toHaveAttribute('aria-selected', 'true')
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(bell).toHaveFocus())
   })
 })

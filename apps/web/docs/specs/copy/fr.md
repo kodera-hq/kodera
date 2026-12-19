@@ -2209,6 +2209,7 @@ the template cards and their starter-content previews.
 | `console.workspace.notifications.kind-invitation` | Vous avez reçu une invitation |
 | `console.workspace.notifications.kind-moderation` | Une décision de modération vous concerne |
 | `console.workspace.notifications.kind-document` | Un document vous a été partagé |
+| `console.workspace.notifications.kind-reminder` | Un rappel est arrivé à échéance |
 | `console.workspace.notifications.push-label` | Notifications sur cet appareil |
 | `console.workspace.notifications.push-hint` | Le message ne passe jamais par le service de notification de votre navigateur : seule l’arrivée d’une nouveauté est signalée. |
 | `console.workspace.notifications.push-unsupported` | Ce navigateur ne reçoit pas de notifications en arrière-plan. |
