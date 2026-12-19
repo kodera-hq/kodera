@@ -1199,3 +1199,142 @@ def test_r2_opaque_synapse_room_resolution_outside_atomic_and_strict_strong_if_m
     forged_row.refresh_from_db()
     assert forged_row.state == "obsolete"
     assert all(flag is False for flag in opaque_transport.in_atomic_during_resolve)
+
+
+@override_settings(
+    ROOT_URLCONF="config.customer_urls",
+    KODERA_MATRIX_REPLAY_TRANSPORT_FACTORY=FakeMatrixReplayTransport,
+)
+def test_scheduled_default_listing_excludes_refused_policy_and_reminder_visibility_fails_closed(
+    world: Any,
+    http: Any,
+) -> None:
+    """Default Send Later listing excludes refused_policy; reminder inbox fails closed on confidential/unbound rows."""
+    org, workspace, members, tokens = world
+    client, credentials = http
+    member = members[3]
+    member_cred = credentials[3]
+    member_token = tokens[3]
+    open_ch = _create_channel(workspace, name="Open Reminder Channel", is_confidential=False)
+
+    past_time = timezone.now() - timedelta(minutes=30)
+    future_time = timezone.now() + timedelta(hours=2)
+
+    # Seed 205 historical refused_policy rows earlier than one active pending row.
+    ScheduledMessage.objects.bulk_create(
+        [
+            ScheduledMessage(
+                organisation=org,
+                workspace=workspace,
+                channel=open_ch,
+                room_id=f"!room-{open_ch.id}:acme.kodera.io",
+                author=member,
+                body=f"Historical refused {idx}",
+                deliver_at=past_time + timedelta(seconds=idx),
+                matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+                state="refused_policy",
+                failure_reason="channel_post_denied",
+            )
+            for idx in range(205)
+        ]
+    )
+    pending_row = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=open_ch,
+        room_id=f"!room-{open_ch.id}:acme.kodera.io",
+        author=member,
+        body="Active pending message",
+        deliver_at=future_time,
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+        state="pending",
+    )
+
+    default_resp = client.get(
+        f"/api/v1/organisations/{org.id}/workspace/scheduled-messages",
+        **_auth_headers(member_cred),
+    )
+    assert default_resp.status_code == 200, default_resp.content
+    default_items = default_resp.json()["items"]
+    assert [item["id"] for item in default_items] == [str(pending_row.id)]
+
+    terminal_resp = client.get(
+        f"/api/v1/organisations/{org.id}/workspace/scheduled-messages?include_terminal=true",
+        **_auth_headers(member_cred),
+    )
+    assert terminal_resp.status_code == 200, terminal_resp.content
+    terminal_states = {item["state"] for item in terminal_resp.json()["items"]}
+    assert "refused_policy" in terminal_states
+
+    # Create two fired reminders: one bound to open_ch, one unbound (channel=None, room_id set).
+    bound_rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=member,
+        channel=open_ch,
+        room_id=f"!room-{open_ch.id}:acme.kodera.io",
+        target_event_id="$evt-bound",
+        note="Bound reminder",
+        remind_at=past_time,
+        state="fired",
+    )
+    unbound_rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=member,
+        channel=None,
+        room_id="!orphan-room:acme.kodera.io",
+        target_event_id="$evt-unbound",
+        note="Unbound reminder",
+        remind_at=past_time,
+        state="fired",
+    )
+    bound_notif = Notification.objects.create(
+        organisation=org,
+        membership=member,
+        kind="reminder",
+        resource_id=bound_rem.id,
+    )
+    unbound_notif = Notification.objects.create(
+        organisation=org,
+        membership=member,
+        kind="reminder",
+        resource_id=unbound_rem.id,
+    )
+
+    # Before channel becomes confidential: bound reminder is visible, unbound channel=None fails closed.
+    inbox_before = notification_services.inbox(verified=member_token, cursor=None, limit=50)
+    ids_before = {item["id"] for item in inbox_before["data"]}
+    assert str(bound_notif.id) in ids_before
+    assert str(unbound_notif.id) not in ids_before
+
+    # Once a ConfidentialRoom exists for open_ch, previously fired reminder notifications must be hidden.
+    ConfidentialRoom.objects.create(
+        organisation=org,
+        channel=open_ch,
+        algorithm="io.kodera.mls.v1",
+    )
+    inbox_after = notification_services.inbox(verified=member_token, cursor=None, limit=50)
+    ids_after = {item["id"] for item in inbox_after["data"]}
+    assert str(bound_notif.id) not in ids_after
+
+
+def test_internal_url_openers_ignore_ambient_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Staff JWKS and Keycloak bootstrap openers must ignore ambient HTTP(S)_PROXY env vars."""
+    import urllib.request
+
+    from apps.orgs import realm_bootstrap
+    from core.staff_api import auth as staff_auth
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+
+    # Control: a default opener DOES install a ProxyHandler picking up the ambient env.
+    ambient_opener = urllib.request.build_opener()
+    assert any(isinstance(h, urllib.request.ProxyHandler) for h in ambient_opener.handlers)
+
+    # Hardened openers install zero ProxyHandler routes even when HTTP(S)_PROXY is set.
+    jwks_opener = staff_auth._build_jwks_opener()
+    bootstrap_opener = realm_bootstrap._build_bootstrap_opener()
+    assert not any(isinstance(h, urllib.request.ProxyHandler) for h in jwks_opener.handlers)
+    assert not any(isinstance(h, urllib.request.ProxyHandler) for h in bootstrap_opener.handlers)
