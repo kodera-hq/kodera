@@ -1200,6 +1200,10 @@ async function onControl(event: MessageEvent<unknown>): Promise<void> {
     if (current?.active) retire(current)
   }
 }
+// Busts 1-year immutable `/assets/device.worker-*.js` caches from pre-CSP-fix builds so returning
+// browsers fetch a fresh response carrying `script-src 'self' 'wasm-unsafe-eval'`.
+Object.defineProperty(self, '__koderaWasmCspRevision', { value: 'wasm-csp-v1' })
+
 async function bootstrap(event: MessageEvent<unknown>): Promise<void> {
   if (booted || !alive) return
   try {

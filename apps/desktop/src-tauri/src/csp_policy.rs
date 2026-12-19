@@ -2,8 +2,10 @@
 //! `tao`/`wry` Tauri-compatible desktop manifest (`tauri.conf.json`).
 //!
 //! Security invariants (`WEB-ADR-0012` + Desktop WebView hardening):
-//! - `default-src` MUST be strictly `'self'` (script execution falls back here; no `script-src`
-//!   expansion, zero `'unsafe-eval'`, zero `'unsafe-inline'` scripts).
+//! - `default-src` MUST be strictly `'self'`.
+//! - `script-src` MUST be strictly `'self' 'wasm-unsafe-eval'` so the confidential device Web
+//!   Worker can compile its bundled Rust/WASM module without permitting JavaScript `eval()`,
+//!   `'unsafe-eval'`, or `'unsafe-inline'` scripts.
 //! - Baseline static `connect-src` MUST admit only `'self'` plus explicit path-scoped `https://`
 //!   and `wss://` origins on `kodera.io` (`https://api.kodera.io/api/v1/`,
 //!   `https://auth.kodera.io/realms/`, `https://*.kodera.io/.well-known/matrix/client`,
@@ -136,6 +138,15 @@ pub fn self_host_connect_sources(
     Ok(sources)
 }
 
+fn has_forbidden_unsafe_eval_token(raw_csp: &str) -> bool {
+    raw_csp.split(';').any(|segment| {
+        segment.split_whitespace().any(|token| {
+            let lower = token.to_ascii_lowercase();
+            lower.contains("unsafe-eval") && lower != "'wasm-unsafe-eval'"
+        })
+    })
+}
+
 /// Validates a raw Content Security Policy header/config string against Kodera Desktop's
 /// strict baseline `kodera.io` WebView policy.
 pub fn verify_desktop_csp(raw_csp: &str) -> Result<(), CspPolicyError> {
@@ -154,7 +165,7 @@ pub fn verify_desktop_csp_for_host(
     if trimmed.is_empty() {
         return Err(CspPolicyError::EmptyPolicy);
     }
-    if trimmed.to_ascii_lowercase().contains("unsafe-eval") {
+    if has_forbidden_unsafe_eval_token(trimmed) {
         return Err(CspPolicyError::UnsafeEvalPresent);
     }
 
@@ -192,8 +203,9 @@ pub fn verify_desktop_csp_for_host(
         }
     }
 
-    let expected_exact: [(&str, &[&str]); 12] = [
+    let expected_exact: [(&str, &[&str]); 13] = [
         ("default-src", &["'self'"]),
+        ("script-src", &["'self'", "'wasm-unsafe-eval'"]),
         ("script-src-attr", &["'none'"]),
         ("img-src", &["'self'", "blob:"]),
         ("media-src", &["'self'", "blob:"]),
@@ -376,15 +388,30 @@ mod tests {
     fn verifies_embedded_tauri_conf_csp_and_rejects_unsafe_mutations() {
         let embedded = verify_embedded_tauri_conf_csp().unwrap();
         assert!(embedded.contains("default-src 'self'"));
+        assert!(embedded.contains("script-src 'self' 'wasm-unsafe-eval'"));
         assert!(embedded.contains("script-src-attr 'none'"));
         assert!(embedded.contains("style-src-attr 'none'"));
-        assert!(!embedded.contains("unsafe-eval"));
+        assert!(!embedded.contains("'unsafe-eval'"));
         assert!(!embedded.contains("unsafe-inline"));
 
-        // Injecting unsafe-eval anywhere fails closed.
-        let with_eval = format!("{embedded}; script-src 'self' 'unsafe-eval'");
+        // Injecting 'unsafe-eval' anywhere fails closed even alongside 'wasm-unsafe-eval'.
+        let with_eval = embedded.replace(
+            "script-src 'self' 'wasm-unsafe-eval'",
+            "script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'",
+        );
         assert_eq!(
             verify_desktop_csp(&with_eval),
+            Err(CspPolicyError::UnsafeEvalPresent)
+        );
+        let unquoted_wasm_eval = embedded.replace("'wasm-unsafe-eval'", "wasm-unsafe-eval");
+        assert_eq!(
+            verify_desktop_csp(&unquoted_wasm_eval),
+            Err(CspPolicyError::UnsafeEvalPresent)
+        );
+        let eval_in_default =
+            embedded.replace("default-src 'self'", "default-src 'self' 'unsafe-eval'");
+        assert_eq!(
+            verify_desktop_csp(&eval_in_default),
             Err(CspPolicyError::UnsafeEvalPresent)
         );
 
@@ -409,10 +436,20 @@ mod tests {
             Err(CspPolicyError::MissingRequiredDirective)
         );
 
-        // Adding script-src without unsafe-eval still fails closed as an unapproved directive.
-        let extra_script = format!("{embedded}; script-src 'self' https://cdn.example.org");
+        // Widening script-src with an external origin fails closed.
+        let widened_script = embedded.replace(
+            "script-src 'self' 'wasm-unsafe-eval'",
+            "script-src 'self' 'wasm-unsafe-eval' https://cdn.example.org",
+        );
         assert_eq!(
-            verify_desktop_csp(&extra_script),
+            verify_desktop_csp(&widened_script),
+            Err(CspPolicyError::InvalidDirectiveSources)
+        );
+
+        // Adding an unapproved directive fails closed.
+        let extra_directive = format!("{embedded}; child-src 'self'");
+        assert_eq!(
+            verify_desktop_csp(&extra_directive),
             Err(CspPolicyError::UnapprovedDirective)
         );
 

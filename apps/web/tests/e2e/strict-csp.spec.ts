@@ -1,7 +1,7 @@
 import { spawn, execFile } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -279,6 +279,80 @@ test('strict CSP app starts without an evaluation probe violation', async () => 
     )
     expect(evalEvents).toEqual([])
     expect(unexpected).toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+test('strict CSP boots the confidential WASM device worker without relaxing document CSP', async () => {
+  const manifest = JSON.parse(
+    await readFile(join(root, 'dist', '.vite', 'wasm-workers.json'), 'utf8')
+  ) as { schema: string; workers: string[] }
+  expect(manifest.schema).toBe('kodera-wasm-workers-v1')
+  expect(manifest.workers).toHaveLength(1)
+  const workerPath = manifest.workers[0]!
+
+  const context = await browser!.newContext({ locale: 'fr-FR' })
+  try {
+    const page = await context.newPage()
+    const runtimeErrors: string[] = []
+    page.on('pageerror', (error) => runtimeErrors.push(error.message))
+    page.on('console', (message) => {
+      if (message.type() === 'error') runtimeErrors.push(message.text())
+    })
+    await openPublicPage(context, page)
+
+    const workerResponse = await page.request.get(`${origin}${workerPath}`)
+    expect(workerResponse.status()).toBe(200)
+    const workerCsp = workerResponse.headers()['content-security-policy'] ?? ''
+    expect(workerCsp).toMatch(/(?:^|;\s*)script-src 'self' 'wasm-unsafe-eval'(?:;|$)/)
+    expect(workerCsp).not.toContain("'unsafe-eval'")
+
+    const manifestResponse = await page.request.get(`${origin}/.vite/wasm-workers.json`)
+    expect(manifestResponse.status()).toBe(404)
+
+    // Reaching `{ kind: 'ready' }` proves the real compiled worker fetched and instantiated
+    // `kodera_rs_bg.wasm` under its own WorkerGlobalScope CSP; `violations(page)` verifies the
+    // document scope stayed free of CSP violations too.
+    const ready = await page.evaluate(async (pathToWorker) => {
+      return await new Promise<{ version: number; nonce: string; kind: string }>((resolve, reject) => {
+        const worker = new Worker(pathToWorker, { type: 'module', name: 'confidential-device' })
+        const control = new MessageChannel()
+        const transport = new MessageChannel()
+        const nonce = '0123456789abcdef0123456789abcdef'
+        const timer = setTimeout(() => {
+          worker.terminate()
+          reject(new Error('Confidential device worker bootstrap timed out'))
+        }, 15_000)
+        control.port1.addEventListener('message', (event) => {
+          clearTimeout(timer)
+          worker.terminate()
+          resolve(event.data as { version: number; nonce: string; kind: string })
+        })
+        worker.addEventListener('error', (event) => {
+          clearTimeout(timer)
+          worker.terminate()
+          reject(new Error(event.message || 'Confidential device worker error'))
+        })
+        control.port1.start()
+        transport.port1.start()
+        worker.postMessage(
+          { version: 1, kind: 'bootstrap', nonce, control: control.port2, transport: transport.port2 },
+          [control.port2, transport.port2]
+        )
+      })
+    }, workerPath)
+
+    expect(ready).toEqual({
+      version: 1,
+      nonce: '0123456789abcdef0123456789abcdef',
+      kind: 'ready',
+    })
+    // Prove the worker script hash embeds the cache-busting revision tag so returning clients
+    // with 1-year immutable caches do not reuse pre-fix responses lacking `'wasm-unsafe-eval'`.
+    expect(await workerResponse.text()).toContain('wasm-csp-v1')
+    expect(runtimeErrors).toEqual([])
+    expect(await violations(page)).toEqual([])
   } finally {
     await context.close()
   }

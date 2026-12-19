@@ -1,6 +1,6 @@
 // Source-serving boundary only: no API, provider client, secret state or deployment configuration.
 import { constants } from 'node:fs'
-import { open, realpath, stat } from 'node:fs/promises'
+import { lstat, open, readdir, realpath, stat } from 'node:fs/promises'
 import { createServer, STATUS_CODES } from 'node:http'
 import { extname, isAbsolute, join, relative } from 'node:path'
 
@@ -70,6 +70,11 @@ const ENCODINGS = [
 ]
 const DNS_LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
 const DNS_NAME = new RegExp(`^(?:${DNS_LABEL}\\.)+${DNS_LABEL}$`)
+const WASM_WORKER_MANIFEST = '.vite/wasm-workers.json'
+const WASM_WORKER_SCHEMA = 'kodera-wasm-workers-v1'
+const WASM_WORKER_PATH = /^\/assets\/[A-Za-z0-9][A-Za-z0-9._-]*\.js$/
+const MAX_WASM_WORKERS = 16
+const MAX_WASM_MANIFEST_BYTES = 16 * 1024
 const MIME = new Map([
   ['.html', 'text/html; charset=utf-8'],
   ['.js', 'text/javascript; charset=utf-8'],
@@ -244,6 +249,7 @@ async function configuration(arguments_) {
   if (!HOSTS.includes(host)) throw new Error('Invalid configuration')
   const root = await realpath(values.get('--root'))
   if (!(await stat(root)).isDirectory()) throw new Error('Invalid configuration')
+  const wasmWorkerPaths = await readWasmWorkerPaths(root)
   return {
     root,
     host,
@@ -257,14 +263,94 @@ async function configuration(arguments_) {
     liveKitOrigin,
     attachmentBase,
     telemetryHost,
+    wasmWorkerPaths,
   }
+}
+
+async function hasBundledConfidentialWasm(root) {
+  try {
+    const entries = await readdir(join(root, 'assets'))
+    return entries.some((name) => /^kodera_rs_bg-[A-Za-z0-9._-]+\.wasm$/.test(name))
+  } catch {
+    return false
+  }
+}
+
+async function readWasmWorkerPaths(root) {
+  let manifestPath = root
+  for (const segment of WASM_WORKER_MANIFEST.split('/')) {
+    const next = join(manifestPath, segment)
+    let linkInfo
+    try {
+      linkInfo = await lstat(next)
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        if (await hasBundledConfidentialWasm(root)) throw new Error('Invalid configuration')
+        return new Set()
+      }
+      throw new Error('Invalid configuration')
+    }
+    if (linkInfo.isSymbolicLink()) throw new Error('Invalid configuration')
+    manifestPath = await realpath(next)
+    if (!insideRoot(root, manifestPath)) throw new Error('Invalid configuration')
+  }
+  let handle
+  let text
+  try {
+    handle = await open(manifestPath, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const info = await handle.stat()
+    if (!info.isFile() || info.size === 0 || info.size > MAX_WASM_MANIFEST_BYTES) {
+      throw new Error('Invalid configuration')
+    }
+    text = await handle.readFile('utf8')
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => {})
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error('Invalid configuration')
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid configuration')
+  }
+  const keys = Object.keys(parsed).sort()
+  if (
+    keys.length !== 2 ||
+    keys[0] !== 'schema' ||
+    keys[1] !== 'workers' ||
+    parsed.schema !== WASM_WORKER_SCHEMA ||
+    !Array.isArray(parsed.workers) ||
+    parsed.workers.length === 0 ||
+    parsed.workers.length > MAX_WASM_WORKERS
+  ) {
+    throw new Error('Invalid configuration')
+  }
+  const paths = new Set()
+  for (const entry of parsed.workers) {
+    if (
+      typeof entry !== 'string' ||
+      !WASM_WORKER_PATH.test(entry) ||
+      entry.includes('..') ||
+      paths.has(entry)
+    ) {
+      throw new Error('Invalid configuration')
+    }
+    const found = await resource(root, entry.slice(1))
+    if (found.status !== 200) throw new Error('Invalid configuration')
+    await found.handle.close().catch(() => {})
+    paths.add(entry)
+  }
+  return paths
 }
 
 function headers(config, path) {
   const ordinaryCallback = path === '/auth/callback' && !within(path, config.claimPath)
+  const wasmWorker = path !== undefined && config.wasmWorkerPaths.has(path)
   const policy = [
     "default-src 'self'",
-    "script-src 'self'",
+    wasmWorker ? "script-src 'self' 'wasm-unsafe-eval'" : "script-src 'self'",
     "script-src-attr 'none'",
     "style-src 'self'",
     "style-src-attr 'none'",

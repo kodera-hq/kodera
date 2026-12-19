@@ -1,5 +1,5 @@
-import { createReadStream, existsSync, readFileSync } from 'node:fs'
-import { copyFile } from 'node:fs/promises'
+import { createReadStream, existsSync, readdirSync, readFileSync } from 'node:fs'
+import { copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
@@ -56,6 +56,52 @@ function mockServiceWorkerPlugin(): Plugin {
       if (!mockBuildEnabled()) return
       const outDir = options.dir ?? 'dist'
       await copyFile(MOCK_SERVICE_WORKER_SOURCE, join(outDir, 'mockServiceWorker.js'))
+    },
+  }
+}
+
+function wasmWorkerManifestPlugin(): Plugin {
+  const WORKER_FILE = /^device\.worker-[A-Za-z0-9_-]+\.js$/
+  return {
+    name: 'kodera-wasm-worker-manifest',
+    apply: 'build',
+    async writeBundle(options, bundle) {
+      const outDir = options.dir ?? 'dist'
+      const assetsDir = join(outDir, 'assets')
+      const workers = new Set<string>()
+      for (const [fileName, output] of Object.entries(bundle)) {
+        if (!fileName.startsWith('assets/')) continue
+        const base = fileName.slice('assets/'.length)
+        if (!WORKER_FILE.test(base)) continue
+        const body =
+          output.type === 'chunk'
+            ? output.code
+            : typeof output.source === 'string'
+              ? output.source
+              : Buffer.from(output.source).toString('utf8')
+        if (body.includes('kodera_rs_bg')) workers.add(`/${fileName}`)
+      }
+      if (workers.size === 0 && existsSync(assetsDir)) {
+        for (const base of readdirSync(assetsDir)) {
+          if (!WORKER_FILE.test(base)) continue
+          const contents = readFileSync(join(assetsDir, base), 'utf8')
+          if (contents.includes('kodera_rs_bg')) workers.add(`/assets/${base}`)
+        }
+      }
+      if (workers.size !== 1) {
+        throw Error(`WASM_WORKER_MANIFEST_INVALID:${workers.size}`)
+      }
+      const metaDir = join(outDir, '.vite')
+      await mkdir(metaDir, { recursive: true })
+      await writeFile(
+        join(metaDir, 'wasm-workers.json'),
+        JSON.stringify(
+          { schema: 'kodera-wasm-workers-v1', workers: [...workers].sort() },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      )
     },
   }
 }
@@ -479,6 +525,7 @@ export default defineConfig({
     // No inline `<style>` under `style-src 'self'`: Radix Select's viewport rule ships static.
     radixSelectViewportStylePlugin(),
     mockServiceWorkerPlugin(),
+    wasmWorkerManifestPlugin(),
     entryBootstrapPlugin(),
     application.plugin,
     notifications.plugin,

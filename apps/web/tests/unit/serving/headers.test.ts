@@ -1051,7 +1051,7 @@ describe('actual source static-serving boundary', { concurrent: false }, () => {
 
 // Finite real-source controls. The production file is read and hash-checked only;
 // each executable variant is an owned temporary exact copy, never a fake server.
-const PRISTINE_SHA = '7a6f7749a521baf5b992cb0511055ddfcee48095a6713d983fad540a2e14def9'
+const PRISTINE_SHA = '9df3968bb8202d7173664bff718a0e9588e07d95be1a4a92233f8059bcfccd89'
 type Scenario =
   | 'referrer'
   | 'permissions-policy'
@@ -1081,8 +1081,8 @@ const MUTATIONS: readonly Mutation[] = [
   {
     id: 'M02-effective-script-override',
     scenario: 'directive',
-    from: `    "script-src 'self'",`,
-    to: `    "script-src 'self'",\n    "script-src-elem * 'unsafe-inline'",`,
+    from: `    "script-src-attr 'none'",`,
+    to: `    "script-src-attr 'none'",\n    "script-src-elem * 'unsafe-inline'",`,
   },
   {
     id: 'M03-protected-callback-framing',
@@ -1450,4 +1450,116 @@ describe('finite real-source serving mutation controls', { concurrent: false }, 
       }
     }
   )
+
+  it('grants wasm-unsafe-eval only to manifest-listed worker assets and refuses tampered manifests', async () => {
+    const temporary = await mkdtemp(join(tmpdir(), 'kodera-wasm-worker-csp-'))
+    const root = join(temporary, 'dist')
+    try {
+      await mkdir(join(root, 'assets'), { recursive: true })
+      await mkdir(join(root, '.vite'), { recursive: true })
+      await writeFile(join(root, 'index.html'), INDEX, { flag: 'wx' })
+      await writeFile(join(root, 'assets', 'device.worker-abc123.js'), 'export {}\n', { flag: 'wx' })
+      await writeFile(join(root, 'assets', 'app-abc123.js'), 'export {}\n', { flag: 'wx' })
+      await writeFile(
+        join(root, '.vite', 'wasm-workers.json'),
+        JSON.stringify({
+          schema: 'kodera-wasm-workers-v1',
+          workers: ['/assets/device.worker-abc123.js'],
+        }),
+        { flag: 'wx' }
+      )
+      const server = await start(args(root))
+      try {
+        const doc = await http(server.port, '/console/login')
+        expect(doc.status).toBe(200)
+        expect(directives(doc.headers).get('script-src')).toEqual(["'self'"])
+
+        const regularAsset = await http(server.port, '/console/assets/app-abc123.js')
+        expect(regularAsset.status).toBe(200)
+        expect(directives(regularAsset.headers).get('script-src')).toEqual(["'self'"])
+
+        const worker = await http(server.port, '/console/assets/device.worker-abc123.js')
+        expect(worker.status).toBe(200)
+        expect(directives(worker.headers).get('script-src')).toEqual([
+          "'self'",
+          "'wasm-unsafe-eval'",
+        ])
+
+        const manifestHttp = await http(server.port, '/console/.vite/wasm-workers.json')
+        expect(manifestHttp.status).toBe(404)
+      } finally {
+        await stop(server)
+      }
+
+      // Tampered manifest variants all fail closed at startup.
+      for (const badPayload of [
+        '',
+        JSON.stringify({ schema: 'kodera-wasm-workers-v1', workers: [] }),
+        JSON.stringify({ schema: 'kodera-wasm-workers-v1', workers: ['/index.html'] }),
+        JSON.stringify({ schema: 'kodera-wasm-workers-v1', workers: ['/assets/missing.js'] }),
+        JSON.stringify({ schema: 'kodera-wasm-workers-v1', workers: ['/assets/../index.html'] }),
+        JSON.stringify({
+          schema: 'kodera-wasm-workers-v1',
+          workers: ['/assets/device.worker-abc123.js', '/assets/device.worker-abc123.js'],
+        }),
+        JSON.stringify({
+          schema: 'kodera-wasm-workers-v1',
+          workers: ['/assets/device.worker-abc123.js'],
+          extra: true,
+        }),
+        JSON.stringify({ schema: 'wrong-schema', workers: ['/assets/device.worker-abc123.js'] }),
+      ]) {
+        await writeFile(join(root, '.vite', 'wasm-workers.json'), badPayload)
+        const invalid = child(args(root), 'configuration')
+        try {
+          const terminal = await closedWithin(invalid)
+          expect(terminal.code).toBe(2)
+          expect(invalid.output().stderr).toBe('configuration-invalid\n')
+          observed(invalid)
+        } finally {
+          await stop(invalid)
+        }
+      }
+
+      // Symlinked manifest fails closed at startup.
+      const outside = join(temporary, 'outside.json')
+      await writeFile(
+        outside,
+        JSON.stringify({
+          schema: 'kodera-wasm-workers-v1',
+          workers: ['/assets/device.worker-abc123.js'],
+        })
+      )
+      await rm(join(root, '.vite', 'wasm-workers.json'))
+      await symlink(outside, join(root, '.vite', 'wasm-workers.json'))
+      {
+        const invalid = child(args(root), 'configuration')
+        try {
+          const terminal = await closedWithin(invalid)
+          expect(terminal.code).toBe(2)
+          expect(invalid.output().stderr).toBe('configuration-invalid\n')
+          observed(invalid)
+        } finally {
+          await stop(invalid)
+        }
+      }
+
+      // Missing manifest when bundled confidential WASM exists fails closed at startup.
+      await rm(join(root, '.vite', 'wasm-workers.json'))
+      await writeFile(join(root, 'assets', 'kodera_rs_bg-abc123.wasm'), 'wasm')
+      {
+        const invalid = child(args(root), 'configuration')
+        try {
+          const terminal = await closedWithin(invalid)
+          expect(terminal.code).toBe(2)
+          expect(invalid.output().stderr).toBe('configuration-invalid\n')
+          observed(invalid)
+        } finally {
+          await stop(invalid)
+        }
+      }
+    } finally {
+      await rm(temporary, { recursive: true, force: true })
+    }
+  })
 })
