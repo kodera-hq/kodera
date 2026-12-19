@@ -1330,11 +1330,11 @@ def test_internal_url_openers_ignore_ambient_proxy_env(monkeypatch: pytest.Monke
     monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
 
     # Control: a default opener DOES install a ProxyHandler picking up the ambient env.
-    ambient_opener = urllib.request.build_opener()
+    ambient_opener: Any = urllib.request.build_opener()
     assert any(isinstance(h, urllib.request.ProxyHandler) for h in ambient_opener.handlers)
 
     # Hardened openers install zero ProxyHandler routes even when HTTP(S)_PROXY is set.
-    jwks_opener = staff_auth._build_jwks_opener()
-    bootstrap_opener = realm_bootstrap._build_bootstrap_opener()
+    jwks_opener: Any = staff_auth._build_jwks_opener()
+    bootstrap_opener: Any = realm_bootstrap._build_bootstrap_opener()
     assert not any(isinstance(h, urllib.request.ProxyHandler) for h in jwks_opener.handlers)
     assert not any(isinstance(h, urllib.request.ProxyHandler) for h in bootstrap_opener.handlers)
