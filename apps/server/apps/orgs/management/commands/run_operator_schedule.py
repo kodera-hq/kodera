@@ -42,6 +42,8 @@ RUNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("reap_inactive_freemium_workspaces", ("--once", "--budget-s", "10")),
     ("run_ops_webhooks", ("--once", "--budget-s", "10")),
     ("run_deliveries", ("--once", "--budget-s", str(DELIVERY_BUDGET_S))),
+    ("dispatch_reminders", ("--once", "--budget-s", "10")),
+    ("dispatch_scheduled_messages", ("--once", "--budget-s", "10", "--skip-unconfigured")),
     ("purge_idempotency", ("--once",)),
     ("converge_vip_entitlement_windows", ()),
     ("converge_sovereign_warm_pool", ()),

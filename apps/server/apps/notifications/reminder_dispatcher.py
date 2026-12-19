@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -10,6 +13,7 @@ from uuid import UUID, uuid4
 
 from django.db import connection, transaction
 from django.db.models import Q
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from apps.e2ee.services import has_confidential_room
@@ -23,12 +27,13 @@ from apps.orgs.workspace_members import for_workspace
 from apps.workspaces.moderation import member_restrictions
 from apps.workspaces.selectors import (
     MatrixTransportError,
+    active_partner_agreement_exists,
     configured_matrix_directory_client as configured_matrix_client,
     has_foreign_partner_room_binding,
     is_designated_confidential_channel,
+    matrix_directory_resolver_available,
     may_view_channel_for_reminder,
     partner_channel_matrix_room_id,
-    resolve_authoritative_channel_room,
     undeleted_text_channel_exists,
     verify_channel_room_binding,
     workspace_id_for,
@@ -37,7 +42,19 @@ from apps.workspaces.selectors import (
 from . import services
 from .models import PersonalReminder
 
+LOG = logging.getLogger(__name__)
 LEASE_TTL_SECONDS = 60
+RETRY_BASE_DELAY_SECONDS = 30
+RETRY_MAX_DELAY_SECONDS = 900
+DEFER_DIRECTORY_ERROR_CODES = frozenset(
+    {"matrix_http_401", "matrix_http_403", "matrix_http_500"}
+)
+_monotonic: Callable[[], float] = time.monotonic
+
+
+def _retry_delay_seconds(attempts: int) -> int:
+    exponent = min(max(attempts - 1, 0), 5)
+    return min(RETRY_BASE_DELAY_SECONDS * (2**exponent), RETRY_MAX_DELAY_SECONDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +65,8 @@ class ClaimedReminderJob:
     channel_id: UUID | None
     room_id: str
     lease_id: UUID
+    origin_state: str
+    retry_attempts: int
 
 
 def _evaluate_reminder_authority(
@@ -132,21 +151,61 @@ def _evaluate_reminder_authority(
     return "ok", "", user_id
 
 
+def _due_unresolvable_room_bound_count(
+    *,
+    organisation_id: UUID | None,
+    now: datetime,
+) -> int:
+    qs = (
+        PersonalReminder.objects.annotate(_has_partner=active_partner_agreement_exists())
+        .filter(
+            state__in=(PersonalReminder.State.PENDING, PersonalReminder.State.SNOOZED),
+            remind_at__lte=now,
+            channel_id__isnull=False,
+            _has_partner=False,
+        )
+        .exclude(room_id="")
+    )
+    if organisation_id is not None:
+        qs = qs.filter(organisation_id=organisation_id)
+    return qs.count()
+
+
 def _claim_next_reminder(
-    *, organisation_id: UUID | None = None, now: datetime | None = None
+    *,
+    organisation_id: UUID | None = None,
+    now: datetime | None = None,
+    exclude_ids: set[UUID] | None = None,
+    directory_available: bool = True,
 ) -> tuple[str, ClaimedReminderJob | None]:
     ref = timezone.now() if now is None else now
     with transaction.atomic():
         qs = PersonalReminder.objects.select_for_update(skip_locked=True).filter(
-            Q(
-                state__in=(PersonalReminder.State.PENDING, PersonalReminder.State.SNOOZED),
-                remind_at__lte=ref,
+            (
+                Q(
+                    state__in=(PersonalReminder.State.PENDING, PersonalReminder.State.SNOOZED),
+                    remind_at__lte=ref,
+                )
+                & (Q(retry_after__isnull=True) | Q(retry_after__lte=ref))
             )
             | Q(state=PersonalReminder.State.IN_FLIGHT, lease_expires_at__lte=ref)
         )
+        if not directory_available:
+            # Skip non-partner room-bound reminders without leasing or churning them when
+            # Synapse room resolution is unavailable; room-less and active-partner reminders
+            # remain immediately claimable without starvation.
+            qs = qs.annotate(_has_partner=active_partner_agreement_exists()).filter(
+                Q(room_id="") | Q(channel_id__isnull=True) | Q(_has_partner=True)
+            )
         if organisation_id is not None:
             qs = qs.filter(organisation_id=organisation_id)
-        row = qs.order_by("remind_at", "id").first()
+        if exclude_ids:
+            qs = qs.exclude(pk__in=exclude_ids)
+        row = qs.order_by(
+            Coalesce("retry_after", "lease_expires_at", "remind_at"),
+            "remind_at",
+            "id",
+        ).first()
         if row is None:
             return "empty", None
 
@@ -156,16 +215,26 @@ def _claim_next_reminder(
                 state=PersonalReminder.State.OBSOLETE,
                 lease_id=None,
                 lease_expires_at=None,
+                retry_after=None,
                 updated_at=ref,
             )
             return "obsoleted", None
 
+        reclaimed_expired_lease = row.state == PersonalReminder.State.IN_FLIGHT
+        origin_state = (
+            row.state
+            if row.state in (PersonalReminder.State.PENDING, PersonalReminder.State.SNOOZED)
+            else PersonalReminder.State.PENDING
+        )
+        effective_attempts = row.retry_attempts + 1 if reclaimed_expired_lease else row.retry_attempts
         lease = uuid4()
         expires_at = ref + timedelta(seconds=LEASE_TTL_SECONDS)
         PersonalReminder.objects.filter(pk=row.pk).update(
             state=PersonalReminder.State.IN_FLIGHT,
             lease_id=lease,
             lease_expires_at=expires_at,
+            retry_after=None,
+            retry_attempts=effective_attempts,
             updated_at=ref,
         )
         return (
@@ -177,14 +246,37 @@ def _claim_next_reminder(
                 channel_id=row.channel_id,
                 room_id=row.room_id,
                 lease_id=lease,
+                origin_state=origin_state,
+                retry_attempts=effective_attempts,
             ),
         )
+
+
+def _release_reminder_lease(job: ClaimedReminderJob, *, now: datetime | None = None) -> bool:
+    ref = timezone.now() if now is None else now
+    next_attempts = job.retry_attempts + 1
+    retry_after = ref + timedelta(seconds=_retry_delay_seconds(next_attempts))
+    with transaction.atomic():
+        updated = PersonalReminder.objects.filter(
+            pk=job.id,
+            state=PersonalReminder.State.IN_FLIGHT,
+            lease_id=job.lease_id,
+        ).update(
+            state=job.origin_state,
+            lease_id=None,
+            lease_expires_at=None,
+            retry_after=retry_after,
+            retry_attempts=next_attempts,
+            updated_at=ref,
+        )
+    return bool(updated)
 
 
 def dispatch_reminders(
     *,
     organisation_id: UUID | None = None,
     max_jobs: int = 25,
+    budget_s: float | None = None,
     matrix_client: Any | None = None,
     mid_flight_hook: Callable[[ClaimedReminderJob], None] | None = None,
 ) -> dict[str, int]:
@@ -193,13 +285,29 @@ def dispatch_reminders(
         raise RuntimeError("dispatch_reminders must run outside an enclosing atomic transaction")
     if type(max_jobs) is not int or not 1 <= max_jobs <= 100:
         raise ValueError("max_jobs must be between 1 and 100")
+    if budget_s is not None and (
+        isinstance(budget_s, bool)
+        or not isinstance(budget_s, (int, float))
+        or not math.isfinite(budget_s)
+        or not 0 < budget_s <= 300
+    ):
+        raise ValueError("budget_s must be greater than 0 and at most 300 seconds")
 
     active_matrix_client = (
         matrix_client if matrix_client is not None else configured_matrix_client()
     )
-    counts = {"fired": 0, "obsoleted": 0}
+    directory_available = matrix_directory_resolver_available(active_matrix_client)
+    deadline = _monotonic() + float(budget_s) if budget_s is not None else None
+    skipped_ids: set[UUID] = set()
+    counts: dict[str, int] = {"fired": 0, "obsoleted": 0, "retryable": 0}
     for _ in range(max_jobs):
-        status, job = _claim_next_reminder(organisation_id=organisation_id)
+        if deadline is not None and _monotonic() >= deadline:
+            break
+        status, job = _claim_next_reminder(
+            organisation_id=organisation_id,
+            exclude_ids=skipped_ids,
+            directory_available=directory_available,
+        )
         if status == "empty":
             break
         if status == "obsoleted":
@@ -208,85 +316,130 @@ def dispatch_reminders(
         if job is None or connection.in_atomic_block:
             raise RuntimeError("claimed reminder job invariant violated")
 
-        resolved_synapse_room_id: str | None = None
-        if job.channel_id is not None and job.room_id:
-            try:
-                resolved_synapse_room_id = resolve_authoritative_channel_room(
-                    channel_id=job.channel_id,
-                    matrix_client=active_matrix_client,
-                )
-            except MatrixTransportError as exc:
-                if exc.retryable:
-                    with transaction.atomic():
-                        PersonalReminder.objects.filter(
-                            pk=job.id,
-                            state=PersonalReminder.State.IN_FLIGHT,
-                            lease_id=job.lease_id,
-                        ).update(
-                            state=PersonalReminder.State.PENDING,
-                            lease_id=None,
-                            lease_expires_at=None,
-                            updated_at=timezone.now(),
-                        )
+        try:
+            resolved_synapse_room_id: str | None = None
+            if job.channel_id is not None and job.room_id:
+                partner_room = partner_channel_matrix_room_id(channel_id=job.channel_id)
+                if partner_room is not None:
+                    # Keep partner-derived authority separate from Synapse directory resolution:
+                    # final verification re-queries the active partner agreement inside the commit tx.
+                    resolved_synapse_room_id = None
+                elif not directory_available or active_matrix_client is None:
+                    # Partner bridge disappeared between claim and lookup while Synapse is unavailable.
+                    if _release_reminder_lease(job):
+                        skipped_ids.add(job.id)
                     continue
-                resolved_synapse_room_id = None
+                else:
+                    try:
+                        if connection.in_atomic_block:
+                            raise RuntimeError(
+                                "Synapse channel lookup must run outside transaction.atomic()"
+                            )
+                        raw_resolved = active_matrix_client.resolve_channel_room(job.channel_id)
+                        resolved_synapse_room_id = (
+                            raw_resolved if isinstance(raw_resolved, str) and raw_resolved else None
+                        )
+                    except MatrixTransportError as exc:
+                        if exc.retryable or exc.code in DEFER_DIRECTORY_ERROR_CODES:
+                            if _release_reminder_lease(job):
+                                skipped_ids.add(job.id)
+                                counts["retryable"] += 1
+                            continue
+                        resolved_synapse_room_id = None
 
-        if mid_flight_hook is not None:
-            mid_flight_hook(job)
+            if mid_flight_hook is not None:
+                mid_flight_hook(job)
 
-        with transaction.atomic():
-            now_fire = timezone.now()
-            row = PersonalReminder.objects.select_for_update().filter(pk=job.id).first()
-            if row is None:
-                counts["obsoleted"] += 1
-                continue
-            if row.state != PersonalReminder.State.IN_FLIGHT or row.lease_id != job.lease_id:
-                continue
+            with transaction.atomic():
+                now_fire = timezone.now()
+                row = PersonalReminder.objects.select_for_update().filter(pk=job.id).first()
+                if row is None:
+                    counts["obsoleted"] += 1
+                    continue
+                if row.state != PersonalReminder.State.IN_FLIGHT or row.lease_id != job.lease_id:
+                    continue
 
-            verdict, _, user_id = _evaluate_reminder_authority(
-                row=row,
-                now=now_fire,
-                resolved_synapse_room_id=resolved_synapse_room_id,
-                check_synapse_binding=True,
-            )
-            if verdict != "ok":
-                PersonalReminder.objects.filter(pk=job.id).update(
-                    state=PersonalReminder.State.OBSOLETE,
+                verdict, _, user_id = _evaluate_reminder_authority(
+                    row=row,
+                    now=now_fire,
+                    resolved_synapse_room_id=resolved_synapse_room_id,
+                    check_synapse_binding=True,
+                )
+                if verdict != "ok":
+                    PersonalReminder.objects.filter(
+                        pk=job.id,
+                        state=PersonalReminder.State.IN_FLIGHT,
+                        lease_id=job.lease_id,
+                    ).update(
+                        state=PersonalReminder.State.OBSOLETE,
+                        lease_id=None,
+                        lease_expires_at=None,
+                        retry_after=None,
+                        updated_at=now_fire,
+                    )
+                    counts["obsoleted"] += 1
+                    continue
+
+                if user_id is not None:
+                    lock_erasure_cutoff_fences(organisation_id=row.organisation_id, user_id=user_id)
+                if (
+                    privacy_cutoff_reason(organisation_id=row.organisation_id, user_id=user_id)
+                    is not None
+                ):
+                    PersonalReminder.objects.filter(
+                        pk=job.id,
+                        state=PersonalReminder.State.IN_FLIGHT,
+                        lease_id=job.lease_id,
+                    ).update(
+                        state=PersonalReminder.State.OBSOLETE,
+                        lease_id=None,
+                        lease_expires_at=None,
+                        retry_after=None,
+                        updated_at=now_fire,
+                    )
+                    counts["obsoleted"] += 1
+                    continue
+
+                notif = services.record(
+                    organisation_id=row.organisation_id,
+                    membership_id=row.membership_id,
+                    kind="reminder",
+                    resource_id=row.id,
+                )
+                PersonalReminder.objects.filter(
+                    pk=job.id,
+                    state=PersonalReminder.State.IN_FLIGHT,
+                    lease_id=job.lease_id,
+                ).update(
+                    state=PersonalReminder.State.FIRED,
+                    notification_id=notif.id,
                     lease_id=None,
                     lease_expires_at=None,
+                    retry_after=None,
                     updated_at=now_fire,
                 )
-                counts["obsoleted"] += 1
-                continue
-
-            if user_id is not None:
-                lock_erasure_cutoff_fences(organisation_id=row.organisation_id, user_id=user_id)
-            if (
-                privacy_cutoff_reason(organisation_id=row.organisation_id, user_id=user_id)
-                is not None
-            ):
-                PersonalReminder.objects.filter(pk=job.id).update(
-                    state=PersonalReminder.State.OBSOLETE,
-                    lease_id=None,
-                    lease_expires_at=None,
-                    updated_at=now_fire,
-                )
-                counts["obsoleted"] += 1
-                continue
-
-            notif = services.record(
-                organisation_id=row.organisation_id,
-                membership_id=row.membership_id,
-                kind="reminder",
-                resource_id=row.id,
+                counts["fired"] += 1
+        except Exception as exc:  # noqa: BLE001 - isolate single poison-pill row with durable backoff
+            LOG.error(
+                "dispatch_reminders job=%s failed=%s",
+                job.id,
+                type(exc).__name__,
             )
-            PersonalReminder.objects.filter(pk=job.id).update(
-                state=PersonalReminder.State.FIRED,
-                notification_id=notif.id,
-                lease_id=None,
-                lease_expires_at=None,
-                updated_at=now_fire,
+            if _release_reminder_lease(job):
+                skipped_ids.add(job.id)
+                counts["retryable"] += 1
+
+    if not directory_available:
+        deferred_unconfigured = _due_unresolvable_room_bound_count(
+            organisation_id=organisation_id,
+            now=timezone.now(),
+        )
+        if deferred_unconfigured > 0:
+            counts["retryable"] += deferred_unconfigured
+            LOG.warning(
+                "dispatch_reminders deferred=%d room-bound reminders because Matrix directory "
+                "resolution is unconfigured or incomplete",
+                deferred_unconfigured,
             )
-            counts["fired"] += 1
 
     return counts

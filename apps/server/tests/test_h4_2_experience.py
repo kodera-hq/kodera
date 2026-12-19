@@ -625,7 +625,7 @@ def test_operator_dispatchers_enforce_profile_release_locks_and_compensating_red
         remind_at=due_past,
     )
     rem_summary = reminder_dispatcher.dispatch_reminders(organisation_id=org.id, max_jobs=25)
-    assert rem_summary == {"fired": 1, "obsoleted": 0}
+    assert rem_summary == {"fired": 1, "obsoleted": 0, "retryable": 0}
     rem_ok.refresh_from_db()
     assert rem_ok.state == "fired"
     assert rem_ok.notification_id is not None
@@ -655,7 +655,7 @@ def test_operator_dispatchers_enforce_profile_release_locks_and_compensating_red
     rem_rev_summary = reminder_dispatcher.dispatch_reminders(
         organisation_id=org.id, max_jobs=25, mid_flight_hook=_ban_before_reminder_fire
     )
-    assert rem_rev_summary == {"fired": 0, "obsoleted": 1}
+    assert rem_rev_summary == {"fired": 0, "obsoleted": 1, "retryable": 0}
     rem_revoked.refresh_from_db()
     assert rem_revoked.state == "obsolete"
     assert rem_revoked.notification_id is None
@@ -1195,7 +1195,7 @@ def test_r2_opaque_synapse_room_resolution_outside_atomic_and_strict_strong_if_m
     disp_rem = reminder_dispatcher.dispatch_reminders(
         organisation_id=org.id, max_jobs=10, matrix_client=opaque_transport
     )
-    assert disp_rem == {"fired": 1, "obsoleted": 1}
+    assert disp_rem == {"fired": 1, "obsoleted": 1, "retryable": 0}
     forged_row.refresh_from_db()
     assert forged_row.state == "obsolete"
     assert all(flag is False for flag in opaque_transport.in_atomic_during_resolve)
@@ -1338,3 +1338,842 @@ def test_internal_url_openers_ignore_ambient_proxy_env(monkeypatch: pytest.Monke
     bootstrap_opener: Any = realm_bootstrap._build_bootstrap_opener()
     assert not any(isinstance(h, urllib.request.ProxyHandler) for h in jwks_opener.handlers)
     assert not any(isinstance(h, urllib.request.ProxyHandler) for h in bootstrap_opener.handlers)
+
+
+@override_settings(
+    KODERA_MATRIX_REPLAY_TRANSPORT_FACTORY=None,
+    KODERA_SYNAPSE_URL="",
+    KODERA_SYNAPSE_ADMIN_TOKEN="",
+    KODERA_SYNAPSE_SERVER_NAME="",
+)
+def test_unconfigured_matrix_defers_due_room_reminder_without_obsoleting_or_starving(
+    world: Any,
+) -> None:
+    """Unconfigured Matrix defers room-bound reminders without obsoleting or starving room-less rows."""
+    org, workspace, members, _ = world
+    author = members[1]
+    open_ch = _create_channel(workspace, name="Ops Reminder", is_confidential=False)
+    due_past = timezone.now() - timedelta(minutes=2)
+
+    # Seed more than max_jobs=3 due room-bound reminders (including a SNOOZED row) before a room-less row.
+    room_bound: list[PersonalReminder] = []
+    for idx in range(5):
+        room_bound.append(
+            PersonalReminder.objects.create(
+                organisation=org,
+                membership=author,
+                channel=open_ch,
+                room_id=f"!room-{open_ch.id}:acme.kodera.io",
+                target_event_id=f"$evt-unconf-{idx}",
+                note=f"Keep pending {idx}",
+                remind_at=due_past - timedelta(seconds=10 - idx),
+                state=PersonalReminder.State.SNOOZED if idx == 0 else PersonalReminder.State.PENDING,
+            )
+        )
+    roomless = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=open_ch,
+        room_id="",
+        target_event_id="$evt-roomless",
+        note="Room-less reminder must still fire on pass 1",
+        remind_at=due_past,
+    )
+
+    summary = reminder_dispatcher.dispatch_reminders(organisation_id=org.id, max_jobs=3)
+    assert summary == {"fired": 1, "obsoleted": 0, "retryable": 5}
+    roomless.refresh_from_db()
+    assert roomless.state == PersonalReminder.State.FIRED
+    assert roomless.notification_id is not None
+    room_bound[0].refresh_from_db()
+    assert room_bound[0].state == PersonalReminder.State.SNOOZED
+    for rem in room_bound[1:]:
+        rem.refresh_from_db()
+        assert rem.state == PersonalReminder.State.PENDING
+        assert rem.lease_id is None
+        assert rem.notification_id is None
+
+
+@override_settings(
+    KODERA_MATRIX_REPLAY_TRANSPORT_FACTORY=None,
+    KODERA_SYNAPSE_URL="https://synapse.internal.example",
+    KODERA_SYNAPSE_ADMIN_TOKEN="synthetic-admin-token",
+    KODERA_SYNAPSE_SERVER_NAME="",
+)
+def test_partially_configured_synapse_without_server_name_defers_instead_of_obsoleting(
+    world: Any,
+) -> None:
+    """Synapse URL + token with empty KODERA_SYNAPSE_SERVER_NAME must defer, never obsolete."""
+    org, workspace, members, _ = world
+    author = members[1]
+    open_ch = _create_channel(workspace, name="Partial Synapse", is_confidential=False)
+    due_past = timezone.now() - timedelta(minutes=2)
+
+    rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=open_ch,
+        room_id=f"!room-{open_ch.id}:acme.kodera.io",
+        target_event_id="$evt-partial-synapse",
+        note="Do not obsolete when server_name empty",
+        remind_at=due_past,
+    )
+
+    summary = reminder_dispatcher.dispatch_reminders(organisation_id=org.id, max_jobs=10)
+    assert summary == {"fired": 0, "obsoleted": 0, "retryable": 1}
+    rem.refresh_from_db()
+    assert rem.state == PersonalReminder.State.PENDING
+    assert rem.notification_id is None
+
+
+def test_dispatchers_prevent_same_pass_and_cross_pass_starvation_with_backoff_and_budget(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retryable failures back off durably without starving healthy rows, and budget_s bounds work."""
+    from apps.workspaces.selectors import MatrixTransportError
+
+    org, workspace, members, _ = world
+    author = members[1]
+    bad_ch = _create_channel(workspace, name="Flaky Channel", is_confidential=False)
+    good_ch = _create_channel(workspace, name="Healthy Channel", is_confidential=False)
+    due_past = timezone.now() - timedelta(minutes=5)
+
+    class SelectiveClient:
+        def __init__(self, *, mode: str = "resolve_fail") -> None:
+            self.mode = mode
+            self.resolve_calls: dict[Any, int] = {}
+            self.send_calls: dict[str, int] = {}
+
+        def resolve_channel_room(self, channel_id: Any) -> str | None:
+            self.resolve_calls[channel_id] = self.resolve_calls.get(channel_id, 0) + 1
+            if channel_id == bad_ch.id:
+                if self.mode == "resolve_fail":
+                    raise MatrixTransportError("synapse_timeout", retryable=True)
+                if self.mode == "auth_401":
+                    raise MatrixTransportError("matrix_http_401", retryable=False)
+                if self.mode == "room_unready":
+                    return None
+            return f"!room-{channel_id}:acme.kodera.io"
+
+        def send_message(self, *, room_id: str, txn_id: str, content: dict[str, Any]) -> str:
+            self.send_calls[room_id] = self.send_calls.get(room_id, 0) + 1
+            if room_id == f"!room-{bad_ch.id}:acme.kodera.io" and self.mode == "send_fail":
+                raise MatrixTransportError("matrix_http_503", retryable=True)
+            return f"$evt-{uuid4().hex[:8]}"
+
+    # 1) Mixed failing + healthy reminders in one pass + SNOOZED preservation on 401/retryable.
+    bad_rems = [
+        PersonalReminder.objects.create(
+            organisation=org,
+            membership=author,
+            channel=bad_ch,
+            room_id=f"!room-{bad_ch.id}:acme.kodera.io",
+            target_event_id=f"$evt-bad-rem-{idx}",
+            note=f"Bad reminder {idx}",
+            remind_at=due_past + timedelta(seconds=idx),
+            state=PersonalReminder.State.SNOOZED if idx == 0 else PersonalReminder.State.PENDING,
+        )
+        for idx in range(4)
+    ]
+    good_rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=good_ch,
+        room_id=f"!room-{good_ch.id}:acme.kodera.io",
+        target_event_id="$evt-good-rem",
+        note="Healthy reminder behind failing rows",
+        remind_at=due_past + timedelta(seconds=30),
+    )
+
+    # Pass 1 (max_jobs=3): defers first 3 bad rows with durable backoff (including 401 auth error).
+    auth_client = SelectiveClient(mode="auth_401")
+    p1 = reminder_dispatcher.dispatch_reminders(
+        organisation_id=org.id, max_jobs=3, matrix_client=auth_client
+    )
+    assert p1 == {"fired": 0, "obsoleted": 0, "retryable": 3}
+    bad_rems[0].refresh_from_db()
+    assert bad_rems[0].state == PersonalReminder.State.SNOOZED
+    assert bad_rems[0].retry_attempts == 1
+    assert bad_rems[0].retry_after is not None and bad_rems[0].retry_after > timezone.now()
+    assert bad_rems[0].remind_at == due_past
+
+    # Pass 2 (max_jobs=3): skips backed-off rows, defers bad_rems[3], and FIRES good_rem!
+    resolve_fail_client = SelectiveClient(mode="resolve_fail")
+    p2 = reminder_dispatcher.dispatch_reminders(
+        organisation_id=org.id, max_jobs=3, matrix_client=resolve_fail_client
+    )
+    assert p2 == {"fired": 1, "obsoleted": 0, "retryable": 1}
+    assert resolve_fail_client.resolve_calls.get(bad_ch.id) == 1
+    good_rem.refresh_from_db()
+    assert good_rem.state == PersonalReminder.State.FIRED
+
+    # Even once bad_rems' retry_after elapses, a fresh due reminder (retry_after IS NULL) jumps ahead.
+    PersonalReminder.objects.filter(pk__in=[r.pk for r in bad_rems]).update(
+        retry_after=timezone.now() - timedelta(seconds=1)
+    )
+    fresh_rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=good_ch,
+        room_id=f"!room-{good_ch.id}:acme.kodera.io",
+        target_event_id="$evt-fresh-priority",
+        note="Fresh reminder beats retrying rows",
+        remind_at=due_past + timedelta(minutes=1),
+    )
+    p3 = reminder_dispatcher.dispatch_reminders(
+        organisation_id=org.id, max_jobs=1, matrix_client=resolve_fail_client
+    )
+    assert p3 == {"fired": 1, "obsoleted": 0, "retryable": 0}
+    fresh_rem.refresh_from_db()
+    assert fresh_rem.state == PersonalReminder.State.FIRED
+
+    # 2) ScheduledMessage: exercise room_unready + retryable send_message failure + cross-pass fairness.
+    bad_sched_unready = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=bad_ch,
+        room_id=f"!room-{bad_ch.id}:acme.kodera.io",
+        author=author,
+        body="Unready room message",
+        deliver_at=due_past,
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    good_sched = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=good_ch,
+        room_id=f"!room-{good_ch.id}:acme.kodera.io",
+        author=author,
+        body="Healthy message in same pass",
+        deliver_at=due_past + timedelta(seconds=10),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    unready_client = SelectiveClient(mode="room_unready")
+    s1 = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=unready_client, organisation_id=org.id, max_jobs=5
+    )
+    assert s1["retryable"] == 1 and s1["delivered"] == 1
+    assert unready_client.resolve_calls.get(bad_ch.id) == 1
+    bad_sched_unready.refresh_from_db()
+    assert bad_sched_unready.state == ScheduledMessage.State.PENDING
+    assert bad_sched_unready.failure_reason == "room_unready"
+    assert bad_sched_unready.retry_attempts == 1
+    assert bad_sched_unready.retry_after is not None
+    assert bad_sched_unready.deliver_at == due_past
+    good_sched.refresh_from_db()
+    assert good_sched.state == ScheduledMessage.State.DELIVERED
+
+    # Exercise retryable send_message() failure (resolve succeeds, send raises 503).
+    bad_sched_send = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=bad_ch,
+        room_id=f"!room-{bad_ch.id}:acme.kodera.io",
+        author=author,
+        body="Send 503 retryable message",
+        deliver_at=due_past + timedelta(seconds=20),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    send_fail_client = SelectiveClient(mode="send_fail")
+    s2 = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=send_fail_client, organisation_id=org.id, max_jobs=5
+    )
+    assert s2["retryable"] == 1
+    assert send_fail_client.send_calls.get(f"!room-{bad_ch.id}:acme.kodera.io") == 1
+    bad_sched_send.refresh_from_db()
+    assert bad_sched_send.state == ScheduledMessage.State.PENDING
+    assert bad_sched_send.failure_reason == "matrix_http_503"
+    assert bad_sched_send.retry_attempts == 1
+    assert bad_sched_send.retry_after is not None
+
+    # 3) Counter-based fake clock proves budget_s stops at exact deadline equality with fractional budget.
+    PersonalReminder.objects.filter(organisation=org).delete()
+    ScheduledMessage.objects.filter(organisation=org).delete()
+    for idx in range(2):
+        PersonalReminder.objects.create(
+            organisation=org,
+            membership=author,
+            channel=good_ch,
+            room_id=f"!room-{good_ch.id}:acme.kodera.io",
+            target_event_id=f"$evt-budget-{idx}",
+            note=f"Budgeted reminder {idx}",
+            remind_at=due_past + timedelta(seconds=idx),
+        )
+        ScheduledMessage.objects.create(
+            organisation=org,
+            workspace=workspace,
+            channel=good_ch,
+            room_id=f"!room-{good_ch.id}:acme.kodera.io",
+            author=author,
+            body=f"Budgeted scheduled {idx}",
+            deliver_at=due_past + timedelta(seconds=idx),
+            matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+        )
+
+    class StepClock:
+        def __init__(self, start: float, step: float) -> None:
+            self.value = start
+            self.step = step
+            self.calls = 0
+
+        def __call__(self) -> float:
+            # Call 1 sets deadline = start + 0.5; call 2 returns start + 0.25 (< deadline);
+            # call 3 returns start + 0.5 (== deadline -> stops!).
+            val = self.value + self.calls * self.step
+            self.calls += 1
+            return val
+
+    ok_client = FakeMatrixReplayTransport()
+    monkeypatch.setattr(reminder_dispatcher, "_monotonic", StepClock(100.0, 0.25))
+    rem_budgeted = reminder_dispatcher.dispatch_reminders(
+        organisation_id=org.id, max_jobs=10, budget_s=0.5, matrix_client=ok_client
+    )
+    assert rem_budgeted == {"fired": 1, "obsoleted": 0, "retryable": 0}
+    assert (
+        PersonalReminder.objects.filter(
+            organisation=org, state=PersonalReminder.State.PENDING
+        ).count()
+        == 1
+    )
+
+    monkeypatch.setattr(scheduled_dispatcher, "_monotonic", StepClock(200.0, 0.25))
+    sched_budgeted = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=ok_client, organisation_id=org.id, max_jobs=10, budget_s=0.5
+    )
+    assert sched_budgeted["delivered"] == 1
+    assert (
+        ScheduledMessage.objects.filter(
+            organisation=org, state=ScheduledMessage.State.PENDING
+        ).count()
+        == 1
+    )
+
+
+def test_revoked_partner_binding_fails_closed_mid_flight_for_reminders_and_scheduled(
+    world: Any,
+) -> None:
+    """Mid-flight partner agreement revocation must fail closed (never fall back to cached room)."""
+    from django.db import transaction
+
+    from apps.orgs.models import Organisation, SlugReservation
+    from apps.workspaces.models import PartnerChannelAgreement, Workspace
+
+    org, workspace, members, _ = world
+    author = members[1]
+    suffix = uuid4().hex[:8]
+    with transaction.atomic():
+        partner_org = Organisation.objects.create(
+            name="Partner Org",
+            slug=f"partner-{suffix}",
+            realm=f"partner-{suffix}",
+            issuer=f"https://id.partner.example/realms/partner-{suffix}",
+        )
+        SlugReservation.objects.create(
+            organisation=partner_org, slug=partner_org.slug, state="provisional"
+        )
+    partner_ws = Workspace.objects.create(organisation=partner_org)
+    local_ch = _create_channel(workspace, name="Partner Bridge", is_confidential=False)
+    remote_ch = _create_channel(partner_ws, name="Remote Bridge", is_confidential=False)
+    partner_room = f"!partner-{uuid4().hex[:8]}:acme.kodera.io"
+    agreement = PartnerChannelAgreement.objects.create(
+        organisation=org,
+        partner_organisation=partner_org,
+        channel=local_ch,
+        partner_channel=remote_ch,
+        matrix_room_id=partner_room,
+        local_homeserver="local.example.org",
+        partner_homeserver="peer.example.org",
+    )
+    PartnerChannelAgreement.objects.filter(pk=agreement.pk).update(state="active", revision=2)
+    due_past = timezone.now() - timedelta(minutes=2)
+
+    rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=local_ch,
+        room_id=partner_room,
+        target_event_id="$evt-partner-rem",
+        note="Partner reminder",
+        remind_at=due_past,
+    )
+
+    def suspend_agreement(*_args: Any, **_kwargs: Any) -> None:
+        PartnerChannelAgreement.objects.filter(pk=agreement.pk).update(
+            state="suspended", revision=3
+        )
+
+    rem_summary = reminder_dispatcher.dispatch_reminders(
+        organisation_id=org.id,
+        max_jobs=5,
+        matrix_client=FakeMatrixReplayTransport(),
+        mid_flight_hook=suspend_agreement,
+    )
+    assert rem_summary == {"fired": 0, "obsoleted": 1, "retryable": 0}
+    rem.refresh_from_db()
+    assert rem.state == PersonalReminder.State.OBSOLETE
+    assert rem.notification_id is None
+
+    # Create a second active partner bridge and test mid-flight revocation during scheduled_dispatcher!
+    local_ch_2 = _create_channel(workspace, name="Partner Bridge 2", is_confidential=False)
+    remote_ch_2 = _create_channel(partner_ws, name="Remote Bridge 2", is_confidential=False)
+    partner_room_2 = f"!partner2-{uuid4().hex[:8]}:acme.kodera.io"
+    agreement_2 = PartnerChannelAgreement.objects.create(
+        organisation=org,
+        partner_organisation=partner_org,
+        channel=local_ch_2,
+        partner_channel=remote_ch_2,
+        matrix_room_id=partner_room_2,
+        local_homeserver="local.example.org",
+        partner_homeserver="peer.example.org",
+    )
+    PartnerChannelAgreement.objects.filter(pk=agreement_2.pk).update(state="active", revision=2)
+
+    def revoke_agreement(*_args: Any, **_kwargs: Any) -> None:
+        PartnerChannelAgreement.objects.filter(pk=agreement_2.pk).update(
+            state="revoked", revision=3
+        )
+
+    sched = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=local_ch_2,
+        room_id="",
+        author=author,
+        body="Partner scheduled message",
+        deliver_at=due_past,
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    transport = FakeMatrixReplayTransport()
+    sched_summary = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport,
+        organisation_id=org.id,
+        max_jobs=5,
+        mid_flight_hook=revoke_agreement,
+    )
+    assert sched_summary["refused_policy"] == 1
+    assert sched_summary["redacted_compensating"] == 1
+    sched.refresh_from_db()
+    assert sched.state == ScheduledMessage.State.REFUSED_POLICY
+    assert sched.failure_reason == "channel_room_mismatch"
+
+
+def test_stale_scheduled_worker_cannot_overwrite_replacement_lease(world: Any) -> None:
+    """When a lease is taken over mid-operation, stale room_unready/send-error paths leave it intact."""
+    from apps.workspaces.selectors import MatrixTransportError
+
+    org, workspace, members, _ = world
+    author = members[1]
+    open_ch = _create_channel(workspace, name="Lease Race", is_confidential=False)
+    due_past = timezone.now() - timedelta(minutes=2)
+
+    replacement_lease = uuid4()
+    replacement_expiry = timezone.now() + timedelta(minutes=5)
+
+    # 1) Stale room_unready worker must not overwrite replacement lease.
+    sched_unready = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=open_ch,
+        room_id=f"!room-{open_ch.id}:acme.kodera.io",
+        author=author,
+        body="Lease race room_unready",
+        deliver_at=due_past,
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+
+    class StealingUnreadyClient:
+        def resolve_channel_room(self, channel_id: Any) -> str | None:
+            ScheduledMessage.objects.filter(pk=sched_unready.pk).update(
+                state=ScheduledMessage.State.IN_FLIGHT,
+                lease_id=replacement_lease,
+                lease_expires_at=replacement_expiry,
+            )
+            return None
+
+    s_unready = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=StealingUnreadyClient(), organisation_id=org.id, max_jobs=5
+    )
+    assert s_unready["retryable"] == 0 and s_unready["obsoleted"] == 0
+    sched_unready.refresh_from_db()
+    assert sched_unready.state == ScheduledMessage.State.IN_FLIGHT
+    assert sched_unready.lease_id == replacement_lease
+
+    # 2) Stale send_message error worker must not overwrite replacement lease.
+    sched_send = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=open_ch,
+        room_id=f"!room-{open_ch.id}:acme.kodera.io",
+        author=author,
+        body="Lease race send error",
+        deliver_at=due_past + timedelta(seconds=1),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    replacement_lease_2 = uuid4()
+
+    class StealingSendErrorClient:
+        def resolve_channel_room(self, channel_id: Any) -> str:
+            return f"!room-{channel_id}:acme.kodera.io"
+
+        def send_message(self, *, room_id: str, txn_id: str, content: dict[str, Any]) -> str:
+            ScheduledMessage.objects.filter(pk=sched_send.pk).update(
+                state=ScheduledMessage.State.IN_FLIGHT,
+                lease_id=replacement_lease_2,
+                lease_expires_at=replacement_expiry,
+            )
+            raise MatrixTransportError("matrix_http_503", retryable=True)
+
+    s_send = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=StealingSendErrorClient(), organisation_id=org.id, max_jobs=5
+    )
+    assert s_send["retryable"] == 0 and s_send["refused_policy"] == 0
+    sched_send.refresh_from_db()
+    assert sched_send.state == ScheduledMessage.State.IN_FLIGHT
+    assert sched_send.lease_id == replacement_lease_2
+
+    # 3) Replacement worker delivers the shared idempotent txn_id while original worker is mid-send:
+    # original worker must NOT redact the legitimately delivered event!
+    sched_delivered_race = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=open_ch,
+        room_id=f"!room-{open_ch.id}:acme.kodera.io",
+        author=author,
+        body="Lease race delivered takeover",
+        deliver_at=due_past + timedelta(seconds=2),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    takeover_transport = FakeMatrixReplayTransport()
+
+    def replacement_delivers(job: Any, event_id: str) -> None:
+        ScheduledMessage.objects.filter(pk=job.id).update(
+            state=ScheduledMessage.State.DELIVERED,
+            matrix_event_id=event_id,
+            lease_id=None,
+            lease_expires_at=None,
+        )
+
+    s_takeover = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=takeover_transport,
+        organisation_id=org.id,
+        max_jobs=5,
+        mid_flight_hook=replacement_delivers,
+    )
+    assert s_takeover["redacted_compensating"] == 0
+    assert takeover_transport.redacted == []
+    sched_delivered_race.refresh_from_db()
+    assert sched_delivered_race.state == ScheduledMessage.State.DELIVERED
+
+    # 4) Replacement worker holds an active IN_FLIGHT lease during original worker's post-send commit:
+    # original worker must NOT redact the shared idempotent event!
+    sched_inflight_race = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=open_ch,
+        room_id=f"!room-{open_ch.id}:acme.kodera.io",
+        author=author,
+        body="Lease race inflight takeover",
+        deliver_at=due_past + timedelta(seconds=3),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    replacement_lease_3 = uuid4()
+    inflight_transport = FakeMatrixReplayTransport()
+
+    def replacement_takes_lease(job: Any, _event_id: str) -> None:
+        ScheduledMessage.objects.filter(pk=job.id).update(
+            state=ScheduledMessage.State.IN_FLIGHT,
+            lease_id=replacement_lease_3,
+            lease_expires_at=replacement_expiry,
+        )
+
+    s_inflight = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=inflight_transport,
+        organisation_id=org.id,
+        max_jobs=5,
+        mid_flight_hook=replacement_takes_lease,
+    )
+    assert s_inflight["redacted_compensating"] == 0
+    assert inflight_transport.redacted == []
+    sched_inflight_race.refresh_from_db()
+    assert sched_inflight_race.state == ScheduledMessage.State.IN_FLIGHT
+    assert sched_inflight_race.lease_id == replacement_lease_3
+
+    # 5) Replacement worker returned row to PENDING before stale worker commits: must NOT redact!
+    sched_pending_race = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=open_ch,
+        room_id=f"!room-{open_ch.id}:acme.kodera.io",
+        author=author,
+        body="Lease race pending takeover",
+        deliver_at=due_past + timedelta(seconds=4),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    pending_transport = FakeMatrixReplayTransport()
+
+    def replacement_releases_to_pending(job: Any, _event_id: str) -> None:
+        ScheduledMessage.objects.filter(pk=job.id).update(
+            state=ScheduledMessage.State.PENDING,
+            lease_id=None,
+            lease_expires_at=None,
+        )
+
+    s_pending = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=pending_transport,
+        organisation_id=org.id,
+        max_jobs=5,
+        mid_flight_hook=replacement_releases_to_pending,
+    )
+    assert s_pending["redacted_compensating"] == 0
+    assert pending_transport.redacted == []
+    sched_pending_race.refresh_from_db()
+    assert sched_pending_race.state == ScheduledMessage.State.PENDING
+
+    # 6) Post-send unexpected exception fails closed: compensating redaction + REFUSED_POLICY!
+    ScheduledMessage.objects.filter(organisation=org).delete()
+    sched_post_err = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=open_ch,
+        room_id=f"!room-{open_ch.id}:acme.kodera.io",
+        author=author,
+        body="Post-send commit crash",
+        deliver_at=due_past,
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    post_err_transport = FakeMatrixReplayTransport()
+
+    def boom_after_send(_job: Any, _event_id: str) -> None:
+        raise RuntimeError("transient post-send failure")
+
+    # Wait: mid_flight_hook runs before the post-send tx; trigger inside _evaluate_delivery_authority!
+    from unittest.mock import patch
+
+    with patch.object(
+        scheduled_dispatcher,
+        "_evaluate_delivery_authority",
+        side_effect=[("ok", "", None), RuntimeError("db post-send error")],
+    ):
+        s_post_err = scheduled_dispatcher.dispatch_scheduled_messages(
+            matrix_client=post_err_transport,
+            organisation_id=org.id,
+            max_jobs=5,
+        )
+    assert s_post_err["redacted_compensating"] == 1
+    assert s_post_err["refused_policy"] == 1
+    assert len(post_err_transport.redacted) == 1
+    sched_post_err.refresh_from_db()
+    assert sched_post_err.state == ScheduledMessage.State.REFUSED_POLICY
+    assert sched_post_err.failure_reason == "commit_RuntimeError"
+
+
+def test_claim_clears_retry_after_so_expired_lease_does_not_jump_ahead(world: Any) -> None:
+    """Clearing retry_after on claim ensures an expired IN_FLIGHT retry orders by lease_expires_at."""
+    org, workspace, members, _ = world
+    author = members[1]
+    ch_ok = _create_channel(workspace, name="Lease Expiry Order", is_confidential=False)
+    now = timezone.now()
+
+    # Row A had an older past retry_after; claim it (clearing retry_after) then expire its lease at now - 5s.
+    row_a = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=ch_ok,
+        room_id=f"!room-{ch_ok.id}:acme.kodera.io",
+        target_event_id="$evt-exp-a",
+        note="Previously retried then crashed",
+        remind_at=now - timedelta(minutes=10),
+        retry_after=now - timedelta(minutes=5),
+        retry_attempts=1,
+    )
+    status_a, job_a = reminder_dispatcher._claim_next_reminder(organisation_id=org.id)
+    assert status_a == "claimed" and job_a is not None
+    row_a.refresh_from_db()
+    assert row_a.retry_after is None
+    PersonalReminder.objects.filter(pk=row_a.pk).update(lease_expires_at=now - timedelta(seconds=5))
+
+    # Row B is a fresh reminder due earlier (now - 2m) than row A's lease expiry (now - 5s): B must win!
+    row_b = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=ch_ok,
+        room_id=f"!room-{ch_ok.id}:acme.kodera.io",
+        target_event_id="$evt-exp-b",
+        note="Earlier due fresh reminder",
+        remind_at=now - timedelta(minutes=2),
+    )
+    res = reminder_dispatcher.dispatch_reminders(
+        organisation_id=org.id, max_jobs=1, matrix_client=FakeMatrixReplayTransport()
+    )
+    assert res == {"fired": 1, "obsoleted": 0, "retryable": 0}
+    row_a.refresh_from_db()
+    row_b.refresh_from_db()
+    assert row_b.state == PersonalReminder.State.FIRED
+    assert row_a.state == PersonalReminder.State.IN_FLIGHT
+
+
+def test_aging_prevents_retry_starvation_and_poison_pill_crash_is_isolated(world: Any) -> None:
+    """Eligible retries age ahead of newer arrivals, and unexpected per-row crashes back off cleanly."""
+    org, workspace, members, _ = world
+    author = members[1]
+    ch_ok = _create_channel(workspace, name="Aging OK", is_confidential=False)
+    ch_crash = _create_channel(workspace, name="Poison Pill", is_confidential=False)
+    now = timezone.now()
+
+    # 1) Aging: retrying row whose retry_after (now - 2m) is older than a newer fresh arrival (now - 5s)
+    # must win the max_jobs=1 slot so sustained fresh traffic cannot starve recovered retries!
+    retrying_rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=ch_ok,
+        room_id=f"!room-{ch_ok.id}:acme.kodera.io",
+        target_event_id="$evt-aging-retry",
+        note="Recovered retry reminder",
+        remind_at=now - timedelta(minutes=10),
+        retry_after=now - timedelta(minutes=2),
+        retry_attempts=1,
+    )
+    newer_rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=ch_ok,
+        room_id=f"!room-{ch_ok.id}:acme.kodera.io",
+        target_event_id="$evt-aging-fresh",
+        note="Newer fresh reminder",
+        remind_at=now - timedelta(seconds=5),
+    )
+    ok_client = FakeMatrixReplayTransport()
+    rem_aged = reminder_dispatcher.dispatch_reminders(
+        organisation_id=org.id, max_jobs=1, matrix_client=ok_client
+    )
+    assert rem_aged == {"fired": 1, "obsoleted": 0, "retryable": 0}
+    retrying_rem.refresh_from_db()
+    newer_rem.refresh_from_db()
+    assert retrying_rem.state == PersonalReminder.State.FIRED
+    assert newer_rem.state == PersonalReminder.State.PENDING
+
+    retrying_sched = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=ch_ok,
+        room_id=f"!room-{ch_ok.id}:acme.kodera.io",
+        author=author,
+        body="Recovered retry scheduled",
+        deliver_at=now - timedelta(minutes=10),
+        retry_after=now - timedelta(minutes=2),
+        retry_attempts=1,
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    newer_sched = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=ch_ok,
+        room_id=f"!room-{ch_ok.id}:acme.kodera.io",
+        author=author,
+        body="Newer fresh scheduled",
+        deliver_at=now - timedelta(seconds=5),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    sched_aged = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=ok_client, organisation_id=org.id, max_jobs=1
+    )
+    assert sched_aged["delivered"] == 1
+    retrying_sched.refresh_from_db()
+    newer_sched.refresh_from_db()
+    assert retrying_sched.state == ScheduledMessage.State.DELIVERED
+    assert newer_sched.state == ScheduledMessage.State.PENDING
+
+    # 2) Poison-pill isolation: unexpected exception on row 1 backs off row 1 and still processes row 2!
+    PersonalReminder.objects.filter(organisation=org).delete()
+    ScheduledMessage.objects.filter(organisation=org).delete()
+
+    class PoisonPillClient:
+        def resolve_channel_room(self, channel_id: Any) -> str:
+            if channel_id == ch_crash.id:
+                raise ValueError("corrupted upstream frame")
+            return f"!room-{channel_id}:acme.kodera.io"
+
+        def send_message(self, *, room_id: str, txn_id: str, content: dict[str, Any]) -> str:
+            return f"$evt-{uuid4().hex[:8]}"
+
+    bad_rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=ch_crash,
+        room_id=f"!room-{ch_crash.id}:acme.kodera.io",
+        target_event_id="$evt-poison-r",
+        note="Poison reminder",
+        remind_at=now - timedelta(minutes=5),
+    )
+    healthy_rem = PersonalReminder.objects.create(
+        organisation=org,
+        membership=author,
+        channel=ch_ok,
+        room_id=f"!room-{ch_ok.id}:acme.kodera.io",
+        target_event_id="$evt-healthy-r",
+        note="Healthy reminder behind poison pill",
+        remind_at=now - timedelta(minutes=1),
+    )
+    rem_poison = reminder_dispatcher.dispatch_reminders(
+        organisation_id=org.id, max_jobs=5, matrix_client=PoisonPillClient()
+    )
+    assert rem_poison == {"fired": 1, "obsoleted": 0, "retryable": 1}
+    bad_rem.refresh_from_db()
+    healthy_rem.refresh_from_db()
+    assert bad_rem.state == PersonalReminder.State.PENDING
+    assert bad_rem.retry_attempts == 1 and bad_rem.retry_after is not None
+    assert healthy_rem.state == PersonalReminder.State.FIRED
+
+    bad_sched = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=ch_crash,
+        room_id=f"!room-{ch_crash.id}:acme.kodera.io",
+        author=author,
+        body="Poison scheduled",
+        deliver_at=now - timedelta(minutes=5),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    healthy_sched = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=ch_ok,
+        room_id=f"!room-{ch_ok.id}:acme.kodera.io",
+        author=author,
+        body="Healthy scheduled behind poison pill",
+        deliver_at=now - timedelta(minutes=1),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+    sched_poison = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=PoisonPillClient(), organisation_id=org.id, max_jobs=5
+    )
+    assert sched_poison["delivered"] == 1 and sched_poison["retryable"] == 1
+    bad_sched.refresh_from_db()
+    healthy_sched.refresh_from_db()
+    assert bad_sched.state == ScheduledMessage.State.PENDING
+    assert bad_sched.retry_attempts == 1 and bad_sched.retry_after is not None
+    assert bad_sched.failure_reason == "unexpected_ValueError"
+    assert healthy_sched.state == ScheduledMessage.State.DELIVERED
+
+
+@pytest.mark.parametrize(
+    "bad_budget",
+    [True, False, 0, 0.0, -1, 300.1, float("nan"), float("inf"), float("-inf"), "10"],
+)
+def test_dispatchers_reject_invalid_python_budget_s(bad_budget: Any) -> None:
+    with pytest.raises(ValueError, match="budget_s"):
+        reminder_dispatcher.dispatch_reminders(budget_s=bad_budget)
+    with pytest.raises(ValueError, match="budget_s"):
+        scheduled_dispatcher.dispatch_scheduled_messages(
+            matrix_client=FakeMatrixReplayTransport(), budget_s=bad_budget
+        )
+
+
+@pytest.mark.parametrize("bad_budget", ["0", "301"])
+def test_dispatch_commands_refuse_out_of_range_budget_s(bad_budget: str) -> None:
+    from django.core.management.base import CommandError
+
+    with pytest.raises(CommandError, match="budget-s must be between 1 and 300"):
+        call_command("dispatch_reminders", "--once", "--budget-s", bad_budget)
+    with pytest.raises(CommandError, match="budget-s must be between 1 and 300"):
+        call_command("dispatch_scheduled_messages", "--once", "--budget-s", bad_budget)

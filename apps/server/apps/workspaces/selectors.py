@@ -378,6 +378,18 @@ def partner_channel_matrix_room_id(*, channel_id: UUID) -> str | None:
     return None if agreement is None else agreement.matrix_room_id
 
 
+def active_partner_agreement_exists(channel_ref: str = "channel_id") -> Any:
+    """Return a Django `Exists` subquery matching rows whose channel has an active partner bridge."""
+    from django.db.models import Exists, OuterRef
+
+    return Exists(
+        PartnerChannelAgreement.objects.filter(
+            Q(channel_id=OuterRef(channel_ref)) | Q(partner_channel_id=OuterRef(channel_ref)),
+            state="active",
+        )
+    )
+
+
 def has_foreign_partner_room_binding(*, channel_id: UUID, room_id: str) -> bool:
     """Return `True` if `room_id` is bound to a `PartnerChannelAgreement` not naming `channel_id`."""
     if not room_id:
@@ -531,6 +543,15 @@ def configured_matrix_directory_client() -> Any | None:
     return None
 
 
+def matrix_directory_resolver_available(client: Any | None) -> bool:
+    """Return True iff `client` can perform authoritative Synapse channel-room lookups."""
+    if client is None or not callable(getattr(client, "resolve_channel_room", None)):
+        return False
+    if isinstance(client, SynapseRoomDirectoryClient) and not client.server_name.strip():
+        return False
+    return True
+
+
 def resolve_authoritative_channel_room(
     *,
     channel_id: UUID,
@@ -541,14 +562,11 @@ def resolve_authoritative_channel_room(
     if partner_room is not None:
         return partner_room
     client = matrix_client if matrix_client is not None else configured_matrix_directory_client()
-    if client is None:
-        return None
-    resolve_fn = getattr(client, "resolve_channel_room", None)
-    if not callable(resolve_fn):
+    if client is None or not matrix_directory_resolver_available(client):
         return None
     if connection.in_atomic_block:
         raise RuntimeError(
             "resolve_authoritative_channel_room must execute outside transaction.atomic()"
         )
-    resolved = resolve_fn(channel_id)
+    resolved = client.resolve_channel_room(channel_id)
     return resolved if isinstance(resolved, str) and resolved else None
