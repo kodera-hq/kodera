@@ -279,6 +279,38 @@ interface OidcSessionStore {
 
     /** Returns the set of canonical issuers currently known to have stored grants. */
     fun storedIssuers(): Set<String>
+
+    /**
+     * Returns canonical issuers whose scoped local retirement did not complete durably across
+     * process restarts. Callers MUST treat every returned issuer as ineligible for restore/switch
+     * until its retirement wipe succeeds or a fresh interactive sign-in replaces it.
+     */
+    fun pendingRetireIssuers(): Set<String> = emptySet()
+
+    /** Durably marks [issuer] as pending scoped retirement across process restarts. */
+    fun markPendingRetireIssuer(issuer: String) {}
+
+    /** Clears the durable pending scoped retirement marker for [issuer]. */
+    fun clearPendingRetireIssuer(issuer: String) {}
+
+    /**
+     * Retries destroying any orphaned Keystore aliases recorded by `<hash>.key-retire` markers
+     * (without touching healthy grants) and removes each marker once its alias is destroyed.
+     * Returns `true` iff no `.key-retire` marker remains.
+     */
+    fun sweepPendingKeyRetires(): Boolean = true
+
+    /**
+     * Returns canonical issuers -> organisation IDs whose scoped Matrix vault retirement failed
+     * and must be retried across process restarts.
+     */
+    fun pendingVaultRetirements(): Map<String, Set<String>> = emptyMap()
+
+    /** Durably records a failed scoped Matrix vault retirement for ([issuer], [organisationId]). Returns true iff persisted durably. */
+    fun markPendingVaultRetirement(issuer: String, organisationId: String): Boolean = true
+
+    /** Clears durable pending Matrix vault retirement markers for [issuer] (or all when null). Returns true iff cleared durably. */
+    fun clearPendingVaultRetirement(issuer: String? = null): Boolean = true
 }
 
 /**
@@ -291,6 +323,8 @@ class InMemoryOidcSessionStore(
 ) : OidcSessionStore {
     private val lock = Any()
     private val grants = LinkedHashMap<String, ByteArray>()
+    private val pendingRetires = LinkedHashSet<String>()
+    private val pendingVaultRetires = LinkedHashMap<String, LinkedHashSet<String>>()
     private var directory = KnownSpaceDirectory()
 
     override fun migrateLegacyIfNeeded() {
@@ -343,12 +377,18 @@ class InMemoryOidcSessionStore(
             val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
             val previousGrant = grants[canonical]?.copyOf()
             val previousDirectory = directory
+            val hadRetire = canonical in pendingRetires
+            val previousVaultOrgs = pendingVaultRetires[canonical]?.toSet()
             save(canonical, data)
             try {
                 setActiveIssuer(canonical)
+                pendingRetires.remove(canonical)
+                pendingVaultRetires.remove(canonical)
             } catch (error: TokenStoreException) {
                 if (previousGrant != null) grants[canonical] = previousGrant else grants.remove(canonical)
                 directory = previousDirectory
+                if (hadRetire) pendingRetires += canonical else pendingRetires.remove(canonical)
+                if (previousVaultOrgs != null) pendingVaultRetires[canonical] = LinkedHashSet(previousVaultOrgs) else pendingVaultRetires.remove(canonical)
                 throw error
             }
         }
@@ -358,6 +398,7 @@ class InMemoryOidcSessionStore(
         synchronized(lock) {
             val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
             grants.remove(canonical)
+            pendingRetires.remove(canonical)
             directory = directory.copy(
                 activeIssuer = directory.activeIssuer?.takeUnless { it == canonical },
                 knownIssuers = directory.knownIssuers - canonical,
@@ -368,6 +409,8 @@ class InMemoryOidcSessionStore(
     override fun wipeAll() {
         synchronized(lock) {
             grants.clear()
+            pendingRetires.clear()
+            pendingVaultRetires.clear()
             directory = KnownSpaceDirectory()
             legacyStore?.wipe()
         }
@@ -426,6 +469,40 @@ class InMemoryOidcSessionStore(
     }
 
     override fun storedIssuers(): Set<String> = synchronized(lock) { grants.keys.toSet() }
+
+    override fun pendingRetireIssuers(): Set<String> = synchronized(lock) { pendingRetires.toSet() }
+
+    override fun markPendingRetireIssuer(issuer: String) {
+        synchronized(lock) {
+            pendingRetires += OidcIssuerKey.canonicalize(issuer, loopback)
+        }
+    }
+
+    override fun clearPendingRetireIssuer(issuer: String) {
+        synchronized(lock) {
+            runCatching { OidcIssuerKey.canonicalize(issuer, loopback) }.getOrNull()?.let { pendingRetires.remove(it) }
+        }
+    }
+
+    override fun pendingVaultRetirements(): Map<String, Set<String>> = synchronized(lock) {
+        pendingVaultRetires.mapValues { it.value.toSet() }
+    }
+
+    override fun markPendingVaultRetirement(issuer: String, organisationId: String): Boolean = synchronized(lock) {
+        if (!TrustPolicy.canonicalNonNilUUID(organisationId)) return@synchronized false
+        val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
+        pendingVaultRetires.getOrPut(canonical) { LinkedHashSet() }.add(organisationId)
+        true
+    }
+
+    override fun clearPendingVaultRetirement(issuer: String?): Boolean = synchronized(lock) {
+        if (issuer == null) {
+            pendingVaultRetires.clear()
+        } else {
+            runCatching { OidcIssuerKey.canonicalize(issuer, loopback) }.getOrNull()?.let { pendingVaultRetires.remove(it) }
+        }
+        true
+    }
 }
 
 /**
@@ -556,6 +633,8 @@ class EncryptedMultiIssuerOidcStore(
             val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
             val target = File(oidcIssuersDirectory, "$hash.bin")
             val pending = File(oidcIssuersDirectory, "$hash.bin.pending")
+            val issuerRetire = File(oidcIssuersDirectory, "$hash.retire")
+            val vaultRetire = File(oidcIssuersDirectory, "$hash.vault-retire")
             // Fail before touching the grant file if known-spaces.bin is transiently unreadable.
             val currentDir = loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
             val previousCiphertext = if (target.isFile) {
@@ -568,7 +647,18 @@ class EncryptedMultiIssuerOidcStore(
                     throw TokenStoreException("unreadable", isTransient = true)
                 }
             } else null
+            val previousIssuerRetireBytes = if (issuerRetire.isFile) {
+                try { issuerRetire.readBytes() } catch (_: IOException) {
+                    throw TokenStoreException("unreadable", isTransient = true)
+                }
+            } else null
+            val previousVaultRetireBytes = if (vaultRetire.isFile) {
+                try { vaultRetire.readBytes() } catch (_: IOException) {
+                    throw TokenStoreException("unreadable", isTransient = true)
+                }
+            } else null
             var directoryWriteAttempted = false
+            var markersClearedAttempted = false
             try {
                 saveCanonicalLocked(canonical, data)
                 val nextActiveOrgId = if (currentDir.activeIssuer == canonical) currentDir.activeOrganisationId else null
@@ -579,11 +669,40 @@ class EncryptedMultiIssuerOidcStore(
                 )
                 directoryWriteAttempted = true
                 saveKnownSpacesLocked(nextDir)
+                // Only clear pending retirement markers AFTER grant + directory activation commit!
+                markersClearedAttempted = true
+                var deletedMarker = false
+                if (issuerRetire.exists()) {
+                    if (!deleteFileStrict(issuerRetire)) {
+                        throw TokenStoreException("pending retirement marker stuck", isTransient = true)
+                    }
+                    deletedMarker = true
+                }
+                if (vaultRetire.exists()) {
+                    if (!deleteFileStrict(vaultRetire)) {
+                        throw TokenStoreException("pending vault retirement marker stuck", isTransient = true)
+                    }
+                    deletedMarker = true
+                }
+                if (deletedMarker && oidcIssuersDirectory.exists()) {
+                    try { syncDir(oidcIssuersDirectory) } catch (_: IOException) {
+                        throw TokenStoreException("unwritable", isTransient = true)
+                    }
+                }
             } catch (error: TokenStoreException) {
-                // Roll back BOTH the grant file (including post-rename fsync/permission failures!)
-                // and known-spaces.bin so a failed sign-in never replaces Identity 1 or leaves a
-                // brand-new issuer eligible for switch/restore. Surface unconfirmed rollbacks explicitly!
+                // Roll back the grant file, known-spaces.bin, and any pre-existing retirement
+                // markers so a failed sign-in never replaces Identity 1 or erases a pending fence!
                 var rollbackConfirmed = true
+                if (markersClearedAttempted) {
+                    if (previousIssuerRetireBytes != null && !issuerRetire.isFile) {
+                        try { writeRawAtomicLocked(issuerRetire, previousIssuerRetireBytes) }
+                        catch (_: TokenStoreException) { rollbackConfirmed = false }
+                    }
+                    if (previousVaultRetireBytes != null && !vaultRetire.isFile) {
+                        try { writeRawAtomicLocked(vaultRetire, previousVaultRetireBytes) }
+                        catch (_: TokenStoreException) { rollbackConfirmed = false }
+                    }
+                }
                 if (previousCiphertext != null) {
                     try {
                         writeRawAtomicLocked(target, previousCiphertext)
@@ -651,7 +770,14 @@ class EncryptedMultiIssuerOidcStore(
             val file = File(oidcIssuersDirectory, "$hash.bin")
             val pending = File(oidcIssuersDirectory, "$hash.bin.pending")
             val keyRetire = File(oidcIssuersDirectory, "$hash.key-retire")
+            val issuerRetire = File(oidcIssuersDirectory, "$hash.retire")
             var ok = true
+            // Persist a durable scoped retirement fence BEFORE any destructive step so a crash
+            // mid-wipe cannot resurrect the retiring issuer on cold restart.
+            val hadExistingState = file.exists() || pending.exists() || keyRetire.exists() || issuerRetire.exists()
+            if (hadExistingState && !recordIssuerRetireMarkerLocked(issuerRetire, canonical)) {
+                ok = false
+            }
             // Attempt key destruction first so retained ciphertext is unreadable even if unlink fails.
             val keyDestroyed = try {
                 issuerKeys(hash).destroy()
@@ -675,9 +801,6 @@ class EncryptedMultiIssuerOidcStore(
             if (keyDestroyed) {
                 if (!runCatching { !keyRetire.exists() || keyRetire.delete() }.getOrDefault(false)) ok = false
             }
-            if (oidcIssuersDirectory.exists()) {
-                try { syncDir(oidcIssuersDirectory) } catch (_: Exception) { ok = false }
-            }
             val currentDir = try {
                 loadKnownSpacesLocked(allowCorruptFallback = true, propagateTransient = true)
             } catch (_: TokenStoreException) {
@@ -692,6 +815,14 @@ class EncryptedMultiIssuerOidcStore(
                 if (nextDir != currentDir) {
                     try { saveKnownSpacesLocked(nextDir) } catch (_: TokenStoreException) { ok = false }
                 }
+            }
+            if (ok) {
+                if (!runCatching { !issuerRetire.exists() || issuerRetire.delete() }.getOrDefault(false)) ok = false
+                if (oidcIssuersDirectory.exists()) {
+                    try { syncDir(oidcIssuersDirectory) } catch (_: Exception) { ok = false }
+                }
+            } else if (!issuerRetire.isFile) {
+                recordIssuerRetireMarkerLocked(issuerRetire, canonical)
             }
             if (!ok) throw TokenStoreException("not removed", isTransient = true)
         }
@@ -727,7 +858,9 @@ class EncryptedMultiIssuerOidcStore(
             for (entry in existingFiles) {
                 val stem = entry.name
                     .removeSuffix(".pending")
+                    .removeSuffix(".vault-retire")
                     .removeSuffix(".key-retire")
+                    .removeSuffix(".retire")
                     .removeSuffix(".bin")
                 if (OidcIssuerKey.isValidHashHex(stem)) keyHashes += stem
             }
@@ -751,7 +884,9 @@ class EncryptedMultiIssuerOidcStore(
             for (entry in existingFiles) {
                 val stem = entry.name
                     .removeSuffix(".pending")
+                    .removeSuffix(".vault-retire")
                     .removeSuffix(".key-retire")
+                    .removeSuffix(".retire")
                     .removeSuffix(".bin")
                 if (stem in failedKeyHashes) {
                     // Retain the .key-retire marker (or the .bin when durable marker persistence
@@ -893,8 +1028,212 @@ class EncryptedMultiIssuerOidcStore(
     private fun issuerFileForCanonical(canonical: String): File =
         File(oidcIssuersDirectory, "${OidcIssuerKey.sha256Hex(canonical, loopback)}.bin")
 
+    override fun pendingRetireIssuers(): Set<String> = synchronized(lock) {
+        if (!oidcIssuersDirectory.exists()) return@synchronized emptySet()
+        val files = try { oidcIssuersDirectory.listFiles() } catch (_: Exception) { null }
+            ?: throw TokenStoreException("unreadable retirement directory", isTransient = true)
+        val result = LinkedHashSet<String>()
+        for (entry in files) {
+            if (!entry.isFile || !entry.name.endsWith(".retire")) continue
+            val stem = entry.name.removeSuffix(".retire")
+            if (!OidcIssuerKey.isValidHashHex(stem)) continue
+            val raw = try {
+                entry.readText(Charsets.UTF_8).trim()
+            } catch (_: IOException) {
+                throw TokenStoreException("unreadable retirement marker", isTransient = true)
+            } catch (_: SecurityException) {
+                throw TokenStoreException("unreadable retirement marker", isTransient = true)
+            }
+            val canonical = runCatching { OidcIssuerKey.canonicalize(raw, loopback) }.getOrNull() ?: continue
+            if (OidcIssuerKey.sha256Hex(canonical, loopback) == stem) {
+                result += canonical
+            }
+        }
+        result
+    }
+
+    override fun markPendingRetireIssuer(issuer: String) {
+        synchronized(lock) {
+            val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
+            val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
+            recordIssuerRetireMarkerLocked(File(oidcIssuersDirectory, "$hash.retire"), canonical)
+        }
+    }
+
+    override fun clearPendingRetireIssuer(issuer: String) {
+        synchronized(lock) {
+            val canonical = runCatching { OidcIssuerKey.canonicalize(issuer, loopback) }.getOrNull() ?: return
+            val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
+            val marker = File(oidcIssuersDirectory, "$hash.retire")
+            if (marker.exists()) {
+                deleteFileStrict(marker)
+                if (oidcIssuersDirectory.exists()) runCatching { syncDir(oidcIssuersDirectory) }
+            }
+        }
+    }
+
+    override fun sweepPendingKeyRetires(): Boolean = synchronized(lock) {
+        if (!oidcIssuersDirectory.exists()) return@synchronized true
+        val files = try { oidcIssuersDirectory.listFiles() } catch (_: Exception) { null } ?: return@synchronized false
+        var allClean = true
+        var deletedAny = false
+        for (entry in files) {
+            if (!entry.isFile || !entry.name.endsWith(".key-retire")) continue
+            val stem = entry.name.removeSuffix(".key-retire")
+            if (!OidcIssuerKey.isValidHashHex(stem)) continue
+            val bin = File(oidcIssuersDirectory, "$stem.bin")
+            val retireMarker = File(oidcIssuersDirectory, "$stem.retire")
+            // Only destroy a key alias when its grant file is absent or the issuer is retiring;
+            // report false whenever a .key-retire marker still remains on disk.
+            if (bin.isFile && !retireMarker.isFile) {
+                allClean = false
+                continue
+            }
+            val destroyed = try {
+                issuerKeys(stem).destroy()
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (destroyed) {
+                if (deleteFileStrict(entry)) {
+                    deletedAny = true
+                } else {
+                    allClean = false
+                }
+            } else {
+                allClean = false
+            }
+        }
+        if (deletedAny && oidcIssuersDirectory.exists()) {
+            try { syncDir(oidcIssuersDirectory) } catch (_: Exception) { allClean = false }
+        }
+        allClean
+    }
+
+    override fun pendingVaultRetirements(): Map<String, Set<String>> = synchronized(lock) {
+        if (!oidcIssuersDirectory.exists()) return@synchronized emptyMap()
+        val files = try { oidcIssuersDirectory.listFiles() } catch (_: Exception) { null }
+            ?: throw TokenStoreException("unreadable retirement directory", isTransient = true)
+        val result = LinkedHashMap<String, Set<String>>()
+        for (entry in files) {
+            if (!entry.isFile || !entry.name.endsWith(".vault-retire")) continue
+            val stem = entry.name.removeSuffix(".vault-retire")
+            if (!OidcIssuerKey.isValidHashHex(stem)) continue
+            val parsed = parseVaultRetireMarkerLocked(entry, stem, propagateIoErrors = true) ?: continue
+            result[parsed.first] = parsed.second
+        }
+        result
+    }
+
+    override fun markPendingVaultRetirement(issuer: String, organisationId: String): Boolean = synchronized(lock) {
+        if (!TrustPolicy.canonicalNonNilUUID(organisationId)) return@synchronized false
+        val canonical = OidcIssuerKey.canonicalize(issuer, loopback)
+        val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
+        val marker = File(oidcIssuersDirectory, "$hash.vault-retire")
+        val existingOrgs = if (marker.isFile) parseVaultRetireMarkerLocked(marker, hash)?.second.orEmpty() else emptySet()
+        val nextOrgs = (existingOrgs + organisationId).sorted().take(MAX_KNOWN_SPACES)
+        val payload = JsonObject().apply {
+            addProperty("issuer", canonical)
+            val arr = JsonArray()
+            nextOrgs.forEach(arr::add)
+            add("orgs", arr)
+        }.toString().toByteArray(Charsets.UTF_8)
+        try {
+            writeRawAtomicLocked(marker, payload)
+            true
+        } catch (_: TokenStoreException) {
+            false
+        }
+    }
+
+    override fun clearPendingVaultRetirement(issuer: String?): Boolean = synchronized(lock) {
+        if (issuer == null) {
+            if (!oidcIssuersDirectory.exists()) return@synchronized true
+            val files = try { oidcIssuersDirectory.listFiles() } catch (_: Exception) { null } ?: return@synchronized false
+            var ok = true
+            var deletedAny = false
+            for (entry in files) {
+                if (entry.isFile && entry.name.endsWith(".vault-retire")) {
+                    if (deleteFileStrict(entry)) deletedAny = true else ok = false
+                }
+            }
+            if (deletedAny && oidcIssuersDirectory.exists()) {
+                try { syncDir(oidcIssuersDirectory) } catch (_: Exception) { ok = false }
+            }
+            ok
+        } else {
+            val canonical = runCatching { OidcIssuerKey.canonicalize(issuer, loopback) }.getOrNull() ?: return@synchronized true
+            val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
+            val marker = File(oidcIssuersDirectory, "$hash.vault-retire")
+            if (!marker.exists()) return@synchronized true
+            if (!deleteFileStrict(marker)) return@synchronized false
+            if (oidcIssuersDirectory.exists()) {
+                try { syncDir(oidcIssuersDirectory) } catch (_: Exception) { return@synchronized false }
+            }
+            true
+        }
+    }
+
+    private fun recordIssuerRetireMarkerLocked(marker: File, canonical: String): Boolean = try {
+        writeRawAtomicLocked(marker, canonical.toByteArray(Charsets.UTF_8))
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun parseVaultRetireMarkerLocked(
+        marker: File,
+        expectedHash: String,
+        propagateIoErrors: Boolean = false,
+    ): Pair<String, Set<String>>? {
+        val bytes = try {
+            marker.readBytes()
+        } catch (_: IOException) {
+            if (propagateIoErrors) throw TokenStoreException("unreadable vault retirement marker", isTransient = true)
+            return null
+        } catch (_: SecurityException) {
+            if (propagateIoErrors) throw TokenStoreException("unreadable vault retirement marker", isTransient = true)
+            return null
+        }
+        return try {
+            val obj = StrictJson.parse(bytes, byteLimit = MAX_BYTES).objectValue()
+            if (obj.keys != setOf("issuer", "orgs")) null
+            else {
+                val canonical = OidcIssuerKey.canonicalize(obj.getValue("issuer").stringValue(), loopback)
+                if (OidcIssuerKey.sha256Hex(canonical, loopback) != expectedHash) null
+                else {
+                    val orgs = obj.getValue("orgs").arrayValue()
+                        .take(MAX_KNOWN_SPACES)
+                        .mapNotNull { runCatching { it.stringValue() }.getOrNull() }
+                        .filter { TrustPolicy.canonicalNonNilUUID(it) }
+                        .toSet()
+                    if (orgs.isEmpty()) null else canonical to orgs
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun saveCanonicalLocked(canonical: String, data: ByteArray) {
         val hash = OidcIssuerKey.sha256Hex(canonical, loopback)
+        val keyRetire = File(oidcIssuersDirectory, "$hash.key-retire")
+        if (keyRetire.isFile) {
+            try {
+                issuerKeys(hash).destroy()
+            } catch (_: Exception) {
+                throw TokenStoreException("pending key retirement blocked save", isTransient = true)
+            }
+            if (!deleteFileStrict(keyRetire)) {
+                throw TokenStoreException("pending key retirement marker stuck", isTransient = true)
+            }
+            if (oidcIssuersDirectory.exists()) {
+                try { syncDir(oidcIssuersDirectory) } catch (_: IOException) {
+                    throw TokenStoreException("unwritable", isTransient = true)
+                }
+            }
+        }
         val target = File(oidcIssuersDirectory, "$hash.bin")
         sealFileAtomicLocked(target, issuerKeys(hash), issuerAad(canonical), data)
     }

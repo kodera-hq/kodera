@@ -608,7 +608,7 @@ final class MultiIssuerTokenStoreTests: XCTestCase {
     }
 
     func testRollbackUnconfirmedWithBrokenDirectoryStillPersistsIndependentRetirementFenceAcrossRelaunch() async throws {
-        // Codex P1-01: When `saveAndActivate` fails directory write AND rollback fails (`.rollbackUnconfirmed`),
+        // When `saveAndActivate` fails directory write AND rollback fails (`.rollbackUnconfirmed`),
         // the independent `pendingRetireAccount` Keychain slot MUST durably fence the orphaned issuer across
         // relaunches even while the directory item remains broken/unwritable!
         let harness = ScriptedKeychainHarness()
@@ -648,7 +648,7 @@ final class MultiIssuerTokenStoreTests: XCTestCase {
         XCTAssertFalse(multi.loadPendingRetireIssuers().contains(Self.acmeIssuer))
         XCTAssertTrue(multi.hasStoredGrant(issuer: Self.communityIssuer))
 
-        // Opus P2 #5: OwnerBoundAccessTokenProvider.signOut() in multi-issuer mode only retires its own issuer!
+        // OwnerBoundAccessTokenProvider.signOut() in multi-issuer mode only retires its own issuer!
         _ = try await service2.signIn(issuer: Self.acmeIssuer)
         let acmeOwner = try XCTUnwrap(service2.currentOwnerGenerationSnapshot())
         let boundAcme = OwnerBoundAccessTokenProvider(service: service2, owner: acmeOwner, issuer: Self.acmeIssuer)

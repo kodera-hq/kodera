@@ -73,6 +73,8 @@ class KoderaSignInService private constructor(
      * sibling issuer activating. Guarded by [lock].
      */
     private val pendingRetireIssuers = LinkedHashSet<String>()
+    /** Subset of [pendingRetireIssuers] whose local wipe failed in THIS process (as opposed to cold-seeded markers). Guarded by [lock]. */
+    private val inProcessPendingRetireIssuers = LinkedHashSet<String>()
     /**
      * Pending active-pointer rollback `(previousActiveIssuer, previousActiveOrgId)` recorded when
      * `setActiveIssuer(target)` fails and immediate rollback also fails transiently. Kept strictly
@@ -230,6 +232,11 @@ class KoderaSignInService private constructor(
                 // overtaken sign-out waiting for a refresh on the same issuer is finished first.
                 overtakeSameIssuerSignOutIfNeeded(admitted.issuer)?.send()
                 synchronized(lock) {
+                    try {
+                        syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = true)
+                    } catch (_: TokenStoreException) {
+                        throw SignInException(SignInFailure.STORAGE)
+                    }
                     retryPendingRetireIssuersLocked(multi)
                     if (globalRetirementGeneration.get() != startedGlobalRetirement) {
                         throw SignInException(SignInFailure.CANCELLED)
@@ -268,6 +275,11 @@ class KoderaSignInService private constructor(
                         if (globalRetirementGeneration.get() != startedGlobalRetirement) {
                             throw SignInException(SignInFailure.CANCELLED)
                         }
+                        try {
+                            syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = true)
+                        } catch (_: TokenStoreException) {
+                            return@synchronized null
+                        }
                         retryPendingRetireIssuersLocked(multi)
                         if (globalRetirementGeneration.get() != startedGlobalRetirement) {
                             throw SignInException(SignInFailure.CANCELLED)
@@ -278,9 +290,9 @@ class KoderaSignInService private constructor(
                         fun rollbackRacedMultiWriteLocked() {
                             try {
                                 multi.wipe(admitted.issuer)
-                                if (admittedCanonical != null) pendingRetireIssuers.remove(admittedCanonical)
+                                if (admittedCanonical != null) clearPendingRetireIssuerLocked(multi, admittedCanonical)
                             } catch (_: TokenStoreException) {
-                                if (admittedCanonical != null) pendingRetireIssuers += admittedCanonical
+                                if (admittedCanonical != null) markPendingRetireIssuerLocked(multi, admittedCanonical)
                             }
                         }
                         try {
@@ -317,7 +329,7 @@ class KoderaSignInService private constructor(
                             candidateOwner
                         } catch (error: TokenStoreException) {
                             if (error.rollbackUnconfirmed && admittedCanonical != null) {
-                                pendingRetireIssuers += admittedCanonical
+                                markPendingRetireIssuerLocked(multi, admittedCanonical)
                             }
                             // Do not disturb any already-held sibling issuer on storage error.
                             null
@@ -432,15 +444,45 @@ class KoderaSignInService private constructor(
 
     override fun restoreAcceptedForSignOut(): AcceptedOwner? = synchronized(lock) { restoreLocked(strictRead = true) }
 
+    /** Callers hold [lock]. Seeds durable per-issuer retirement markers and optionally sweeps pending key-retire markers. */
+    private fun syncPendingRetireIssuersFromStoreLocked(multi: OidcSessionStore, sweepKeyRetires: Boolean = true) {
+        val activeCanonical = canonicalIssuerOrNull(admitted?.issuer)
+        val isActiveLive = acceptedOwner?.isRetired == false
+        val persisted = multi.pendingRetireIssuers()
+        for (issuer in persisted) {
+            val canon = canonicalIssuerOrNull(issuer) ?: continue
+            if (isActiveLive && canon == activeCanonical) continue
+            pendingRetireIssuers += canon
+        }
+        if (sweepKeyRetires) {
+            runCatching { multi.sweepPendingKeyRetires() }
+        }
+    }
+
+    /** Callers hold [lock]. Records [canonical] as pending scoped retirement in memory and durably in [multi]. */
+    private fun markPendingRetireIssuerLocked(multi: OidcSessionStore, canonical: String) {
+        pendingRetireIssuers += canonical
+        inProcessPendingRetireIssuers += canonical
+        runCatching { multi.markPendingRetireIssuer(canonical) }
+    }
+
+    /** Callers hold [lock]. Clears [canonical] from pending scoped retirement in memory and durably in [multi]. */
+    private fun clearPendingRetireIssuerLocked(multi: OidcSessionStore, canonical: String) {
+        pendingRetireIssuers.remove(canonical)
+        inProcessPendingRetireIssuers.remove(canonical)
+        runCatching { multi.clearPendingRetireIssuer(canonical) }
+    }
+
     /** Callers hold [lock]. Retries wiping every issuer whose earlier local wipe failed. */
     private fun retryPendingRetireIssuersLocked(multi: OidcSessionStore) {
         if (pendingRetireIssuers.isEmpty()) return
         for (pendingIssuer in pendingRetireIssuers.toList()) {
             try {
                 multi.wipe(pendingIssuer)
-                pendingRetireIssuers.remove(pendingIssuer)
+                clearPendingRetireIssuerLocked(multi, pendingIssuer)
             } catch (_: TokenStoreException) {
                 // Retain in pendingRetireIssuers so it remains ineligible until wipe succeeds.
+                runCatching { multi.markPendingRetireIssuer(pendingIssuer) }
             }
         }
     }
@@ -466,11 +508,13 @@ class KoderaSignInService private constructor(
                 if (wipedAll) {
                     leftover = false
                     pendingRetireIssuers.clear()
+                    inProcessPendingRetireIssuers.clear()
                     pendingPointerReconcile = null
                 }
                 return null
             }
-            val hadPendingBeforeRetry = pendingRetireIssuers.isNotEmpty()
+            val hadInProcessPendingBeforeRetry = inProcessPendingRetireIssuers.isNotEmpty()
+            syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = true)
             retryPendingRetireIssuersLocked(multi)
             retryPendingPointerReconcileLocked(multi)
             acceptedOwner?.let { return it }
@@ -492,10 +536,10 @@ class KoderaSignInService private constructor(
                 val canon = canonicalIssuerOrNull(it)
                 canon != null && canon !in pendingRetireIssuers && multi.hasStoredGrant(it)
             }
-            // If a failed wipe just retried cleanly on the previously active issuer and cleared it,
+            // If an in-process failed wipe just retried cleanly on the previously active issuer,
             // return null on that cleanup pass when no explicit active issuer remains, preserving
-            // leftover-retry semantics while keeping any still-pending issuers strictly ineligible.
-            if (activeCandidate == null && hadPendingBeforeRetry && !strictRead) {
+            // leftover-retry semantics. Cold-seeded disk retirements fall through to healthy siblings.
+            if (activeCandidate == null && hadInProcessPendingBeforeRetry && !strictRead) {
                 return null
             }
             val candidateIssuer = activeCandidate
@@ -575,6 +619,12 @@ class KoderaSignInService private constructor(
             if (signingIn || globalRetirementGeneration.get() != startedGlobalRetirement || !shouldCommit()) {
                 return IssuerSwitchOutcome.ReauthRequired
             }
+            try {
+                syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = false)
+            } catch (error: TokenStoreException) {
+                return if (error.isTransient) IssuerSwitchOutcome.TransientStorageFailure
+                else IssuerSwitchOutcome.ReauthRequired
+            }
             if (targetCanonical in pendingRetireIssuers) {
                 // Only retry pending retirements if directory snapshot is healthy (ZERO mutations on transient outage).
                 val check = try {
@@ -627,6 +677,12 @@ class KoderaSignInService private constructor(
                 }
                 if (acceptedOwner !== originalOwner || generation != originalGeneration) {
                     return@synchronized IssuerSwitchOutcome.ReauthRequired
+                }
+                try {
+                    syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = false)
+                } catch (error: TokenStoreException) {
+                    return@synchronized if (error.isTransient) IssuerSwitchOutcome.TransientStorageFailure
+                    else IssuerSwitchOutcome.ReauthRequired
                 }
                 if (targetCanonical in pendingRetireIssuers) {
                     return@synchronized IssuerSwitchOutcome.ReauthRequired
@@ -756,6 +812,11 @@ class KoderaSignInService private constructor(
         if (multi != null) {
             val canonical = canonicalIssuerOrNull(issuer) ?: return false
             synchronized(lock) {
+                try {
+                    syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = false)
+                } catch (_: TokenStoreException) {
+                    return false
+                }
                 if (canonical in pendingRetireIssuers) return false
             }
             return multi.hasStoredGrant(canonical)
@@ -769,7 +830,14 @@ class KoderaSignInService private constructor(
     override fun storedIssuers(): Set<String> {
         val multi = multiIssuerStore
         if (multi != null) {
-            val pending = synchronized(lock) { pendingRetireIssuers.toSet() }
+            val pending = synchronized(lock) {
+                try {
+                    syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = false)
+                } catch (_: TokenStoreException) {
+                    return emptySet()
+                }
+                pendingRetireIssuers.toSet()
+            }
             return multi.storedIssuers().filterNotTo(LinkedHashSet()) { it in pending }
         }
         return synchronized(lock) {
@@ -802,10 +870,10 @@ class KoderaSignInService private constructor(
                     admitted = null
                     try {
                         multi.wipe(targetCanonical)
-                        pendingRetireIssuers.remove(targetCanonical)
+                        clearPendingRetireIssuerLocked(multi, targetCanonical)
                     } catch (_: TokenStoreException) {
                         wiped = false
-                        pendingRetireIssuers += targetCanonical
+                        markPendingRetireIssuerLocked(multi, targetCanonical)
                     }
                     prev
                 } else {
@@ -817,10 +885,10 @@ class KoderaSignInService private constructor(
                     } else null
                     try {
                         multi.wipe(targetCanonical)
-                        pendingRetireIssuers.remove(targetCanonical)
+                        clearPendingRetireIssuerLocked(multi, targetCanonical)
                     } catch (_: TokenStoreException) {
                         wiped = false
-                        pendingRetireIssuers += targetCanonical
+                        markPendingRetireIssuerLocked(multi, targetCanonical)
                     }
                     prev
                 }
@@ -835,19 +903,25 @@ class KoderaSignInService private constructor(
         val targetCanonical = canonicalIssuerOrNull(issuer) ?: return true
         return refreshing.withLock {
             synchronized(lock) {
+                try {
+                    syncPendingRetireIssuersFromStoreLocked(multi, sweepKeyRetires = true)
+                } catch (_: TokenStoreException) {
+                    return@synchronized false
+                }
                 if (targetCanonical !in pendingRetireIssuers) {
                     // Already cleaned up or replaced by a fresh reauthenticated grant: NEVER wipe live grant!
                     return@synchronized true
                 }
                 if (canonicalIssuerOrNull(admitted?.issuer) == targetCanonical && acceptedOwner?.isRetired == false) {
-                    pendingRetireIssuers.remove(targetCanonical)
+                    clearPendingRetireIssuerLocked(multi, targetCanonical)
                     return@synchronized true
                 }
                 try {
                     multi.wipe(targetCanonical)
-                    pendingRetireIssuers.remove(targetCanonical)
+                    clearPendingRetireIssuerLocked(multi, targetCanonical)
                     true
                 } catch (_: TokenStoreException) {
+                    markPendingRetireIssuerLocked(multi, targetCanonical)
                     false
                 }
             }
@@ -893,11 +967,12 @@ class KoderaSignInService private constructor(
                 if (wipeAllOk) {
                     leftover = false
                     pendingRetireIssuers.clear()
+                    inProcessPendingRetireIssuers.clear()
                     pendingPointerReconcile = null
                 } else {
                     leftover = true
-                    activeCanonical?.let { pendingRetireIssuers += it }
-                    pendingRetireIssuers.addAll(storedIssuers)
+                    activeCanonical?.let { markPendingRetireIssuerLocked(multi, it) }
+                    for (stored in storedIssuers) markPendingRetireIssuerLocked(multi, stored)
                 }
             }
         } finally { if (waited) refreshing.unlock() }
@@ -980,9 +1055,9 @@ class KoderaSignInService private constructor(
                 if (multi != null) {
                     try {
                         multi.wipe(fresh.grant.issuer)
-                        if (currentCanon != null) pendingRetireIssuers.remove(currentCanon)
+                        if (currentCanon != null) clearPendingRetireIssuerLocked(multi, currentCanon)
                     } catch (_: TokenStoreException) {
-                        if (currentCanon != null) pendingRetireIssuers += currentCanon
+                        if (currentCanon != null) markPendingRetireIssuerLocked(multi, currentCanon)
                     }
                 } else {
                     try { checkNotNull(store).wipe() } catch (_: TokenStoreException) { leftover = true }
@@ -1075,6 +1150,7 @@ class KoderaSignInService private constructor(
         if (multi != null) multi.wipeAll() else checkNotNull(store).wipe()
         leftover = false
         pendingRetireIssuers.clear()
+        inProcessPendingRetireIssuers.clear()
         pendingPointerReconcile = null
     }
 
@@ -1172,12 +1248,12 @@ class KoderaSignInService private constructor(
             if (!storedCopyWiped && endingCanonical != null) {
                 try {
                     multi.wipe(endingCanonical)
-                    pendingRetireIssuers.remove(endingCanonical)
+                    clearPendingRetireIssuerLocked(multi, endingCanonical)
                 } catch (_: TokenStoreException) {
-                    pendingRetireIssuers += endingCanonical
+                    markPendingRetireIssuerLocked(multi, endingCanonical)
                 }
             } else if (storedCopyWiped && endingCanonical != null) {
-                pendingRetireIssuers.remove(endingCanonical)
+                clearPendingRetireIssuerLocked(multi, endingCanonical)
             }
         } else {
             leftover = !storedCopyWiped && try {

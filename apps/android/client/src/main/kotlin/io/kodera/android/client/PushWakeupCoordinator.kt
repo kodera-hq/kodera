@@ -11,7 +11,8 @@ enum class InboxNotificationKind(val wireValue: String) {
     MENTION("mention"),
     INVITATION("invitation"),
     MODERATION("moderation"),
-    DOCUMENT("document");
+    DOCUMENT("document"),
+    REMINDER("reminder");
 
     companion object {
         fun fromWire(raw: String): InboxNotificationKind? =
@@ -242,11 +243,11 @@ class PushWakeupCoordinator(private val requester: CoreRequester) {
                 val obj = (entry as? JsonValue.ObjectValue)?.fields
                     ?: throw PushWakeupException(PushWakeupError.PROTOCOL_VIOLATION)
                 val id = (obj["id"] as? JsonValue.StringValue)?.value
-                val kind = (obj["kind"] as? JsonValue.StringValue)?.value?.let(InboxNotificationKind::fromWire)
+                val rawKind = (obj["kind"] as? JsonValue.StringValue)?.value
                 val resourceId = (obj["resourceId"] as? JsonValue.StringValue)?.value
                 val createdAt = (obj["createdAt"] as? JsonValue.StringValue)?.value
                 if (id == null || !TrustPolicy.canonicalNonNilUUID(id) ||
-                    kind == null || resourceId == null || !TrustPolicy.canonicalNonNilUUID(resourceId) ||
+                    rawKind.isNullOrEmpty() || resourceId == null || !TrustPolicy.canonicalNonNilUUID(resourceId) ||
                     createdAt.isNullOrEmpty()
                 ) {
                     throw PushWakeupException(PushWakeupError.PROTOCOL_VIOLATION)
@@ -259,6 +260,8 @@ class PushWakeupCoordinator(private val requester: CoreRequester) {
                     }
                     else -> throw PushWakeupException(PushWakeupError.PROTOCOL_VIOLATION)
                 }
+                // Validate the entire item before skipping a future kind, matching CoreNotificationsClient.
+                val kind = InboxNotificationKind.fromWire(rawKind) ?: continue
                 items.add(InboxNotificationItem(id, kind, resourceId, createdAt, readAt))
             }
             return InboxNotificationPage(items, hasMore, nextCursor)

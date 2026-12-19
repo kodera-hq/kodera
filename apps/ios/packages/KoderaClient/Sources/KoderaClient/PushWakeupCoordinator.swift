@@ -6,6 +6,7 @@ public enum InboxNotificationKind: String, Equatable, Sendable {
     case invitation
     case moderation
     case document
+    case reminder
 }
 
 public struct InboxNotificationItem: Equatable, Identifiable, Sendable {
@@ -260,7 +261,7 @@ public actor PushWakeupCoordinator {
                   let id = obj["id"]?.string,
                   TrustPolicy.canonicalNonNilUUID(id),
                   let rawKind = obj["kind"]?.string,
-                  let kind = InboxNotificationKind(rawValue: rawKind),
+                  !rawKind.isEmpty,
                   let resourceId = obj["resourceId"]?.string,
                   TrustPolicy.canonicalNonNilUUID(resourceId),
                   let createdAt = obj["createdAt"]?.string,
@@ -279,6 +280,8 @@ public actor PushWakeupCoordinator {
             } else {
                 readAt = nil
             }
+            // Validate the entire item before skipping a future kind, matching CoreNotificationsClient.
+            guard let kind = InboxNotificationKind(rawValue: rawKind) else { continue }
             items.append(InboxNotificationItem(
                 id: id,
                 kind: kind,

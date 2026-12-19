@@ -795,7 +795,7 @@ public final class VoiceCallSession: VoiceCallObservable {
             // If another teardown (e.g. Leave or account boundary) superseded this room switch,
             // do NOT advance generation or resurrect a connection to the new target!
             guard outcome.owned, !Task.isCancelled else { return }
-            // Codex P1-05: Require complete verified teardown (camera + media + CallKit) before
+            // Require complete verified teardown (camera + media + CallKit) before
             // allowing a replacement join to a new voice channel!
             guard outcome.allVerified && !hasUnresolvedTeardownFailure else {
                 phase = .ended

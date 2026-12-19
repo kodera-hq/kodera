@@ -917,7 +917,7 @@ final class AppSessionModel: ObservableObject {
             }
         }
         if failed, service.supportsMultiIssuer {
-            // Codex P0-01: Never escalate a single issuer's cold-resume wipe failure into `FirstLaunch.requireWipe`
+            // Never escalate a single issuer's cold-resume wipe failure into `FirstLaunch.requireWipe`
             // (which wipes all unrelated issuers on next launch). Scope cleanup strictly to the failed issuer(s).
             let servicePending = await service.pendingRetireIssuersSnapshot()
             if !servicePending.isEmpty {
@@ -1311,7 +1311,7 @@ final class AppSessionModel: ObservableObject {
             temporary = false
         } else {
             // A background-only launch may restore a grant without entering an unopened workspace,
-            // sharing the exact same retirement-aware prerequisite as foreground `start()` (Codex P1-02).
+            // sharing the exact same retirement-aware prerequisite as foreground `start()`.
             guard includeSelected, phase == .restoring, canRunBackgroundRefresh,
                   defaults.bool(forKey: AppSessionModel.vaultInstalledDefaultsKey),
                   defaults.bool(forKey: FirstLaunch.markerKey), !vaultUnwiped,
@@ -2279,7 +2279,7 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
-    /// Centralized completion reset for global sign-out and cold recovery (Codex P1-07).
+    /// Centralized completion reset for global sign-out and cold recovery.
     func finalizeGlobalRetirementSuccess() {
         clearGlobalRetirementMarker()
         pendingFailedIssuerOidcCleanups.removeAll()
@@ -2448,7 +2448,7 @@ final class AppSessionModel: ObservableObject {
             // `siblingCandidates` is empty so unrelated issuers' Keychain grants & vaults are NEVER wiped!
             if let service, service.supportsMultiIssuer {
                 guard let canonical = canonicalIssuerKey(issuer) else {
-                    // Opus P2 #6: Never fall back to global `signOut()` if issuer canonicalization fails.
+                    // Never fall back to global `signOut()` if issuer canonicalization fails.
                     workspaceSignOutNotice = "session.workspace_sign_out_retry"
                     return
                 }

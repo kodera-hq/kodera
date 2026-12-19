@@ -612,13 +612,13 @@ final class MultiSpaceSessionTests: XCTestCase {
         )
         XCTAssertNil(model.core)
         XCTAssertNil(model.vaultIssuer)
-        XCTAssertTrue(model.canSignIn, "P1-02 violation: channels loader stayed blocked after scoped sign-out!")
+        XCTAssertTrue(model.canSignIn, "Channels loader must not stay blocked after scoped sign-out")
 
         await model.stopForTeardown()
     }
 
     func testSignInAdditionalSpaceRunsLeaveCallGuardBeforeAuthorizing() async throws {
-        // Opus P1-1: Verified call teardown MUST run BEFORE `service.signIn(...)`. If teardown fails,
+        // Verified call teardown MUST run BEFORE `service.signIn(...)`. If teardown fails,
         // `backend.authorize` must NEVER be invoked!
         final class AuthCallCounter: @unchecked Sendable {
             private let lock = NSLock()
@@ -650,7 +650,7 @@ final class MultiSpaceSessionTests: XCTestCase {
         model.signInAdditionalSpace(issuer: Self.acmeIssuer, organisationId: Self.acmeOrgId, organisationSlug: "acme-sa")
         try await waitUntil { !model.isAddingSpace }
 
-        XCTAssertEqual(authCounter.count, 0, "Opus P1-1 violation: service.signIn ran despite failed voice teardown!")
+        XCTAssertEqual(authCounter.count, 0, "service.signIn must not run when verified voice teardown fails")
         XCTAssertTrue(model.voiceCallTeardownUnresolved)
         XCTAssertEqual(model.addSpaceNoticeKey, "voice.error_unavailable")
         if case let .signedIn(session) = model.phase {
@@ -663,7 +663,7 @@ final class MultiSpaceSessionTests: XCTestCase {
     }
 
     func testCallKitEndTransactionFailureLatchesAndClearsOnVerifiedStop() async throws {
-        // Codex P1-08 + Opus P2 #9: CallKit end-transaction failure must latch `voiceCallTeardownUnresolved`,
+        // CallKit end-transaction failure must latch `voiceCallTeardownUnresolved`,
         // block space switch & `enterVoiceChannel()`, and clear ONLY upon a subsequent verified clean stop!
         @MainActor
         final class ScriptedCallBridge: VoiceCallSystemBridge {
@@ -795,7 +795,7 @@ final class MultiSpaceSessionTests: XCTestCase {
             XCTFail("Must not switch issuer when CallKit end transaction failed")
         }
 
-        // Codex P1-05: A subsequent space switch tap while `voiceCallTeardownUnresolved == true` MUST
+        // A subsequent space switch tap while `voiceCallTeardownUnresolved == true` MUST
         // STILL be intercepted by LeaveCallGuard (never silently bypassing the unresolved latch!),
         // AND joining a replacement voice channel B MUST be blocked fail-closed while channel A's
         // CallKit UUID remains unresolved!
@@ -827,7 +827,7 @@ final class MultiSpaceSessionTests: XCTestCase {
     }
 
     func testRecoverGlobalRetirementResetsInMemoryVaultUnwiped() async throws {
-        // Codex P1-07: Cold recovery of GlobalRetirementMarker must clear in-memory `vaultUnwiped`
+        // Cold recovery of GlobalRetirementMarker must clear in-memory `vaultUnwiped`
         // alongside persisted defaults so `signOutFinishing` is false afterward.
         let suiteName = "GlobalRetireRecovery-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -866,7 +866,7 @@ final class MultiSpaceSessionTests: XCTestCase {
 
         await model.start()
         XCTAssertEqual(model.phase, .signedOut)
-        XCTAssertFalse(model.signOutFinishing, "Codex P1-07: recoverGlobalRetirement must clear in-memory vaultUnwiped")
+        XCTAssertFalse(model.signOutFinishing, "recoverGlobalRetirement must clear in-memory vaultUnwiped")
         XCTAssertFalse(defaults.bool(forKey: AppSessionModel.vaultUnwipedDefaultsKey))
         XCTAssertFalse(store.hasAnyStoredGrant())
 
@@ -874,7 +874,7 @@ final class MultiSpaceSessionTests: XCTestCase {
     }
 
     func testColdResumeWipeFailureInMultiIssuerDoesNotSetFirstLaunchRequireWipe() async throws {
-        // Codex P0-01: When cold `resume()` refresh is refused on one issuer and its local wipe fails
+        // When cold `resume()` refresh is refused on one issuer and its local wipe fails
         // (`SessionNotWiped`), multi-issuer mode MUST NOT call `FirstLaunch.requireWipe` (which would
         // wipe unrelated sibling issuers on next launch!).
         final class FailingWipeStore: TokenStore, @unchecked Sendable {
@@ -972,7 +972,7 @@ final class MultiSpaceSessionTests: XCTestCase {
         XCTAssertEqual(model.noticeKey, "session.not_wiped")
         XCTAssertTrue(
             defaults.bool(forKey: FirstLaunch.markerKey),
-            "Codex P0-01 violation: cold resume wipe failure cleared FirstLaunch.markerKey in multi-issuer mode!"
+            "Cold resume wipe failure must not clear FirstLaunch.markerKey in multi-issuer mode"
         )
         XCTAssertTrue(model.pendingFailedIssuerOidcCleanups.contains(Self.communityIssuer))
         XCTAssertTrue(multi.hasStoredGrant(issuer: Self.acmeIssuer), "Unrelated acme issuer grant must stay intact")
@@ -981,7 +981,7 @@ final class MultiSpaceSessionTests: XCTestCase {
     }
 
     func testBackgroundRefreshRefusesToRestoreWhileGlobalRetirementPending() async throws {
-        // Codex P1-02: Background refresh shares the exact same retirement-aware prerequisite as
+        // Background refresh shares the exact same retirement-aware prerequisite as
         // foreground startup — refuses to restore/run whenever GlobalRetirementMarker is persisted.
         let suiteName = "BgRefreshP102-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -1035,7 +1035,7 @@ final class MultiSpaceSessionTests: XCTestCase {
     }
 
     func testSerializedSpaceSwitchReconcilesAndDrainsQueuedTapWithoutSplitBrain() async throws {
-        // Codex P1-03: Rapid back-to-back rail taps serialize and reconcile committed service switches
+        // Rapid back-to-back rail taps serialize and reconcile committed service switches
         // cleanly so AppSessionModel.phase and KoderaSignInService active issuer stay in lockstep.
         let (model, service, issuerStore, _, cleanup) = try makeHarness()
         defer { cleanup() }

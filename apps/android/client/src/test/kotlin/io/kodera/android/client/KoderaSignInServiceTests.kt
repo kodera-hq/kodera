@@ -1547,4 +1547,45 @@ class KoderaSignInServiceTests {
         }
     }
 
+    @Test fun coldRestartRefusesRetiredIssuerWithDurablePendingRetireMarkerAndPreservesSibling() {
+        val issuerB = issuer.substringBefore("/realms/") + "/realms/beta-sa"
+        val backing = InMemoryOidcSessionStore()
+        var failWipeIssuerA = true
+        val flakyStore = object : OidcSessionStore by backing {
+            override fun wipe(issuer: String) {
+                if (failWipeIssuerA && OidcIssuerKey.canonicalize(issuer) == OidcIssuerKey.canonicalize(this@KoderaSignInServiceTests.issuer)) {
+                    backing.markPendingRetireIssuer(issuer)
+                    throw TokenStoreException("wipe refused", isTransient = true)
+                }
+                backing.wipe(issuer)
+            }
+        }
+        val backend = FakeBackend { StoredGrant(issuerB, "grant-beta-sa", "sub-beta-sa") }
+        val service1 = KoderaSignInService(configuration(), flakyStore, backend)
+        service1.signIn(issuerB)
+        backend.authorizeResult = { StoredGrant(issuer, "grant-acme-sa", "sub-acme-sa") }
+        service1.signIn(issuer)
+        assertFalse("Scoped signOutIssuer reports failure when wipe throws", service1.signOutIssuer(issuer))
+        assertTrue("Durable pending-retire marker recorded", issuer in backing.pendingRetireIssuers())
+
+        // Cold restart (brand-new KoderaSignInService): issuer A MUST remain fenced while wipe still fails.
+        val service2 = KoderaSignInService(configuration(), flakyStore, backend)
+        assertFalse("Cold restart must not report retired issuer as having stored grant", service2.hasStoredGrant(issuer))
+        assertFalse("Cold restart must exclude retired issuer from storedIssuers()", issuer in service2.storedIssuers())
+        assertEquals(IssuerSwitchOutcome.ReauthRequired, service2.switchIssuerResult(issuer) { true })
+        assertTrue("Healthy sibling issuer B remains available", service2.hasStoredGrant(issuerB))
+
+        // Once wipe recovers, cold restart sweeps and deletes issuer A AND restores healthy sibling issuer B
+        // even if read-only hasStoredGrant() ran before restoreAccepted()!
+        failWipeIssuerA = false
+        val service3 = KoderaSignInService(configuration(), flakyStore, backend)
+        assertFalse(service3.hasStoredGrant(issuer))
+        val restored = service3.restoreAccepted()
+        assertNotNull("Cold restore must fall through to healthy sibling after clearing cold-seeded retirement", restored)
+        assertEquals(issuerB, restored?.session?.issuer)
+        assertTrue(backing.pendingRetireIssuers().isEmpty())
+        assertNull(backing.load(issuer))
+        assertNotNull(backing.load(issuerB))
+    }
+
 }

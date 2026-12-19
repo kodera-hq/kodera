@@ -1247,4 +1247,63 @@ class MatrixRoomAndWakeupTests {
             tempVaultDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun pushWakeupInboxAcceptsReminderAndSkipsUnknownFutureKinds() {
+        val validBody = """
+            {
+              "data": [
+                {
+                  "id": "01935800-0000-7000-8000-000000000411",
+                  "kind": "reminder",
+                  "resourceId": "$channelId",
+                  "createdAt": "2026-12-18T10:00:00Z",
+                  "readAt": null
+                },
+                {
+                  "id": "01935800-0000-7000-8000-000000000412",
+                  "kind": "future_kind_v2",
+                  "resourceId": "$channelId",
+                  "createdAt": "2026-12-18T10:01:00Z",
+                  "readAt": null
+                }
+              ],
+              "has_more": false,
+              "next_cursor": null
+            }
+        """.trimIndent()
+        val malformedFutureBody = """
+            {
+              "data": [
+                {
+                  "id": "01935800-0000-7000-8000-000000000413",
+                  "kind": "future_kind_v2",
+                  "resourceId": "not-a-uuid",
+                  "createdAt": "2026-12-18T10:02:00Z",
+                  "readAt": null
+                }
+              ],
+              "has_more": false,
+              "next_cursor": null
+            }
+        """.trimIndent()
+        var currentBody = validBody
+        WireFixture(reply = { _ ->
+            WireReply(status = 200, body = currentBody.toByteArray(Charsets.UTF_8))
+        }).use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val coordinator = PushWakeupCoordinator(requester)
+                val page = coordinator.fetchNotificationInbox(limit = 20)
+                assertEquals(1, page.items.size)
+                assertEquals(InboxNotificationKind.REMINDER, page.items.first().kind)
+                assertEquals("01935800-0000-7000-8000-000000000411", page.items.first().id)
+
+                currentBody = malformedFutureBody
+                val err = assertThrows(PushWakeupException::class.java) {
+                    coordinator.fetchNotificationInbox(limit = 20)
+                }
+                assertEquals(PushWakeupError.PROTOCOL_VIOLATION, err.reason)
+            }
+        }
+    }
 }

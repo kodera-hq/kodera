@@ -160,7 +160,7 @@ public struct OwnerBoundAccessTokenProvider: AccessTokenProvider, Sendable {
     }
 
     public func signOut() async throws(SessionNotWiped) {
-        // Opus P2 #5: In multi-issuer mode, NEVER trigger global wipe-all via an owner-scoped token provider.
+        // In multi-issuer mode, NEVER trigger global wipe-all via an owner-scoped token provider.
         if service.supportsMultiIssuer {
             guard let issuer else { throw SessionNotWiped() }
             guard await service.signOutIssuer(issuer) else { throw SessionNotWiped() }

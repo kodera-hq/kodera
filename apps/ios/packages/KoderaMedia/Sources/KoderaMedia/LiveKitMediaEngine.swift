@@ -567,7 +567,7 @@ public final class LiveKitMediaEngine: VoiceMediaEngine {
         }
     }
 
-    /// Codex P1-04: Real verified teardown for `LeaveCallGuard` and account boundaries.
+    /// Verified teardown for `LeaveCallGuard` and account boundaries.
     /// Awaits LiveKit room disconnect, local microphone shutdown, audio engine availability
     /// reconciliation, and camera cleanup (including handles retired by `.roomMoved`),
     /// returning `false` if any component fails or throws.
