@@ -737,38 +737,65 @@ class SessionController internal constructor(
                 }
             }
             val retriedVaultSucceeded = ArrayList<String>()
+            val newFailedOidcIssuers = ArrayList<String>()
             var vaultRetryComplete = true
             val vault = rustSessionVault
-            val persistedPendingVaultIssuers = runCatching {
-                svc?.oidcStore?.pendingVaultRetirements().orEmpty().keys
-            }.getOrDefault(emptySet())
-            for ((failedIssuer, orgIds) in failedVaultEntries) {
-                val activeLiveCanon = svc?.captureAcceptedOwner()?.takeUnless { it.isRetired }
-                    ?.session?.issuer?.let(::canonicalIssuerOf)
-                // saveAndActivate() atomically deletes `<hash>.vault-retire` on every fresh
-                // interactive sign-in. Skip wiping if this issuer is currently active OR has a
-                // live stored grant whose durable `.vault-retire` marker was already cleared by
-                // re-authentication. If the durable `.vault-retire` marker is STILL present on
-                // a non-active issuer (e.g., crash between pre-revocation mark and signOutIssuer),
-                // proceed with vault retirement!
-                val reauthenticatedLive = activeLiveCanon == failedIssuer ||
-                    (svc?.hasStoredGrant(failedIssuer) == true && failedIssuer !in persistedPendingVaultIssuers)
-                if (reauthenticatedLive) {
-                    val cleared = runCatching { svc?.oidcStore?.clearPendingVaultRetirement(failedIssuer) != false }.getOrDefault(false)
-                    if (cleared) retriedVaultSucceeded += failedIssuer else vaultRetryComplete = false
-                    continue
+            val storeProbe: Set<String>? = if (failedVaultEntries.isEmpty()) {
+                emptySet()
+            } else {
+                try {
+                    val store = svc?.oidcStore
+                    if (store != null) {
+                        // Probe BOTH retirement marker stores fail-closed: on any transient I/O
+                        // outage, defer the entire destructive vault-retry loop rather than wiping
+                        // a potentially re-authenticated issuer or deleting an outstanding marker.
+                        store.pendingRetireIssuers()
+                        store.pendingVaultRetirements().keys
+                    } else {
+                        emptySet()
+                    }
+                } catch (_: TokenStoreException) {
+                    null
                 }
-                val wiped = if (vault != null) {
-                    runCatching {
-                        vault.retireAndWipe(failedIssuer, orgIds, synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
-                        true
-                    }.getOrDefault(false)
-                } else true
-                if (wiped) {
-                    val cleared = runCatching { svc?.oidcStore?.clearPendingVaultRetirement(failedIssuer) != false }.getOrDefault(false)
-                    if (cleared) retriedVaultSucceeded += failedIssuer else vaultRetryComplete = false
-                } else {
-                    vaultRetryComplete = false
+            }
+            if (storeProbe == null) {
+                vaultRetryComplete = false
+            } else {
+                for ((failedIssuer, orgIds) in failedVaultEntries) {
+                    val activeLiveCanon = svc?.captureAcceptedOwner()?.takeUnless { it.isRetired }
+                        ?.session?.issuer?.let(::canonicalIssuerOf)
+                    // saveAndActivate() atomically deletes `<hash>.vault-retire` on every fresh
+                    // interactive sign-in. Protect an issuer ONLY when its durable `.vault-retire`
+                    // marker is absent; if the marker is still present on disk (e.g., crash between
+                    // pre-revocation mark and signOutIssuer), proceed with vault retirement AND
+                    // finish OIDC revocation!
+                    val markerStillOnDisk = failedIssuer in storeProbe
+                    val reauthenticatedLive = !markerStillOnDisk &&
+                        (activeLiveCanon == failedIssuer || svc?.hasStoredGrant(failedIssuer) == true)
+                    if (reauthenticatedLive) {
+                        val cleared = runCatching { svc?.oidcStore?.clearPendingVaultRetirement(failedIssuer) != false }.getOrDefault(false)
+                        if (cleared) retriedVaultSucceeded += failedIssuer else vaultRetryComplete = false
+                        continue
+                    }
+                    val wiped = if (vault != null) {
+                        runCatching {
+                            vault.retireAndWipe(failedIssuer, orgIds, synchronized(vaultStateLock) { storedVaultDeviceIdLocked() }) {}
+                            true
+                        }.getOrDefault(false)
+                    } else true
+                    if (wiped) {
+                        if (markerStillOnDisk && (activeLiveCanon == failedIssuer || svc?.hasStoredGrant(failedIssuer) == true)) {
+                            // Interrupted dedicated sign-out crashed before signOutIssuer() finished.
+                            if (svc?.signOutIssuer(failedIssuer) == false) {
+                                newFailedOidcIssuers += failedIssuer
+                                oidcRetryComplete = false
+                            }
+                        }
+                        val cleared = runCatching { svc?.oidcStore?.clearPendingVaultRetirement(failedIssuer) != false }.getOrDefault(false)
+                        if (cleared) retriedVaultSucceeded += failedIssuer else vaultRetryComplete = false
+                    } else {
+                        vaultRetryComplete = false
+                    }
                 }
             }
             val replayComplete = (if (signOutIntents != null || signedOut) {
@@ -779,6 +806,7 @@ class SessionController internal constructor(
                 signOutRetryRunning = false
                 if (closed || fullSignOutRunning) return@execute
                 pendingFailedIssuerOidcCleanups.removeAll(retriedOidcSucceeded)
+                pendingFailedIssuerOidcCleanups.addAll(newFailedOidcIssuers)
                 for (cleanedVaultIssuer in retriedVaultSucceeded) {
                     pendingFailedIssuerVaultCleanups.remove(cleanedVaultIssuer)
                 }
@@ -1025,6 +1053,21 @@ class SessionController internal constructor(
     private var voiceCallTeardownTimeout: Timer? = null
     internal var voiceCallTeardownTimeoutMillis: Long = 10_000L
     private val issuerLoopback get() = deployment.signIn?.loopback ?: DevelopmentBuild.loopback
+    /**
+     * Conservative sibling-grant check for destructive push/device-ID teardown: if reading durable
+     * retirement markers fails transiently, assume siblings may still exist rather than unregistering
+     * the shared push transport or clearing the shared push device ID.
+     */
+    private fun hasSiblingGrantsConservatively(svc: SignInService?, endedCanonical: String?): Boolean {
+        if (svc == null) return false
+        val store = svc.oidcStore
+        if (store != null) {
+            val markersReadable = runCatching { store.pendingRetireIssuers(); true }.getOrDefault(false)
+            if (!markersReadable) return true
+        }
+        return svc.storedIssuers().any { it != endedCanonical }
+    }
+
     private fun canonicalIssuerOf(raw: String): String? =
         runCatching { OidcIssuerKey.canonicalize(raw, issuerLoopback) }.getOrNull()
 
@@ -1977,9 +2020,32 @@ class SessionController internal constructor(
             space.copy(needsReauth = !owner.hasStoredGrant(space.issuer))
         }.orEmpty()
         val hydratedTombstones = restoredDirectory?.signedOutSpaceKeys.orEmpty()
-        val persistedPendingOidc = runCatching { owner.oidcStore?.pendingRetireIssuers().orEmpty() }.getOrDefault(emptySet())
-        val persistedPendingVault = runCatching { owner.oidcStore?.pendingVaultRetirements().orEmpty() }.getOrDefault(emptyMap())
-        val complete = recovery?.complete ?: replaySignOuts(session, grantDefinitelyAbsent = true, fence = fence)
+        val persistedPendingOidc: Set<String>
+        val persistedPendingVault: Map<String, Set<String>>
+        try {
+            persistedPendingOidc = owner.oidcStore?.pendingRetireIssuers().orEmpty()
+            persistedPendingVault = owner.oidcStore?.pendingVaultRetirements().orEmpty()
+        } catch (_: TokenStoreException) {
+            main.execute {
+                if (closed || phase != SessionPhase.Restoring) return@execute
+                started = false
+                phase = SessionPhase.SignedOut
+                notice = R.string.session_not_wiped
+                publishSignOutFinishing(false)
+                finishBackgroundMaintenance()
+            }
+            return
+        }
+        // If cold restore handed back an issuer whose dedicated sign-out crashed right between
+        // writing `.vault-retire` and calling `signOutIssuer()`, do NOT enter it (which would
+        // repopulate its vault via Matrix exchange): finish vault retirement & OIDC sign-out first!
+        val restoredSessionCanon = session?.session?.issuer?.let(::canonicalIssuerOf)
+        val effectiveSession = if (restoredSessionCanon != null && restoredSessionCanon in persistedPendingVault) {
+            null
+        } else {
+            session
+        }
+        val complete = recovery?.complete ?: replaySignOuts(effectiveSession, grantDefinitelyAbsent = true, fence = fence)
         main.execute {
             if (closed || phase != SessionPhase.Restoring) return@execute
             if (persistedPendingOidc.isNotEmpty()) {
@@ -1990,7 +2056,7 @@ class SessionController internal constructor(
             }
             if (hasPendingFailedIssuerCleanups()) {
                 notice = R.string.session_not_wiped
-                if (session != null) workspaceSignOutNotice = R.string.session_not_wiped
+                if (effectiveSession != null) workspaceSignOutNotice = R.string.session_not_wiped
             }
             if (directoryReadFailedTransiently) {
                 // Never flatten tombstones or allow automatic /me selection to resurrect a retired
@@ -2008,8 +2074,8 @@ class SessionController internal constructor(
                     knownSpaces = orderKnownSpaces(hydratedSpaces)
                 }
             }
-            if (session != null && restoredDirectory != null && preferredOrganisationId == null) {
-                val restoredCanonical = canonicalIssuerOf(session.session.issuer)
+            if (effectiveSession != null && restoredDirectory != null && preferredOrganisationId == null) {
+                val restoredCanonical = canonicalIssuerOf(effectiveSession.session.issuer)
                 val restoredOrgId = restoredDirectory.activeOrganisationId
                 if (restoredCanonical != null && restoredDirectory.activeIssuer == restoredCanonical &&
                     restoredOrgId != null && "$restoredCanonical|$restoredOrgId" !in signedOutSpaceKeys
@@ -2019,8 +2085,13 @@ class SessionController internal constructor(
                 }
             }
             publishSignOutFinishing(complete)
-            if (session == null) { phase = SessionPhase.SignedOut; finishBackgroundMaintenance() }
-            else if (!enter(session, refreshFirst = true) && !closed && phase == SessionPhase.Restoring) leaveEndedSession()
+            if (effectiveSession == null) {
+                phase = SessionPhase.SignedOut
+                if (restoredSessionCanon != null && restoredSessionCanon in persistedPendingVault) {
+                    retrySignOuts()
+                }
+                finishBackgroundMaintenance()
+            } else if (!enter(effectiveSession, refreshFirst = true) && !closed && phase == SessionPhase.Restoring) leaveEndedSession()
         }
     }
 
@@ -3724,7 +3795,7 @@ class SessionController internal constructor(
             val vaultWipeFuture = CompletableFuture<Boolean>()
             workers.execute {
                 runCatching { matrixToClose?.close() }
-                val hasSiblingGrants = svc.storedIssuers().any { it != endedCanonical }
+                val hasSiblingGrants = hasSiblingGrantsConservatively(svc, endedCanonical)
                 runCatching {
                     executePushTeardownOnWorker(
                         captured = capturedPushTeardown,
@@ -3862,8 +3933,9 @@ class SessionController internal constructor(
         ) {
             workers.execute {
                 runCatching { matrixToClose?.close() }
-                // Preserve shared push device ID when healthy sibling issuers remain stored.
-                val hasSiblingGrants = multiIssuer && svc?.storedIssuers().orEmpty().any { it != endedCanonical }
+                // Preserve shared push device ID when healthy sibling issuers remain stored
+                // (or conservatively when retirement markers are transiently unreadable).
+                val hasSiblingGrants = multiIssuer && hasSiblingGrantsConservatively(svc, endedCanonical)
                 val pushClean = runCatching {
                     executePushTeardownOnWorker(
                         captured = capturedPushTeardown,

@@ -1112,13 +1112,15 @@ class EncryptedMultiIssuerOidcStore(
     }
 
     override fun pendingVaultRetirements(): Map<String, Set<String>> = synchronized(lock) {
+        if (!oidcIssuersDirectory.exists()) return@synchronized emptyMap()
+        val files = try { oidcIssuersDirectory.listFiles() } catch (_: Exception) { null }
+            ?: throw TokenStoreException("unreadable retirement directory", isTransient = true)
         val result = LinkedHashMap<String, Set<String>>()
-        val files = try { oidcIssuersDirectory.listFiles() } catch (_: Exception) { null } ?: return@synchronized result
         for (entry in files) {
             if (!entry.isFile || !entry.name.endsWith(".vault-retire")) continue
             val stem = entry.name.removeSuffix(".vault-retire")
             if (!OidcIssuerKey.isValidHashHex(stem)) continue
-            val parsed = parseVaultRetireMarkerLocked(entry, stem) ?: continue
+            val parsed = parseVaultRetireMarkerLocked(entry, stem, propagateIoErrors = true) ?: continue
             result[parsed.first] = parsed.second
         }
         result
@@ -1180,24 +1182,38 @@ class EncryptedMultiIssuerOidcStore(
         false
     }
 
-    private fun parseVaultRetireMarkerLocked(marker: File, expectedHash: String): Pair<String, Set<String>>? = try {
-        val bytes = marker.readBytes()
-        val obj = StrictJson.parse(bytes, byteLimit = MAX_BYTES).objectValue()
-        if (obj.keys != setOf("issuer", "orgs")) null
-        else {
-            val canonical = OidcIssuerKey.canonicalize(obj.getValue("issuer").stringValue(), loopback)
-            if (OidcIssuerKey.sha256Hex(canonical, loopback) != expectedHash) null
-            else {
-                val orgs = obj.getValue("orgs").arrayValue()
-                    .take(MAX_KNOWN_SPACES)
-                    .mapNotNull { runCatching { it.stringValue() }.getOrNull() }
-                    .filter { TrustPolicy.canonicalNonNilUUID(it) }
-                    .toSet()
-                if (orgs.isEmpty()) null else canonical to orgs
-            }
+    private fun parseVaultRetireMarkerLocked(
+        marker: File,
+        expectedHash: String,
+        propagateIoErrors: Boolean = false,
+    ): Pair<String, Set<String>>? {
+        val bytes = try {
+            marker.readBytes()
+        } catch (_: IOException) {
+            if (propagateIoErrors) throw TokenStoreException("unreadable vault retirement marker", isTransient = true)
+            return null
+        } catch (_: SecurityException) {
+            if (propagateIoErrors) throw TokenStoreException("unreadable vault retirement marker", isTransient = true)
+            return null
         }
-    } catch (_: Exception) {
-        null
+        return try {
+            val obj = StrictJson.parse(bytes, byteLimit = MAX_BYTES).objectValue()
+            if (obj.keys != setOf("issuer", "orgs")) null
+            else {
+                val canonical = OidcIssuerKey.canonicalize(obj.getValue("issuer").stringValue(), loopback)
+                if (OidcIssuerKey.sha256Hex(canonical, loopback) != expectedHash) null
+                else {
+                    val orgs = obj.getValue("orgs").arrayValue()
+                        .take(MAX_KNOWN_SPACES)
+                        .mapNotNull { runCatching { it.stringValue() }.getOrNull() }
+                        .filter { TrustPolicy.canonicalNonNilUUID(it) }
+                        .toSet()
+                    if (orgs.isEmpty()) null else canonical to orgs
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun saveCanonicalLocked(canonical: String, data: ByteArray) {
