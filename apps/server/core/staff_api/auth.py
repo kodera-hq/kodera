@@ -114,7 +114,12 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-_JWKS_OPENER = urllib.request.build_opener(NoRedirectHandler)
+def _build_jwks_opener() -> urllib.request.OpenerDirector:
+    """Build a no-redirect, no-ambient-proxy opener for staff JWKS fetches."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler)
+
+
+_JWKS_OPENER = _build_jwks_opener()
 
 
 def register_test_jwks(jwks_url: str, jwks_payload: dict[str, Any]) -> None:

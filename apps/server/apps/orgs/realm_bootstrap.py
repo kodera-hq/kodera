@@ -419,6 +419,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _build_bootstrap_opener() -> urllib.request.OpenerDirector:
+    """Build a no-redirect, no-ambient-proxy opener for Keycloak bootstrap reads."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
 def fetch_document(url: str, request_id: str) -> dict[str, Any]:
     """GET one public JSON document, with no credential, no redirect and no cache: `https` only,
     or `http` on a loopback issuer of a profile that admits one (config.environment). Anything
@@ -438,7 +443,7 @@ def fetch_document(url: str, request_id: str) -> dict[str, Any]:
             "X-Request-Id": request_id,
         },
     )
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = _build_bootstrap_opener()
     try:
         with opener.open(request, timeout=FETCH_TIMEOUT_S) as response:
             if response.status != 200:

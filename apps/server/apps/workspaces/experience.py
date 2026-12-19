@@ -567,7 +567,7 @@ def list_scheduled_messages(
     if channel_id is not None:
         qs = qs.filter(channel_id=channel_id)
     if not include_terminal:
-        qs = qs.filter(state__in=("pending", "in_flight", "refused_policy"))
+        qs = qs.filter(state__in=("pending", "in_flight"))
     rows = qs.order_by("deliver_at", "id")[:200]
     return {"items": [_scheduled_wire(row) for row in rows]}
 

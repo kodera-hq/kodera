@@ -647,7 +647,7 @@ def _visible_ids(
     if mention_rows or reminder_rows:
         from apps.workspaces.channel_access import may_view, resolve_channels
         from apps.workspaces.selectors import (
-            is_designated_confidential_channel,
+            confidential_channel_ids_in_workspace,
             workspace_id_for,
         )
 
@@ -680,19 +680,27 @@ def _visible_ids(
                 )
             }
             allowed.update(row.id for row in mention_rows if row.resource_id in viewable_channels)
+            confidential_channels: set[UUID] = set()
+            if reminder_channel_ids:
+                if apps.is_installed("apps.e2ee"):
+                    from apps.e2ee.services import confidential_channel_ids_for_workspace
+
+                    confidential_channels = confidential_channel_ids_for_workspace(
+                        workspace_id=workspace_id,
+                        organisation_id=principal.organisation_id,
+                    )
+                else:
+                    confidential_channels = confidential_channel_ids_in_workspace(
+                        workspace_id=workspace_id
+                    )
             for row in reminder_rows:
                 reminder = reminders_by_id.get(row.resource_id)
-                if reminder is None:
+                if reminder is None or reminder.channel_id is None:
                     continue
-                if reminder.channel_id is not None:
-                    if (
-                        reminder.channel_id in viewable_channels
-                        and not is_designated_confidential_channel(
-                            workspace_id=workspace_id, channel_id=reminder.channel_id
-                        )
-                    ):
-                        allowed.add(row.id)
-                elif reminder.room_id:
+                if (
+                    reminder.channel_id in viewable_channels
+                    and reminder.channel_id not in confidential_channels
+                ):
                     allowed.add(row.id)
 
     if document_rows and apps.is_installed("apps.docs"):
