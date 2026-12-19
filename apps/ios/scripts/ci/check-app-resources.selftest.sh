@@ -2185,7 +2185,91 @@ fresh; edit_plist Info.plist 'd.pop("KoderaAppIdentifierPrefix", None)'
 expect_refusal "App/Info.plist missing KoderaAppIdentifierPrefix" 1 \
   "Info.plist must declare KoderaAppIdentifierPrefix = \$(AppIdentifierPrefix)"
 
+# ── D-G3 near-limit warning band (< 250,000 B remaining) ───────────────────
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework" "$release_app/PlugIns/KoderaNotificationService.appex"
+python3 - "$release_app" <<'PY'
+import pathlib, plistlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+arm64_hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C)
+# 18,300,000 + 200,000 + 1,411,528 = 19,911,528 B (88,472 B remaining < 250,000 B warning threshold)
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(arm64_hdr + b"\0" * 18_299_992)
+ext = app / "PlugIns/KoderaNotificationService.appex"
+(ext / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "KoderaNotificationService"}))
+(ext / "KoderaNotificationService").write_bytes(arm64_hdr + b"\0" * 199_992)
+PY
+cases=$((cases + 1))
+set +e
+warn_out="$(python3 "$check" "$work" --release-app "$release_app" 2>&1)"
+warn_rc=$?
+set -e
+[ "$warn_rc" -eq 0 ] || fail "D-G3 near-limit warning exited $warn_rc: $warn_out"
+printf '%s\n' "$warn_out" | grep -q '::warning::D-G3 release binary headroom is below 250,000 B' \
+  || fail "D-G3 near-limit warning missing ::warning::: $warn_out"
+warn_count="$(printf '%s\n' "$warn_out" | grep -c '^::warning::D-G3 ' || true)"
+[ "$warn_count" -eq 1 ] || fail "D-G3 near-limit expected 1 warning, got $warn_count: $warn_out"
+printf '%s\n' "$warn_out" | grep -q 'remaining=88,472 B' \
+  || fail "D-G3 near-limit summary missing exact remaining=88,472 B: $warn_out"
+printf '%s\n' "$warn_out" | grep -qxF 'app resources are complete and match their pins' \
+  || fail "D-G3 near-limit missing clean footer: $warn_out"
+echo "  ok  D-G3 near-limit emits ::warning:: and still exits 0"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework" "$release_app/PlugIns/KoderaNotificationService.appex"
+python3 - "$release_app" <<'PY'
+import pathlib, plistlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+arm64_hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C)
+# Exact 250,000 B headroom boundary: 18,138,472 + 200,000 + 1,411,528 = 19,750,000 B -> 0 warnings
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(arm64_hdr + b"\0" * 18_138_464)
+ext = app / "PlugIns/KoderaNotificationService.appex"
+(ext / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "KoderaNotificationService"}))
+(ext / "KoderaNotificationService").write_bytes(arm64_hdr + b"\0" * 199_992)
+PY
+cases=$((cases + 1))
+set +e
+boundary_out="$(python3 "$check" "$work" --release-app "$release_app" 2>&1)"
+boundary_rc=$?
+set -e
+[ "$boundary_rc" -eq 0 ] || fail "D-G3 exact 250,000 B boundary exited $boundary_rc: $boundary_out"
+if printf '%s\n' "$boundary_out" | grep -q '::warning::D-G3'; then
+  fail "D-G3 exact 250,000 B boundary must not emit ::warning::: $boundary_out"
+fi
+printf '%s\n' "$boundary_out" | grep -q 'remaining=250,000 B' \
+  || fail "D-G3 exact boundary summary missing remaining=250,000 B: $boundary_out"
+printf '%s\n' "$boundary_out" | grep -qxF 'app resources are complete and match their pins' \
+  || fail "D-G3 exact boundary missing clean footer: $boundary_out"
+echo "  ok  D-G3 exact 250,000 B boundary emits no ::warning::"
+
+fresh
+fresh_release
+mkdir -p "$release_app/Frameworks/LiveKitWebRTC.framework" "$release_app/PlugIns/KoderaNotificationService.appex"
+python3 - "$release_app" <<'PY'
+import pathlib, plistlib, struct, sys
+app = pathlib.Path(sys.argv[1])
+arm64_hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x0100000C)
+# 16,000,000 + 200,000 + 1,411,528 = 17,611,528 B (2,388,472 B remaining >= 250,000 B)
+(app / "Frameworks/LiveKitWebRTC.framework/LiveKitWebRTC").write_bytes(arm64_hdr + b"\0" * 15_999_992)
+ext = app / "PlugIns/KoderaNotificationService.appex"
+(ext / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "KoderaNotificationService"}))
+(ext / "KoderaNotificationService").write_bytes(arm64_hdr + b"\0" * 199_992)
+PY
+cases=$((cases + 1))
+set +e
+ok_out="$(python3 "$check" "$work" --release-app "$release_app" 2>&1)"
+ok_rc=$?
+set -e
+[ "$ok_rc" -eq 0 ] || fail "D-G3 comfortable headroom exited $ok_rc: $ok_out"
+if printf '%s\n' "$ok_out" | grep -q '::warning::D-G3'; then
+  fail "D-G3 comfortable headroom must not emit ::warning::: $ok_out"
+fi
+printf '%s\n' "$ok_out" | grep -qxF 'app resources are complete and match their pins' \
+  || fail "D-G3 comfortable headroom missing clean footer: $ok_out"
+echo "  ok  D-G3 comfortable headroom emits no ::warning::"
+
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=311
+expected_cases=314
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"
