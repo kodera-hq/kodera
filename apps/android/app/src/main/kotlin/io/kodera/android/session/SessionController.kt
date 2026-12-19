@@ -783,14 +783,16 @@ class SessionController internal constructor(
                             true
                         }.getOrDefault(false)
                     } else true
-                    if (wiped) {
-                        if (markerStillOnDisk && (activeLiveCanon == failedIssuer || svc?.hasStoredGrant(failedIssuer) == true)) {
-                            // Interrupted dedicated sign-out crashed before signOutIssuer() finished.
-                            if (svc?.signOutIssuer(failedIssuer) == false) {
-                                newFailedOidcIssuers += failedIssuer
-                                oidcRetryComplete = false
-                            }
-                        }
+                    val oidcRetired = if (markerStillOnDisk) {
+                        // Interrupted dedicated sign-out may have crashed before signOutIssuer()
+                        // ran; always finish OIDC revocation independently of vault retry outcome.
+                        if (svc?.signOutIssuer(failedIssuer) == false) {
+                            newFailedOidcIssuers += failedIssuer
+                            oidcRetryComplete = false
+                            false
+                        } else true
+                    } else true
+                    if (wiped && oidcRetired) {
                         val cleared = runCatching { svc?.oidcStore?.clearPendingVaultRetirement(failedIssuer) != false }.getOrDefault(false)
                         if (cleared) retriedVaultSucceeded += failedIssuer else vaultRetryComplete = false
                     } else {
@@ -1062,8 +1064,23 @@ class SessionController internal constructor(
         if (svc == null) return false
         val store = svc.oidcStore
         if (store != null) {
-            val markersReadable = runCatching { store.pendingRetireIssuers(); true }.getOrDefault(false)
-            if (!markersReadable) return true
+            val pendingRetire = try {
+                store.pendingRetireIssuers()
+            } catch (_: TokenStoreException) {
+                return true
+            }
+            val dirLoad = try {
+                store.loadKnownSpacesChecked()
+            } catch (_: TokenStoreException) {
+                return true
+            }
+            if (dirLoad is KnownSpaceDirectoryLoad.TransientFailure) return true
+            val dir = (dirLoad as? KnownSpaceDirectoryLoad.Loaded)?.directory ?: return false
+            val candidates = LinkedHashSet<String>()
+            dir.activeIssuer?.let { candidates += it }
+            candidates += dir.knownIssuers
+            dir.spaces.mapNotNullTo(candidates) { it.canonicalIssuerOrNull(issuerLoopback) }
+            return candidates.any { it != endedCanonical && it !in pendingRetire && store.hasStoredGrant(it) }
         }
         return svc.storedIssuers().any { it != endedCanonical }
     }
