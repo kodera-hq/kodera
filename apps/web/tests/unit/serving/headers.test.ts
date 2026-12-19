@@ -1458,7 +1458,9 @@ describe('finite real-source serving mutation controls', { concurrent: false }, 
       await mkdir(join(root, 'assets'), { recursive: true })
       await mkdir(join(root, '.vite'), { recursive: true })
       await writeFile(join(root, 'index.html'), INDEX, { flag: 'wx' })
-      await writeFile(join(root, 'assets', 'device.worker-abc123.js'), 'export {}\n', { flag: 'wx' })
+      await writeFile(join(root, 'assets', 'device.worker-abc123.js'), 'export {}\n', {
+        flag: 'wx',
+      })
       await writeFile(join(root, 'assets', 'app-abc123.js'), 'export {}\n', { flag: 'wx' })
       await writeFile(
         join(root, '.vite', 'wasm-workers.json'),

@@ -315,32 +315,40 @@ test('strict CSP boots the confidential WASM device worker without relaxing docu
     // `kodera_rs_bg.wasm` under its own WorkerGlobalScope CSP; `violations(page)` verifies the
     // document scope stayed free of CSP violations too.
     const ready = await page.evaluate(async (pathToWorker) => {
-      return await new Promise<{ version: number; nonce: string; kind: string }>((resolve, reject) => {
-        const worker = new Worker(pathToWorker, { type: 'module', name: 'confidential-device' })
-        const control = new MessageChannel()
-        const transport = new MessageChannel()
-        const nonce = '0123456789abcdef0123456789abcdef'
-        const timer = setTimeout(() => {
-          worker.terminate()
-          reject(new Error('Confidential device worker bootstrap timed out'))
-        }, 15_000)
-        control.port1.addEventListener('message', (event) => {
-          clearTimeout(timer)
-          worker.terminate()
-          resolve(event.data as { version: number; nonce: string; kind: string })
-        })
-        worker.addEventListener('error', (event) => {
-          clearTimeout(timer)
-          worker.terminate()
-          reject(new Error(event.message || 'Confidential device worker error'))
-        })
-        control.port1.start()
-        transport.port1.start()
-        worker.postMessage(
-          { version: 1, kind: 'bootstrap', nonce, control: control.port2, transport: transport.port2 },
-          [control.port2, transport.port2]
-        )
-      })
+      return await new Promise<{ version: number; nonce: string; kind: string }>(
+        (resolve, reject) => {
+          const worker = new Worker(pathToWorker, { type: 'module', name: 'confidential-device' })
+          const control = new MessageChannel()
+          const transport = new MessageChannel()
+          const nonce = '0123456789abcdef0123456789abcdef'
+          const timer = setTimeout(() => {
+            worker.terminate()
+            reject(new Error('Confidential device worker bootstrap timed out'))
+          }, 15_000)
+          control.port1.addEventListener('message', (event) => {
+            clearTimeout(timer)
+            worker.terminate()
+            resolve(event.data as { version: number; nonce: string; kind: string })
+          })
+          worker.addEventListener('error', (event) => {
+            clearTimeout(timer)
+            worker.terminate()
+            reject(new Error(event.message || 'Confidential device worker error'))
+          })
+          control.port1.start()
+          transport.port1.start()
+          worker.postMessage(
+            {
+              version: 1,
+              kind: 'bootstrap',
+              nonce,
+              control: control.port2,
+              transport: transport.port2,
+            },
+            [control.port2, transport.port2]
+          )
+        }
+      )
     }, workerPath)
 
     expect(ready).toEqual({
