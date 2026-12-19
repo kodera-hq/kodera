@@ -194,10 +194,22 @@ function selftest() {
       config.app.security.csp += "; default-src 'self'";
     }],
     ['unsafe script evaluation', /CSP must forbid 'unsafe-eval'/u, (config) => {
-      config.app.security.csp += "; script-src 'self' 'unsafe-eval'";
+      config.app.security.csp = config.app.security.csp.replace(
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'",
+      );
     }],
-    ['external script source', /CSP must contain only approved directives/u, (config) => {
-      config.app.security.csp += '; script-src https://scripts.example.org';
+    ['unquoted wasm unsafe-eval token', /CSP must forbid 'unsafe-eval'/u, (config) => {
+      config.app.security.csp = config.app.security.csp.replace("'wasm-unsafe-eval'", 'wasm-unsafe-eval');
+    }],
+    ['external script source', /script-src must use only approved sources/u, (config) => {
+      config.app.security.csp = config.app.security.csp.replace(
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "script-src 'self' 'wasm-unsafe-eval' https://scripts.example.org",
+      );
+    }],
+    ['unapproved directive', /CSP must contain only approved directives/u, (config) => {
+      config.app.security.csp += "; child-src 'self'";
     }],
     ['wildcard connections', /connect-src must use only approved sources/u, (config) => {
       config.app.security.csp = config.app.security.csp.replace(`connect-src ${connectFirst}`, 'connect-src *');

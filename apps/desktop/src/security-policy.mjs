@@ -321,6 +321,23 @@ export function buildSelfHostConnectSources(selfHostDomain, oidcOrigin = null) {
 }
 
 /**
+ * @param {string} rawCsp
+ * @returns {boolean}
+ */
+function hasForbiddenUnsafeEvalToken(rawCsp) {
+  return rawCsp.split(';').some((segment) =>
+    segment
+      .trim()
+      .split(/\s+/u)
+      .filter(Boolean)
+      .some((token) => {
+        const lower = token.toLowerCase();
+        return lower.includes('unsafe-eval') && lower !== "'wasm-unsafe-eval'";
+      })
+  );
+}
+
+/**
  * Validates a desktop CSP string against Kodera Desktop's strict WebView policy, optionally
  * admitting the exact path-scoped `connect-src` origins for a validated self-host deployment.
  *
@@ -332,7 +349,7 @@ export function verifyDesktopCspForHost(rawCsp, selfHostDomain = null, oidcOrigi
   if (typeof rawCsp !== 'string' || rawCsp.trim().length === 0) {
     throw new Error('CSP must be present');
   }
-  if (/unsafe-eval/iu.test(rawCsp)) {
+  if (hasForbiddenUnsafeEvalToken(rawCsp)) {
     throw new Error("CSP must forbid 'unsafe-eval'");
   }
   if (selfHostDomain == null && oidcOrigin != null) {
@@ -351,6 +368,7 @@ export function verifyDesktopCspForHost(rawCsp, selfHostDomain = null, oidcOrigi
 
   const expectedSources = new Map([
     ['default-src', ["'self'"]],
+    ['script-src', ["'self'", "'wasm-unsafe-eval'"]],
     ['script-src-attr', ["'none'"]],
     ['connect-src', approvedConnect],
     ['img-src', ["'self'", 'blob:']],
