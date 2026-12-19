@@ -320,6 +320,10 @@ export function buildSelfHostConnectSources(selfHostDomain, oidcOrigin = null) {
   return sources;
 }
 
+/**
+ * @param {string} rawCsp
+ * @returns {boolean}
+ */
 function hasForbiddenUnsafeEvalToken(rawCsp) {
   return rawCsp.split(';').some((segment) =>
     segment
