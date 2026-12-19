@@ -111,4 +111,24 @@ final class ProximityBeaconV2VectorTests: XCTestCase {
         }
         XCTAssertNoThrow(try budget.validateBroadcast(battery: .nominal, emissionsInCurrentWindow: 5))
     }
+
+    func testStaticDefaultsSatisfyThrowingInitializers() throws {
+        XCTAssertEqual(
+            ProximityBatterySnapshot.nominal,
+            try ProximityBatterySnapshot(
+                levelPercent: 80,
+                isCharging: false,
+                isLowPowerModeEnabled: false
+            )
+        )
+        XCTAssertEqual(
+            ProximityDutyCycleBudget.standard,
+            try ProximityDutyCycleBudget(
+                minimumBatteryPercent: 15,
+                maxScanWindowSeconds: 10,
+                minCooldownSeconds: 50,
+                maxBroadcastsPerRotationWindow: 6
+            )
+        )
+    }
 }

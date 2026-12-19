@@ -229,17 +229,29 @@ public struct ProximityBatterySnapshot: Equatable, Sendable {
     public let isCharging: Bool
     public let isLowPowerModeEnabled: Bool
 
-    public init(levelPercent: Int, isCharging: Bool = false, isLowPowerModeEnabled: Bool = false) throws {
-        guard (0...100).contains(levelPercent) else {
-            throw ProximityBeaconV2Error.invalidInput
-        }
-        self.levelPercent = levelPercent
+    private init(
+        validatedLevelPercent: Int,
+        isCharging: Bool,
+        isLowPowerModeEnabled: Bool
+    ) {
+        self.levelPercent = validatedLevelPercent
         self.isCharging = isCharging
         self.isLowPowerModeEnabled = isLowPowerModeEnabled
     }
 
-    public static let nominal = try! ProximityBatterySnapshot(
-        levelPercent: 80,
+    public init(levelPercent: Int, isCharging: Bool = false, isLowPowerModeEnabled: Bool = false) throws {
+        guard (0...100).contains(levelPercent) else {
+            throw ProximityBeaconV2Error.invalidInput
+        }
+        self.init(
+            validatedLevelPercent: levelPercent,
+            isCharging: isCharging,
+            isLowPowerModeEnabled: isLowPowerModeEnabled
+        )
+    }
+
+    public static let nominal = ProximityBatterySnapshot(
+        validatedLevelPercent: 80,
         isCharging: false,
         isLowPowerModeEnabled: false
     )
@@ -252,8 +264,20 @@ public struct ProximityDutyCycleBudget: Equatable, Sendable {
     public let minCooldownSeconds: UInt64
     public let maxBroadcastsPerRotationWindow: Int
 
-    public static let standard = try! ProximityDutyCycleBudget(
-        minimumBatteryPercent: 15,
+    private init(
+        validatedMinimumBatteryPercent: Int,
+        maxScanWindowSeconds: UInt64,
+        minCooldownSeconds: UInt64,
+        maxBroadcastsPerRotationWindow: Int
+    ) {
+        self.minimumBatteryPercent = validatedMinimumBatteryPercent
+        self.maxScanWindowSeconds = maxScanWindowSeconds
+        self.minCooldownSeconds = minCooldownSeconds
+        self.maxBroadcastsPerRotationWindow = maxBroadcastsPerRotationWindow
+    }
+
+    public static let standard = ProximityDutyCycleBudget(
+        validatedMinimumBatteryPercent: 15,
         maxScanWindowSeconds: 10,
         minCooldownSeconds: 50,
         maxBroadcastsPerRotationWindow: 6
@@ -272,10 +296,12 @@ public struct ProximityDutyCycleBudget: Equatable, Sendable {
               maxScanWindowSeconds * 5 <= maxScanWindowSeconds + minCooldownSeconds else {
             throw ProximityBeaconV2Error.invalidInput
         }
-        self.minimumBatteryPercent = minimumBatteryPercent
-        self.maxScanWindowSeconds = maxScanWindowSeconds
-        self.minCooldownSeconds = minCooldownSeconds
-        self.maxBroadcastsPerRotationWindow = maxBroadcastsPerRotationWindow
+        self.init(
+            validatedMinimumBatteryPercent: minimumBatteryPercent,
+            maxScanWindowSeconds: maxScanWindowSeconds,
+            minCooldownSeconds: minCooldownSeconds,
+            maxBroadcastsPerRotationWindow: maxBroadcastsPerRotationWindow
+        )
     }
 
     public func validateBattery(_ battery: ProximityBatterySnapshot) throws {
