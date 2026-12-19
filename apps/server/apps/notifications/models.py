@@ -226,6 +226,8 @@ class PersonalReminder(StoredModel):
     state = models.TextField(default="pending")
     lease_id = models.UUIDField(null=True, blank=True)
     lease_expires_at = models.DateTimeField(null=True, blank=True)
+    retry_after = models.DateTimeField(null=True, blank=True)
+    retry_attempts = models.IntegerField(default=0, db_default=0)
     notification_id = models.UUIDField(null=True, blank=True)
 
     class Meta:
@@ -256,6 +258,10 @@ class PersonalReminder(StoredModel):
             models.CheckConstraint(
                 condition=models.Q(state__in=list(PERSONAL_REMINDER_STATES)),
                 name="personal_reminder_state_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(retry_attempts__gte=0),
+                name="personal_reminder_retry_attempts_valid",
             ),
             models.CheckConstraint(
                 condition=(

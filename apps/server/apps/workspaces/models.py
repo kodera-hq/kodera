@@ -986,6 +986,8 @@ class ScheduledMessage(StoredModel):
     state = models.TextField(default="pending")
     lease_id = models.UUIDField(null=True, blank=True)
     lease_expires_at = models.DateTimeField(null=True, blank=True)
+    retry_after = models.DateTimeField(null=True, blank=True)
+    retry_attempts = models.IntegerField(default=0, db_default=0)
     failure_reason = models.TextField(default="", blank=True)
 
     class Meta:
@@ -1028,6 +1030,10 @@ class ScheduledMessage(StoredModel):
             models.CheckConstraint(
                 condition=models.Q(state__in=list(SCHEDULED_MESSAGE_STATES)),
                 name="scheduled_message_state_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(retry_attempts__gte=0),
+                name="scheduled_message_retry_attempts_valid",
             ),
             models.CheckConstraint(
                 condition=(

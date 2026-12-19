@@ -49,13 +49,15 @@ def test_a_pass_runs_the_revocation_first_and_the_mail_within_its_budget(closed)
         ("reap_inactive_freemium_workspaces", ("--once", "--budget-s", "10")),
         ("run_ops_webhooks", ("--once", "--budget-s", "10")),
         ("run_deliveries", ("--once", "--budget-s", "20")),
+        ("dispatch_reminders", ("--once", "--budget-s", "10")),
+        ("dispatch_scheduled_messages", ("--once", "--budget-s", "10", "--skip-unconfigured")),
         ("purge_idempotency", ("--once",)),
         ("converge_vip_entitlement_windows", ()),
         ("converge_sovereign_warm_pool", ()),
     ]
-    assert (report.ok, report.failed) == (9, 0)
+    assert (report.ok, report.failed) == (11, 0)
     # A connection one run broke never fails the next.
-    assert len(closed) == 9
+    assert len(closed) == 11
 
 
 def test_a_refused_run_does_not_hold_back_the_next(caplog):
@@ -63,7 +65,7 @@ def test_a_refused_run_does_not_hold_back_the_next(caplog):
     outcomes = {"send_invitations": CommandError("no contact seal key")}
     report = command().run_pass(Never(), runner(outcomes, calls))
     assert [name for name, _ in calls] == NAMES
-    assert (report.ok, report.failed) == (8, 1)
+    assert (report.ok, report.failed) == (10, 1)
     assert "send_invitations refused: no contact seal key" in caplog.text
 
 
@@ -74,8 +76,39 @@ def test_a_deployment_without_a_support_mailbox_still_delivers_the_other_mails(c
     assert [name for name, _ in calls] == NAMES
     assert ("run_deliveries", ("--once", "--budget-s", "20")) in calls
     assert calls[-1] == ("converge_sovereign_warm_pool", ())
-    assert (report.ok, report.failed) == (8, 1)
+    assert (report.ok, report.failed) == (10, 1)
     assert "send_support_tickets refused: support ticket mails refused" in caplog.text
+
+
+def test_dispatch_scheduled_messages_command_error_does_not_block_remaining_steps(caplog):
+    calls = []
+    refused = CommandError("no Matrix replay transport configured")
+    report = command().run_pass(Never(), runner({"dispatch_scheduled_messages": refused}, calls))
+    assert [name for name, _ in calls] == NAMES
+    assert calls[-3:] == [
+        ("purge_idempotency", ("--once",)),
+        ("converge_vip_entitlement_windows", ()),
+        ("converge_sovereign_warm_pool", ()),
+    ]
+    assert (report.ok, report.failed) == (10, 1)
+    assert "dispatch_scheduled_messages refused: no Matrix replay transport configured" in caplog.text
+
+
+def test_dispatch_scheduled_messages_skip_unconfigured_behavior(settings):
+    settings.KODERA_MATRIX_REPLAY_TRANSPORT_FACTORY = None
+    settings.KODERA_SYNAPSE_URL = ""
+    settings.KODERA_SYNAPSE_ADMIN_TOKEN = ""
+
+    out = StringIO()
+    call_command("dispatch_scheduled_messages", "--once", "--skip-unconfigured", stdout=out)
+    assert out.getvalue().strip() == "dispatch_scheduled_messages skipped=unconfigured"
+
+    with pytest.raises(CommandError, match="no Matrix replay transport configured"):
+        call_command("dispatch_scheduled_messages", "--once")
+
+    settings.KODERA_MATRIX_REPLAY_TRANSPORT_FACTORY = "not_a_dotted_path"
+    with pytest.raises(CommandError, match="dotted Python path"):
+        call_command("dispatch_scheduled_messages", "--once", "--skip-unconfigured")
 
 
 def test_a_crash_is_logged_by_its_class_only(caplog):
