@@ -111,7 +111,7 @@ kotlin {
 
 dependencies {
     implementation(project(":client"))
-    implementation("io.livekit:livekit-android:2.31.0")
+    implementation("io.livekit:livekit-android:2.32.0")
     implementation("net.openid:appauth:0.11.1")
     // AppAuth's own Android dependencies, declared at current stable so Dependabot tracks them;
     // AppAuth 0.11.1 alone would resolve 1.3.0 of each.
