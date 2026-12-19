@@ -253,6 +253,31 @@ def test_apns_response_classification(status: int, body: bytes, expected_outcome
         assert res.retry_after == 90
 
 
+def test_apns_http2_client_disables_ambient_proxy_inheritance(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    captured: dict[str, object] = {}
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(providers.httpx, "Client", _FakeClient)
+    with providers.Http2ApnsSender(
+        key_id="KEY1234567",
+        team_id="TEAM123456",
+        private_key=_apns_key(),
+    ) as sender:
+        sender._get_client()
+
+    assert captured["http2"] is True
+    assert captured["follow_redirects"] is False
+    assert captured["trust_env"] is False
+
+
 def test_fcm_sender_exchanges_cached_rs256_oauth_without_holding_lock():
     private = _fcm_key()
     now = [1_750_000_000.0]

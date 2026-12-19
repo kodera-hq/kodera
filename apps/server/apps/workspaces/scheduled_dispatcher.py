@@ -43,6 +43,8 @@ from .selectors import (
 LEASE_TTL_SECONDS = 60
 RETRY_BASE_DELAY_SECONDS = 30
 RETRY_MAX_DELAY_SECONDS = 900
+MAX_RETRY_ATTEMPTS = 10
+INFRA_BACKOFF_CAP_ATTEMPTS = 6
 _monotonic: Callable[[], float] = time.monotonic
 
 
@@ -309,7 +311,23 @@ def _claim_next(
             return "refused_policy", None
 
         reclaimed_expired_lease = row.state == ScheduledMessage.State.IN_FLIGHT
-        effective_attempts = row.retry_attempts + 1 if reclaimed_expired_lease else row.retry_attempts
+        effective_attempts = (
+            row.retry_attempts + 1 if reclaimed_expired_lease else row.retry_attempts
+        )
+        if reclaimed_expired_lease and effective_attempts >= MAX_RETRY_ATTEMPTS:
+            ScheduledMessage.objects.filter(pk=row.pk).update(
+                state=ScheduledMessage.State.REFUSED_POLICY,
+                lease_id=None,
+                lease_expires_at=None,
+                retry_after=None,
+                retry_attempts=effective_attempts,
+                failure_reason="max_retries_exceeded:lease_expired",
+                updated_at=ref,
+            )
+            logging.getLogger(__name__).warning(
+                f"dispatch_scheduled_dead_letter reason=lease_expired attempts={effective_attempts}",
+            )
+            return "refused_policy", None
         lease = uuid4()
         expires_at = ref + timedelta(seconds=LEASE_TTL_SECONDS)
         ScheduledMessage.objects.filter(pk=row.pk).update(
@@ -349,11 +367,38 @@ def _release_scheduled_lease(
     *,
     reason: str,
     now: datetime | None = None,
-) -> bool:
+    count_toward_cap: bool = True,
+) -> str:
     ref = timezone.now() if now is None else now
     next_attempts = job.retry_attempts + 1
-    retry_after = ref + timedelta(seconds=_retry_delay_seconds(next_attempts))
+    exhausted = count_toward_cap and next_attempts >= MAX_RETRY_ATTEMPTS
     with transaction.atomic():
+        if exhausted:
+            detail = f"max_retries_exceeded:{reason}"[:128]
+            updated = ScheduledMessage.objects.filter(
+                pk=job.id,
+                state=ScheduledMessage.State.IN_FLIGHT,
+                lease_id=job.lease_id,
+            ).update(
+                state=ScheduledMessage.State.REFUSED_POLICY,
+                lease_id=None,
+                lease_expires_at=None,
+                retry_after=None,
+                retry_attempts=next_attempts,
+                failure_reason=detail,
+                updated_at=ref,
+            )
+            if updated:
+                logging.getLogger(__name__).warning(
+                    f"dispatch_scheduled_dead_letter reason={reason} attempts={next_attempts}",
+                )
+            return "refused_policy" if updated else "none"
+        persisted_attempts = (
+            next_attempts
+            if count_toward_cap
+            else max(job.retry_attempts, min(next_attempts, INFRA_BACKOFF_CAP_ATTEMPTS))
+        )
+        retry_after = ref + timedelta(seconds=_retry_delay_seconds(persisted_attempts))
         updated = ScheduledMessage.objects.filter(
             pk=job.id,
             state=ScheduledMessage.State.IN_FLIGHT,
@@ -363,11 +408,11 @@ def _release_scheduled_lease(
             lease_id=None,
             lease_expires_at=None,
             retry_after=retry_after,
-            retry_attempts=next_attempts,
+            retry_attempts=persisted_attempts,
             failure_reason=reason[:128],
             updated_at=ref,
         )
-    return bool(updated)
+    return "retryable" if updated else "none"
 
 
 def _process_claimed_scheduled_job(
@@ -409,9 +454,12 @@ def _process_claimed_scheduled_job(
                 resolved = matrix_client.resolve_channel_room(job.channel_id)
             except MatrixTransportError as exc:
                 if exc.retryable:
-                    if _release_scheduled_lease(job, reason=exc.code):
+                    outcome = _release_scheduled_lease(job, reason=exc.code, count_toward_cap=False)
+                    if outcome == "retryable":
                         counts["retryable"] += 1
                         skipped_ids.add(job.id)
+                    elif outcome == "refused_policy":
+                        counts["refused_policy"] += 1
                     return
                 resolved = None
             if isinstance(resolved, str) and resolved:
@@ -462,6 +510,9 @@ def _process_claimed_scheduled_job(
                     )
                     counts["obsoleted"] += 1
                 else:
+                    infra_attempts = max(
+                        job.retry_attempts, min(next_attempts, INFRA_BACKOFF_CAP_ATTEMPTS)
+                    )
                     ScheduledMessage.objects.filter(
                         pk=job.id,
                         state=ScheduledMessage.State.IN_FLIGHT,
@@ -471,8 +522,8 @@ def _process_claimed_scheduled_job(
                         lease_id=None,
                         lease_expires_at=None,
                         retry_after=now_unready
-                        + timedelta(seconds=_retry_delay_seconds(next_attempts)),
-                        retry_attempts=next_attempts,
+                        + timedelta(seconds=_retry_delay_seconds(infra_attempts)),
+                        retry_attempts=infra_attempts,
                         failure_reason="room_unready",
                         updated_at=now_unready,
                     )
@@ -512,6 +563,9 @@ def _process_claimed_scheduled_job(
                     )
                     counts["obsoleted"] += 1
                 elif exc.retryable:
+                    infra_attempts = max(
+                        job.retry_attempts, min(next_attempts, INFRA_BACKOFF_CAP_ATTEMPTS)
+                    )
                     ScheduledMessage.objects.filter(
                         pk=job.id,
                         state=ScheduledMessage.State.IN_FLIGHT,
@@ -521,8 +575,8 @@ def _process_claimed_scheduled_job(
                         lease_id=None,
                         lease_expires_at=None,
                         retry_after=now_err
-                        + timedelta(seconds=_retry_delay_seconds(next_attempts)),
-                        retry_attempts=next_attempts,
+                        + timedelta(seconds=_retry_delay_seconds(infra_attempts)),
+                        retry_attempts=infra_attempts,
                         failure_reason=exc.code,
                         updated_at=now_err,
                     )
@@ -772,12 +826,15 @@ def dispatch_scheduled_messages(
             )
         except Exception as exc:  # noqa: BLE001 - isolate single poison-pill row with durable backoff
             logging.getLogger(__name__).error(
-                "dispatch_scheduled_messages job=%s failed=%s",
-                job.id,
-                type(exc).__name__,
+                f"dispatch_scheduled_messages_failed error={type(exc).__name__}",
             )
-            if _release_scheduled_lease(job, reason=f"unexpected_{type(exc).__name__}"):
+            outcome = _release_scheduled_lease(
+                job, reason=f"unexpected_{type(exc).__name__}", count_toward_cap=True
+            )
+            if outcome == "retryable":
                 counts["retryable"] += 1
                 skipped_ids.add(job.id)
+            elif outcome == "refused_policy":
+                counts["refused_policy"] += 1
 
     return counts

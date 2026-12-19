@@ -297,27 +297,42 @@ def reset_ee_tables(scope: str) -> None:
             raise ValueError(f"Unsupported ee table reset scope: {scope}")
 
 
+MIN_SEED_BYTES: Final[int] = 16
+
+
 def _resolve_master_seed_bytes(explicit_seed: bytes | str | None = None) -> bytes:
     if explicit_seed is not None:
         raw_bytes = (
             explicit_seed.encode("utf-8") if isinstance(explicit_seed, str) else explicit_seed
         )
-        if len(raw_bytes) < 16:
+        if len(raw_bytes) < MIN_SEED_BYTES:
             raise ValueError("Explicit key derivation seed must be at least 16 bytes")
         return raw_bytes
 
     if settings.configured:
         ee_seed = getattr(settings, "KODERA_EE_AUDIT_SIGNING_SEED", None)
         if isinstance(ee_seed, bytes) and ee_seed:
+            if len(ee_seed) < MIN_SEED_BYTES:
+                raise ValueError("KODERA_EE_AUDIT_SIGNING_SEED must be at least 16 bytes")
             return ee_seed
         if isinstance(ee_seed, str) and ee_seed.strip():
-            return ee_seed.strip().encode("utf-8")
+            encoded = ee_seed.strip().encode("utf-8")
+            if len(encoded) < MIN_SEED_BYTES:
+                raise ValueError("KODERA_EE_AUDIT_SIGNING_SEED must be at least 16 bytes")
+            return encoded
 
         django_secret = getattr(settings, "SECRET_KEY", None)
         if isinstance(django_secret, str) and django_secret.strip():
-            return django_secret.encode("utf-8")
+            encoded_secret = django_secret.strip().encode("utf-8")
+            if len(encoded_secret) >= MIN_SEED_BYTES:
+                return encoded_secret
 
-    return _PROCESS_FALLBACK_SEED
+        if getattr(settings, "DEBUG", False):
+            return _PROCESS_FALLBACK_SEED
+
+    raise RuntimeError(
+        "EE key derivation requires KODERA_EE_AUDIT_SIGNING_SEED or SECRET_KEY (>= 16 bytes)"
+    )
 
 
 def derive_ee_hkdf_bytes(

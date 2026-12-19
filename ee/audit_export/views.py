@@ -57,6 +57,11 @@ _AUDIT_PUBLIC_ERRORS: Final[tuple[tuple[str, int, str], ...]] = (
     ("forbidden_lane", 403, "Customer authentication lane required"),
     ("identity_unknown", 403, "Authenticated identity is not provisioned"),
     ("tenant_membership_required", 403, "Active tenant membership is required"),
+    (
+        "tenant_required",
+        400,
+        "Explicit tenant_slug is required for multi-organisation administrators",
+    ),
     ("cross_tenant_forbidden", 403, "Cross-tenant compliance operation is forbidden"),
     ("insufficient_role", 403, "Organisation owner or admin role is required"),
     ("tenant_cutoff_fenced", 403, "Organisation is closed or under privacy erasure cutoff"),
