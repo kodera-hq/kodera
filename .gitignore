@@ -16,6 +16,7 @@
 .local/
 .agent/
 .agents/
+.remember/
 AGENT_NOTES.md
 .*.local.json
 .*/settings.local.json
