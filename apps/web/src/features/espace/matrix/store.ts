@@ -2847,7 +2847,12 @@ export class EspaceStore {
       if (existingUnsent !== null) {
         await this.#client.resendEvent(existingUnsent.event, existingUnsent.room)
       } else {
-        await this.#client.sendMessage(roomId, content as never, clientTxnId)
+        const room = this.#client.getRoom(roomId)
+        const sendTxnId =
+          room !== null && room.getEventForTxnId(clientTxnId) !== undefined
+            ? this.#client.makeTxnId()
+            : clientTxnId
+        await this.#client.sendMessage(roomId, content as never, sendTxnId)
       }
       this.#outbox.delete(clientTxnId)
       this.#outboxOutcomes.delete(clientTxnId)
@@ -3183,7 +3188,12 @@ export class EspaceStore {
             await this.#client.resendEvent(existingUnsent.event, existingUnsent.room)
           } else {
             this.#cancelSdkPendingByTxnId(item.roomId, item.clientTxnId)
-            await this.#client.sendMessage(item.roomId, item.content as never, item.clientTxnId)
+            const room = this.#client.getRoom(item.roomId)
+            const replayTxnId =
+              room !== null && room.getEventForTxnId(item.clientTxnId) !== undefined
+                ? this.#client.makeTxnId()
+                : item.clientTxnId
+            await this.#client.sendMessage(item.roomId, item.content as never, replayTxnId)
           }
           this.#outbox.delete(item.clientTxnId)
           this.#outboxOutcomes.delete(item.clientTxnId)

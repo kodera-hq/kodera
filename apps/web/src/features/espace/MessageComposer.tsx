@@ -358,7 +358,7 @@ function makeClientTxnId(): string {
 
 function isRetryableSendFailure(error: unknown): boolean {
   const raw = error instanceof Error ? error.message : ''
-  return !/archived|maximum offline outbox size/i.test(raw)
+  return !/archived|maximum offline outbox size|forbidden|M_FORBIDDEN/i.test(raw)
 }
 
 const SEND_FAILURE_COPY = {
@@ -639,7 +639,7 @@ function MessageComposerView({
               pollRetryRef.current = {
                 roomId,
                 text: submittedPollText,
-                clientTxnId: failedTxnId ?? makeClientTxnId(),
+                clientTxnId: makeClientTxnId(),
                 clientPollId: optimistic.id,
               }
               if (activeRoomRef.current === roomId && draft.read().text === '') {

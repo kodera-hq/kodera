@@ -157,4 +157,36 @@ describe('EspaceStore real-SDK send durability and failure ownership', () => {
     await expect(store.send(ROOM, 'Follow-up message', {})).resolves.toBeUndefined()
     expect(delivered).toEqual(['Follow-up message'])
   })
+
+  it('allocates a fresh SDK txnId when retrying after store.cancel() so cancelled txnIds never loop', async () => {
+    const seenTxnIds: string[] = []
+    let attempt = 0
+    const store = await startStore((_eventType, txnId) => {
+      seenTxnIds.push(txnId)
+      attempt += 1
+      if (attempt === 1) {
+        return json(400, { errcode: 'M_UNKNOWN', error: 'Transient poll rejection' })
+      }
+      return json(200, { event_id: '$poll-delivered' })
+    })
+
+    let caught: unknown
+    try {
+      await store.send(ROOM, 'Poll fallback', {})
+    } catch (error) {
+      caught = error
+    }
+    const cancelledTxnId = getSendErrorClientTxnId(caught)
+    expect(cancelledTxnId).toBeDefined()
+
+    // Cancel the failed pending event (as /poll rollback does); matrix-js-sdk still keeps
+    // cancelledTxnId in Room.txnToEvent, so retrying must mint a fresh SDK txnId instead of throwing.
+    store.cancel(ROOM, cancelledTxnId!)
+    await expect(
+      store.send(ROOM, 'Poll fallback', { clientTxnId: cancelledTxnId })
+    ).resolves.toBeUndefined()
+    expect(seenTxnIds).toHaveLength(2)
+    expect(seenTxnIds[0]).toBe(cancelledTxnId)
+    expect(seenTxnIds[1]).not.toBe(cancelledTxnId)
+  })
 })
