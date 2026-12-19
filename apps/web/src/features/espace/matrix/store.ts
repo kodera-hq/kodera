@@ -8,6 +8,18 @@ import type { MatrixRefreshOptions } from '@/auth/matrix'
 // the device (`timelineCache.ts`): sent message views only, no token, wiped at sign-out.
 
 import { reportWorkspaceMatrixActivity } from './activity'
+import {
+  getSendErrorClientTxnId,
+  isOutboxQueuedError,
+  isTimelineFailedError,
+  markOutboxQueuedError,
+  markTimelineFailedError,
+  setSendErrorClientTxnId,
+} from './sendErrors'
+
+export { getSendErrorClientTxnId, isOutboxQueuedError, isTimelineFailedError }
+export const markOutboxQueuedErrorForTest = markOutboxQueuedError
+export const markTimelineFailedErrorForTest = markTimelineFailedError
 
 import {
   ATTACHMENTS_FIELD,
@@ -147,33 +159,6 @@ export type SyncStatus = 'starting' | 'live' | 'reconnecting' | 'signed-out' | '
  * room's first event is in the timeline.
  */
 export type History = 'more' | 'loading' | 'failed' | 'start'
-
-const outboxQueuedErrors = new WeakSet<object>()
-const timelineFailedErrors = new WeakSet<object>()
-const sendErrorClientTxnIds = new WeakMap<object, string>()
-
-/** Returns true when `store.send()` already durably queued the message in its offline outbox before rejecting. */
-export function isOutboxQueuedError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && outboxQueuedErrors.has(error)
-}
-
-/** Returns true when `store.send()` left a `NOT_SENT` local echo in the room timeline (owned by timeline Retry/Cancel). */
-export function isTimelineFailedError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && timelineFailedErrors.has(error)
-}
-
-/** Returns the `clientTxnId` used by `store.send()` when a failed send attempt can be retried idempotently. */
-export function getSendErrorClientTxnId(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null ? sendErrorClientTxnIds.get(error) : undefined
-}
-
-export function markOutboxQueuedErrorForTest(error: object): void {
-  outboxQueuedErrors.add(error)
-}
-
-export function markTimelineFailedErrorForTest(error: object): void {
-  timelineFailedErrors.add(error)
-}
 
 export interface SendOptions {
   mentions?: string[]
@@ -2861,7 +2846,7 @@ export class EspaceStore {
       }
     } catch (error: unknown) {
       if (typeof error === 'object' && error !== null) {
-        sendErrorClientTxnIds.set(error, clientTxnId)
+        setSendErrorClientTxnId(error, clientTxnId)
       }
       const isUnauthorizedSession =
         error instanceof MatrixError &&
@@ -2903,7 +2888,7 @@ export class EspaceStore {
           error !== null &&
           this.#unsent(roomId, clientTxnId) !== null
         ) {
-          timelineFailedErrors.add(error)
+          markTimelineFailedError(error)
         }
         throw error
       }
@@ -2951,13 +2936,13 @@ export class EspaceStore {
         this.#dirty.add(roomId)
         this.#schedule()
         if (typeof error === 'object' && error !== null) {
-          outboxQueuedErrors.add(error)
+          markOutboxQueuedError(error)
         }
       }
       if (typeof error === 'object' && error !== null) {
-        sendErrorClientTxnIds.set(error, clientTxnId)
+        setSendErrorClientTxnId(error, clientTxnId)
         if (!canQueueOutbox && this.#unsent(roomId, clientTxnId) !== null) {
-          timelineFailedErrors.add(error)
+          markTimelineFailedError(error)
         }
       }
       throw error

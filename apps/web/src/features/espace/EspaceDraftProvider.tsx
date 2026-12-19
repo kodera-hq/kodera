@@ -279,6 +279,15 @@ export class DraftMemory {
     return next
   }
 
+  private writeStale(owner: Owner, roomId: string, revision: number): boolean {
+    return (
+      owner !== this.owner ||
+      this.terminal(owner) ||
+      !this.accepted() ||
+      this.writeRevisions.get(roomId) !== revision
+    )
+  }
+
   private persist(roomId: string, store: EspaceStoreLike) {
     const key = this.storageKey
     if (key === null) return
@@ -318,13 +327,7 @@ export class DraftMemory {
     try {
       if (vaultSupported(this.idb)) {
         const vault = await this.ensureVault(owner)
-        if (
-          vault === null ||
-          owner !== this.owner ||
-          this.terminal(owner) ||
-          !this.accepted() ||
-          this.writeRevisions.get(roomId) !== revision
-        ) {
+        if (vault === null || this.writeStale(owner, roomId, revision)) {
           return
         }
         const currentBoundary = store.getRoomBoundary?.(roomId)
@@ -338,13 +341,7 @@ export class DraftMemory {
 
       const keyRecord = getOrCreateSessionDraftKey(owner.ownerKey)
       const cryptoKey = await keyRecord.keyPromise
-      if (
-        !keyRecord.active ||
-        owner !== this.owner ||
-        this.terminal(owner) ||
-        !this.accepted() ||
-        this.writeRevisions.get(roomId) !== revision
-      ) {
+      if (!keyRecord.active || this.writeStale(owner, roomId, revision)) {
         return
       }
       const currentBoundary = store.getRoomBoundary?.(roomId)
@@ -372,10 +369,7 @@ export class DraftMemory {
         )
         if (
           !keyRecord.active ||
-          owner !== this.owner ||
-          this.terminal(owner) ||
-          !this.accepted() ||
-          this.writeRevisions.get(roomId) !== revision ||
+          this.writeStale(owner, roomId, revision) ||
           !isVerifiedPlaintextBoundary(store.getRoomBoundary?.(roomId))
         ) {
           return

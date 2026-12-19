@@ -48,9 +48,8 @@ import {
   getSendErrorClientTxnId,
   isOutboxQueuedError,
   isTimelineFailedError,
-  type MemberView,
-  type SendOptions,
-} from './matrix/store'
+} from './matrix/sendErrors'
+import type { MemberView, SendOptions } from './matrix/store'
 import type { MessageView } from './matrix/timeline'
 import { MentionInput } from './MentionInput'
 import { hasMentionBoundaryAfter, mentionedIn, mentionsRoom, mentionTargetsIn } from './mentions'
