@@ -1215,7 +1215,9 @@ def test_extension_parent_directory_exception_is_not_an_inert_allowlist():
         assert_image_boundary(ignore)
 
 
-@pytest.mark.parametrize("dockerfile", ["Dockerfile", "Dockerfile.migrator", "Dockerfile.worker"])
+@pytest.mark.parametrize(
+    "dockerfile", ["Dockerfile", "Dockerfile.migrator", "Dockerfile.worker", "Dockerfile.push_worker"]
+)
 def test_every_docker_context_admits_upload_limits_and_required_preview_module(dockerfile):
     from dev.worker_boundary import worker_image_refusals
 
@@ -1242,6 +1244,270 @@ def test_worker_image_carries_the_complete_model_tree():
             [path for path in files if path != "apps/orgs/lifecycle_models.py"]
         )
     )
+
+
+PUSH_WORKER_IMPORT = """
+import ast
+import importlib
+import os
+import pathlib
+import pkgutil
+import sys
+from unittest.mock import patch
+
+import django
+
+cwd = pathlib.Path.cwd().resolve()
+django.setup()
+from apps.notifications import dispatcher, providers, push
+from apps.notifications.management.commands import dispatch_push
+
+assert hasattr(dispatch_push, "Command")
+assert hasattr(providers, "load_provider_registry_from_env")
+assert hasattr(dispatcher, "dispatch_claim")
+assert hasattr(push, "Result")
+
+registry = providers.load_provider_registry_from_env(os.environ)
+registry.close()
+
+cmd = dispatch_push.Command()
+parser = cmd.create_parser("manage.py", "dispatch_push")
+parsed = parser.parse_args(["--key-file", "/run/secrets/vapid.pem", "--subject", "mailto:ops@kodera.io", "--max-jobs", "25"])
+assert parsed.max_jobs == 25
+
+# Exercise real Command.handle() inside the isolated image tree (empty outbox claim -> 0 jobs).
+with patch.object(dispatch_push, "claim", return_value=None) as mocked_claim:
+    cmd.handle(key_file=parsed.key_file, subject=parsed.subject, max_jobs=parsed.max_jobs)
+    mocked_claim.assert_called_once()
+
+# Verify no lazy/function-scoped imports inside push-worker runtime files point to modules
+# that exist in the source tree (`ROOT`) but are omitted from the isolated image tree (`cwd`).
+source_root = pathlib.Path(os.environ["PUSH_WORKER_TEST_SOURCE_ROOT"]).resolve()
+runtime_paths = (
+    "apps/notifications/management/commands/dispatch_push.py",
+    "apps/notifications/dispatcher.py",
+    "apps/notifications/providers.py",
+    "apps/notifications/push.py",
+    "apps/notifications/validation.py",
+    "apps/media/outbound.py",
+    "apps/media/preview_guard.py",
+    "core/sealing.py",
+    "core/logs.py",
+)
+for rel in runtime_paths:
+    tree = ast.parse((cwd / rel).read_text())
+    pkg_parts = rel.removesuffix(".py").split("/")[:-1]
+    for node in ast.walk(tree):
+        candidates: list[str] = []
+        if isinstance(node, ast.Import):
+            candidates.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                base = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                mod = ".".join([*base, node.module]) if node.module else ".".join(base)
+            else:
+                mod = node.module or ""
+            if mod:
+                candidates.append(mod)
+                for alias in node.names:
+                    if alias.name != "*":
+                        candidates.append(f"{mod}.{alias.name}")
+        for target in candidates:
+            if target.startswith(("apps.", "core.", "config.", "services.")) or target in {"apps", "core", "config", "services"}:
+                p = target.replace(".", "/")
+                exists_in_src = (source_root / f"{p}.py").is_file() or (source_root / p / "__init__.py").is_file()
+                if exists_in_src:
+                    assert (cwd / f"{p}.py").is_file() or (cwd / p / "__init__.py").is_file(), (
+                        f"import {target!r} in {rel} exists in source tree but is missing from push-worker image"
+                    )
+
+for root_pkg in ("apps", "core", "services"):
+    pkg = importlib.import_module(root_pkg)
+    for modinfo in pkgutil.walk_packages(pkg.__path__, prefix=f"{root_pkg}."):
+        importlib.import_module(modinfo.name)
+
+for name, mod in list(sys.modules.items()):
+    if name.startswith(("apps.", "core.", "config.", "services.")) or name in {"apps", "core", "config", "services"}:
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file is not None:
+            resolved = pathlib.Path(mod_file).resolve()
+            assert resolved.is_relative_to(cwd), f"module {name} leaked from outside image tree: {resolved}"
+        assert not name.endswith((".wsgi", ".asgi", ".urls")), f"HTTP module loaded: {name}"
+    assert not (
+        name == "core.staff_api"
+        or name.startswith("core.staff_api.")
+        or name == "worker"
+        or name.startswith("worker.")
+    ), f"forbidden module loaded: {name}"
+
+print("push-worker-ok")
+"""
+
+
+def _parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
+    logical_lines: list[str] = []
+    buf = ""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+        else:
+            logical_lines.append((buf + stripped).strip())
+            buf = ""
+    if buf.strip():
+        logical_lines.append(buf.strip())
+    parsed: list[tuple[str, str]] = []
+    for line in logical_lines:
+        parts = line.split(None, 1)
+        parsed.append((parts[0].upper(), parts[1] if len(parts) > 1 else ""))
+    return parsed
+
+
+def test_push_worker_image_boundary_and_isolated_import(tmp_path):
+    dockerfile_text = (ROOT / "Dockerfile.push_worker").read_text()
+    instructions = _parse_dockerfile_instructions(dockerfile_text)
+    from_args = [arg for op, arg in instructions if op == "FROM"]
+    assert len(from_args) == 3
+    for arg in from_args:
+        assert "@sha256:" in arg, f"unpinned FROM image: {arg}"
+    user_args = [arg for op, arg in instructions if op == "USER"]
+    assert user_args and user_args[-1] == "10001:10001"
+    entrypoint_args = [arg for op, arg in instructions if op == "ENTRYPOINT"]
+    assert entrypoint_args == ['["python", "manage.py", "dispatch_push"]']
+    cmd_args = [arg for op, arg in instructions if op == "CMD"]
+    assert cmd_args == ['["--help"]']
+    env_blob = " ".join(arg for op, arg in instructions if op == "ENV")
+    assert "DJANGO_SETTINGS_MODULE=config.settings.deploy_push_worker" in env_blob
+    assert "keycloak" not in " ".join(arg for _, arg in instructions).lower()
+    assert "kcadm" not in " ".join(arg for _, arg in instructions).lower()
+
+    files = set(image_files(ROOT, "Dockerfile.push_worker"))
+    assert {
+        "manage.py",
+        "config/settings/deploy_push_worker.py",
+        "apps/notifications/management/commands/dispatch_push.py",
+        "apps/notifications/providers.py",
+        "apps/notifications/dispatcher.py",
+        "apps/notifications/push.py",
+        "apps/media/outbound.py",
+        "core/logs.py",
+    } <= files
+
+    # Exact allowlist on config/settings/* so new deploy profiles cannot leak in.
+    settings_files = {p for p in files if p.startswith("config/settings/")}
+    assert settings_files == {
+        "config/settings/__init__.py",
+        "config/settings/base.py",
+        "config/settings/deploy_push_worker.py",
+    }, f"unexpected settings in push worker: {settings_files}"
+
+    # Exact allowlist on core/api/* (pagination helper only; zero HTTP edge/middleware/errors).
+    core_api_files = {p for p in files if p.startswith("core/api/")}
+    assert core_api_files == {
+        "core/api/__init__.py",
+        "core/api/pagination.py",
+    }, f"unexpected core/api modules in push worker: {core_api_files}"
+
+    forbidden_suffixes = (
+        "urls.py",
+        "wsgi.py",
+        "asgi.py",
+        "views.py",
+        "serializers.py",
+        "permissions.py",
+        "guest_http.py",
+        "keycloak.py",
+        "webhooks.py",
+        "admin.py",
+        "forms.py",
+        "conftest.py",
+        "factories.py",
+    )
+    for path in files:
+        assert not path.startswith(
+            (
+                "worker/",
+                "matrix_session/",
+                "room_access/",
+                "tenant_agent/",
+                "dev/",
+                "tests/",
+                "core/staff_api/",
+            )
+        ), path
+        assert not (path.startswith("apps/") and "/api/" in path), (
+            f"HTTP API module leaked into push worker: {path}"
+        )
+        assert not path.endswith(forbidden_suffixes), f"forbidden module leaked into push worker: {path}"
+        assert "/migrations/" not in path, f"migration leaked into push worker: {path}"
+        if "/management/commands/" in path:
+            assert path in {
+                "apps/notifications/management/commands/__init__.py",
+                "apps/notifications/management/commands/dispatch_push.py",
+            }, f"non-push management command leaked into push worker: {path}"
+
+    # Verify the isolated image tree boots Django under deploy_push_worker, loads providers,
+    # validates CLI flags, and runs `manage.py dispatch_push --help` + `manage.py check`.
+    import base64
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    image_tree(ROOT, tmp_path, "Dockerfile.push_worker")
+    vapid_pub_bytes = (
+        ec.generate_private_key(ec.SECP256R1())
+        .public_key()
+        .public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    )
+    vapid_pub = base64.urlsafe_b64encode(vapid_pub_bytes).rstrip(b"=").decode("ascii")
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "DJANGO_SETTINGS_MODULE": "config.settings.deploy_push_worker",
+        "DATABASE_URL": "postgresql://kodera_push:synthetic-test-only@db.internal:5432/kodera_server",
+        "KODERA_NOTIFICATION_SEAL_KEY": base64.b64encode(b"k" * 32).decode("ascii"),
+        "KODERA_PUSH_VAPID_PUBLIC_KEY": vapid_pub,
+        "PUSH_WORKER_TEST_SOURCE_ROOT": str(ROOT),
+    }
+    imported = subprocess.run(  # noqa: S603 - fixed interpreter and inline script
+        [sys.executable, "-c", PUSH_WORKER_IMPORT],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert imported.returncode == 0, imported.stderr[-2500:]
+    assert imported.stdout.strip().splitlines() == [
+        "Processed 0 push outbox jobs",
+        "push-worker-ok",
+    ]
+
+    help_run = subprocess.run(  # noqa: S603 - fixed interpreter and isolated manage.py
+        [sys.executable, "manage.py", "dispatch_push", "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert help_run.returncode == 0, help_run.stderr[-2500:]
+    assert "--key-file" in help_run.stdout and "--subject" in help_run.stdout
+
+    check_run = subprocess.run(  # noqa: S603 - fixed interpreter and isolated manage.py
+        [sys.executable, "manage.py", "check", "--tag", "security", "--tag", "caches"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert check_run.returncode == 0, check_run.stderr[-2500:]
 
 
 # ------------------------------------------------ the Matrix session exchange (ADR-0027) ----
