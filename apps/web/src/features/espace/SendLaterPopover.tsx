@@ -4,6 +4,7 @@
 import {
   useEffect,
   useId,
+  useRef,
   useState,
   useSyncExternalStore,
   type FormEvent,
@@ -229,7 +230,17 @@ export function SendLaterPopover({
   )
 }
 
-export function ScheduledMessagesBanner({
+export function ScheduledMessagesBanner(props: {
+  organisationId: string | null
+  channelId?: string | undefined
+  roomId: string
+  plaintextPermitted: boolean
+}) {
+  const scopeKey = `${props.organisationId ?? ''}\n${props.channelId ?? ''}\n${props.roomId}`
+  return <ScheduledMessagesBannerInner key={scopeKey} {...props} />
+}
+
+function ScheduledMessagesBannerInner({
   organisationId,
   channelId,
   roomId,
@@ -249,6 +260,16 @@ export function ScheduledMessagesBanner({
   )
   const [items, setItems] = useState<readonly ScheduledMessageItem[]>([])
   const [expanded, setExpanded] = useState(false)
+  const [bannerError, setBannerError] = useState<string | null>(null)
+  const [cancellingId, setCancellingId] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     // Only fetch after a scheduling mutation in this session (revision > 0) or when channel changes
@@ -260,6 +281,7 @@ export function ScheduledMessagesBanner({
     void listScheduledMessages(organisationId, channelId)
       .then((rows) => {
         if (!live) return
+        setBannerError(null)
         setItems(
           rows.filter(
             (item) =>
@@ -268,23 +290,45 @@ export function ScheduledMessagesBanner({
           )
         )
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!live) return
+        setBannerError(copy.errLoad)
+      })
     return () => {
       live = false
     }
-  }, [organisationId, channelId, roomId, plaintextPermitted, prefs.labsFlags.send_later, revision])
+  }, [
+    organisationId,
+    channelId,
+    roomId,
+    plaintextPermitted,
+    prefs.labsFlags.send_later,
+    revision,
+    copy.errLoad,
+  ])
 
-  if (!organisationId || !plaintextPermitted || !prefs.labsFlags.send_later || items.length === 0) {
+  if (
+    !organisationId ||
+    !plaintextPermitted ||
+    !prefs.labsFlags.send_later ||
+    (items.length === 0 && bannerError === null)
+  ) {
     return null
   }
 
   async function handleCancel(id: string) {
-    if (!organisationId) return
+    if (!organisationId || cancellingId !== null) return
+    setCancellingId(id)
+    setBannerError(null)
     try {
       await cancelScheduledMessage(organisationId, id)
+      if (!mountedRef.current) return
       setItems((prev) => prev.filter((item) => item.id !== id))
     } catch {
-      // Retain row if cancellation failed.
+      if (!mountedRef.current) return
+      setBannerError(copy.errCancel)
+    } finally {
+      if (mountedRef.current) setCancellingId(null)
     }
   }
 
@@ -293,18 +337,25 @@ export function ScheduledMessagesBanner({
       data-testid="scheduled-messages-banner"
       className="flex flex-col gap-2 rounded-md border border-c-border-soft bg-c-sunken px-3 py-2 text-xs text-c-ink-2"
     >
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-medium text-c-ink">{copy.scheduledBanner(items.length)}</span>
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((prev) => !prev)}
-          className="rounded-sm px-1 font-medium text-c-accent-ink hover:underline focus-visible:ring focus-visible:outline-hidden"
-        >
-          {expanded ? copy.hideScheduled : copy.showScheduled}
-        </button>
-      </div>
-      {expanded ? (
+      {items.length > 0 ? (
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-c-ink">{copy.scheduledBanner(items.length)}</span>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((prev) => !prev)}
+            className="rounded-sm px-1 font-medium text-c-accent-ink hover:underline focus-visible:ring focus-visible:outline-hidden"
+          >
+            {expanded ? copy.hideScheduled : copy.showScheduled}
+          </button>
+        </div>
+      ) : null}
+      {bannerError !== null ? (
+        <p role="alert" data-testid="scheduled-messages-error" className="text-xs text-c-bad-ink">
+          {bannerError}
+        </p>
+      ) : null}
+      {expanded && items.length > 0 ? (
         <ul className="flex flex-col gap-1 border-t border-c-border-soft pt-2">
           {items.map((item) => (
             <li key={item.id} className="flex items-center justify-between gap-2">
@@ -317,8 +368,9 @@ export function ScheduledMessagesBanner({
               {item.state === 'pending' ? (
                 <button
                   type="button"
+                  disabled={cancellingId === item.id}
                   onClick={() => void handleCancel(item.id)}
-                  className="shrink-0 rounded-sm px-1 text-c-bad-ink hover:underline focus-visible:ring focus-visible:outline-hidden"
+                  className="shrink-0 rounded-sm px-1 text-c-bad-ink hover:underline focus-visible:ring focus-visible:outline-hidden disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {copy.cancelAction}
                 </button>

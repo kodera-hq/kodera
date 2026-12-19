@@ -807,6 +807,7 @@ export default function WorkspaceSettings({
                   : undefined
               }
               organisation={organisationName}
+              organisationId={organisationId}
               mode={tenant.data?.hostingMode ?? tenant.data?.hosting_mode}
             />
             <section className="flex flex-col gap-3 rounded-lg border border-c-border p-5">

@@ -1199,6 +1199,7 @@ export function WorkspaceScreen() {
           <HostingOfferPanel
             initiallyExpanded
             organisation={organisationName}
+            organisationId={organisationId}
             mode={tenant?.hostingMode ?? tenant?.hosting_mode}
           />
         </Dialog>
