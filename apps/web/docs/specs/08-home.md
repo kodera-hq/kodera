@@ -27,7 +27,7 @@ invitation would expire.
    The console formats and never calculates: no percentage is divided in the browser, no
    availability is averaged, no due date is worked out from a duration.
 2. Nothing on the screen is a number the API did not return. A missing figure hides its card;
-   it never renders as `0`, `—` or `99,9 %`.
+   it never renders as `0`, `—` or 99,9 %.
 3. The only thing asking for action is the pending-invitations banner, and it carries one verb.
    Everything else is readable and leads somewhere without demanding anything.
 4. Before the space exists, Home is the provisioning timeline of `02-status.md` and nothing
@@ -140,7 +140,7 @@ Rules taken from the delivered design:
   is a `LinkButton`. Owners and administrators receive the primary shortcut to
   `/{org}/people/invite`; members and billing contacts receive the greeting and health line only.
 - The capacity gauge draws the **90 % marker** as a visible tick with a text label, and its
-  value is written in monospace with tabular figures, `62 / 100`.
+  value is written in monospace with tabular figures, 62 / 100.
 - The applications card carries the backup line in its header, not as a fourth metric card:
   it reassures, it is not a number to watch.
 - A planned application is a row with a dashed `Status pill` reading `Inclus · {quarter}`.
