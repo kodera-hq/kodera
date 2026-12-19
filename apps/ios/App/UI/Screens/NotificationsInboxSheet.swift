@@ -174,6 +174,7 @@ struct NotificationsInboxSheet: View {
         case .invitation: String(localized: "notifications.invitation.title")
         case .moderation: String(localized: "notifications.moderation.title")
         case .document: String(localized: "notifications.document.title")
+        case .reminder: String(localized: "notifications.reminder.title")
         }
     }
 
@@ -183,6 +184,7 @@ struct NotificationsInboxSheet: View {
         case .invitation: String(localized: "notifications.invitation.subtitle")
         case .moderation: String(localized: "notifications.moderation.subtitle")
         case .document: String(localized: "notifications.document.subtitle")
+        case .reminder: String(localized: "notifications.reminder.subtitle")
         }
     }
 }

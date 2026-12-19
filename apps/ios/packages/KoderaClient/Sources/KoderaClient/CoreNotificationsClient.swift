@@ -2,7 +2,7 @@ import Foundation
 import KoderaDomain
 
 public enum CoreNotificationKind: String, Equatable, Sendable {
-    case mention, invitation, moderation, document
+    case mention, invitation, moderation, document, reminder
 }
 
 public struct CoreNotificationItem: Equatable, Sendable, Identifiable {
