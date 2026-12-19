@@ -14,6 +14,12 @@ import { PendingInvitations } from '../espace/PendingInvitations'
 import { registerLocalSessionCleanup } from '../../auth/localSession'
 import { NotificationFeed, POLL_MS, type Notification } from './notificationFeed'
 import { currentSubscription, disablePush, enablePush, pushSupported } from './push'
+import { getUnifiedInboxCopy } from './unifiedInboxMessages'
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false
+  return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent)
+}
 
 export const defaultNotificationFeed = new NotificationFeed()
 registerLocalSessionCleanup(() => {
@@ -97,7 +103,7 @@ export function PushSwitch() {
       />
       <p className="text-xs text-c-ink-3">{t('console.workspace.notifications.push-hint')}</p>
       {problem ? (
-        <p role="status" className="text-xs text-c-bad-ink">
+        <p role="alert" className="text-xs text-c-bad-ink">
           {t('console.workspace.notifications.push-problem')}
         </p>
       ) : null}
@@ -229,7 +235,6 @@ export function NotificationCenter({
   onOpenUnifiedInbox?: (() => void) | undefined
 }) {
   const { t, i18n } = useTranslation()
-  const isEnglish = i18n.resolvedLanguage?.startsWith('en') === true
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const listRef = useRef<HTMLUListElement | null>(null)
@@ -356,7 +361,7 @@ export function NotificationCenter({
           </ul>
         )}
         {snapshot.loadMoreFailed ? (
-          <p role="status" className="text-xs text-c-bad-ink">
+          <p role="alert" className="text-xs text-c-bad-ink">
             {t('console.workspace.notifications.problem-load-more')}
           </p>
         ) : null}
@@ -389,7 +394,7 @@ export function NotificationCenter({
               else window.dispatchEvent(new CustomEvent('kodera:open-unified-inbox'))
             }}
           >
-            {isEnglish ? 'Unified inbox (⌘I)' : 'Boîte de réception unifiée (⌘I)'}
+            {`${getUnifiedInboxCopy(i18n.resolvedLanguage).openAction} (${isMacPlatform() ? '⌘I' : 'Ctrl+I'})`}
           </Button>
         ) : null}
         <PushSwitch />
