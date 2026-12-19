@@ -4,7 +4,7 @@
   "scope": "SHA-256-pinned release WASM/JS/TS artifacts for BrowserMlsDevice, BrowserMlsHttpDevice, BrowserConfidentialDevice, and BrowserConfidentialRoom built from packages/kodera-rs with rustc 1.100.0 (release opt-level=s, codegen-units=1, path-remapped) and wasm-bindgen 0.2.130; CI dev-profile proof cross-verifies source hashes, generated declarations, inline JS bridges, and normalized WebAssembly.Module imports/exports",
   "rustcVersion": "rustc 1.100.0",
   "wasmBindgenVersion": "0.2.130",
-  "cargoLockSha256": "d16c763d1b7c22a52e8a55116f4a11b5452c57962e515433f1b3cbcad2807304",
+  "cargoLockSha256": "9dd7da97bdd95645435c2fc7f985025afafc19dae2168952c619373be60e0137",
   "nativeSources": [
     {
       "path": "Cargo.toml",
@@ -16,7 +16,7 @@
     },
     {
       "path": "packages/kodera-rs/Cargo.toml",
-      "sha256": "cf2ff19de61f7e491c87aee71f6f849adac31754ccd6edfcf2fe8e56bc6a0c5e"
+      "sha256": "83b36a7f041355f8c6ed8caaa03a050ee473c85286de6e23f8dd6f57f0dae3ee"
     },
     {
       "path": "packages/kodera-rs/src/browser_bindings.rs",
@@ -624,12 +624,12 @@
     {
       "path": "kodera_rs.js",
       "bytes": 52500,
-      "sha256": "47b82e06eaf24c4497907d70c7a400dbbc3eb3f1ad3d5c838fcc82d0cd7e935a"
+      "sha256": "9cfac2bded80dc2d13d816dadaafa739d091f5d8adbf248336a8747a1f2faaa6"
     },
     {
       "path": "kodera_rs_bg.wasm",
-      "bytes": 4036971,
-      "sha256": "65b45e63c815a1d7c5060aa3aba7fb6ba3e2488e9ce2c2e1e046631753e90f2e"
+      "bytes": 4040306,
+      "sha256": "e67aad852a62cfc995798cbae5b84ffc867f3a58efbd699b3c90f75ca53e6c64"
     },
     {
       "path": "kodera_rs_bg.wasm.d.ts",
