@@ -294,6 +294,7 @@ class Http2ApnsSender:
                 self._client = httpx.Client(
                     http2=True,
                     follow_redirects=False,
+                    trust_env=False,
                     timeout=self._timeout_seconds,
                 )
                 self._owns_client = True

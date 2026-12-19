@@ -39,6 +39,12 @@ _SCIM_PUBLIC_ERRORS: Final[tuple[tuple[str, int, str | None, str], ...]] = (
     ("forbidden_lane", 403, None, "Customer authentication lane required"),
     ("identity_unknown", 403, None, "Authenticated identity is not provisioned"),
     ("tenant_membership_required", 403, None, "Active tenant membership is required"),
+    (
+        "tenant_required",
+        400,
+        "invalidValue",
+        "Explicit tenant_slug is required for multi-organisation administrators",
+    ),
     ("cross_tenant_forbidden", 403, None, "Cross-tenant SCIM administration is forbidden"),
     ("insufficient_role", 403, None, "Organisation owner or admin role is required"),
     ("user_disabled", 403, None, "User account is disabled"),

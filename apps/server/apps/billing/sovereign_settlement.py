@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import logging
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -32,6 +33,7 @@ from .documents import Renderer, Validator, render_cii, snapshot_of
 from .models import BillingArtifact, CapacityTier, Invoice, Order, Subscription
 from .services import issue_invoice
 
+LOG = logging.getLogger(__name__)
 SOVEREIGN_PROFILE_REF = "sovereign-pro2-s-v1"
 OFFLINE_VALIDATOR_REF = "verapdf-1.30.2/factur-x-7.9/saxonche-13.1.1/en16931"
 
@@ -164,8 +166,9 @@ def _load_ee_warm_pool() -> tuple[Any, Any, Any, Any, Any] | None:
     try:
         wp_mod = importlib.import_module("ee.billing.warm_pool")
         st_mod = importlib.import_module("ee.billing.storage")
-    except ImportError:
-        return None
+    except ImportError as exc:
+        LOG.error(f"ee_warm_pool_import_failed error={type(exc).__name__}")
+        raise
     return (
         wp_mod.WarmPoolController,
         wp_mod.SOVEREIGN_POOL_WATERMARKS,

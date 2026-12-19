@@ -11,6 +11,7 @@ import fcntl
 import hmac
 import http.client
 import json
+import logging
 import os
 import signal
 import socketserver
@@ -42,6 +43,7 @@ from .storage import (
 )
 from .storage_protocol import MAX_RPC_BYTES, unique_object
 
+LOG = logging.getLogger(__name__)
 MAX_SECRET_BYTES = 16384
 MAX_CONCURRENT_RPCS = 32
 MAX_QUEUED_RPCS = 64
@@ -605,8 +607,8 @@ class _Handler(BaseHTTPRequestHandler):
             status = 200
         except ObjectMismatchError:
             status, result = 409, {"error": "object verification failed"}
-        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
-            pass
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
+            LOG.warning(f"storage_worker_rpc_failed error={type(exc).__name__}")
         body = json.dumps(result, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")

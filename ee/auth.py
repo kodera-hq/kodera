@@ -313,11 +313,14 @@ def authenticate_tenant_request(
         if selected is None:
             raise EeAuthError("cross_tenant_forbidden", status=403)
     else:
-        for candidate in all_authorities:
-            if candidate[0].stored_role in required_roles:
-                selected = candidate
-                break
-        if selected is None:
+        matching_authorities = [
+            candidate for candidate in all_authorities if candidate[0].stored_role in required_roles
+        ]
+        if len(matching_authorities) > 1:
+            raise EeAuthError("tenant_required", status=400)
+        if len(matching_authorities) == 1:
+            selected = matching_authorities[0]
+        else:
             selected = all_authorities[0]
 
     facts, resolved_slug, _is_community = selected

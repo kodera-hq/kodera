@@ -46,9 +46,9 @@ LOG = logging.getLogger(__name__)
 LEASE_TTL_SECONDS = 60
 RETRY_BASE_DELAY_SECONDS = 30
 RETRY_MAX_DELAY_SECONDS = 900
-DEFER_DIRECTORY_ERROR_CODES = frozenset(
-    {"matrix_http_401", "matrix_http_403", "matrix_http_500"}
-)
+MAX_RETRY_ATTEMPTS = 10
+INFRA_BACKOFF_CAP_ATTEMPTS = 6
+DEFER_DIRECTORY_ERROR_CODES = frozenset({"matrix_http_401", "matrix_http_403", "matrix_http_500"})
 _monotonic: Callable[[], float] = time.monotonic
 
 
@@ -226,7 +226,22 @@ def _claim_next_reminder(
             if row.state in (PersonalReminder.State.PENDING, PersonalReminder.State.SNOOZED)
             else PersonalReminder.State.PENDING
         )
-        effective_attempts = row.retry_attempts + 1 if reclaimed_expired_lease else row.retry_attempts
+        effective_attempts = (
+            row.retry_attempts + 1 if reclaimed_expired_lease else row.retry_attempts
+        )
+        if reclaimed_expired_lease and effective_attempts >= MAX_RETRY_ATTEMPTS:
+            PersonalReminder.objects.filter(pk=row.pk).update(
+                state=PersonalReminder.State.OBSOLETE,
+                lease_id=None,
+                lease_expires_at=None,
+                retry_after=None,
+                retry_attempts=effective_attempts,
+                updated_at=ref,
+            )
+            LOG.warning(
+                f"dispatch_reminders_dead_letter reason=lease_expired attempts={effective_attempts}",
+            )
+            return "obsoleted", None
         lease = uuid4()
         expires_at = ref + timedelta(seconds=LEASE_TTL_SECONDS)
         PersonalReminder.objects.filter(pk=row.pk).update(
@@ -252,11 +267,41 @@ def _claim_next_reminder(
         )
 
 
-def _release_reminder_lease(job: ClaimedReminderJob, *, now: datetime | None = None) -> bool:
+def _release_reminder_lease(
+    job: ClaimedReminderJob,
+    *,
+    now: datetime | None = None,
+    count_toward_cap: bool = True,
+    reason: str = "unexpected_error",
+) -> str:
     ref = timezone.now() if now is None else now
     next_attempts = job.retry_attempts + 1
-    retry_after = ref + timedelta(seconds=_retry_delay_seconds(next_attempts))
+    exhausted = count_toward_cap and next_attempts >= MAX_RETRY_ATTEMPTS
     with transaction.atomic():
+        if exhausted:
+            updated = PersonalReminder.objects.filter(
+                pk=job.id,
+                state=PersonalReminder.State.IN_FLIGHT,
+                lease_id=job.lease_id,
+            ).update(
+                state=PersonalReminder.State.OBSOLETE,
+                lease_id=None,
+                lease_expires_at=None,
+                retry_after=None,
+                retry_attempts=next_attempts,
+                updated_at=ref,
+            )
+            if updated:
+                LOG.warning(
+                    f"dispatch_reminders_dead_letter reason={reason} attempts={next_attempts}",
+                )
+            return "obsoleted" if updated else "none"
+        persisted_attempts = (
+            next_attempts
+            if count_toward_cap
+            else max(job.retry_attempts, min(next_attempts, INFRA_BACKOFF_CAP_ATTEMPTS))
+        )
+        retry_after = ref + timedelta(seconds=_retry_delay_seconds(persisted_attempts))
         updated = PersonalReminder.objects.filter(
             pk=job.id,
             state=PersonalReminder.State.IN_FLIGHT,
@@ -266,10 +311,10 @@ def _release_reminder_lease(job: ClaimedReminderJob, *, now: datetime | None = N
             lease_id=None,
             lease_expires_at=None,
             retry_after=retry_after,
-            retry_attempts=next_attempts,
+            retry_attempts=persisted_attempts,
             updated_at=ref,
         )
-    return bool(updated)
+    return "retryable" if updated else "none"
 
 
 def dispatch_reminders(
@@ -326,8 +371,14 @@ def dispatch_reminders(
                     resolved_synapse_room_id = None
                 elif not directory_available or active_matrix_client is None:
                     # Partner bridge disappeared between claim and lookup while Synapse is unavailable.
-                    if _release_reminder_lease(job):
+                    outcome = _release_reminder_lease(
+                        job, count_toward_cap=False, reason="directory_unavailable"
+                    )
+                    if outcome == "retryable":
                         skipped_ids.add(job.id)
+                        counts["retryable"] += 1
+                    elif outcome == "obsoleted":
+                        counts["obsoleted"] += 1
                     continue
                 else:
                     try:
@@ -341,9 +392,14 @@ def dispatch_reminders(
                         )
                     except MatrixTransportError as exc:
                         if exc.retryable or exc.code in DEFER_DIRECTORY_ERROR_CODES:
-                            if _release_reminder_lease(job):
+                            outcome = _release_reminder_lease(
+                                job, count_toward_cap=False, reason=exc.code
+                            )
+                            if outcome == "retryable":
                                 skipped_ids.add(job.id)
                                 counts["retryable"] += 1
+                            elif outcome == "obsoleted":
+                                counts["obsoleted"] += 1
                             continue
                         resolved_synapse_room_id = None
 
@@ -420,14 +476,13 @@ def dispatch_reminders(
                 )
                 counts["fired"] += 1
         except Exception as exc:  # noqa: BLE001 - isolate single poison-pill row with durable backoff
-            LOG.error(
-                "dispatch_reminders job=%s failed=%s",
-                job.id,
-                type(exc).__name__,
-            )
-            if _release_reminder_lease(job):
+            LOG.error(f"dispatch_reminders_failed error={type(exc).__name__}")
+            outcome = _release_reminder_lease(job, count_toward_cap=True, reason=type(exc).__name__)
+            if outcome == "retryable":
                 skipped_ids.add(job.id)
                 counts["retryable"] += 1
+            elif outcome == "obsoleted":
+                counts["obsoleted"] += 1
 
     if not directory_available:
         deferred_unconfigured = _due_unresolvable_room_bound_count(
