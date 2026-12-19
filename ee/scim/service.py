@@ -1057,27 +1057,46 @@ def _parse_email_filter_path(path: str) -> tuple[str, str | None] | None:
     return None
 
 
+def _page_slice[T](
+    items: Sequence[T],
+    *,
+    start_index: int = 1,
+    count: int = DEFAULT_PAGE_SIZE,
+) -> tuple[int, int, list[T]]:
+    effective_start = max(1, start_index)
+    effective_count = max(0, min(MAX_PAGE_SIZE, count))
+    total = len(items)
+    if effective_count == 0:
+        sliced: list[T] = []
+    else:
+        offset = effective_start - 1
+        sliced = list(items[offset : offset + effective_count])
+    return total, effective_start, sliced
+
+
+def _paginate_envelope(
+    resources: list[dict[str, object]],
+    *,
+    total_results: int,
+    start_index: int,
+) -> dict[str, object]:
+    return {
+        "schemas": [SCIM_LIST_RESPONSE_SCHEMA],
+        "totalResults": total_results,
+        "startIndex": start_index,
+        "itemsPerPage": len(resources),
+        "Resources": resources,
+    }
+
+
 def _paginate(
     items: Sequence[dict[str, object]],
     *,
     start_index: int = 1,
     count: int = DEFAULT_PAGE_SIZE,
 ) -> dict[str, object]:
-    effective_start = max(1, start_index)
-    effective_count = max(0, min(MAX_PAGE_SIZE, count))
-    total = len(items)
-    if effective_count == 0:
-        sliced: list[dict[str, object]] = []
-    else:
-        offset = effective_start - 1
-        sliced = list(items[offset : offset + effective_count])
-    return {
-        "schemas": [SCIM_LIST_RESPONSE_SCHEMA],
-        "totalResults": total,
-        "startIndex": effective_start,
-        "itemsPerPage": len(sliced),
-        "Resources": sliced,
-    }
+    total, effective_start, sliced = _page_slice(items, start_index=start_index, count=count)
+    return _paginate_envelope(sliced, total_results=total, start_index=effective_start)
 
 
 def _groups_for_user(state: _TenantScimState, user_id: str) -> list[tuple[str, str]]:
@@ -1086,6 +1105,39 @@ def _groups_for_user(state: _TenantScimState, user_id: str) -> list[tuple[str, s
         for _, grp in sorted(state.groups.items())
         if user_id in grp.member_ids
     ]
+
+
+def _groups_by_user_for_page(
+    state: _TenantScimState,
+    page_user_ids: set[str],
+) -> dict[str, list[tuple[str, str]]]:
+    """Build a single-pass `user_id -> [(group_id, display_name)]` map for the current page."""
+    if not page_user_ids or not state.groups:
+        return {}
+    index: dict[str, list[tuple[str, str]]] = {}
+    for _, grp in sorted(state.groups.items()):
+        entry = (grp.id, grp.display_name)
+        seen: set[str] = set()
+        for uid in grp.member_ids:
+            if uid in page_user_ids and uid not in seen:
+                seen.add(uid)
+                index.setdefault(uid, []).append(entry)
+    return index
+
+
+def _member_names_for_groups(
+    state: _TenantScimState,
+    groups: Sequence[ScimGroup],
+) -> dict[str, str]:
+    """Resolve display names only for users referenced by the paginated group slice."""
+    names: dict[str, str] = {}
+    for grp in groups:
+        for uid in grp.member_ids:
+            if uid not in names:
+                usr = state.users.get(uid)
+                if usr is not None:
+                    names[uid] = usr.display_name or usr.user_name
+    return names
 
 
 def _member_names(state: _TenantScimState) -> dict[str, str]:
@@ -1479,15 +1531,23 @@ class ScimService:
             organisation_id=organisation_id,
         ) as state:
             tenant_users = sorted(state.users.values(), key=lambda usr: (usr.created_at, usr.id))
-            matched: list[dict[str, object]] = []
-            for usr in tenant_users:
+            matched_users = [
+                usr
+                for usr in tenant_users
                 if all(
                     _matches_single_clause(_user_attr_values(usr, attr), op, lit)
                     for attr, op, lit in clauses
-                ):
-                    groups = _groups_for_user(state, usr.id)
-                    matched.append(usr.to_scim_dict(base_url, groups))
-        return _paginate(matched, start_index=start_index, count=count)
+                )
+            ]
+            total, effective_start, page_users = _page_slice(
+                matched_users, start_index=start_index, count=count
+            )
+            groups_by_user = _groups_by_user_for_page(state, {usr.id for usr in page_users})
+            resources = [
+                usr.to_scim_dict(base_url, groups_by_user.get(usr.id, []))
+                for usr in page_users
+            ]
+        return _paginate_envelope(resources, total_results=total, start_index=effective_start)
 
     def replace_user(
         self,
@@ -2011,16 +2071,21 @@ class ScimService:
             write=False,
             organisation_id=organisation_id,
         ) as state:
-            names = _member_names(state)
             tenant_groups = sorted(state.groups.values(), key=lambda grp: (grp.created_at, grp.id))
-            matched: list[dict[str, object]] = []
-            for grp in tenant_groups:
+            matched_groups = [
+                grp
+                for grp in tenant_groups
                 if all(
                     _matches_single_clause(_group_attr_values(grp, attr), op, lit)
                     for attr, op, lit in clauses
-                ):
-                    matched.append(grp.to_scim_dict(base_url, names))
-        return _paginate(matched, start_index=start_index, count=count)
+                )
+            ]
+            total, effective_start, page_groups = _page_slice(
+                matched_groups, start_index=start_index, count=count
+            )
+            names = _member_names_for_groups(state, page_groups)
+            resources = [grp.to_scim_dict(base_url, names) for grp in page_groups]
+        return _paginate_envelope(resources, total_results=total, start_index=effective_start)
 
     def replace_group(
         self,

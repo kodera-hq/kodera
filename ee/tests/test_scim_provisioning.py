@@ -555,3 +555,169 @@ def test_local_suspension_or_demotion_caps_patch_reactivation_and_later_put(
             assert response.status_code == 403, response.content
             membership.refresh_from_db()
             assert membership.role == "org_member"
+
+
+def test_scim_list_users_and_groups_slice_before_serialize_and_preserve_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCIM pagination must slice before serializing and index page groups in one pass."""
+    from ee.scim import service as scim_service_mod
+    from ee.scim.service import ScimGroup, ScimService, ScimUser, _groups_by_user_for_page
+
+    svc = ScimService()
+    tenant = "perf-scim-tenant"
+    base_url = "https://scim.example.test/scim/v2"
+    base_time = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+
+    # Seed 30 users and 12 groups in-memory (no PostgreSQL dependency needed for pure pagination check).
+    monkeypatch.setattr(scim_service_mod, "can_use_postgres", lambda: False)
+    with override_settings(KODERA_EDITION="enterprise"):
+        user_ids: list[str] = []
+        for idx in range(30):
+            created = svc.create_user(
+                tenant_slug=tenant,
+                payload={
+                    "schemas": [SCIM_USER_SCHEMA],
+                    "userName": f"user-{idx:02d}@perf.example.org",
+                    "displayName": f"User {idx:02d}",
+                    "active": True,
+                },
+                base_url=base_url,
+                now=base_time + timedelta(seconds=idx),
+            )
+            user_ids.append(str(created["id"]))
+
+        group_ids: list[str] = []
+        for g_idx in range(12):
+            members = [{"value": uid} for uid in user_ids[g_idx : g_idx + 10]]
+            grp = svc.create_group(
+                tenant_slug=tenant,
+                payload={
+                    "schemas": [SCIM_GROUP_SCHEMA],
+                    "displayName": f"Group {g_idx:02d}",
+                    "members": members,
+                },
+                base_url=base_url,
+                now=base_time + timedelta(seconds=100 + g_idx),
+            )
+            group_ids.append(str(grp["id"]))
+
+        user_ser_calls = 0
+        group_ser_calls = 0
+        per_user_group_calls = 0
+        page_index_calls = 0
+        full_member_names_calls = 0
+
+        orig_user_to_dict = ScimUser.to_scim_dict
+        orig_group_to_dict = ScimGroup.to_scim_dict
+        orig_groups_for_user = scim_service_mod._groups_for_user
+        orig_groups_by_user = scim_service_mod._groups_by_user_for_page
+        orig_member_names = scim_service_mod._member_names
+
+        def counted_user_to_dict(self: ScimUser, *args: Any, **kwargs: Any) -> dict[str, object]:
+            nonlocal user_ser_calls
+            user_ser_calls += 1
+            return orig_user_to_dict(self, *args, **kwargs)
+
+        def counted_group_to_dict(self: ScimGroup, *args: Any, **kwargs: Any) -> dict[str, object]:
+            nonlocal group_ser_calls
+            group_ser_calls += 1
+            return orig_group_to_dict(self, *args, **kwargs)
+
+        def counted_groups_for_user(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:
+            nonlocal per_user_group_calls
+            per_user_group_calls += 1
+            return orig_groups_for_user(*args, **kwargs)
+
+        def counted_groups_by_user(*args: Any, **kwargs: Any) -> dict[str, list[tuple[str, str]]]:
+            nonlocal page_index_calls
+            page_index_calls += 1
+            return orig_groups_by_user(*args, **kwargs)
+
+        def counted_member_names(*args: Any, **kwargs: Any) -> dict[str, str]:
+            nonlocal full_member_names_calls
+            full_member_names_calls += 1
+            return orig_member_names(*args, **kwargs)
+
+        monkeypatch.setattr(ScimUser, "to_scim_dict", counted_user_to_dict)
+        monkeypatch.setattr(ScimGroup, "to_scim_dict", counted_group_to_dict)
+        monkeypatch.setattr(scim_service_mod, "_groups_for_user", counted_groups_for_user)
+        monkeypatch.setattr(scim_service_mod, "_groups_by_user_for_page", counted_groups_by_user)
+        monkeypatch.setattr(scim_service_mod, "_member_names", counted_member_names)
+
+        # 1) Paginated list_users serializes strictly the 5 requested page rows, building the index once.
+        page = svc.list_users(tenant_slug=tenant, base_url=base_url, start_index=6, count=5)
+        assert page["totalResults"] == 30
+        assert page["startIndex"] == 6
+        assert page["itemsPerPage"] == 5
+        assert user_ser_calls == 5
+        assert per_user_group_calls == 0
+        assert page_index_calls == 1
+
+        # Verify each returned user's group list matches sorted group.id order and exact membership.
+        resources = page["Resources"]
+        assert isinstance(resources, list)
+        first_res = resources[0]
+        assert isinstance(first_res, dict)
+        assert first_res["id"] == user_ids[5]
+        expected_gids = sorted(gid for idx, gid in enumerate(group_ids) if idx <= 5 < idx + 10)
+        actual_gids = [g["value"] for g in first_res["groups"]]
+        assert actual_gids == expected_gids
+
+        # 2) count <= 0, oversized count, filtered pagination, and startIndex past end.
+        user_ser_calls = 0
+        zero_page = svc.list_users(tenant_slug=tenant, base_url=base_url, start_index=0, count=-3)
+        assert zero_page["totalResults"] == 30
+        assert zero_page["startIndex"] == 1
+        assert zero_page["itemsPerPage"] == 0
+        assert zero_page["Resources"] == []
+        assert user_ser_calls == 0
+
+        past_end = svc.list_users(tenant_slug=tenant, base_url=base_url, start_index=99, count=5)
+        assert past_end["totalResults"] == 30
+        assert past_end["startIndex"] == 99
+        assert past_end["itemsPerPage"] == 0
+        assert user_ser_calls == 0
+
+        filtered = svc.list_users(
+            tenant_slug=tenant,
+            base_url=base_url,
+            filter_expr='userName sw "user-1"',
+            start_index=2,
+            count=3,
+        )
+        assert filtered["totalResults"] == 10
+        assert filtered["startIndex"] == 2
+        assert filtered["itemsPerPage"] == 3
+        assert user_ser_calls == 3
+
+        # 3) Paginated list_groups serializes strictly the 3 requested page rows without full _member_names.
+        g_page = svc.list_groups(tenant_slug=tenant, base_url=base_url, start_index=4, count=3)
+        assert g_page["totalResults"] == 12
+        assert g_page["startIndex"] == 4
+        assert g_page["itemsPerPage"] == 3
+        assert group_ser_calls == 3
+        assert full_member_names_calls == 0
+        g_resources = g_page["Resources"]
+        assert isinstance(g_resources, list)
+        first_grp = g_resources[0]
+        assert isinstance(first_grp, dict)
+        assert first_grp["id"] == group_ids[3]
+        assert first_grp["members"][0] == {
+            "value": user_ids[3],
+            "display": "User 03",
+            "$ref": f"{base_url}/Users/{user_ids[3]}",
+        }
+
+        group_ser_calls = 0
+        g_zero = svc.list_groups(tenant_slug=tenant, base_url=base_url, start_index=1, count=0)
+        assert g_zero["totalResults"] == 12 and g_zero["itemsPerPage"] == 0
+        assert group_ser_calls == 0
+
+        # 4) Duplicate member_id defensive deduplication in _groups_by_user_for_page.
+        state = svc._mem_tenants[tenant]
+        target_gid = group_ids[0]
+        target_uid = user_ids[0]
+        state.groups[target_gid].member_ids.append(target_uid)
+        idx_map = _groups_by_user_for_page(state, {target_uid})
+        assert [gid for gid, _ in idx_map[target_uid]].count(target_gid) == 1
