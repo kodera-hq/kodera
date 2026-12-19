@@ -34,8 +34,8 @@ export const themeStudioMessages = {
     modes: {
       ciel: {
         label: 'Ciel',
-        badge: 'Par défaut',
-        desc: 'Le thème officiel : des surfaces de verre sur un ciel clair.',
+        badge: 'Verre',
+        desc: 'Des surfaces de verre sur un ciel clair.',
         done: 'Thème Ciel activé.',
       },
       'ciel-nuit': {
@@ -104,8 +104,8 @@ export const themeStudioMessages = {
     modes: {
       ciel: {
         label: 'Sky',
-        badge: 'Default',
-        desc: 'The official theme: glass surfaces over a light sky.',
+        badge: 'Glass',
+        desc: 'Glass surfaces over a light sky.',
         done: 'Sky theme enabled.',
       },
       'ciel-nuit': {

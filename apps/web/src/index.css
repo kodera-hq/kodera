@@ -472,11 +472,12 @@
    each bar's measured height while the bars are drawn. On the page's content
    only (`Shell`'s narrow content column), not on `html`'s scroll-padding: that
    also applied to the bars' own controls, which can never leave the bars, and
-   tabbing to « Plus » scrolled the whole page to the end. Unset — the wide
-   layout, and every desktop — they are 0, as before. */
+   tabbing to « Plus » scrolled the whole page to the end. Adding `var(--sp-2)`
+   breathing room keeps tall focusable containers (such as scrollable tables)
+   clear of the sticky bars' edge without hardcoding raw spacing. */
 .clear-of-bars * {
-  scroll-margin-top: var(--shell-header-block, 0px);
-  scroll-margin-bottom: var(--shell-tab-bar-block, 0px);
+  scroll-margin-top: calc(var(--shell-header-block, 0px) + var(--sp-2));
+  scroll-margin-bottom: calc(var(--shell-tab-bar-block, 0px) + var(--sp-2));
 }
 
 /* DESIGN_SYSTEM.md §4. Motion is decoration here — nothing in the console

@@ -349,7 +349,7 @@ export function LoginScreen({
     <main className="flex min-h-screen flex-col items-center justify-center gap-6 p-6 narrow:p-4">
       <a
         href="#login-form"
-        className="sr-only focus-visible:not-sr-only focus-visible:absolute focus-visible:top-4 focus-visible:left-4 focus-visible:z-50 focus-visible:rounded-md focus-visible:bg-c-elevated focus-visible:px-4 focus-visible:py-2 focus-visible:text-c-ink focus-visible:shadow-pop focus-visible:ring focus-visible:shadow-c-shadow-2 focus-visible:outline-hidden"
+        className="sr-only focus-visible:not-sr-only focus-visible:fixed focus-visible:top-4 focus-visible:left-4 focus-visible:z-50 focus-visible:rounded-md focus-visible:border focus-visible:border-c-border focus-visible:bg-c-surface focus-visible:px-4 focus-visible:py-2 focus-visible:text-sm focus-visible:font-medium focus-visible:text-c-ink focus-visible:shadow-pop focus-visible:ring focus-visible:shadow-c-shadow-2 focus-visible:outline-hidden"
       >
         {t('console.shell.nav.action-skip-to-content')}
       </a>

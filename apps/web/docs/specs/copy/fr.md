@@ -2098,7 +2098,7 @@ Source: `src/features/espace/EspaceLiveView.tsx`, the call dock and the audio ro
 | `console.onboarding.studio.theme` | Apparence |
 | `console.onboarding.studio.light` | Givre |
 | `console.onboarding.studio.dark` | Ardoise |
-| `console.onboarding.studio.black` | Real Black OLED |
+| `console.onboarding.studio.black` | Noir OLED |
 | `console.onboarding.studio.sound` | Pack sonore · 48 kHz |
 | `console.onboarding.studio.invite` | Copier le lien d’invitation |
 | `console.onboarding.studio.copied` | Copié |

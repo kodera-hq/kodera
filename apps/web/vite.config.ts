@@ -5,10 +5,10 @@ import { fileURLToPath, URL } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig, type Plugin } from 'vite'
-import { buildInitialGroundCss } from './scripts/vite/initialGroundCss'
-import { radixSelectViewportStylePlugin } from './scripts/vite/radixSelectViewportStyle'
-import { SUPPORT_EMAIL } from './src/app/supportContact'
-import { ENTRY_NAMESPACES, ORGANISATION_NAMESPACES } from './src/i18n/namespaces'
+import { buildInitialGroundCss } from './scripts/vite/initialGroundCss.ts'
+import { radixSelectViewportStylePlugin } from './scripts/vite/radixSelectViewportStyle.ts'
+import { SUPPORT_EMAIL } from './src/app/supportContact.ts'
+import { ENTRY_NAMESPACES, ORGANISATION_NAMESPACES } from './src/i18n/namespaces.ts'
 
 const MOCK_SERVICE_WORKER_SOURCE = fileURLToPath(
   new URL('./msw/mockServiceWorker.js', import.meta.url)
@@ -332,6 +332,7 @@ function deferredVendorGroups() {
     /.*[\\/]node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)/.exec(id)?.[1]?.replaceAll('\\', '/')
   return [
     {
+      debugName: 'deferred-vendors',
       name: (id: string): string | null => {
         const name = packageOf(id)
         if (name === undefined) return null
@@ -344,6 +345,7 @@ function deferredVendorGroups() {
       includeDependenciesRecursively: false,
     },
     {
+      debugName: 'vendor-workspace-deps',
       name: (id: string): string | null => {
         const name = packageOf(id)
         if (name === undefined || Object.hasOwn(DEFERRED_VENDORS, name)) return null
@@ -474,7 +476,12 @@ export default defineConfig({
               priority: 30,
               includeDependenciesRecursively: false,
             },
-            { name: catalogueBundle, priority: 20, includeDependenciesRecursively: false },
+            {
+              debugName: 'i18n-catalogues',
+              name: catalogueBundle,
+              priority: 20,
+              includeDependenciesRecursively: false,
+            },
             // Keep notification UI and its static dependencies together across lazy panels.
             {
               name: 'notifications',

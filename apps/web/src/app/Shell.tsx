@@ -26,7 +26,7 @@ import type { UserBlockUser } from './UserBlock'
 import { useNarrowViewport } from './useNarrowViewport'
 
 const SKIP_LINK =
-  'sr-only focus-visible:not-sr-only focus-visible:absolute focus-visible:left-4 focus-visible:top-4 focus-visible:z-50 focus-visible:rounded-md focus-visible:bg-c-elevated focus-visible:px-4 focus-visible:py-2 focus-visible:text-c-ink focus-visible:shadow-pop focus-visible:shadow-c-shadow-2 focus-visible:outline-hidden focus-visible:ring'
+  'sr-only focus-visible:not-sr-only focus-visible:fixed focus-visible:left-4 focus-visible:top-4 focus-visible:z-50 focus-visible:rounded-md focus-visible:border focus-visible:border-c-border focus-visible:bg-c-surface focus-visible:px-4 focus-visible:py-2 focus-visible:text-sm focus-visible:font-medium focus-visible:text-c-ink focus-visible:shadow-pop focus-visible:shadow-c-shadow-2 focus-visible:outline-hidden focus-visible:ring'
 
 const MAIN_CONTENT_ID = 'main-content'
 const MAIN_CONTENT_FOCUS = 'outline-hidden'
