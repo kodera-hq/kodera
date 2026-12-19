@@ -178,6 +178,7 @@ MACHO_MAGICS = {
 # arm64 Kodera executable baseline (`strip -x`) is 7,364,592 bytes (6,383,416 bytes with global
 # SWIFT_OPTIMIZATION_LEVEL=-Osize across SwiftPM packages).
 DG3_COMBINED_BUDGET_BYTES = 20_000_000
+DG3_WARNING_HEADROOM_BYTES = 250_000
 DG3_RUST_FFI_BASELINE_BYTES = 1_411_528
 DG3_APP_BINARY_BASELINE_BYTES = 7_364_592
 CPU_TYPE_ARM64 = 0x0100000C
@@ -1046,12 +1047,12 @@ def dg3_size_budget_findings(path):
     other Frameworks binaries, excluding .dSYM), the stripped arm64 app binary delta over the
     measured pre-LiveKit Release baseline, and the recorded arm64 libkodera_rs_ffi.a baseline.
     Fails closed (raises Unreadable) if a .app bundle has missing/invalid Info.plist, executable,
-    symlinked Frameworks, or non-arm64 Mach-O slices. Returns (errors, summary_line_or_none).
+    symlinked Frameworks, or non-arm64 Mach-O slices. Returns (errors, summary_line_or_none, warnings).
     """
     app_path = Path(path)
     if app_path.is_file() and not app_path.is_symlink():
         # Standalone Mach-O artifacts are verified by REL-10; D-G3 measures full .app bundles.
-        return [], None
+        return [], None, []
     if app_path.is_symlink() or not (app_path.is_dir() and app_path.suffix.lower() == ".app"):
         raise Unreadable(f"D-G3 release artifact {path} is not a regular .app bundle")
     plist_path = app_path / "Info.plist"
@@ -1152,8 +1153,13 @@ def dg3_size_budget_findings(path):
         f"app_binary_delta={app_binary_delta:,} B (stripped_arm64={stripped_app_bytes:,} B), "
         f"kodera_rs_ffi_baseline={DG3_RUST_FFI_BASELINE_BYTES:,} B"
     )
-    summary = f"D-G3 size budget: {combined_bytes:,} B / {DG3_COMBINED_BUDGET_BYTES:,} B ({breakdown})"
+    remaining_bytes = DG3_COMBINED_BUDGET_BYTES - combined_bytes
+    summary = (
+        f"D-G3 size budget: {combined_bytes:,} B / {DG3_COMBINED_BUDGET_BYTES:,} B "
+        f"(remaining={remaining_bytes:,} B; {breakdown})"
+    )
     dg3_errors = []
+    dg3_warnings = []
     if not found_nse_appex:
         dg3_errors.append(
             f"D-G3 release bundle must embed PlugIns/{NSE_REQUIRED_APPEX_NAME}"
@@ -1163,7 +1169,12 @@ def dg3_size_budget_findings(path):
             f"D-G3 combined release binary size ({combined_bytes:,} B) reaches or exceeds the "
             f"{DG3_COMBINED_BUDGET_BYTES:,} B budget ({breakdown})"
         )
-    return dg3_errors, summary
+    elif remaining_bytes < DG3_WARNING_HEADROOM_BYTES:
+        dg3_warnings.append(
+            f"D-G3 release binary headroom is below {DG3_WARNING_HEADROOM_BYTES:,} B "
+            f"({remaining_bytes:,} B remaining; {combined_bytes:,} B / {DG3_COMBINED_BUDGET_BYTES:,} B; {breakdown})"
+        )
+    return dg3_errors, summary, dg3_warnings
 
 
 def _paeth(a, b, c):
@@ -1929,14 +1940,17 @@ def main(argv):
             raise Unreadable("REL-10 release artifact path must be nonempty and contain no NUL bytes")
         errors = findings(root)
         dg3_summary = None
+        dg3_warnings = []
         if args.release_app is not None:
             errors += rel10_release_findings(args.release_app)
             if not errors:
-                dg3_errors, dg3_summary = dg3_size_budget_findings(args.release_app)
+                dg3_errors, dg3_summary, dg3_warnings = dg3_size_budget_findings(args.release_app)
                 errors += dg3_errors
     except Unreadable as exc:
         print(f"::error::{exc}. Nothing was checked.")
         return 2
+    for warning in dg3_warnings:
+        print(f"::warning::{warning}")
     for error in errors:
         print(f"::error::{error}")
     if errors:
