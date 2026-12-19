@@ -10,17 +10,21 @@ replaces hand-made timer units that call each `--once` command.
 
 ## 1. What a pass runs
 
-Each pass runs these commands in order, each with `--once`:
+Each pass runs these steps in order, with the exact arguments shown (steps 10 and 11 are in-process reconcilers invoked directly by `run_operator_schedule` without CLI flags):
 
 | # | Run | Spec |
 |---|---|---|
-| 1 | `run_realm_deliveries`: access off and on (revocation), then the invitees' accounts | MEMBERSHIP_LIFECYCLE.md §6.1, INVITATIONS.md §4 |
-| 2 | `send_invitations` | INVITATIONS.md §4 |
-| 3 | `send_support_tickets` | SUPPORT_TICKETS.md §6 |
-| 4 | `reap_inactive_freemium_workspaces --limit 50` | Shared freemium lifecycle below |
-| 5 | `run_ops_webhooks --budget-s 10` | Aggregate operations notifications below |
-| 6 | `run_deliveries --budget-s 20` | OUTBOX_MAIL_SENDER.md §7.5 |
-| 7 | `purge_idempotency` | Replay-store expiry |
+| 1 | `run_realm_deliveries --once`: access off and on (revocation), then the invitees' accounts | MEMBERSHIP_LIFECYCLE.md §6.1, INVITATIONS.md §4 |
+| 2 | `send_invitations --once` | INVITATIONS.md §4 |
+| 3 | `send_support_tickets --once` | SUPPORT_TICKETS.md §6 |
+| 4 | `reap_inactive_freemium_workspaces --once --budget-s 10` | Shared freemium lifecycle below |
+| 5 | `run_ops_webhooks --once --budget-s 10` | Aggregate operations notifications below |
+| 6 | `run_deliveries --once --budget-s 20` | OUTBOX_MAIL_SENDER.md §7.5 |
+| 7 | `dispatch_reminders --once --budget-s 10` | Personal reminders below |
+| 8 | `dispatch_scheduled_messages --once --budget-s 10 --skip-unconfigured` | Send Later scheduled messages below |
+| 9 | `purge_idempotency --once` | Replay-store expiry (IDEMPOTENCY_REPLAY.md §2.7) |
+| 10 | `converge_vip_entitlement_windows` | In-process reconciler (`apps/billing/vip_connect.py`, up to 100 expired VIP windows) |
+| 11 | `converge_sovereign_warm_pool` | In-process reconciler (`apps/billing/sovereign_settlement.py`, Sovereign warm-pool cells) |
 
 - The order is deliberate. Revocation has a minute (MEMBERSHIP_LIFECYCLE.md §6.1.8), so the realm
   goes first, and within it the access deliveries come before the invitees' accounts; the access
@@ -84,9 +88,12 @@ python manage.py run_operator_schedule --interval 60 --settings=config.settings.
 
 ## 3. Out of scope
 
-- Billing mails (`send_order_confirmations`), the idempotency purge (`purge_idempotency`) and the
-  discovery quota clean-up are not in the pass. They keep their own cadence (IDEMPOTENCY_REPLAY.md
-  §2.7).
+- Billing mails (`send_order_confirmations`) and the discovery quota clean-up are not in the pass.
+  They keep their own cadence.
+- Push delivery (`manage.py dispatch_push`) is deliberately excluded from `run_operator_schedule`
+  and runs in its own isolated non-root container (`apps/server/Dockerfile.push_worker` under
+  `config.settings.deploy_push_worker`) so VAPID private keys and APNs/FCM credentials never share
+  a process or container with realm-worker or SMTP secrets (ADR-0003).
 - This is not the worker (`python -m worker`). Jobs are leased and run there. Outbox deliveries
   are not jobs (ADR-0004).
 
@@ -105,6 +112,34 @@ python manage.py run_operator_schedule --interval 60 --settings=config.settings.
 
 `tests/test_outbox_mail_sender.py` checks that a run whose budget is spent claims nothing new
 (`spent_budget_stops_run`, owned by the `run-ignores-its-budget` mutant).
+
+## Personal reminders and Send Later dispatchers
+
+`dispatch_reminders` (`apps/notifications/reminder_dispatcher.py`) and
+`dispatch_scheduled_messages` (`apps/workspaces/scheduled_dispatcher.py`) run in each
+`run_operator_schedule` pass after `run_deliveries`, each bounded to a 10-second wall-clock
+budget (`--budget-s 10`).
+
+- **Shared CLI contract.** Both commands require `deploy_operator`, accept `--once` (required),
+  `--organisation <UUID>` (optional tenant filter), `--max-jobs 1..100` (default `25`), and
+  `--budget-s 1..300`, claim due rows with `SELECT FOR UPDATE SKIP LOCKED` under short leases, and
+  emit a JSON summary line to stdout on drain runs (with one plaintext exception:
+  `dispatch_scheduled_messages --skip-unconfigured` when unconfigured, below).
+- **Durable retry backoff.** Transient delivery failures persist `retry_after` and increment
+  `retry_attempts` on each row before releasing its lease, stopping retries once the attempt cap
+  is reached so failing rows never head-of-line block healthy reminders or scheduled messages in
+  subsequent passes.
+- **Delivery-time revalidation.** Both dispatchers recheck active membership, account erasure,
+  channel confidentiality boundaries, and workspace/partner access policies immediately before
+  firing; confidential or erased targets refuse delivery fail-closed.
+- **Optional Matrix replay transport (`--skip-unconfigured`).** `dispatch_scheduled_messages`
+  requires either `KODERA_SYNAPSE_URL` + `KODERA_SYNAPSE_ADMIN_TOKEN` or
+  `KODERA_MATRIX_REPLAY_TRANSPORT_FACTORY`. Inside `run_operator_schedule`, `--skip-unconfigured`
+  prints the plaintext line `dispatch_scheduled_messages skipped=unconfigured` and exits `0`
+  without delivering scheduled messages when no replay transport is configured, so operator hosts
+  without Matrix replay credentials do not alert `failed=1` on every pass. Operators expecting
+  Send Later delivery should monitor `skipped=unconfigured` separately from command failures.
+  Standalone invocations without `--skip-unconfigured` fail closed with `CommandError`.
 
 ## Workspace lifecycle and operations notifications
 

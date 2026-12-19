@@ -452,7 +452,35 @@ wildcard bindings.
 - `server` runs with `KODERA_BILLING_ENABLED=false` and receives **only** the application keys admitted by `ADMITTED_SECRET_NAMES`.
 - `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` and `ROOM_ACCESS_MATRIX_TOKEN` never enter `server` or `migrate`: `ROOM_ACCESS_MATRIX_TOKEN` stays inside `room-access`, while `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` are held only by `room-access`, `livekit` and (when `--profile community-governance` is enabled) `tenant-agent` for room/participant reconciliation.
 - `SYNAPSE_POSTGRES_PASSWORD` is isolated inside `synapse` and `synapse-db`.
+- Push delivery runs in a dedicated, non-root container image (`apps/server/Dockerfile.push_worker`, see below) rather than inside `server` or the operator schedule, keeping VAPID private keys and APNs/FCM credentials isolated from HTTP, realm, and SMTP workloads.
 - Licensed under [`Apache-2.0`](./LICENSE) (orchestration files); container images keep their own component licences (`Apache-2.0` for `@kodera/web`, `AGPL-3.0-or-later` for `apps/server`).
+
+### Isolated push-delivery worker (`apps/server/Dockerfile.push_worker`)
+
+The base `deploy/community/docker-compose.yml` does not run a push worker by default. Operators enabling payload-free Web Push or native mobile push wakeups build and schedule the dedicated worker image from `apps/server/Dockerfile.push_worker` (BuildKit pairs `apps/server/Dockerfile.push_worker.dockerignore` automatically, admitting an explicit default-deny Python runtime allowlist with zero wildcards and excluding HTTP/WSGI entrypoints, URLconf, API views, migrations, and the Keycloak CLI):
+
+```sh
+DOCKER_BUILDKIT=1 docker build -f apps/server/Dockerfile.push_worker -t kodera-push-worker apps/server
+
+# Schedule bounded outbox drains (join the Compose database network or point at a reachable
+# PostgreSQL endpoint, mount secret files readable only by UID 10001, and pass explicit
+# --key-file and --subject arguments):
+docker run --rm --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+  --network "${COMMUNITY_DB_NETWORK:?Set COMMUNITY_DB_NETWORK}" \
+  --env-file /path/to/push-worker.env \
+  -v /path/to/vapid-private.pem:/run/secrets/vapid-private.pem:ro \
+  kodera-push-worker \
+  --key-file /run/secrets/vapid-private.pem \
+  --subject mailto:ops@example.org \
+  --max-jobs 100
+```
+
+- **Fixed runtime profile & privileges.** The image runs as non-root `10001:10001` with `DJANGO_SETTINGS_MODULE=config.settings.deploy_push_worker`, `ENTRYPOINT ["python", "manage.py", "dispatch_push"]`, and `CMD ["--help"]`. When targeting the Compose PostgreSQL service, attach the container to the stack's database network (`--network <community-db-network>`) or configure an independently reachable PostgreSQL endpoint.
+- **Bare-invocation caveat.** Running the container with no command arguments executes `dispatch_push --help`, prints CLI usage, and exits `0` without draining any push outbox jobs. Always pass explicit `--key-file <path>` (mounted read-only PEM P-256 VAPID private key, `<= 16 KiB`, reloaded per job) and `--subject <contact-uri>` (`mailto:` or `https:` VAPID subject, e.g. `mailto:ops@example.org`) arguments (plus optional `--max-jobs 1..1000`, default `100`) in your timer or CronJob definition.
+- **Scoped environment & secret file mounts (`ADR-0003`).** `config.settings.deploy_push_worker` requires PostgreSQL connection variables (`POSTGRES_*` / `DATABASE_URL`), `KODERA_NOTIFICATION_SEAL_KEY`, and `KODERA_PUSH_VAPID_PUBLIC_KEY` in `push-worker.env`, and admits only worker-scoped native push provider variables (`KODERA_APNS_KEY_FILE`, `KODERA_APNS_KEY_ID`, `KODERA_APNS_TEAM_ID`, `KODERA_APNS_BUNDLE_ID`, `KODERA_FCM_PROJECT_ID`, `KODERA_FCM_SERVICE_ACCOUNT_FILE`). Provision every mounted credential file (`--key-file`, and when enabling APNs/FCM, separate read-only bind mounts for the files referenced by `KODERA_APNS_KEY_FILE` and `KODERA_FCM_SERVICE_ACCOUNT_FILE`) readable by UID/GID `10001:10001` without world-read permissions (for example owner `10001:10001`, mode `0400`/`0600`). None of those provider credentials or the VAPID private key file are admitted in the HTTP API (`config.settings.deploy`) or operator (`config.settings.deploy_operator`) profiles.
 
 ## Support
 
