@@ -49,25 +49,68 @@ fn version(raw: &str) -> Result<[u32; 3], &'static str> {
     Ok(out)
 }
 
-fn admitted_url(raw: &str) -> bool {
-    let Some(rest) = raw.strip_prefix("https://") else {
-        return false;
-    };
-    let Some((host, path)) = rest.split_once('/') else {
-        return false;
-    };
-    !host.is_empty()
-        && host
+#[cfg(any(target_os = "macos", test))]
+const APPLE_TEAM_DESIGNATED_REQUIREMENT: &str =
+    r#"=anchor apple generic and certificate leaf[subject.OU] = "UF5852SF57""#;
+
+fn url_host(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    if host.is_empty()
+        || !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && !host.contains("..")
-        && !path.is_empty()
-        && !raw.contains("..")
-        && raw
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host.contains('.')
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || path.is_empty()
+        || raw.contains("..")
+        || !raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b) || b == b':')
+    {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels
+        .iter()
+        .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+    {
+        return None;
+    }
+    // Require the final DNS label to contain an ASCII letter so numeric/hex/octal IPv4 literals
+    // (such as 127.0.0.1, 0177.0.0.1, or 0x7f.0.0.1) are never admitted as update hosts.
+    let tld = labels.last().copied()?;
+    if !tld.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(host)
+}
+
+fn admitted_url(raw: &str) -> bool {
+    url_host(raw).is_some()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn same_update_origin(feed_url: &str, archive_url: &str) -> bool {
+    match (url_host(feed_url), url_host(archive_url)) {
+        (Some(feed_host), Some(archive_host)) => feed_host.eq_ignore_ascii_case(archive_host),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn codesign_verify_args(path: &std::path::Path) -> [&std::ffi::OsStr; 6] {
+    [
+        "--verify".as_ref(),
+        "--deep".as_ref(),
+        "--strict".as_ref(),
+        "-R".as_ref(),
+        APPLE_TEAM_DESIGNATED_REQUIREMENT.as_ref(),
+        path.as_os_str(),
+    ]
 }
 
 /// Verify exact manifest bytes before parsing any field. Detached signature and trust key
@@ -364,15 +407,8 @@ mod macos {
     }
 
     fn signed_app(path: &Path) -> Result<(), &'static str> {
-        run(
-            "/usr/bin/codesign",
-            &[
-                "--verify".as_ref(),
-                "--deep".as_ref(),
-                "--strict".as_ref(),
-                path.as_os_str(),
-            ],
-        )?;
+        let args = codesign_verify_args(path);
+        run("/usr/bin/codesign", &args)?;
         run(
             "/usr/sbin/spctl",
             &[
@@ -494,6 +530,9 @@ mod macos {
             crate::DESKTOP_APP_VERSION,
             now,
         )?;
+        if !same_update_origin(feed, &manifest.url) {
+            return Err("update_untrusted_url");
+        }
         let archive = ready.stage.join("update.app.tar.gz");
         download(&manifest.url, &archive, MAX_ARCHIVE_BYTES)?;
         if kodera_rs::sha256(&fs::read(&archive).map_err(|_| "update_archive_missing")?)
@@ -511,6 +550,7 @@ mod macos {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "update_invalid_clock")?
             .as_secs();
+        let feed = option_env!("KODERA_DESKTOP_UPDATE_FEED").ok_or("update_not_configured")?;
         let manifest = verify_manifest(
             &fs::read(ready.stage.join("manifest.json")).map_err(|_| "update_manifest_missing")?,
             &fs::read_to_string(ready.stage.join("manifest.sig"))
@@ -519,6 +559,9 @@ mod macos {
             crate::DESKTOP_APP_VERSION,
             now,
         )?;
+        if !same_update_origin(feed, &manifest.url) {
+            return Err("update_untrusted_url");
+        }
         if manifest.version != ready.version || manifest.digest != ready.archive_digest {
             return Err("update_manifest_changed");
         }
@@ -726,5 +769,70 @@ mod tests {
             assert!(verify_universal_macho(&overlap, 12288).is_err());
         }
         assert!(verify_universal_macho(&[], 0).is_err());
+    }
+
+    #[test]
+    fn admitted_url_and_origin_reject_ip_literals_and_cross_origin_archives() {
+        assert!(admitted_url(
+            "https://releases.kodera.io/desktop/Kodera-0.2.0.app.tar.gz"
+        ));
+        for rejected in [
+            "https://127.0.0.1/Kodera.app.tar.gz",
+            "https://10.0.0.1/Kodera.app.tar.gz",
+            "https://2130706433/Kodera.app.tar.gz",
+            "https://0177.0.0.1/Kodera.app.tar.gz",
+            "https://0x7f.0.0.1/Kodera.app.tar.gz",
+            "https://localhost/Kodera.app.tar.gz",
+            "https://-bad.kodera.io/Kodera.app.tar.gz",
+            "https://bad-.kodera.io/Kodera.app.tar.gz",
+        ] {
+            assert!(!admitted_url(rejected), "expected rejection for {rejected}");
+        }
+        assert!(same_update_origin(
+            "https://releases.kodera.io/desktop/manifest.json",
+            "https://RELEASES.KODERA.IO/desktop/Kodera-0.2.0.app.tar.gz"
+        ));
+        assert!(!same_update_origin(
+            "https://releases.kodera.io/desktop/manifest.json",
+            "https://cdn.evil.example/Kodera-0.2.0.app.tar.gz"
+        ));
+        assert!(!same_update_origin(
+            "https://releases.kodera.io/desktop/manifest.json",
+            "https://127.0.0.1/Kodera-0.2.0.app.tar.gz"
+        ));
+    }
+
+    #[test]
+    fn codesign_verify_pins_apple_team_designated_requirement() {
+        let path = std::path::Path::new("/tmp/Kodera.app");
+        let args = codesign_verify_args(path);
+        assert_eq!(args[0], "--verify");
+        assert_eq!(args[1], "--deep");
+        assert_eq!(args[2], "--strict");
+        assert_eq!(args[3], "-R");
+        assert_eq!(
+            args[4],
+            r#"=anchor apple generic and certificate leaf[subject.OU] = "UF5852SF57""#
+        );
+        assert_eq!(args[5], path.as_os_str());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codesign_verify_accepts_inline_equals_requirement_and_rejects_foreign_signer() {
+        let output = std::process::Command::new("/usr/bin/codesign")
+            .args(codesign_verify_args(Path::new("/usr/bin/true")))
+            .output()
+            .expect("codesign must execute on macOS");
+        assert!(
+            !output.status.success(),
+            "system binary /usr/bin/true must not satisfy Kodera Team ID UF5852SF57"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("No such file or directory")
+                && !stderr.contains("invalid requirement specification"),
+            "codesign must parse inline '=' requirement rather than treating it as a file path: {stderr}"
+        );
     }
 }

@@ -224,10 +224,10 @@ function selftest() {
       config.app.security.csp = config.app.security.csp.replace("media-src 'self' blob:", "media-src 'self' blob: https:");
     }],
     ['insecure images', /img-src must use only approved sources/u, (config) => {
-      config.app.security.csp = config.app.security.csp.replace("img-src 'self' data: blob:", "img-src 'self' data: blob: http:");
+      config.app.security.csp = config.app.security.csp.replace("img-src 'self' blob:", "img-src 'self' data: blob:");
     }],
     ['external fonts', /font-src must use only approved sources/u, (config) => {
-      config.app.security.csp = config.app.security.csp.replace("font-src 'self' data:", "font-src 'self' data: https:");
+      config.app.security.csp = config.app.security.csp.replace("font-src 'self'", "font-src 'self' data:");
     }],
     ['inline style elements', /style-src must use only approved sources/u, (config) => {
       config.app.security.csp = config.app.security.csp.replace("style-src 'self'", "style-src 'self' 'unsafe-inline'");
