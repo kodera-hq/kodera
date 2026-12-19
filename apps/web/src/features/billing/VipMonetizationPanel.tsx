@@ -40,17 +40,24 @@ export interface Dac7CreatorSummaryView {
   platformFeesMinor: number
   taxesWithheldMinor: number
   tinSealed: boolean
+  reportable?: boolean | undefined
   quarters?: readonly Dac7QuarterView[] | undefined
 }
 
 export interface VipTierConfigDraft {
+  id?: string | undefined
   name: string
   priceExclVatMinor: number
   grantedRoleName: string
   gatedChannels: readonly string[]
 }
 
+export interface PersistedVipTierOffer extends VipTierConfigDraft {
+  id: string
+}
+
 export interface VipPassCheckoutIntent {
+  tierId?: string | undefined
   tierName: string
   buyerCountry: string
   grossExclVatMinor: number
@@ -70,7 +77,19 @@ export interface VipMonetizationPanelProps {
   platformFeeBps?: number | undefined
   negativeBalanceMinor?: number | undefined
   initialTier?: VipTierConfigDraft | undefined
-  dac7Summary?: Dac7CreatorSummaryView | undefined
+  /**
+   * Authoritative persisted VIP tier loaded from Core.
+   * - `undefined`: standalone preview/test mode using `initialTier`.
+   * - `null`: live workspace with no persisted VIP tier saved yet (blocks member checkout).
+   * - object: binds member pass offer, VAT quote, and checkout strictly to this persisted tier.
+   */
+  persistedTier?: PersistedVipTierOffer | null | undefined
+  canSaveVipTier?: boolean | undefined
+  dac7Summary?: Dac7CreatorSummaryView | null | undefined
+  dac7Unavailable?: boolean | undefined
+  overviewLoadFailed?: boolean | undefined
+  busyAction?: 'connect' | 'save-tier' | 'checkout' | 'dac7' | null | undefined
+  actionError?: string | null | undefined
   defaultBuyerCountry?: string | undefined
   onResumeConnectOnboarding?: (() => void) | undefined
   onSaveVipTier?: ((tier: VipTierConfigDraft) => void) | undefined
@@ -100,7 +119,13 @@ export function VipMonetizationPanel({
   platformFeeBps = 1000,
   negativeBalanceMinor = 0,
   initialTier = DEFAULT_TIER,
-  dac7Summary = DEFAULT_DAC7,
+  persistedTier,
+  canSaveVipTier = true,
+  dac7Summary,
+  dac7Unavailable = false,
+  overviewLoadFailed = false,
+  busyAction = null,
+  actionError = null,
   defaultBuyerCountry = 'FR',
   onResumeConnectOnboarding,
   onSaveVipTier,
@@ -115,25 +140,59 @@ export function VipMonetizationPanel({
   const tierPriceId = useId()
   const buyerCountryId = useId()
 
-  const [tierName, setTierName] = useState<string>(initialTier.name)
-  const [tierPriceMinor, setTierPriceMinor] = useState<number>(initialTier.priceExclVatMinor)
+  const seededTier = persistedTier ?? initialTier
+  const [tierName, setTierName] = useState<string>(seededTier.name ?? '')
+  const [tierPriceMinor, setTierPriceMinor] = useState<number>(seededTier.priceExclVatMinor ?? 100)
   const [buyerCountry, setBuyerCountry] = useState<string>(defaultBuyerCountry.toUpperCase())
   const [waiverAccepted, setWaiverAccepted] = useState<boolean>(false)
   const [waiverAt, setWaiverAt] = useState<string | null>(null)
 
-  const validNetMinor = Math.max(100, Math.trunc(tierPriceMinor) || 100)
+  const draftPriceInt = Number.isFinite(tierPriceMinor) ? Math.trunc(tierPriceMinor) : 0
+  const isDraftPriceValid = Number.isInteger(draftPriceInt) && draftPriceInt >= 1
+  const validDraftNetMinor = Math.max(1, draftPriceInt)
+  // Authoritative member-pass pricing: when wired to Core (`persistedTier !== undefined`),
+  // always quote and charge the persisted server tier — never unsaved draft edits, and
+  // preserve sub-100-cent persisted prices without clamping them up to 100.
+  const hasPersistedConstraint = persistedTier !== undefined
+  const activeOfferTier: VipTierConfigDraft | null = hasPersistedConstraint
+    ? persistedTier
+    : {
+        name: tierName.trim() || initialTier.name,
+        priceExclVatMinor: validDraftNetMinor,
+        grantedRoleName: initialTier.grantedRoleName,
+        gatedChannels: initialTier.gatedChannels,
+      }
+  const hasUnsavedTierEdits =
+    persistedTier != null &&
+    (tierName.trim() !== persistedTier.name ||
+      validDraftNetMinor !== persistedTier.priceExclVatMinor)
+
+  const quoteNetMinor =
+    persistedTier != null
+      ? Math.max(1, Math.trunc(persistedTier.priceExclVatMinor))
+      : Math.max(100, Math.trunc(activeOfferTier?.priceExclVatMinor ?? 100))
   const quote = computeCommunityVatQuote({
-    netMinor: validNetMinor,
+    netMinor: quoteNetMinor,
     country: buyerCountry,
     customerKind: 'b2c',
   })
   const platformFeeMinor = Math.floor((quote.netMinor * platformFeeBps) / 10_000)
   const creatorNetMinor = quote.netMinor - platformFeeMinor
 
-  const dac7Eval = evaluateDac7Status({
-    transactionCount: dac7Summary.transactionCount,
-    netConsiderationMinor: dac7Summary.netConsiderationMinor,
-  })
+  const resolvedDac7: Dac7CreatorSummaryView | null = dac7Unavailable
+    ? null
+    : dac7Summary === null
+      ? null
+      : (dac7Summary ?? DEFAULT_DAC7)
+  const dac7Reportable =
+    resolvedDac7 === null
+      ? null
+      : typeof resolvedDac7.reportable === 'boolean'
+        ? resolvedDac7.reportable
+        : evaluateDac7Status({
+            transactionCount: resolvedDac7.transactionCount,
+            netConsiderationMinor: resolvedDac7.netConsiderationMinor,
+          }).reportable
 
   const connectPillState: StatusPillState =
     connectState === 'active'
@@ -142,8 +201,10 @@ export function VipMonetizationPanel({
         ? 'warning'
         : 'neutral'
 
+  const isBusy = busyAction !== null
   const canAcceptCharges = connectState === 'active'
-  const canCheckout = canAcceptCharges && waiverAccepted && waiverAt !== null
+  const canCheckout =
+    canAcceptCharges && activeOfferTier !== null && waiverAccepted && waiverAt !== null && !isBusy
 
   function handleWaiverChange(checked: boolean | 'indeterminate') {
     const next = checked === true
@@ -164,6 +225,15 @@ export function VipMonetizationPanel({
       </CardHeader>
 
       <CardBody className="flex flex-col gap-4">
+        {actionError ? (
+          <p
+            role="alert"
+            data-testid="vip-monetization-error"
+            className="rounded-md border border-c-bad bg-c-bad-soft p-2 text-xs text-c-bad-ink"
+          >
+            {actionError}
+          </p>
+        ) : null}
         <section
           aria-label={copy.connectStatusLabel}
           className="flex flex-col gap-2 rounded-md border border-c-border-soft bg-c-sunken p-3"
@@ -196,7 +266,9 @@ export function VipMonetizationPanel({
             <div className="flex justify-end">
               <Button
                 variant="secondary"
-                disabled={connectState === 'outcome_unknown' || connectState === 'disabled'}
+                disabled={
+                  connectState === 'outcome_unknown' || connectState === 'disabled' || isBusy
+                }
                 onClick={() => onResumeConnectOnboarding?.()}
               >
                 {copy.connectResumeCta}
@@ -231,7 +303,7 @@ export function VipMonetizationPanel({
               <input
                 id={tierPriceId}
                 type="number"
-                min={100}
+                min={1}
                 step={50}
                 value={tierPriceMinor}
                 onChange={(e) => setTierPriceMinor(Number(e.target.value))}
@@ -243,26 +315,42 @@ export function VipMonetizationPanel({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-c-ink-3">
             <span>
               {copy.tierRoleLabel}:{' '}
-              <strong className="font-mono text-c-ink">{initialTier.grantedRoleName}</strong>
+              <strong className="font-mono text-c-ink">{seededTier.grantedRoleName}</strong>
             </span>
             <span>
               {copy.tierChannelsLabel}:{' '}
               <strong className="font-mono text-c-ink">
-                {initialTier.gatedChannels.join(', ')}
+                {seededTier.gatedChannels.join(', ')}
               </strong>
             </span>
           </div>
 
+          {!canSaveVipTier ? (
+            <p
+              data-testid="vip-tier-scope-required"
+              className="rounded-md border border-c-border bg-c-surface p-2 text-xs text-c-ink-2"
+            >
+              {copy.errSaveTierMissingScope}
+            </p>
+          ) : null}
+
           <div className="flex justify-end">
             <Button
               variant="secondary"
-              disabled={!canAcceptCharges || tierName.trim().length === 0}
+              disabled={
+                !canAcceptCharges ||
+                !canSaveVipTier ||
+                !isDraftPriceValid ||
+                tierName.trim().length === 0 ||
+                isBusy
+              }
               onClick={() =>
                 onSaveVipTier?.({
+                  ...(persistedTier?.id ? { id: persistedTier.id } : {}),
                   name: tierName.trim(),
-                  priceExclVatMinor: validNetMinor,
-                  grantedRoleName: initialTier.grantedRoleName,
-                  gatedChannels: initialTier.gatedChannels,
+                  priceExclVatMinor: validDraftNetMinor,
+                  grantedRoleName: seededTier.grantedRoleName,
+                  gatedChannels: seededTier.gatedChannels,
                 })
               }
             >
@@ -276,9 +364,30 @@ export function VipMonetizationPanel({
           className="flex flex-col gap-3 rounded-md border border-c-border-soft bg-c-sunken p-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="text-xs font-semibold text-c-ink-3">{copy.memberPassTitle}</h4>
+            <h4 className="text-xs font-semibold text-c-ink-3">
+              {copy.memberPassTitle}
+              {activeOfferTier ? ` · ${activeOfferTier.name}` : ''}
+            </h4>
             <StatusPill state="neutral">{copy.regimeLabels[quote.regimeCode]}</StatusPill>
           </div>
+
+          {activeOfferTier === null && !overviewLoadFailed ? (
+            <p
+              data-testid="vip-persisted-tier-required"
+              className="rounded-md border border-c-border bg-c-surface p-2 text-xs text-c-ink-2"
+            >
+              {copy.persistedTierRequired}
+            </p>
+          ) : null}
+
+          {hasUnsavedTierEdits ? (
+            <p
+              data-testid="vip-unsaved-tier-notice"
+              className="rounded-md border border-c-border bg-c-warn-soft p-2 text-xs text-c-warn-ink"
+            >
+              {copy.unsavedTierNotice}
+            </p>
+          ) : null}
 
           <div className="flex flex-col gap-1">
             <label htmlFor={buyerCountryId} className="text-xs font-medium text-c-ink-2">
@@ -356,9 +465,10 @@ export function VipMonetizationPanel({
             <Button
               disabled={!canCheckout}
               onClick={() => {
-                if (!waiverAccepted || waiverAt === null) return
+                if (!waiverAccepted || waiverAt === null || activeOfferTier === null) return
                 onStartVipCheckout?.({
-                  tierName: tierName.trim() || initialTier.name,
+                  ...(persistedTier?.id ? { tierId: persistedTier.id } : {}),
+                  tierName: activeOfferTier.name,
                   buyerCountry,
                   grossExclVatMinor: quote.netMinor,
                   vatRateBp: quote.vatRateBp,
@@ -384,86 +494,112 @@ export function VipMonetizationPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-col gap-1">
               <h4 className="text-xs font-semibold text-c-ink">
-                {copy.dac7Title} · {dac7Summary.reportingYear}
+                {copy.dac7Title}
+                {resolvedDac7 !== null ? ` · ${resolvedDac7.reportingYear}` : ''}
               </h4>
               <p className="text-xs text-c-ink-3">{copy.dac7Subtitle}</p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusPill state={dac7Summary.tinSealed ? 'success' : 'warning'}>
-                {dac7Summary.tinSealed ? copy.dac7TinSealedBadge : copy.dac7TinMissingBadge}
-              </StatusPill>
-              <StatusPill state={dac7Eval.reportable ? 'info' : 'neutral'}>
-                {dac7Eval.reportable ? copy.dac7ReportableBadge : copy.dac7BelowThresholdBadge}
-              </StatusPill>
-            </div>
+            {resolvedDac7 !== null && dac7Reportable !== null ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusPill state={resolvedDac7.tinSealed ? 'success' : 'warning'}>
+                  {resolvedDac7.tinSealed ? copy.dac7TinSealedBadge : copy.dac7TinMissingBadge}
+                </StatusPill>
+                <StatusPill state={dac7Reportable ? 'info' : 'neutral'}>
+                  {dac7Reportable ? copy.dac7ReportableBadge : copy.dac7BelowThresholdBadge}
+                </StatusPill>
+              </div>
+            ) : null}
           </div>
 
-          <DefinitionList
-            items={[
-              {
-                term: copy.dac7TransactionsLabel,
-                description: (
-                  <span className="font-mono tabular-nums">
-                    {dac7Summary.transactionCount} / 30
-                  </span>
-                ),
-              },
-              {
-                term: copy.dac7ConsiderationLabel,
-                description: (
-                  <span className="font-mono tabular-nums">
-                    {formatMoney(
-                      { amount_minor: dac7Summary.netConsiderationMinor, currency: 'EUR' },
-                      locale
-                    )}
-                  </span>
-                ),
-              },
-              {
-                term: copy.dac7FeesLabel,
-                description: (
-                  <span className="font-mono tabular-nums">
-                    {formatMoney(
-                      { amount_minor: dac7Summary.platformFeesMinor, currency: 'EUR' },
-                      locale
-                    )}
-                  </span>
-                ),
-              },
-              {
-                term: copy.dac7TaxesLabel,
-                description: (
-                  <span className="font-mono tabular-nums">
-                    {formatMoney(
-                      { amount_minor: dac7Summary.taxesWithheldMinor, currency: 'EUR' },
-                      locale
-                    )}
-                  </span>
-                ),
-              },
-            ]}
-          />
+          {resolvedDac7 === null ? (
+            <p
+              role="status"
+              data-testid="dac7-unavailable"
+              className="rounded-md border border-c-border-soft bg-c-sunken p-2 text-xs text-c-ink-2"
+            >
+              {copy.dac7Unavailable}
+            </p>
+          ) : (
+            <>
+              <DefinitionList
+                items={[
+                  {
+                    term: copy.dac7TransactionsLabel,
+                    description: (
+                      <span className="font-mono tabular-nums">
+                        {resolvedDac7.transactionCount} / 30
+                      </span>
+                    ),
+                  },
+                  {
+                    term: copy.dac7ConsiderationLabel,
+                    description: (
+                      <span className="font-mono tabular-nums">
+                        {formatMoney(
+                          { amount_minor: resolvedDac7.netConsiderationMinor, currency: 'EUR' },
+                          locale
+                        )}
+                      </span>
+                    ),
+                  },
+                  {
+                    term: copy.dac7FeesLabel,
+                    description: (
+                      <span className="font-mono tabular-nums">
+                        {formatMoney(
+                          { amount_minor: resolvedDac7.platformFeesMinor, currency: 'EUR' },
+                          locale
+                        )}
+                      </span>
+                    ),
+                  },
+                  {
+                    term: copy.dac7TaxesLabel,
+                    description: (
+                      <span className="font-mono tabular-nums">
+                        {formatMoney(
+                          { amount_minor: resolvedDac7.taxesWithheldMinor, currency: 'EUR' },
+                          locale
+                        )}
+                      </span>
+                    ),
+                  },
+                ]}
+              />
 
-          {dac7Summary.quarters && dac7Summary.quarters.length > 0 ? (
-            <ul className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {dac7Summary.quarters.map((q) => (
-                <li
-                  key={q.quarter}
-                  className="rounded-md border border-c-border-soft bg-c-sunken p-2 font-mono text-xs text-c-ink-2 tabular-nums"
-                >
-                  <span className="font-semibold text-c-ink">{q.quarter}</span> ·{' '}
-                  {q.transactionCount} tx ·{' '}
-                  {formatMoney({ amount_minor: q.netConsiderationMinor, currency: 'EUR' }, locale)}
-                </li>
-              ))}
-            </ul>
-          ) : null}
+              {resolvedDac7.quarters && resolvedDac7.quarters.length > 0 ? (
+                <ul className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {resolvedDac7.quarters.map((q) => (
+                    <li
+                      key={q.quarter}
+                      className="rounded-md border border-c-border-soft bg-c-sunken p-2 font-mono text-xs text-c-ink-2 tabular-nums"
+                    >
+                      <span className="font-semibold text-c-ink">{q.quarter}</span> ·{' '}
+                      {q.transactionCount} tx ·{' '}
+                      {formatMoney(
+                        { amount_minor: q.netConsiderationMinor, currency: 'EUR' },
+                        locale
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </>
+          )}
 
           <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="secondary" onClick={() => onDownloadDac7Report?.('json')}>
+            <Button
+              variant="secondary"
+              disabled={isBusy}
+              onClick={() => onDownloadDac7Report?.('json')}
+            >
               {copy.dac7DownloadJsonCta}
             </Button>
-            <Button variant="secondary" onClick={() => onDownloadDac7Report?.('xml')}>
+            <Button
+              variant="secondary"
+              disabled={isBusy}
+              onClick={() => onDownloadDac7Report?.('xml')}
+            >
               {copy.dac7DownloadXmlCta}
             </Button>
           </div>

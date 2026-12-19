@@ -199,6 +199,21 @@ const copyCatalog = {
     dac7TinMissingBadge: 'NIF fiscal requis',
     dac7DownloadJsonCta: 'Télécharger le rapport JSON DAC7',
     dac7DownloadXmlCta: 'Télécharger le rapport XML DAC7',
+    dac7Unavailable: 'Résumé fiscal DAC7 indisponible pour cet espace ou non encore initialisé.',
+    persistedTierRequired:
+      'Enregistrez d’abord un palier VIP actif avant d’ouvrir la souscription membre.',
+    unsavedTierNotice:
+      'Le décompte ci-dessous reflète le palier VIP enregistré actif. Enregistrez le formulaire ci-dessus pour appliquer vos modifications.',
+    errOverviewLoad: 'Impossible de charger les données de monétisation de cet espace.',
+    errCheckout: 'Impossible d’ouvrir la session de paiement sécurisée. Réessayez.',
+    errConnect: 'Impossible d’ouvrir l’onboarding Stripe Connect. Réessayez.',
+    errSaveTier: 'Impossible d’enregistrer le palier VIP. Vérifiez la configuration et réessayez.',
+    errSaveTierMissingScope:
+      'Un rôle Workspace et au moins un salon réservé doivent être configurés pour enregistrer ce palier.',
+    errDac7Export: 'Impossible d’exporter le rapport DAC7 pour le moment.',
+    errUntrustedRedirect:
+      'Redirection bloquée : l’URL retournée par le serveur ne correspond pas à un domaine Stripe autorisé.',
+    retryLoadCta: 'Réessayer le chargement',
     hostingMonetizationSummary: 'Boosts communautaires et salons VIP (Web)',
   },
   en: {
@@ -280,6 +295,20 @@ const copyCatalog = {
     dac7TinMissingBadge: 'Tax TIN required',
     dac7DownloadJsonCta: 'Download DAC7 JSON report',
     dac7DownloadXmlCta: 'Download DAC7 XML report',
+    dac7Unavailable: 'DAC7 tax summary is unavailable for this workspace or not yet initialized.',
+    persistedTierRequired: 'Save an active VIP tier offer before starting member checkout.',
+    unsavedTierNotice:
+      'The quote below reflects the active persisted VIP tier. Save the form above to apply your edits.',
+    errOverviewLoad: 'Could not load workspace monetization details.',
+    errCheckout: 'Could not start the secure checkout session. Please retry.',
+    errConnect: 'Could not start Stripe Connect onboarding. Please retry.',
+    errSaveTier: 'Could not save the VIP tier offer. Check the configuration and retry.',
+    errSaveTierMissingScope:
+      'A Workspace role and at least one gated channel are required before saving this tier.',
+    errDac7Export: 'Could not export the DAC7 report right now.',
+    errUntrustedRedirect:
+      'Redirect blocked: the URL returned by the server is not an allowlisted Stripe host.',
+    retryLoadCta: 'Retry loading',
     hostingMonetizationSummary: 'Community Boosts and VIP channels (Web)',
   },
 } as const

@@ -42,6 +42,8 @@ const fr = {
     errConfidential: 'L’envoi différé est désactivé dans les salons confidentiels ou chiffrés.',
     errPast: 'Choisissez une heure future d’au moins quelques secondes.',
     errGeneric: 'Impossible de programmer ce message. Réessayez.',
+    errLoad: 'Impossible de charger les messages programmés pour le moment.',
+    errCancel: 'Impossible d’annuler ce message programmé. Réessayez.',
   },
   reminders: {
     menuAction: 'Me le rappeler',
@@ -154,6 +156,8 @@ const en: ExperienceCopy = {
     errConfidential: 'Scheduled messages are disabled in confidential or encrypted rooms.',
     errPast: 'Pick a future time at least a few seconds ahead.',
     errGeneric: 'Could not schedule this message. Please try again.',
+    errLoad: 'Could not load scheduled messages right now.',
+    errCancel: 'Could not cancel this scheduled message. Please try again.',
   },
   reminders: {
     menuAction: 'Remind me',

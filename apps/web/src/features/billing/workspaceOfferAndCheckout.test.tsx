@@ -9,7 +9,7 @@ import { server } from '@/mocks/server'
 import { ConfirmationStep } from '../order/ConfirmationStep'
 import { emptyDraft, type OrderDraft } from '../order/draft'
 import { PlanStep } from '../order/PlanStep'
-import { isAllowedCheckoutRedirectUrl } from './checkoutUrl'
+import { isAllowedCheckoutRedirectUrl, isAllowedConnectOnboardingUrl } from './checkoutUrl'
 import { WorkspacePackSummaryCard } from './WorkspacePackSummaryCard'
 
 vi.mock('../support/HelpLink', async () => {
@@ -346,5 +346,33 @@ describe('Unified `workspace` pack & Core snapshot minor-unit rendering', () => 
     expect(screen.getByText('50 concurrent participants included')).toBeVisible()
     expect(screen.getByText('100 GB included storage')).toBeVisible()
     expect(screen.getByText('EU reverse charge (0% VAT)')).toBeVisible()
+  })
+
+  it('validates Stripe Connect onboarding redirect URLs strictly', () => {
+    expect(
+      isAllowedConnectOnboardingUrl('https://connect.stripe.com/setup/e/acct_123', {
+        allowSyntheticTestHosts: false,
+      })
+    ).toBe(true)
+    expect(
+      isAllowedConnectOnboardingUrl('https://checkout.stripe.com/c/pay/cs_123', {
+        allowSyntheticTestHosts: false,
+      })
+    ).toBe(false)
+    expect(
+      isAllowedConnectOnboardingUrl('https://connect.stripe.com.evil.example/setup', {
+        allowSyntheticTestHosts: false,
+      })
+    ).toBe(false)
+    expect(
+      isAllowedConnectOnboardingUrl('http://connect.stripe.com/setup/e/acct_123', {
+        allowSyntheticTestHosts: false,
+      })
+    ).toBe(false)
+    expect(
+      isAllowedConnectOnboardingUrl('javascript:alert(1)', {
+        allowSyntheticTestHosts: false,
+      })
+    ).toBe(false)
   })
 })

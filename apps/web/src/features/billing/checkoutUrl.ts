@@ -3,10 +3,17 @@
 // credentials, custom port, whitespace, or ASCII control characters.
 
 const ALLOWED_STRIPE_CHECKOUT_HOSTS: ReadonlySet<string> = new Set(['checkout.stripe.com'])
+const ALLOWED_STRIPE_CONNECT_HOSTS: ReadonlySet<string> = new Set(['connect.stripe.com'])
 
 // Reserved RFC 2606 / RFC 6761 synthetic hosts used exclusively by OpenAPI contract
 // examples and local MSW / Vitest suites. Never accepted in production builds.
 const SYNTHETIC_TEST_CHECKOUT_HOSTS: ReadonlySet<string> = new Set([
+  'pay.example.invalid',
+  'pay.fake.invalid',
+  'payments.example.test',
+])
+const SYNTHETIC_TEST_CONNECT_HOSTS: ReadonlySet<string> = new Set([
+  'connect.fake.invalid',
   'pay.example.invalid',
   'payments.example.test',
 ])
@@ -37,8 +44,10 @@ export interface CheckoutRedirectValidationOptions {
   allowSyntheticTestHosts?: boolean
 }
 
-export function isAllowedCheckoutRedirectUrl(
+function isAllowedStripeHostUrl(
   rawUrl: unknown,
+  allowedHosts: ReadonlySet<string>,
+  syntheticTestHosts: ReadonlySet<string>,
   options: CheckoutRedirectValidationOptions = {}
 ): rawUrl is string {
   if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false
@@ -53,12 +62,36 @@ export function isAllowedCheckoutRedirectUrl(
     if (parsed.port !== '') return false
     const host = parsed.hostname.toLowerCase()
     if (host.length === 0) return false
-    if (ALLOWED_STRIPE_CHECKOUT_HOSTS.has(host)) return true
-    if (allowSynthetic && SYNTHETIC_TEST_CHECKOUT_HOSTS.has(host)) return true
+    if (allowedHosts.has(host)) return true
+    if (allowSynthetic && syntheticTestHosts.has(host)) return true
     return false
   } catch {
     return false
   }
+}
+
+export function isAllowedCheckoutRedirectUrl(
+  rawUrl: unknown,
+  options: CheckoutRedirectValidationOptions = {}
+): rawUrl is string {
+  return isAllowedStripeHostUrl(
+    rawUrl,
+    ALLOWED_STRIPE_CHECKOUT_HOSTS,
+    SYNTHETIC_TEST_CHECKOUT_HOSTS,
+    options
+  )
+}
+
+export function isAllowedConnectOnboardingUrl(
+  rawUrl: unknown,
+  options: CheckoutRedirectValidationOptions = {}
+): rawUrl is string {
+  return isAllowedStripeHostUrl(
+    rawUrl,
+    ALLOWED_STRIPE_CONNECT_HOSTS,
+    SYNTHETIC_TEST_CONNECT_HOSTS,
+    options
+  )
 }
 
 export function isSafePresignedDownloadUrl(

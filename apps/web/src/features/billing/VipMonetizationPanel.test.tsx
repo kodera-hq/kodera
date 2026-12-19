@@ -90,4 +90,99 @@ describe('VipMonetizationPanel (Volet B — Stripe Connect & DAC7)', () => {
     await user.click(screen.getByRole('button', { name: /Télécharger le rapport XML DAC7/ }))
     expect(onDownloadDac7.mock.calls).toEqual([['json'], ['xml']])
   })
+
+  it('binds member pass quote and checkout strictly to persistedTier and blocks checkout when none is persisted', async () => {
+    const user = userEvent.setup()
+    const onVipCheckout = vi.fn<(intent: VipPassCheckoutIntent) => void>()
+
+    const { rerender } = render(
+      <VipMonetizationPanel
+        connectState="active"
+        persistedTier={null}
+        dac7Summary={null}
+        onStartVipCheckout={onVipCheckout}
+      />
+    )
+    expect(screen.getByTestId('vip-persisted-tier-required')).toBeInTheDocument()
+    expect(screen.getByTestId('dac7-unavailable')).toBeInTheDocument()
+    const waiverCheckbox = screen.getByRole('checkbox', {
+      name: /renonce expressément à mon droit de rétractation de 14 jours/,
+    })
+    await user.click(waiverCheckbox)
+    expect(screen.getByRole('button', { name: /Souscrire au Pass VIP sur le Web/ })).toBeDisabled()
+
+    rerender(
+      <VipMonetizationPanel
+        connectState="active"
+        persistedTier={{
+          id: 'tier-persisted-42',
+          name: 'Club Persisted',
+          priceExclVatMinor: 2000,
+          grantedRoleName: 'role-vip',
+          gatedChannels: ['vip-room'],
+        }}
+        defaultBuyerCountry="FR"
+        onStartVipCheckout={onVipCheckout}
+      />
+    )
+    // Edit unsaved draft price input — quote and checkout must still reflect persistedTier (2000 cents).
+    const priceInput = screen.getByLabelText(/Prix mensuel HT/)
+    await user.clear(priceInput)
+    await user.type(priceInput, '9900')
+    expect(screen.getByTestId('vip-unsaved-tier-notice')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /Souscrire au Pass VIP sur le Web/ }))
+    expect(onVipCheckout).toHaveBeenCalledOnce()
+    expect(onVipCheckout.mock.calls[0]![0]).toMatchObject({
+      tierId: 'tier-persisted-42',
+      tierName: 'Club Persisted',
+      grossExclVatMinor: 2000,
+      totalInclVatMinor: 2400,
+    })
+  })
+
+  it('preserves sub-100-cent persisted tier prices and respects Core explicit DAC7 reportable flag', async () => {
+    const user = userEvent.setup()
+    const onVipCheckout = vi.fn<(intent: VipPassCheckoutIntent) => void>()
+
+    render(
+      <VipMonetizationPanel
+        connectState="active"
+        defaultBuyerCountry="FR"
+        persistedTier={{
+          id: 'tier-micro-50',
+          name: 'Micro Pass',
+          priceExclVatMinor: 50,
+          grantedRoleName: 'role-vip',
+          gatedChannels: ['vip-room'],
+        }}
+        dac7Summary={{
+          reportingYear: 2026,
+          transactionCount: 5,
+          netConsiderationMinor: 500,
+          platformFeesMinor: 50,
+          taxesWithheldMinor: 100,
+          tinSealed: true,
+          reportable: true,
+        }}
+        onStartVipCheckout={onVipCheckout}
+      />
+    )
+    expect(screen.getByText(/Seuil DAC7 atteint · Déclarable/)).toBeInTheDocument()
+
+    const waiverCheckbox = screen.getByRole('checkbox', {
+      name: /renonce expressément à mon droit de rétractation de 14 jours/,
+    })
+    await user.click(waiverCheckbox)
+    await user.click(screen.getByRole('button', { name: /Souscrire au Pass VIP sur le Web/ }))
+
+    expect(onVipCheckout).toHaveBeenCalledOnce()
+    // 50 cents HT -> FR 20% VAT = 10 cents -> 60 cents TTC (never clamped up to 100 cents).
+    expect(onVipCheckout.mock.calls[0]![0]).toMatchObject({
+      tierId: 'tier-micro-50',
+      grossExclVatMinor: 50,
+      vatMinor: 10,
+      totalInclVatMinor: 60,
+    })
+  })
 })
