@@ -5,7 +5,13 @@ import { authAdapter } from '../../auth/oidc'
 import { emptyDraft, parseDraft, serializeDraft } from './draft'
 import type { OrderOwner } from './owner'
 import { useOrderDraft } from './useOrderDraft'
-import { editableKey, saveEditable, readEditable, EDITABLE_RETENTION_MS } from './editableStorage'
+import {
+  editableKey,
+  purgeExpiredEditable,
+  saveEditable,
+  readEditable,
+  EDITABLE_RETENTION_MS,
+} from './editableStorage'
 
 const owner: OrderOwner = {
   issuer: 'https://id.example.test/realms/acme-sa',
@@ -18,6 +24,7 @@ const owner: OrderOwner = {
 let activeOwner = owner
 beforeEach(() => {
   localStorage.clear()
+  sessionStorage.clear()
   activeOwner = owner
   vi.spyOn(authAdapter, 'getAccessToken').mockReturnValue('synthetic')
   vi.spyOn(authAdapter, 'getSnapshot').mockImplementation(() => ({
@@ -43,7 +50,8 @@ describe('owned editable order recovery', () => {
     const { result } = renderHook(() => useOrderDraft('known', owner))
     expect(result.current.draft.packCode).toBe('visio')
     expect(result.current.draft.submitIdempotencyKey).toBeUndefined()
-    expect(JSON.stringify(localStorage)).not.toContain('never-editable')
+    expect(JSON.stringify(sessionStorage)).not.toContain('never-editable')
+    expect(localStorage.length).toBe(0)
   })
   it.each(['organisationId', 'issuer', 'subject'] as const)(
     'refuses copied URLs under another %s without deleting the owner record',
@@ -51,11 +59,11 @@ describe('owned editable order recovery', () => {
       const first = renderHook(() => useOrderDraft('known', owner))
       act(() => first.result.current.update({ packCode: 'owner-a-choice' }))
       first.unmount()
-      const saved = localStorage.getItem(editableKey('known', owner))
+      const saved = sessionStorage.getItem(editableKey('known', owner))
       activeOwner = { ...owner, [field]: 'different' }
       const other = renderHook(() => useOrderDraft('known', activeOwner))
       expect(other.result.current.draft.packCode).toBeUndefined()
-      expect(localStorage.getItem(editableKey('known', owner))).toBe(saved)
+      expect(sessionStorage.getItem(editableKey('known', owner))).toBe(saved)
     }
   )
   it('changes state when a mounted draft route changes', () => {
@@ -88,6 +96,7 @@ describe('owned editable order recovery', () => {
     const update = result.current.update
     unmount()
     act(() => update({ packCode: 'late' }))
+    expect(sessionStorage.getItem(editableKey('known', owner))).toBeNull()
     expect(localStorage.getItem(editableKey('known', owner))).toBeNull()
   })
   it('holds unowned legacy order identifiers without restoring or replacing their record', () => {
@@ -103,7 +112,7 @@ describe('owned editable order recovery', () => {
     expect(result.current.status).toBe('held')
     act(() => result.current.update({ packCode: 'new' }))
     expect(localStorage.getItem('order-draft:legacy')).toBe(saved)
-    expect(localStorage.getItem(editableKey('legacy', owner))).toBeNull()
+    expect(sessionStorage.getItem(editableKey('legacy', owner))).toBeNull()
   })
   it('rejects invalid lifetime metadata', () => {
     expect(
@@ -114,20 +123,20 @@ describe('owned editable order recovery', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2030-01-01T00:00:00Z'))
     saveEditable({ ...emptyDraft(), draftId: 'known', packCode: 'visio' }, owner)
-    const raw = localStorage.getItem(editableKey('known', owner))
+    const raw = sessionStorage.getItem(editableKey('known', owner))
     vi.advanceTimersByTime(EDITABLE_RETENTION_MS - 1)
     expect(readEditable('known', owner).draft.packCode).toBe('visio')
     vi.advanceTimersByTime(1)
     expect(readEditable('known', owner).draft.packCode).toBeUndefined()
-    expect(localStorage.getItem(editableKey('known', owner))).toBe(raw)
+    expect(sessionStorage.getItem(editableKey('known', owner))).toBe(raw)
   })
   it.each(['not json', 'null', '{}'])('holds unreadable owned data %s without hydration', (raw) => {
-    localStorage.setItem(editableKey('known', owner), raw)
+    sessionStorage.setItem(editableKey('known', owner), raw)
     expect(readEditable('known', owner).status).toBe('held')
     const { result } = renderHook(() => useOrderDraft('known', owner))
     act(() => result.current.update({ packCode: 'replacement' }))
     expect(result.current.status).toBe('held')
-    expect(localStorage.getItem(editableKey('known', owner))).toBe(raw)
+    expect(sessionStorage.getItem(editableKey('known', owner))).toBe(raw)
   })
   it('contains read denial and labels memory-only edits when writes fail', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
@@ -159,6 +168,7 @@ it('holds a possible submitted input instead of stripping its purchase context i
     orderId: 'possible-order',
   }
   expect(saveEditable(draft, owner)?.status).toBe('held')
+  expect(sessionStorage.getItem(editableKey('known', owner))).toBeNull()
   expect(localStorage.getItem(editableKey('known', owner))).toBeNull()
 })
 
@@ -176,40 +186,40 @@ it.each(['future', 'wrong owner', 'wrong draft'] as const)(
   (failure) => {
     saveEditable({ ...emptyDraft(), draftId: 'known', packCode: 'private-choice' }, owner)
     const key = editableKey('known', owner)
-    const payload = JSON.parse(localStorage.getItem(key)!)
+    const payload = JSON.parse(sessionStorage.getItem(key)!)
     if (failure === 'future') payload.editedAt = new Date(Date.now() + 60000).toISOString()
     if (failure === 'wrong owner') payload.owner[1] = 'another-user'
     if (failure === 'wrong draft') payload.draftId = 'another-draft'
-    localStorage.setItem(key, JSON.stringify(payload))
+    sessionStorage.setItem(key, JSON.stringify(payload))
     expect(readEditable('known', owner).draft.packCode).toBeUndefined()
-    expect(localStorage.getItem(key)).toContain('private-choice')
+    expect(sessionStorage.getItem(key)).toContain('private-choice')
   }
 )
 it('refuses stale saves as soon as the authentication generation changes', () => {
   const { result } = renderHook(() => useOrderDraft('known', owner))
   activeOwner = { ...owner, generation: 2 }
   act(() => result.current.update({ packCode: 'late' }))
-  expect(localStorage.getItem(editableKey('known', owner))).toBeNull()
+  expect(sessionStorage.getItem(editableKey('known', owner))).toBeNull()
 })
 
 it('refuses a save when the live token expires even if the last ready snapshot is retained', () => {
   const { result } = renderHook(() => useOrderDraft('known', owner))
   vi.mocked(authAdapter.getAccessToken).mockReturnValue(undefined)
   act(() => result.current.update({ packCode: 'expired-session-write' }))
-  expect(localStorage.getItem(editableKey('known', owner))).toBeNull()
+  expect(sessionStorage.getItem(editableKey('known', owner))).toBeNull()
 })
 
 it('does not overwrite a mismatched-owner payload stored under the current namespace', () => {
   saveEditable({ ...emptyDraft(), draftId: 'known', packCode: 'other-owner-data' }, owner)
   const key = editableKey('known', owner)
-  const payload = JSON.parse(localStorage.getItem(key)!)
+  const payload = JSON.parse(sessionStorage.getItem(key)!)
   payload.owner[1] = 'someone-else'
   const original = JSON.stringify(payload)
-  localStorage.setItem(key, original)
+  sessionStorage.setItem(key, original)
   const { result } = renderHook(() => useOrderDraft('known', owner))
   act(() => result.current.update({ packCode: 'replacement' }))
   expect(result.current.status).toBe('held')
-  expect(localStorage.getItem(key)).toBe(original)
+  expect(sessionStorage.getItem(key)).toBe(original)
 })
 
 // A mounted editor's earlier saved status is not proof that persisted bytes remain editable.
@@ -228,7 +238,7 @@ describe('editable save boundary rechecks current recovery state', () => {
     }
     saveEditable(draft, owner, now)
     const key = editableKey('known', owner)
-    const raw = localStorage.getItem(key)!
+    const raw = sessionStorage.getItem(key)!
     expect(readEditable('known', owner, now).status).toBe('saved')
     return { now, draft, key, raw }
   }
@@ -256,10 +266,10 @@ describe('editable save boundary rechecks current recovery state', () => {
         value.purpose = 'unknown-purchase-context'
         currentRaw = JSON.stringify(value)
       }
-      localStorage.setItem(key, currentRaw)
+      sessionStorage.setItem(key, currentRaw)
       if (legacyRaw !== null) localStorage.setItem(legacyKey, legacyRaw)
-      localStorage.setItem(pointer(owner), 'different-latest-draft')
-      localStorage.setItem(editableKey('known', unrelatedOwner), 'unrelated-owner-bytes')
+      sessionStorage.setItem(pointer(owner), 'different-latest-draft')
+      sessionStorage.setItem(editableKey('known', unrelatedOwner), 'unrelated-owner-bytes')
       expect(readEditable('known', owner, now).status).toBe('held')
       const writes = vi.spyOn(Storage.prototype, 'setItem')
       const removes = vi.spyOn(Storage.prototype, 'removeItem')
@@ -268,10 +278,10 @@ describe('editable save boundary rechecks current recovery state', () => {
       expect(result?.draft.packCode).toBeUndefined()
       expect(writes).not.toHaveBeenCalled()
       expect(removes).not.toHaveBeenCalled()
-      expect(localStorage.getItem(key)).toBe(currentRaw)
+      expect(sessionStorage.getItem(key)).toBe(currentRaw)
       expect(localStorage.getItem(legacyKey)).toBe(legacyRaw)
-      expect(localStorage.getItem(pointer(owner))).toBe('different-latest-draft')
-      expect(localStorage.getItem(editableKey('known', unrelatedOwner))).toBe(
+      expect(sessionStorage.getItem(pointer(owner))).toBe('different-latest-draft')
+      expect(sessionStorage.getItem(editableKey('known', unrelatedOwner))).toBe(
         'unrelated-owner-bytes'
       )
     }
@@ -285,20 +295,20 @@ describe('editable save boundary rechecks current recovery state', () => {
       ...JSON.parse(raw),
       submitIdempotencyKey: 'uncertain-original-intent',
     })
-    localStorage.setItem(key, later)
-    localStorage.setItem(pointer(owner), 'different-latest-draft')
+    sessionStorage.setItem(key, later)
+    sessionStorage.setItem(pointer(owner), 'different-latest-draft')
     const writes = vi.spyOn(Storage.prototype, 'setItem')
     act(() => result.current.update({ packCode: 'new-edit' }))
     expect(result.current.status).toBe('held')
     expect(result.current.draft.packCode).toBeUndefined()
     expect(writes).not.toHaveBeenCalled()
-    expect(localStorage.getItem(key)).toBe(later)
-    expect(localStorage.getItem(pointer(owner))).toBe('different-latest-draft')
+    expect(sessionStorage.getItem(key)).toBe(later)
+    expect(sessionStorage.getItem(pointer(owner))).toBe('different-latest-draft')
   })
 
   it('does not overwrite unreadable current records even when writing would succeed', () => {
     const { now, draft, key, raw } = seeded()
-    localStorage.setItem(pointer(owner), 'different-latest-draft')
+    sessionStorage.setItem(pointer(owner), 'different-latest-draft')
     const reads = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new Error('read denied')
     })
@@ -311,15 +321,15 @@ describe('editable save boundary rechecks current recovery state', () => {
     } finally {
       reads.mockRestore()
     }
-    expect(localStorage.getItem(key)).toBe(raw)
-    expect(localStorage.getItem(pointer(owner))).toBe('different-latest-draft')
+    expect(sessionStorage.getItem(key)).toBe(raw)
+    expect(sessionStorage.getItem(pointer(owner))).toBe('different-latest-draft')
   })
 
   it.each(['empty', 'saved', 'expired', 'future', 'chronology'] as const)(
     'preserves the current explicit-edit behavior for %s persisted state',
     (kind) => {
       const { now, draft, key, raw } = seeded()
-      if (kind === 'empty') localStorage.removeItem(key)
+      if (kind === 'empty') sessionStorage.removeItem(key)
       if (kind === 'expired' || kind === 'future' || kind === 'chronology') {
         const value = JSON.parse(raw)
         if (kind === 'expired') {
@@ -328,13 +338,13 @@ describe('editable save boundary rechecks current recovery state', () => {
         }
         if (kind === 'future') value.editedAt = new Date(now + 1000).toISOString()
         if (kind === 'chronology') value.createdAt = new Date(now + 1000).toISOString()
-        localStorage.setItem(key, JSON.stringify(value))
+        sessionStorage.setItem(key, JSON.stringify(value))
         expect(readEditable('known', owner, now).status).toBe('rejected')
       }
       const result = saveEditable({ ...draft, packCode: 'explicit-new-edit' }, owner, now)
       expect(result?.status).toBe('saved')
       expect(readEditable('known', owner, now).draft.packCode).toBe('explicit-new-edit')
-      expect(localStorage.getItem(pointer(owner))).toBe('known')
+      expect(sessionStorage.getItem(pointer(owner))).toBe('known')
     }
   )
 
@@ -342,7 +352,7 @@ describe('editable save boundary rechecks current recovery state', () => {
     'preserves unavailable semantics when the %s write fails',
     (failure) => {
       const { now, draft, key, raw } = seeded()
-      localStorage.setItem(pointer(owner), 'different-latest-draft')
+      sessionStorage.setItem(pointer(owner), 'different-latest-draft')
       const originalSet = Storage.prototype.setItem
       const calls: string[] = []
       vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
@@ -357,14 +367,91 @@ describe('editable save boundary rechecks current recovery state', () => {
       const result = saveEditable({ ...draft, packCode: 'new-edit' }, owner, now)
       expect(result?.status).toBe('unavailable')
       expect(result?.draft.packCode).toBe('new-edit')
-      expect(localStorage.getItem(pointer(owner))).toBe('different-latest-draft')
+      expect(sessionStorage.getItem(pointer(owner))).toBe('different-latest-draft')
       if (failure === 'record') {
         expect(calls).toEqual([key])
-        expect(localStorage.getItem(key)).toBe(raw)
+        expect(sessionStorage.getItem(key)).toBe(raw)
       } else {
         expect(calls).toEqual([key, pointer(owner)])
         expect(readEditable('known', owner, now).draft.packCode).toBe('new-edit')
       }
     }
   )
+
+  it('stores contact PII in sessionStorage only, migrates non-held localStorage drafts, and purges expired records', () => {
+    const now = Date.now()
+    const contacts = {
+      legalName: 'Acme SAS',
+      slug: 'acme',
+      registrationNumber: '123456789',
+      vatNumber: 'FR12345678901',
+      addressLine1: '1 rue de la Paix',
+      postalCode: '75001',
+      city: 'Paris',
+      country: 'FR',
+      billingReference: 'PO-42',
+      adminEmail: 'admin@acme.test',
+      billingEmail: 'billing@acme.test',
+      securityEmail: 'sec@acme.test',
+    }
+    const key = editableKey('known', owner)
+    const legacyEnvelope = JSON.stringify({
+      version: 1,
+      purpose: 'editable-order',
+      owner: [owner.issuer, owner.subject, owner.organisationId],
+      draftId: 'known',
+      createdAt: new Date(now - 1000).toISOString(),
+      editedAt: new Date(now - 500).toISOString(),
+      editable: { billingPeriod: 'yearly', ngoRate: false, contacts },
+    })
+    localStorage.setItem(key, legacyEnvelope)
+    expect(readEditable('known', owner, now).draft.contacts?.adminEmail).toBe('admin@acme.test')
+
+    // Saving retires the pre-migration localStorage copy and writes only to sessionStorage.
+    const saved = saveEditable(
+      { ...emptyDraft(), draftId: 'known', createdAt: new Date(now).toISOString(), contacts },
+      owner,
+      now
+    )
+    expect(saved?.status).toBe('saved')
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(sessionStorage.getItem(key)).toContain('admin@acme.test')
+
+    // Expired records are physically purged while held pre-migration localStorage records stay untouched.
+    purgeExpiredEditable('known', owner, now + EDITABLE_RETENTION_MS + 1)
+    expect(sessionStorage.getItem(key)).toBeNull()
+
+    const heldLocal = JSON.stringify({
+      ...JSON.parse(legacyEnvelope),
+      submitIdempotencyKey: 'submitted-intent',
+    })
+    localStorage.setItem(key, heldLocal)
+    purgeExpiredEditable('known', owner, now + EDITABLE_RETENTION_MS + 1)
+    expect(localStorage.getItem(key)).toBe(heldLocal)
+    expect(readEditable('known', owner, now).status).toBe('held')
+
+    // Purge never deletes malformed, future-dated, or other-owner records.
+    sessionStorage.setItem(key, 'not-json')
+    purgeExpiredEditable('known', owner, now + EDITABLE_RETENTION_MS + 1)
+    expect(sessionStorage.getItem(key)).toBe('not-json')
+
+    const futureEnvelope = JSON.stringify({
+      ...JSON.parse(legacyEnvelope),
+      editedAt: new Date(now + EDITABLE_RETENTION_MS + 60_000).toISOString(),
+    })
+    sessionStorage.setItem(key, futureEnvelope)
+    purgeExpiredEditable('known', owner, now + EDITABLE_RETENTION_MS + 1)
+    expect(sessionStorage.getItem(key)).toBe(futureEnvelope)
+
+    // Saving a new draft preserves a localStorage latest pointer belonging to another draft.
+    localStorage.removeItem(key)
+    sessionStorage.removeItem(key)
+    localStorage.setItem(pointer(owner), 'other-draft-id')
+    saveEditable(
+      { ...emptyDraft(), draftId: 'known', createdAt: new Date(now).toISOString(), contacts },
+      owner,
+      now
+    )
+    expect(localStorage.getItem(pointer(owner))).toBe('other-draft-id')
+  })
 })
