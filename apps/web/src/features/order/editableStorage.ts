@@ -166,6 +166,8 @@ export function saveEditable(
   if (!parsed.success) return undefined
   const safe = { ...parsed.data, draftId: draft.draftId, createdAt: draft.createdAt }
   try {
+    const normalizedPeriod: 'monthly' | 'yearly' =
+      parsed.data.billingPeriod === 'monthly' ? 'monthly' : 'yearly'
     const envelope = envelopeSchema.parse({
       version: 1,
       purpose: 'editable-order',
@@ -173,7 +175,7 @@ export function saveEditable(
       draftId: safe.draftId,
       createdAt: safe.createdAt,
       editedAt: new Date(now).toISOString(),
-      editable: parsed.data,
+      editable: { ...parsed.data, billingPeriod: normalizedPeriod },
     })
     const encoded = JSON.stringify(envelope)
     const current = readEditable(draft.draftId, owner, now)
