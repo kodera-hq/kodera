@@ -9,14 +9,37 @@ import KoderaDomain
 @testable import KoderaClient
 
 private final class HarnessSignal: @unchecked Sendable {
-    let expectation: XCTestExpectation
+    let name: String
     private let lock = NSLock()
     private var finished = false
-    init(_ name: String) { expectation = XCTestExpectation(description: name) }
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    init(_ name: String) { self.name = name }
     var isFinished: Bool { lock.withLock { finished } }
     func finish() {
-        let first = lock.withLock { if finished { return false }; finished = true; return true }
-        if first { expectation.fulfill() }
+        let pending: [CheckedContinuation<Void, Never>] = lock.withLock {
+            if finished { return [] }
+            finished = true
+            let current = Array(waiters.values)
+            waiters.removeAll()
+            return current
+        }
+        for continuation in pending { continuation.resume() }
+    }
+    func wait() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeImmediately = lock.withLock {
+                    if finished || Task.isCancelled { return true }
+                    waiters[id] = continuation
+                    return false
+                }
+                if shouldResumeImmediately { continuation.resume() }
+            }
+        } onCancel: {
+            let pending = lock.withLock { waiters.removeValue(forKey: id) }
+            pending?.resume()
+        }
     }
 }
 
@@ -324,7 +347,7 @@ private final class HarnessFactory {
         XCTAssertEqual(policy, AppConfiguration.loopback)
         XCTAssertTrue((supplied as AnyObject) === service)
         let requester = try CoreRequester(coreApiOrigin: origin, loopback: policy, tokens: supplied,
-                                         protocolClass: HarnessProtocol.self, timeout: 5)
+                                         protocolClass: HarnessProtocol.self, timeout: 15)
         requesters.append(requester)
         return requester
     }
@@ -469,10 +492,34 @@ private final class AppHarness {
     }
     func markInstalled() { defaults.set(true, forKey: FirstLaunch.markerKey) }
     var marked: Bool { defaults.bool(forKey: FirstLaunch.markerKey) }
+    /// Bounded acknowledgement wait for synthetic harness transitions.
+    /// Uses a lock-backed Swift continuation instead of `XCTWaiter.fulfillment` to avoid
+    /// main-runloop contention and cross-thread expectation races when hosted iOS tests run
+    /// in parallel on CI simulators; the 15-second ceiling gives parallel simulator clones
+    /// headroom for `URLProtocol` dispatch while still failing finitely on genuine deadlocks.
+    private static let acknowledgementTimeout: Duration = .seconds(15)
+
     func wait(_ signal: HarnessSignal) async throws {
+        try Task.checkCancellation()
         if signal.isFinished { return }
-        let result = await XCTWaiter.fulfillment(of: [signal.expectation], timeout: 5)
-        guard result == .completed else { XCTFail("finite harness acknowledgement timed out"); throw HarnessFailure() }
+        let completed = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await signal.wait()
+                return !Task.isCancelled
+            }
+            group.addTask {
+                try? await Task.sleep(for: Self.acknowledgementTimeout)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        try Task.checkCancellation()
+        guard completed else {
+            XCTFail("finite harness acknowledgement timed out (\(signal.name))")
+            throw HarnessFailure()
+        }
     }
     @discardableResult func capture(_ task: Task<Void, Never>) -> HarnessSignal {
         let done = HarnessSignal("whole worker including reducer completed")
@@ -864,12 +911,14 @@ final class AppSessionModelTests: XCTestCase {
     }
 
     private static func waitUntil(_ condition: @MainActor () async -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(15)
         while Date() < deadline {
+            if Task.isCancelled { return false }
             if await condition() { return true }
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            do { try await Task.sleep(nanoseconds: 5_000_000) }
+            catch { return false }
         }
-        return await condition()
+        return Task.isCancelled ? false : await condition()
     }
 
     /// Opens General through the session, loads it and fails one send there; returns the session's store.
@@ -1296,13 +1345,26 @@ final class ProximityCompositionTests: XCTestCase {
         try await fixture.cleanup()
     }
 
-    private func awaitPreparation(_ model: AppSessionModel) async throws {
-        for _ in 0..<500 {
-            if !model.isPreparingProximity { return }
-            try await Task.sleep(for: .milliseconds(10))
+    private func awaitPreparation(_ fixture: AppHarness) async throws {
+        if !fixture.model.isPreparingProximity { return }
+        let settled = HarnessSignal("bounded authenticated radio preparation settled")
+        let watch = fixture.model.$isPreparingProximity.sink { preparing in
+            if !preparing { settled.finish() }
         }
-        XCTFail("bounded authenticated radio preparation did not settle")
-        throw HarnessFailure()
+        defer { watch.cancel() }
+        if !fixture.model.isPreparingProximity { settled.finish() }
+        try await fixture.wait(settled)
+    }
+
+    private func awaitBrokerPeers(_ fixture: AppHarness) async throws {
+        if !fixture.model.proximityRadioSession.peers.isEmpty { return }
+        let discovered = HarnessSignal("proximity broker peers merged")
+        let watch = fixture.model.proximityRadioSession.$peers.sink { peers in
+            if !peers.isEmpty { discovered.finish() }
+        }
+        defer { watch.cancel() }
+        if !fixture.model.proximityRadioSession.peers.isEmpty { discovered.finish() }
+        try await fixture.wait(discovered)
     }
 
     func testActivationMergesBrokerPeersAndLeaveAndBackgroundRemovePresence() async throws {
@@ -1321,16 +1383,13 @@ final class ProximityCompositionTests: XCTestCase {
             let request = try await fixture.next(HarnessHTTP.proximityPath, token: "G1")
             request.gate.release()
             try await fixture.wait(request.finished)
-            try await awaitPreparation(fixture.model)
+            try await awaitPreparation(fixture)
             XCTAssertNil(fixture.model.proximityPreparationErrorKey)
             XCTAssertEqual(fixture.model.proximityRadioSession.organisationId, "0192f3a4-5b6c-7d8e-9f01-23456789abcd")
             XCTAssertTrue(fixture.model.proximityRadioSession.hasForegroundConsent)
             XCTAssertTrue(fixture.model.proximityRadioSession.isSessionActive)
             XCTAssertNotNil(fixture.model.proximityRadioSession.lastRadioWarning)
-            for _ in 0..<500 {
-                if !fixture.model.proximityRadioSession.peers.isEmpty { break }
-                try await Task.sleep(for: .milliseconds(10))
-            }
+            try await awaitBrokerPeers(fixture)
             XCTAssertEqual(fixture.model.proximityRadioSession.peers.first?.handle, "nearby-member")
             let requests = fixture.http.all
             let presence = try XCTUnwrap(requests.first(where: { $0.path.hasSuffix("checkin") }))
@@ -1351,7 +1410,7 @@ final class ProximityCompositionTests: XCTestCase {
             let restarted = try await fixture.next(HarnessHTTP.proximityPath, token: "G1")
             restarted.gate.release()
             try await fixture.wait(restarted.finished)
-            try await awaitPreparation(fixture.model)
+            try await awaitPreparation(fixture)
             XCTAssertTrue(fixture.model.proximityRadioSession.isSessionActive)
             fixture.model.setForeground(false)
             await fixture.model.proximityDepartureTask?.value
@@ -1454,12 +1513,14 @@ final class ProximityCompositionTests: XCTestCase {
     }
 
     private static func waitUntil(_ condition: @MainActor () async -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(15)
         while Date() < deadline {
+            if Task.isCancelled { return false }
             if await condition() { return true }
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            do { try await Task.sleep(nanoseconds: 5_000_000) }
+            catch { return false }
         }
-        return await condition()
+        return Task.isCancelled ? false : await condition()
     }
 
     func testOldOwnerBootstrapCannotGrantRadioConsentToReplacementSession() async throws {
