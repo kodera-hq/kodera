@@ -1330,9 +1330,11 @@ def store_distribution_findings(root, info):
             errors.append("App/PrivacyInfo.xcprivacy must declare empty NSPrivacyTrackingDomains")
         collected = privacy_manifest.get("NSPrivacyCollectedDataTypes")
         want_collected_types = [
+            "NSPrivacyCollectedDataTypeName",
             "NSPrivacyCollectedDataTypeEmailAddress",
             "NSPrivacyCollectedDataTypeUserID",
             "NSPrivacyCollectedDataTypeEmailsOrTextMessages",
+            "NSPrivacyCollectedDataTypeAudioData",
             "NSPrivacyCollectedDataTypeOtherUserContent",
         ]
         if (
