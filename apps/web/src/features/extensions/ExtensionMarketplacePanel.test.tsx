@@ -154,13 +154,13 @@ describe('ExtensionMarketplacePanel & ExtensionsCatalogPanel tab mount', () => {
     // Free listing installs cleanly with a 32+ char signing secret:
     await user.type(
       screen.getByTestId('marketplace-signing-secret'),
-      'whsec_0123456789abcdef0123456789abcdef'
+      'kdr_ext_sig_0123456789abcdef0123456789abcdef'
     )
     await user.click(screen.getByTestId('marketplace-install-release-gate'))
     expect(transport.installListing).toHaveBeenCalledWith(
       '01950000-0000-7000-8000-000000000000',
       FREE_LISTING.id,
-      { signingSecret: 'whsec_0123456789abcdef0123456789abcdef' }
+      { signingSecret: 'kdr_ext_sig_0123456789abcdef0123456789abcdef' }
     )
 
     // Confidential channel selection refuses widget action client-side before network call:

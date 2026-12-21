@@ -87,6 +87,8 @@ jobs:
           python3 scripts/ci/check-licenses.py
           python3 scripts/ci/check-cargo-advisories.py --selftest
           python3 scripts/ci/check-cargo-advisories.py
+          python3 security/backports/verify_openmls.py --selftest
+          python3 security/backports/verify_openmls.py
       - name: Install locked npm dependencies & audit production dependency tree
         run: |
           npm ci --ignore-scripts
