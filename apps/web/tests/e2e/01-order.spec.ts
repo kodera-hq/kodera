@@ -191,7 +191,8 @@ test('order/agreements: does not send a purchase or allocate a retry key during 
   await expect(page.getByRole('button', { name: 'Signer et recevoir la facture' })).toBeDisabled()
   expect(orders).toEqual([])
   const saved = await page.evaluate(() =>
-    Object.entries(localStorage)
+    [localStorage, sessionStorage]
+      .flatMap((storage) => Object.entries(storage))
       .filter(([key]) => key.startsWith('order-draft:'))
       .map(([, value]) => value)
       .join('')
@@ -304,7 +305,7 @@ interface SavedPartialDraft {
 async function savedPartialDraft(page: Page, draftId: string): Promise<SavedPartialDraft> {
   const read = () =>
     page.evaluate((id) => {
-      for (const [key, raw] of Object.entries(localStorage)) {
+      for (const [key, raw] of Object.entries(sessionStorage)) {
         if (!key.startsWith('order-draft:editable-v1:')) continue
         const value = JSON.parse(raw) as SavedPartialDraft['value']
         if (value.draftId === id) return { key, value }
@@ -314,6 +315,10 @@ async function savedPartialDraft(page: Page, draftId: string): Promise<SavedPart
   await expect
     .poll(async () => (await read())?.value.editable.contactEdits)
     .toMatchObject(PARTIAL_CONTACTS)
+  const localEditableKeys = await page.evaluate(() =>
+    Object.keys(localStorage).filter((key) => key.startsWith('order-draft:editable-v1:'))
+  )
+  expect(localEditableKeys).toEqual([])
   const saved = (await read())!
   expect(saved.value.editable.contacts).toBeUndefined()
   expect(saved.value.owner).toHaveLength(3)
@@ -360,10 +365,10 @@ test('order/recovery: returns incomplete contacts through the real mock sign-in 
   // Keep the selected plan reachable but remove the redundant durable fields: a broken
   // stash read must not pass this journey by simply hydrating the already-saved local copy.
   await page.evaluate((key) => {
-    const record = JSON.parse(localStorage.getItem(key)!) as SavedPartialDraft['value']
+    const record = JSON.parse(sessionStorage.getItem(key)!) as SavedPartialDraft['value']
     delete record.editable.contactEdits
     delete record.editable.contacts
-    localStorage.setItem(key, JSON.stringify(record))
+    sessionStorage.setItem(key, JSON.stringify(record))
   }, saved.key)
   await page.getByRole('button', { name: 'Continuer', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`${contactsPath}$`))
@@ -429,7 +434,7 @@ test('order/recovery: explicit logout clears owner-bound contacts before a fresh
   expect(await page.evaluate((key) => sessionStorage.getItem(key), stashKey)).not.toBeNull()
   expect(
     await page.evaluate(
-      (owner) => localStorage.getItem(`order-draft-latest:editable-v1:${JSON.stringify(owner)}`),
+      (owner) => sessionStorage.getItem(`order-draft-latest:editable-v1:${JSON.stringify(owner)}`),
       saved.value.owner
     )
   ).toBe(draftId)
