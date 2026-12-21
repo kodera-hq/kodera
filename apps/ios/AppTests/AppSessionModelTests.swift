@@ -143,6 +143,7 @@ private final class HarnessRequest: @unchecked Sendable {
     let bearer: String
     let body: Data?
     let gate = HarnessGate()
+    let started = HarnessGate()
     let stopped = HarnessSignal("URLProtocol stopLoading")
     let finished = HarnessSignal("URLProtocol worker finished")
     let registered = HarnessSignal("URLProtocol worker registered")
@@ -158,8 +159,10 @@ private final class HarnessProtocol: URLProtocol, @unchecked Sendable {
         var scenario: HarnessHTTP?
     }
     private static let registry = Registry()
+    private static let publishQueue = DispatchQueue(label: "io.kodera.tests.harness-protocol.publish")
     private let stateLock = NSLock()
     private var stopped = false
+    private var delivered = false
     private var entry: HarnessRequest?
     static func install(_ scenario: HarnessHTTP?) { registry.lock.withLock { registry.scenario = scenario } }
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -189,21 +192,42 @@ private final class HarnessProtocol: URLProtocol, @unchecked Sendable {
                                               HarnessHTTP.presencePrefix + "check" + "out"].contains(entry.path))
         let valid = request.url?.scheme == "https" && request.url?.host == "core.kodera.test" && route &&
             ["Bearer synthetic-G1", "Bearer synthetic-G2"].contains(entry.bearer)
-        let accepting = scenario.record(entry, valid: valid)
-        guard valid && accepting else {
+        switch scenario.admit(entry, valid: valid) {
+        case .reject:
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
             entry.registered.finish(); entry.finished.finish(); return
-        }
-        // A detached worker captures only explicitly Sendable owners; Foundation request/client values
-        // stay in the synchronous delivery method, outside the task's suspension boundary.
-        let worker = Task.detached { @Sendable [self, entry, scenario] in
-            await entry.gate.wait()
+        case .immediate:
+            // Un-gated proximity routes answer synchronously on CFNetwork's loader thread
+            // so `client?.urlProtocol(...)` never races `startLoading()` returning.
             finishLoading(entry, scenario: scenario)
+            entry.registered.finish()
+            return
+        case .gated:
+            // A detached worker captures only explicitly Sendable owners; Foundation request/client values
+            // stay in the synchronous delivery method, outside the task's suspension boundary.
+            defer { entry.started.release() }
+            let worker = Task.detached { @Sendable [self, entry, scenario] in
+                await entry.started.wait()
+                await entry.gate.wait()
+                finishLoading(entry, scenario: scenario)
+            }
+            scenario.retain(worker, entry: entry)
+            // Schedule publication after `startLoading()` unwinds (preferring CFNetwork's current
+            // OperationQueue when present) so `entry.gate.release()` does not race `startLoading()`.
+            if let loaderQueue = OperationQueue.current {
+                loaderQueue.addOperation { scenario.publish(entry) }
+            } else {
+                Self.publishQueue.async { scenario.publish(entry) }
+            }
         }
-        scenario.retain(worker, entry: entry)
     }
     private func finishLoading(_ entry: HarnessRequest, scenario: HarnessHTTP) {
-        if !stateLock.withLock({ stopped }) {
+        let shouldDeliver = stateLock.withLock {
+            if stopped || delivered || scenario.isClosing { return false }
+            delivered = true
+            return true
+        }
+        if shouldDeliver {
             if let url = request.url,
                let response = HTTPURLResponse(url: url, statusCode: scenario.status(for: entry), httpVersion: nil,
                                               headerFields: ["Content-Type": "application/json"]) {
@@ -243,25 +267,35 @@ private final class HarnessHTTP: @unchecked Sendable {
     private var hasNamedProximityChannel = true
     func useFallbackChannel() { lock.withLock { hasNamedProximityChannel = false } }
     var all: [HarnessRequest] { lock.withLock { entries } }
+    var isClosing: Bool { lock.withLock { closing } }
     var invalidCount: Int { lock.withLock { invalid } }
     var tasks: [Task<Void, Never>] { lock.withLock { workers } }
     func retain(_ worker: Task<Void, Never>, entry: HarnessRequest) {
         lock.withLock { workers.append(worker) }
         entry.registered.finish()
     }
-    func record(_ entry: HarnessRequest, valid: Bool) -> Bool {
-        if entry.path.hasPrefix(Self.presencePrefix), entry.path != Self.proximityPath {
-            let accepting = lock.withLock {
-                entries.append(entry)
-                if !valid { invalid += 1 }
-                return !closing
-            }
-            entry.gate.release()
-            return accepting
-        }
-        let pending: (Bool, CheckedContinuation<HarnessRequest?, Never>?) = lock.withLock {
+    enum Admission { case reject, immediate, gated }
+
+    func admit(_ entry: HarnessRequest, valid: Bool) -> Admission {
+        let isImmediate = entry.path.hasPrefix(Self.presencePrefix) && entry.path != Self.proximityPath
+        let accepted = lock.withLock {
             entries.append(entry)
             if !valid { invalid += 1 }
+            return valid && !closing
+        }
+        guard accepted else {
+            entry.gate.release()
+            return .reject
+        }
+        if isImmediate {
+            entry.gate.release()
+            return .immediate
+        }
+        return .gated
+    }
+
+    func publish(_ entry: HarnessRequest) {
+        let pending: (Bool, CheckedContinuation<HarnessRequest?, Never>?) = lock.withLock {
             if closing { return (false, nil) }
             let pending = waiter; waiter = nil
             if pending == nil { queued.append(entry) }
@@ -269,7 +303,6 @@ private final class HarnessHTTP: @unchecked Sendable {
         }
         pending.1?.resume(returning: entry)
         if !pending.0 { entry.gate.release() }
-        return pending.0
     }
     func next() async -> HarnessRequest? {
         await withCheckedContinuation { continuation in
