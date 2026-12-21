@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { authAdapter } from '../../auth/oidc'
 import type { OrderDraft } from './draft'
 import type { OrderOwner } from './owner'
-import { readEditable, saveEditable, ownerTuple } from './editableStorage'
+import { purgeExpiredEditable, readEditable, saveEditable, ownerTuple } from './editableStorage'
 import type { EditableState } from './editableStorage'
 
 export function isActiveOrderOwner(owner: OrderOwner): boolean {
@@ -27,12 +27,14 @@ export function useOrderDraft(draftId: string, owner: OrderOwner) {
   const selected = stored.key === key ? stored : { key, ...readEditable(draftId, owner) }
   if (stored.key !== key) setStored(selected)
   const mounted = useRef(false)
+  const { issuer, subject, organisationId } = owner
   useEffect(() => {
     mounted.current = true
+    purgeExpiredEditable(draftId, { issuer, subject, organisationId })
     return () => {
       mounted.current = false
     }
-  }, [key])
+  }, [draftId, issuer, key, organisationId, subject])
   const current = useRef(stored)
   useLayoutEffect(() => {
     current.current = stored
