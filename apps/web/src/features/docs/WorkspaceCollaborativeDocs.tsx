@@ -849,6 +849,15 @@ export function WorkspaceCollaborativeDocs({
     controller: CollabSessionController
     plaintext: boolean
   } | null>(null)
+  const [collabAttachFailedDocId, setCollabAttachFailedDocId] = useState<string | null>(null)
+
+  const shouldAttachRemoteCollab =
+    Boolean(activeDocId && activeDocRole) &&
+    isRemoteMode &&
+    Boolean(organisationId) &&
+    typeof activeDocId === 'string' &&
+    !activeDocId.startsWith('channel:') &&
+    (Boolean(confidential) || roomBoundary === undefined || permitsPlaintext(roomBoundary))
 
   // Start & tear down Yjs CollabSessionController for the active document.
   useEffect(() => {
@@ -858,32 +867,52 @@ export function WorkspaceCollaborativeDocs({
     const source = docsRef.current.find((doc) => doc.id === activeDocId)
     const sourceStore = driveContext?.store
     let retired = false
-    const ctrl = new CollabSessionController({
-      scopeKey,
-      ...(confidential ? { confidential } : {}),
-      ...(initialBoundary !== undefined ? { roomBoundary: initialBoundary } : {}),
-      documentId: activeDocId,
-      initialRole: activeDocRole,
-      user: {
-        id: currentUser.id,
-        name: currentUser.name,
-      },
-      ...(isRemoteMode && organisationId && !activeDocId.startsWith('channel:')
-        ? {
-            fetchSession: async () => {
-              const grant = await createWorkspaceDocumentCollabSession(organisationId, activeDocId)
-              if (!retired)
-                setShareClassification({
-                  controller: ctrl,
-                  plaintext: grant.confidential === false,
-                })
-              return grant
-            },
-          }
-        : {}),
-      ...(webSocketFactory ? { webSocketFactory } : {}),
-    })
-    controllerBridge.attach(ctrl, activeDocId)
+    let ctrl: CollabSessionController | null = null
+    try {
+      ctrl = new CollabSessionController({
+        scopeKey,
+        ...(confidential ? { confidential } : {}),
+        ...(initialBoundary !== undefined ? { roomBoundary: initialBoundary } : {}),
+        documentId: activeDocId,
+        initialRole: activeDocRole,
+        user: {
+          id: currentUser.id,
+          name: currentUser.name,
+        },
+        ...(isRemoteMode && organisationId && !activeDocId.startsWith('channel:')
+          ? {
+              fetchSession: async () => {
+                const grant = await createWorkspaceDocumentCollabSession(
+                  organisationId,
+                  activeDocId
+                )
+                if (!retired && ctrl)
+                  setShareClassification({
+                    controller: ctrl,
+                    plaintext: grant.confidential === false,
+                  })
+                return grant
+              },
+            }
+          : {}),
+        ...(webSocketFactory ? { webSocketFactory } : {}),
+      })
+      controllerBridge.attach(ctrl, activeDocId)
+      queueMicrotask(() => {
+        if (!retired) setCollabAttachFailedDocId((prev) => (prev === activeDocId ? null : prev))
+      })
+    } catch {
+      ctrl?.destroy()
+      queueMicrotask(() => {
+        if (!retired) setCollabAttachFailedDocId(activeDocId)
+      })
+      return () => {
+        retired = true
+        queueMicrotask(() => {
+          setCollabAttachFailedDocId((prev) => (prev === activeDocId ? null : prev))
+        })
+      }
+    }
     if (
       isRemoteMode &&
       !activeDocId.startsWith('channel:') &&
@@ -910,6 +939,7 @@ export function WorkspaceCollaborativeDocs({
       else if (boundary !== undefined && !permitsPlaintext(boundary)) ctrl.setRoomBoundary(boundary)
       controllerBridge.detach(ctrl)
       ctrl.destroy()
+      setCollabAttachFailedDocId((prev) => (prev === activeDocId ? null : prev))
     }
   }, [
     activeDocId,
@@ -995,16 +1025,17 @@ export function WorkspaceCollaborativeDocs({
       ? 'viewer'
       : 'editor'
 
-  const canSeedRestMarkdown = maySeedFromMarkdown(
-    isRemoteMode,
-    collabSnapshot.status,
-    confidential,
-    roomBoundary
-  )
+  const awaitingRemoteCollabController =
+    shouldAttachRemoteCollab && !sessionController && collabAttachFailedDocId !== activeDocId
+
+  const canSeedRestMarkdown =
+    !awaitingRemoteCollabController &&
+    maySeedFromMarkdown(isRemoteMode, collabSnapshot.status, confidential, roomBoundary)
   const liveYjsOwnsBody =
     Boolean(sessionController) &&
     collabSessionOwnsBody(isRemoteMode, collabSnapshot.status, confidential, roomBoundary)
-  const isMarkdownBodyReadOnly = effectiveRole === 'viewer' || liveYjsOwnsBody
+  const isMarkdownBodyReadOnly =
+    effectiveRole === 'viewer' || liveYjsOwnsBody || awaitingRemoteCollabController
   const markdownReadOnlyBanner =
     effectiveRole === 'viewer'
       ? t('console.docs.collab.banner-readonly')
