@@ -9,6 +9,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import * as decoding from 'lib0/decoding'
 import * as encoding from 'lib0/encoding'
+import { Profiler } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import * as syncProtocol from 'y-protocols/sync'
 import * as Y from 'yjs'
@@ -478,19 +479,52 @@ it('marks the Markdown surface read-only while a remote Yjs session has not yet 
     role: 'editor',
   })
 
-  render(
-    <WorkspaceCollaborativeDocs
-      organisationId="org-1"
-      currentUser={{ id: 'u-1', name: 'Alex' }}
-      initialSurface="markdown"
-      webSocketFactory={neverOpens}
-    />
-  )
+  const updateSpy = vi.spyOn(docsApi, 'updateWorkspaceDocument')
+  // React.Profiler onRender runs synchronously during commit, BEFORE passive useEffect attaches Yjs.
+  const readOnlyAtCommits: boolean[] = []
+  try {
+    render(
+      <Profiler
+        id="docs-readonly-commit-probe"
+        onRender={() => {
+          const node = document.querySelector(
+            `textarea[aria-label="${fr['console.docs.collab.mode-markdown']}"]`
+          ) as HTMLTextAreaElement | null
+          if (node) readOnlyAtCommits.push(node.readOnly)
+        }}
+      >
+        <WorkspaceCollaborativeDocs
+          organisationId="org-1"
+          currentUser={{ id: 'u-1', name: 'Alex' }}
+          initialSurface="markdown"
+          webSocketFactory={neverOpens}
+        />
+      </Profiler>
+    )
 
-  const textarea = await screen.findByLabelText(fr['console.docs.collab.mode-markdown'])
-  expect(textarea).toHaveAttribute('readonly')
-  expect(screen.getByTestId('docs-readonly-banner')).toBeInTheDocument()
-  expect(screen.getByTestId('docs-save-state')).not.toHaveTextContent(copy.saveStateSaved)
+    const textarea = (await screen.findByLabelText(
+      fr['console.docs.collab.mode-markdown']
+    )) as HTMLTextAreaElement
+    expect(readOnlyAtCommits.length).toBeGreaterThan(0)
+    expect(readOnlyAtCommits.every(Boolean)).toBe(true)
+    expect(textarea).toHaveAttribute('readonly')
+    expect(screen.getByTestId('docs-readonly-banner')).toBeInTheDocument()
+    expect(screen.getByTestId('docs-save-state')).not.toHaveTextContent(copy.saveStateSaved)
+
+    // Attempting to edit while unsynchronized must not mutate the document or schedule a debounced REST write.
+    const initialValue = textarea.value
+    vi.useFakeTimers()
+    try {
+      fireEvent.change(textarea, { target: { value: `${initialValue}\nUnsynced write attempt` } })
+      expect(textarea.value).toBe(initialValue)
+      await vi.advanceTimersByTimeAsync(2_500)
+      expect(updateSpy).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  } finally {
+    updateSpy.mockRestore()
+  }
 })
 
 it('never projects the preceding synced page into a newly selected base', async () => {
