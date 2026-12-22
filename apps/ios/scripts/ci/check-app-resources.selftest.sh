@@ -911,9 +911,17 @@ fresh; edit_plist Info.plist 'd["NSAppTransportSecurity"] = {"NSAllowsArbitraryL
 expect_refusal "relaxed transport security" 1 \
   "Info.plist declares NSAppTransportSecurity, a capability this app has not qualified"
 
-fresh; edit_plist Info.plist 'd["UIBackgroundModes"] = ["audio", "fetch", "processing", "voip"]'
+fresh; edit_plist Info.plist 'd["UIBackgroundModes"] = ["audio", "fetch", "processing"]'
 expect_refusal "declared background modes" 1 \
-  "Info.plist must declare exactly audio, fetch, remote-notification and voip background modes"
+  "Info.plist must declare exactly audio, fetch and remote-notification background modes (no voip)"
+
+fresh; edit_plist Info.plist 'd["UIBackgroundModes"] = ["audio", "fetch", "remote-notification", "voip"]'
+expect_refusal "unprovisioned voip background mode" 1 \
+  "Info.plist must declare exactly audio, fetch and remote-notification background modes (no voip)"
+
+fresh; printf 'import PushKit\nlet reg = PKPushRegistry(queue: .main)\n' > "$work/App/PushKitRegressionProbe.swift"
+expect_refusal "direct PKPushRegistry usage in App" 1 \
+  "App/PushKitRegressionProbe.swift: direct PKPushRegistry usage is forbidden while PushKit VoIP is unprovisioned"
 
 fresh; edit_plist Info.plist 'd["BGTaskSchedulerPermittedIdentifiers"] = ["io.kodera.app.other"]'
 expect_refusal "wrong background task identifier" 1 \
@@ -2270,6 +2278,6 @@ printf '%s\n' "$ok_out" | grep -qxF 'app resources are complete and match their 
 echo "  ok  D-G3 comfortable headroom emits no ::warning::"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=314
+expected_cases=316
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

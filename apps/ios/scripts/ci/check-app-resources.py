@@ -1457,8 +1457,15 @@ def findings(root):
     for key in FORBIDDEN_PLIST_KEYS:
         if key in info:
             errors.append(f"Info.plist declares {key}, a capability this app has not qualified")
-    if info.get("UIBackgroundModes") != ["audio", "fetch", "remote-notification", "voip"]:
-        errors.append("Info.plist must declare exactly audio, fetch, remote-notification and voip background modes")
+    if info.get("UIBackgroundModes") != ["audio", "fetch", "remote-notification"]:
+        errors.append("Info.plist must declare exactly audio, fetch and remote-notification background modes (no voip)")
+    for swift_file in sorted(app.rglob("*.swift")):
+        if not swift_file.is_file() or swift_file.is_symlink():
+            continue
+        swift_text = read_bytes(swift_file).decode("utf-8", errors="replace")
+        if "PKPushRegistry" in swift_text:
+            rel = swift_file.relative_to(root).as_posix()
+            errors.append(f"{rel}: direct PKPushRegistry usage is forbidden while PushKit VoIP is unprovisioned")
     if info.get("BGTaskSchedulerPermittedIdentifiers") != ["io.kodera.app.matrix-reexchange"]:
         errors.append("Info.plist must declare exactly the session renewal background identifier")
     if info.get("NSBonjourServices") != ["_kodera-prox._udp"]:
