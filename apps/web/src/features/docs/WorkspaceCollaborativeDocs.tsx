@@ -895,13 +895,19 @@ export function WorkspaceCollaborativeDocs({
         ...(webSocketFactory ? { webSocketFactory } : {}),
       })
       controllerBridge.attach(ctrl, activeDocId)
-      setCollabAttachFailedDocId((prev) => (prev === activeDocId ? null : prev))
+      queueMicrotask(() => {
+        if (!retired) setCollabAttachFailedDocId((prev) => (prev === activeDocId ? null : prev))
+      })
     } catch {
       ctrl?.destroy()
-      setCollabAttachFailedDocId(activeDocId)
+      queueMicrotask(() => {
+        if (!retired) setCollabAttachFailedDocId(activeDocId)
+      })
       return () => {
         retired = true
-        setCollabAttachFailedDocId((prev) => (prev === activeDocId ? null : prev))
+        queueMicrotask(() => {
+          setCollabAttachFailedDocId((prev) => (prev === activeDocId ? null : prev))
+        })
       }
     }
     if (
