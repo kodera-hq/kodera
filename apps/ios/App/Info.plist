@@ -67,7 +67,7 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Use your microphone only when you answer or join a call.</string>
 	<key>UIBackgroundModes</key>
-	<array><string>audio</string><string>fetch</string><string>remote-notification</string><string>voip</string></array>
+	<array><string>audio</string><string>fetch</string><string>remote-notification</string></array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array><string>io.kodera.app.matrix-reexchange</string></array>
 	<key>UIAppFonts</key>
