@@ -242,7 +242,16 @@ def enqueue_message(
                     "VALUES (%s, %s, %s, %s, clock_timestamp())",
                     [delivery_id, bound_inv_id, organisation_id, recipient_sha256],
                 )
-    logger.info("message enqueued: delivery %s template %s", delivery_id, template_id)
+    canonical_template_id = template.template_id
+    logger.info(
+        "message enqueued: delivery %s template %s",
+        delivery_id,
+        canonical_template_id,
+        extra={
+            "delivery_id": str(delivery_id),
+            "template_id": canonical_template_id,
+        },
+    )
     return delivery_id
 
 
