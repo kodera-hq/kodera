@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import re
 
+from django.db import models
+
 from apps.confidential.models import MlsRoomEpoch
 
 
@@ -20,8 +22,9 @@ def test_mls_room_epoch_accepted_fails_closed_for_rolled_back_binaries() -> None
 
 def test_mls_room_epoch_uniqueness_and_nonnegative_constraints_exist() -> None:
     by_name = {c.name: c for c in MlsRoomEpoch._meta.constraints}
-    assert "mls_room_epoch_unique" in by_name
-    assert tuple(by_name["mls_room_epoch_unique"].fields) == ("room", "epoch")
+    unique = by_name.get("mls_room_epoch_unique")
+    assert isinstance(unique, models.UniqueConstraint)
+    assert tuple(unique.fields) == ("room", "epoch")
     assert "mls_epoch_nonnegative" in by_name
 
 
