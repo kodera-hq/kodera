@@ -882,7 +882,10 @@ export function WorkspaceCollaborativeDocs({
         ...(isRemoteMode && organisationId && !activeDocId.startsWith('channel:')
           ? {
               fetchSession: async () => {
-                const grant = await createWorkspaceDocumentCollabSession(organisationId, activeDocId)
+                const grant = await createWorkspaceDocumentCollabSession(
+                  organisationId,
+                  activeDocId
+                )
                 if (!retired && ctrl)
                   setShareClassification({
                     controller: ctrl,
@@ -1027,12 +1030,7 @@ export function WorkspaceCollaborativeDocs({
 
   const canSeedRestMarkdown =
     !awaitingRemoteCollabController &&
-    maySeedFromMarkdown(
-      isRemoteMode,
-      collabSnapshot.status,
-      confidential,
-      roomBoundary
-    )
+    maySeedFromMarkdown(isRemoteMode, collabSnapshot.status, confidential, roomBoundary)
   const liveYjsOwnsBody =
     Boolean(sessionController) &&
     collabSessionOwnsBody(isRemoteMode, collabSnapshot.status, confidential, roomBoundary)
