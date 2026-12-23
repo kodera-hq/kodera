@@ -36,6 +36,7 @@ final class DirectMessagesController: ObservableObject {
     private var invitesByRoomId: [String: PendingDirectInvite] = [:]
     private var invitesSince: String?
     private var rosterByUserId: [String: MatrixDirectoryUser] = [:]
+    private var blockedSenders: Set<String> = []
     private var syncTask: Task<Void, Never>?
     private var activeSyncTaskId: UUID?
     private var directoryTask: Task<Void, Never>?
@@ -481,14 +482,19 @@ final class DirectMessagesController: ObservableObject {
         for (uid, name) in incoming.memberDisplayNames { mergedNames[uid] = name }
         var mergedAvatars = existing?.memberAvatarUrls ?? [:]
         for (uid, url) in incoming.memberAvatarUrls { mergedAvatars[uid] = url }
+        // Text, sender and time describe one message and are taken together: a new message without text must not
+        // inherit the text of the previous sender, who may be blocked.
+        let hasNewMessage = incoming.lastMessageBody != nil || incoming.lastMessageSender != nil
+            || incoming.lastMessageTimestampMs != nil
+        let lastMessage = hasNewMessage ? incoming : existing
         roomSnapshots[incoming.roomId] = MatrixDirectRoomSnapshot(
             roomId: incoming.roomId,
             memberDisplayNames: mergedNames,
             memberAvatarUrls: mergedAvatars,
             unreadCount: incoming.unreadCount,
-            lastMessageBody: confidential ? nil : (incoming.lastMessageBody ?? existing?.lastMessageBody),
-            lastMessageSender: confidential ? nil : (incoming.lastMessageSender ?? existing?.lastMessageSender),
-            lastMessageTimestampMs: incoming.lastMessageTimestampMs ?? existing?.lastMessageTimestampMs,
+            lastMessageBody: confidential ? nil : lastMessage?.lastMessageBody,
+            lastMessageSender: confidential ? nil : lastMessage?.lastMessageSender,
+            lastMessageTimestampMs: lastMessage?.lastMessageTimestampMs,
             isConfidential: confidential,
             encryptionAlgorithm: incoming.encryptionAlgorithm ?? existing?.encryptionAlgorithm
         )
@@ -534,12 +540,7 @@ final class DirectMessagesController: ObservableObject {
             }
             let title = displayTitle(for: people, roomSnapshot: snap)
             let avatar = people.count == 1 ? snap?.memberAvatarUrls[people[0]] : nil
-            let excerpt: String?
-            if !confidential, let body = snap?.lastMessageBody, !body.isEmpty {
-                excerpt = MessageSearchMatcher.excerptOf(body, maxLength: 80)
-            } else {
-                excerpt = nil
-            }
+            let excerpt = lastMessageExcerpt(roomId: roomId, isConfidential: confidential)
             built.append(DirectSummary(
                 roomId: roomId,
                 userIds: people,
@@ -563,6 +564,34 @@ final class DirectMessagesController: ObservableObject {
             .filter { !confirmedJoinedDirectRoomIds.contains($0.roomId) }
             .sorted { $0.inviterDisplayName.localizedStandardCompare($1.inviterDisplayName) == .orderedAscending }
         membershipRevision &+= 1
+    }
+
+    private func lastMessageExcerpt(roomId: String, isConfidential: Bool) -> String? {
+        guard !isConfidential, let snap = roomSnapshots[roomId],
+              let body = snap.lastMessageBody, !body.isEmpty,
+              !(snap.lastMessageSender.map(blockedSenders.contains) ?? false) else { return nil }
+        // A reply can repeat what it answers, and so the text of a blocked sender.
+        let text = MatrixTimelineReducer.stripReplyFallback(body)
+        return text.isEmpty ? nil : MessageSearchMatcher.excerptOf(text, maxLength: 80)
+    }
+
+    /// Hides the last message of a conversation when a blocked sender wrote it, and shows it again once unblocked.
+    /// The session owns the blocks and clears them itself, so `resetAll()` leaves them alone.
+    func setBlockedSenders(_ senders: Set<String>) {
+        guard blockedSenders != senders else { return }
+        blockedSenders = senders
+        summaries = summaries.map { summary in
+            DirectSummary(
+                roomId: summary.roomId,
+                userIds: summary.userIds,
+                name: summary.name,
+                unread: summary.unread,
+                avatarMxc: summary.avatarMxc,
+                lastMessageExcerpt: lastMessageExcerpt(roomId: summary.roomId, isConfidential: summary.isConfidential),
+                lastMessageTimestampMs: summary.lastMessageTimestampMs,
+                isConfidential: summary.isConfidential
+            )
+        }
     }
 
     private func displayTitle(for people: [String], roomSnapshot: MatrixDirectRoomSnapshot?) -> String {

@@ -467,6 +467,9 @@ struct SignedInView: View {
                         },
                         prepare: { [weak session] message in
                             session?.resolveReportSenderIfNeeded(for: message)
+                        },
+                        block: { [weak session] message in
+                            session?.blockSubmission(for: message)
                         }
                     ))
                     .background(ChannelBackGesture())
@@ -632,7 +635,8 @@ struct SignedInView: View {
             onRequestAccountDeletion: { reason, key in
                 await session.requestAccountDeletion(reason: reason, idempotencyKey: key)
             },
-            notificationsActions: session.notificationsActions
+            notificationsActions: session.notificationsActions,
+            blockedUsersActions: hasLoadedWorkspace ? session.blockedUsersActions : nil
         )
 #if DEBUG
         return diagnosticsEntry(screen).id(session.notificationSessionGeneration)

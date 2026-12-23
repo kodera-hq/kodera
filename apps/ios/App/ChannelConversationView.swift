@@ -157,7 +157,9 @@ final class ChannelConversationModel: ObservableObject {
     @Published private(set) var isConfidential: Bool?
     @Published private(set) var isForeground = true
     @Published private(set) var plaintextAllowed = false
+    /// What the member sees: the loaded messages without those of blocked senders.
     @Published private(set) var messages: [MatrixTimelineMessage] = []
+    private var blockedSenders: Set<String>
     /// Incremented synchronously after a local send or failed-send retry mutates `messages`.
     @Published private(set) var localSendScrollRevision: Int = 0
     @Published var composerText: String = ""
@@ -256,6 +258,7 @@ final class ChannelConversationModel: ObservableObject {
         fence: SessionFence = SessionFence(),
         initialForeground: Bool = true,
         failedSends: FailedSendStore = FailedSendStore(),
+        blockedSenders: Set<String> = [],
         announce: @escaping @MainActor (String) -> Void = ChannelConversationModel.postAnnouncement,
         onAuthenticatedSync: @escaping (String, MatrixSyncBatch) -> Void = { _, _ in },
         onTransportFailure: @escaping (MatrixClientFailure) -> Void = { _ in },
@@ -274,6 +277,7 @@ final class ChannelConversationModel: ObservableObject {
         self.fence = fence
         self.isForeground = initialForeground
         self.failedSends = failedSends
+        self.blockedSenders = blockedSenders
         self.announce = announce
         let stored = fence.isInvalidated
             ? [] : failedSends.sends(organisationId: scope.organisationId, channelId: scope.channelId)
@@ -285,12 +289,47 @@ final class ChannelConversationModel: ObservableObject {
             outbounds[send.transactionId] = send
             putBack(send, as: .failed)
         }
-        messages = reducer.messages
+        publishTimeline()
         if !fence.isInvalidated {
             acceptedObservation = failedSends.observeAccepted(organisationId: scope.organisationId,
                                                               channelId: scope.channelId) { [weak self] in
                 self?.serverAccepted(transactionId: $0, eventId: $1)
             }
+        }
+    }
+
+    /// Every loaded message, those of blocked senders included. Only sender verification reads it, so a block known
+    /// by membership alone can still be matched; nothing of it is shown.
+    var loadedMessages: [MatrixTimelineMessage] { reducer.messages }
+
+    /// Hides or shows messages at once when the member's blocks change. Nothing is loaded again: the reducer keeps
+    /// the hidden messages, so an unblocked sender's come back in their place.
+    func setBlockedSenders(_ senders: Set<String>) {
+        guard !fence.isInvalidated, blockedSenders != senders else { return }
+        blockedSenders = senders
+        publishTimeline()
+        if roomId != nil, !accessEnded { onMessagesChanged() }
+    }
+
+    private func publishTimeline() {
+        messages = Self.visibleMessages(reducer.messages, blockedSenders: blockedSenders, ownUserId: reducer.ownUserId)
+        if let target = activeReplyTarget, target.sender != reducer.ownUserId, blockedSenders.contains(target.sender) {
+            activeReplyTarget = nil
+        }
+    }
+
+    /// The member's own messages always stay. A reply to a hidden message stays too, without the quote.
+    static func visibleMessages(_ loaded: [MatrixTimelineMessage], blockedSenders: Set<String>,
+                                ownUserId: String) -> [MatrixTimelineMessage] {
+        let hidden = blockedSenders.subtracting([ownUserId])
+        guard !hidden.isEmpty else { return loaded }
+        let hiddenEventIds = Set(loaded.compactMap { hidden.contains($0.sender) ? $0.eventId : nil })
+        return loaded.compactMap { message in
+            guard !hidden.contains(message.sender) else { return nil }
+            guard let target = message.replyToEventId, hiddenEventIds.contains(target) else { return message }
+            var unquoted = message
+            unquoted.replyPreview = nil
+            return unquoted
         }
     }
 
@@ -695,7 +734,7 @@ final class ChannelConversationModel: ObservableObject {
         _ = reducer.removeFailedOptimistic(transactionId: targetTxn)
         outbounds.removeValue(forKey: targetTxn)
         failedSends.remove(transactionId: targetTxn, organisationId: scope.organisationId, channelId: scope.channelId)
-        messages = reducer.messages
+        publishTimeline()
 
         if let ticketId = boxTicket ?? mapTicket, let transport {
             let orgId = scope.organisationId
@@ -779,7 +818,7 @@ final class ChannelConversationModel: ObservableObject {
             attachments: optimisticRefs,
             nowMs: nowMs
         )
-        messages = reducer.messages
+        publishTimeline()
         localSendScrollRevision &+= 1
         outbounds[mintedTxn] = FailedSend(
             transactionId: mintedTxn,
@@ -812,7 +851,7 @@ final class ChannelConversationModel: ObservableObject {
         // same key.
         cancelledUploadTransactions.remove(transactionId)
         putBack(failed, as: .sending)
-        messages = reducer.messages
+        publishTimeline()
         localSendScrollRevision &+= 1
         await performOutboundSend(
             transactionId: transactionId,
@@ -829,7 +868,7 @@ final class ChannelConversationModel: ObservableObject {
         guard canDeleteFailedSend, reducer.removeFailedOptimistic(transactionId: transactionId) else { return }
         outbounds.removeValue(forKey: transactionId)
         failedSends.remove(transactionId: transactionId, organisationId: scope.organisationId, channelId: scope.channelId)
-        messages = reducer.messages
+        publishTimeline()
         announce("conversation.failed.deleted")
     }
 
@@ -881,7 +920,7 @@ final class ChannelConversationModel: ObservableObject {
                         )
                     ])
                 }
-                messages = reducer.messages
+                publishTimeline()
             } catch {
                 guard !fence.isInvalidated, !Task.isCancelled else { return }
                 // A reaction that did not go through simply does not appear; the channel itself is fine.
@@ -915,7 +954,7 @@ final class ChannelConversationModel: ObservableObject {
                 )
             ])
         }
-        messages = reducer.messages
+        publishTimeline()
         onMessagesChanged()
     }
 
@@ -995,7 +1034,7 @@ final class ChannelConversationModel: ObservableObject {
         guard let transport, let currentRoomId = roomId else {
             recordFailedSend(transactionId: transactionId, stagedPayloads: stagedPayloads, uploadedRefs: uploadedRefs)
             reducer.markOptimisticFailed(transactionId: transactionId)
-            messages = reducer.messages
+            publishTimeline()
             return
         }
 
@@ -1120,7 +1159,7 @@ final class ChannelConversationModel: ObservableObject {
                 // Preserve already-completed refs so retrying multi-attachment sends never re-uploads completed items.
                 recordFailedSend(transactionId: transactionId, stagedPayloads: doneRemaining, uploadedRefs: doneRefs)
                 reducer.markOptimisticFailed(transactionId: transactionId)
-                messages = reducer.messages
+                publishTimeline()
                 return
             case .cancelled:
                 return
@@ -1157,7 +1196,7 @@ final class ChannelConversationModel: ObservableObject {
             recordFailedSend(transactionId: transactionId, stagedPayloads: remainingPayloads, uploadedRefs: completedRefs)
             // The failure shows on the message row ("Not sent", Try again, Delete), never as a channel status.
             reducer.markOptimisticFailed(transactionId: transactionId)
-            messages = reducer.messages
+            publishTimeline()
         }
     }
 
@@ -1242,7 +1281,7 @@ final class ChannelConversationModel: ObservableObject {
             }
             putBack(send, as: row.status)
         }
-        messages = reducer.messages
+        publishTimeline()
         onMessagesChanged()
     }
 

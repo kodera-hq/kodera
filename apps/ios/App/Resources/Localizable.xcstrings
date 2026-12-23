@@ -7361,6 +7361,246 @@
         }
       }
     },
+    "safety.block.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Block user"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bloquer cette personne"
+          }
+        }
+      }
+    },
+    "safety.block.hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens a confirmation before hiding this person’s messages."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ouvre une confirmation avant de masquer les messages de cette personne."
+          }
+        }
+      }
+    },
+    "safety.block.explanation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You will stop seeing this person’s messages in this workspace right away. You can unblock them at any time from You, under Blocked users."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous ne verrez plus les messages de cette personne dans cet espace, dès maintenant. Vous pouvez la débloquer à tout moment depuis Vous, dans Personnes bloquées."
+          }
+        }
+      }
+    },
+    "safety.block.done": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "User blocked. Their messages are now hidden."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personne bloquée. Ses messages sont maintenant masqués."
+          }
+        }
+      }
+    },
+    "safety.blocked.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked users"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personnes bloquées"
+          }
+        }
+      }
+    },
+    "safety.blocked.hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows the people you blocked in this workspace and lets you unblock them."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Affiche les personnes que vous avez bloquées dans cet espace et permet de les débloquer."
+          }
+        }
+      }
+    },
+    "safety.blocked.footer": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages from these people are hidden in this workspace. They appear again when you unblock the person."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les messages de ces personnes sont masqués dans cet espace. Ils réapparaissent quand vous débloquez la personne."
+          }
+        }
+      }
+    },
+    "safety.blocked.empty_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No blocked users"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aucune personne bloquée"
+          }
+        }
+      }
+    },
+    "safety.blocked.empty_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To block someone, open the actions of one of their messages in a channel."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pour bloquer quelqu’un, ouvrez les actions de l’un de ses messages dans un salon."
+          }
+        }
+      }
+    },
+    "safety.blocked.loading": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading blocked users"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chargement des personnes bloquées"
+          }
+        }
+      }
+    },
+    "safety.blocked.load_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The list could not be updated. Check your connection and try again."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La liste n’a pas pu être mise à jour. Vérifiez votre connexion et réessayez."
+          }
+        }
+      }
+    },
+    "safety.blocked.unnamed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace member"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Membre de l’espace"
+          }
+        }
+      }
+    },
+    "safety.blocked.since": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked on"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocage le"
+          }
+        }
+      }
+    },
+    "safety.blocked.unblock": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unblock"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Débloquer"
+          }
+        }
+      }
+    },
+    "safety.blocked.unblocked": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "User unblocked. Their messages are visible again."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personne débloquée. Ses messages sont de nouveau visibles."
+          }
+        }
+      }
+    },
     "kit.channel.confidential": {
       "localizations": {
         "en": {

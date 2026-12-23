@@ -506,6 +506,10 @@ private final class AppHarness {
         model = AppSessionModel(configuration: configuration, service: supplied, store: store, defaults: defaults,
                                 channels: channels, requesterFactory: factory.make,
                                 conversationTransportFactory: { _, _ in conversationTransport },
+                                // Outside the scripted requests and token renewals these tests count.
+                                blockedMembersReader: { _, _, _ in
+                                    .success(BlockedMembersPage(items: [], hasMore: false, nextCursor: nil))
+                                },
                                 proximityRadioSession: VoluntaryProximityRadioSession(
                                     gattDriver: HarnessGattDriver(), bonjourDriver: HarnessBonjourDriver()))
         self.conversationTransport = conversationTransport

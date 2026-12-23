@@ -18,6 +18,35 @@ public struct AbuseReportReceipt: Equatable, Sendable {
     public let status: Status
 }
 
+/// One member the signed-in member has blocked in an organisation.
+public struct BlockedMemberRecord: Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let membershipId: UUID
+    /// Absent while the server has no messaging identity for the member.
+    public let matrixUserId: String?
+    public let createdAt: Date
+
+    public init(id: UUID, membershipId: UUID, matrixUserId: String?, createdAt: Date) {
+        self.id = id
+        self.membershipId = membershipId
+        self.matrixUserId = matrixUserId
+        self.createdAt = createdAt
+    }
+}
+
+public struct BlockedMembersPage: Equatable, Sendable {
+    public let items: [BlockedMemberRecord]
+    public let hasMore: Bool
+    /// Always present when `hasMore` is true.
+    public let nextCursor: String?
+
+    public init(items: [BlockedMemberRecord], hasMore: Bool, nextCursor: String?) {
+        self.items = items
+        self.hasMore = hasMore
+        self.nextCursor = nextCursor
+    }
+}
+
 public enum CoreSafetyError: Error, Equatable, Sendable {
     case invalidInput, protocolViolation, forbidden, conflict, rejected, notFound
     case signedOut, signedOutNotWiped, unavailable, identityUnavailable
@@ -141,6 +170,79 @@ public struct CoreSafetyClient: Sendable {
             }
             return .success(resolved)
         }
+    }
+
+    public func listBlockedMembers(organisationId: UUID, cursor: String? = nil, limit: Int = 50) async
+        -> Result<BlockedMembersPage, CoreSafetyError> {
+        guard Self.valid(organisationId), (1...200).contains(limit),
+              cursor.map(CoreNotificationsClient.validCursor) ?? true else { return .failure(.invalidInput) }
+        var query = [("limit", String(limit))]
+        if let cursor { query.append(("cursor", cursor)) }
+        let reply = await requester.get(path: Self.blocksPath(organisationId), query: query)
+        return Self.body(reply, statuses: [200]).flatMap { data in
+            guard let object = try? StrictJSON.parse(data).object,
+                  let values = object["data"]?.array, values.count <= limit,
+                  case let .boolean(hasMore) = object["has_more"] else { return .failure(.protocolViolation) }
+            let nextCursor: String?
+            switch object["next_cursor"] {
+            case nil, .null: nextCursor = nil
+            case let .string(value) where CoreNotificationsClient.validCursor(value): nextCursor = value
+            default: return .failure(.protocolViolation)
+            }
+            // A list that says it continues but not where would silently leave blocked members visible.
+            guard !hasMore || nextCursor != nil else { return .failure(.protocolViolation) }
+            var items: [BlockedMemberRecord] = []
+            var seen: Set<UUID> = []
+            for value in values {
+                guard let item = Self.blockedMember(value), seen.insert(item.membershipId).inserted else {
+                    return .failure(.protocolViolation)
+                }
+                items.append(item)
+            }
+            return .success(BlockedMembersPage(items: items, hasMore: hasMore, nextCursor: nextCursor))
+        }
+    }
+
+    public func blockMember(organisationId: UUID, membershipId: UUID, idempotencyKey: UUID) async
+        -> Result<BlockedMemberRecord, CoreSafetyError> {
+        guard Self.valid(organisationId), Self.valid(membershipId), Self.valid(idempotencyKey),
+              let body = try? JSONEncoder().encode(["membershipId": membershipId.uuidString.lowercased()]) else {
+            return .failure(.invalidInput)
+        }
+        let reply = await requester.post(path: Self.blocksPath(organisationId), jsonBody: body,
+                                         idempotencyKey: idempotencyKey.uuidString.lowercased())
+        return Self.body(reply, statuses: [200, 201]).flatMap { data in
+            guard let value = try? StrictJSON.parse(data), let record = Self.blockedMember(value),
+                  record.membershipId == membershipId else { return .failure(.protocolViolation) }
+            return .success(record)
+        }
+    }
+
+    public func unblockMember(organisationId: UUID, membershipId: UUID) async -> Result<Void, CoreSafetyError> {
+        guard Self.valid(organisationId), Self.valid(membershipId) else { return .failure(.invalidInput) }
+        let reply = await requester.delete(
+            path: Self.blocksPath(organisationId) + "/" + membershipId.uuidString.lowercased())
+        return Self.body(reply, statuses: [204]).flatMap { data in
+            data.isEmpty ? .success(()) : .failure(.protocolViolation)
+        }
+    }
+
+    private static func blocksPath(_ organisationId: UUID) -> String {
+        "/api/v1/organisations/\(organisationId.uuidString.lowercased())/workspace/blocks"
+    }
+
+    private static func blockedMember(_ value: StrictJSONValue) -> BlockedMemberRecord? {
+        // Exactly the four documented fields: the user ID may be null, never left out.
+        guard let object = value.object, object.count == 4, let id = uuid(object["id"]),
+              let membershipId = uuid(object["membershipId"]),
+              let createdAt = CoreNotificationsClient.date(object["createdAt"]) else { return nil }
+        let matrixUserId: String?
+        switch object["matrixUserId"] {
+        case .null: matrixUserId = nil
+        case let .string(value) where isValidMatrixUserId(value): matrixUserId = value
+        default: return nil
+        }
+        return BlockedMemberRecord(id: id, membershipId: membershipId, matrixUserId: matrixUserId, createdAt: createdAt)
     }
 
     public static func isValidMatrixUserId(_ value: String) -> Bool {
