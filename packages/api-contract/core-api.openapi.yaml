@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.78.0
+  version: 0.79.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -6905,6 +6905,153 @@ paths:
       - owner
       - admin
       - moderator
+  /organisations/{organisation_id}/workspace/blocks:
+    get:
+      operationId: listWorkspaceUserBlocks
+      summary: List the members the caller has blocked
+      description: 'Returns only the blocks the caller made, newest first. Any active workspace member
+        may read their own list; nobody, administrators included, can read another member''s list. A
+        client hides the content of every listed member by `membershipId`, or by `matrixUserId` in a
+        Matrix timeline. Responses are Cache-Control: no-store.'
+      tags:
+      - Workspace
+      x-kodera-scope: workspace_user_block:read
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+        - org_billing
+        - org_member
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of the caller's own blocks.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/CursorPage'
+                - type: object
+                  properties:
+                    data:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/WorkspaceUserBlock'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    post:
+      operationId: createWorkspaceUserBlock
+      summary: Block a member
+      description: 'Blocks one current member of the same workspace for the caller only. The blocked
+        member is not notified and loses no access. Blocking a member twice is not an error: the first
+        call answers `201`, and a later call with another key answers `200` with the existing block. A
+        member who is not in this workspace answers `404`, whether or not they exist elsewhere, and
+        blocking oneself answers `422`. Responses are Cache-Control: no-store. The audit entry names
+        the block, never the blocked member.'
+      tags:
+      - Workspace
+      x-kodera-scope: workspace_user_block:create
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+        - org_billing
+        - org_member
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkspaceUserBlockRequest'
+      responses:
+        '200':
+          description: The caller had already blocked this member; the existing block.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceUserBlock'
+        '201':
+          description: The member is now blocked.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceUserBlock'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /organisations/{organisation_id}/workspace/blocks/{membership_id}:
+    delete:
+      operationId: deleteWorkspaceUserBlock
+      summary: Unblock a member
+      description: 'Removes the caller''s own block of this member, who may have left the workspace
+        since. A member the caller does not currently block answers `404`. Responses are
+        Cache-Control: no-store. The audit entry names the block, never the blocked member.'
+      tags:
+      - Workspace
+      x-kodera-scope: workspace_user_block:delete
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+        - org_billing
+        - org_member
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - $ref: '#/components/parameters/MembershipId'
+      responses:
+        '204':
+          description: The member is no longer blocked.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /organisations/{organisation_id}/workspace/invite-links:
     post:
       operationId: createWorkspaceInviteLink
@@ -18440,6 +18587,51 @@ components:
         reason: Unwanted messages
         status: open
         resolution: null
+        createdAt: '2026-01-01T12:00:00Z'
+    WorkspaceUserBlockRequest:
+      type: object
+      title: WorkspaceUserBlockRequest
+      additionalProperties: false
+      required:
+      - membershipId
+      properties:
+        membershipId:
+          type: string
+          format: uuid
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          description: The membership to block, in canonical lowercase form.
+    WorkspaceUserBlock:
+      type: object
+      title: WorkspaceUserBlock
+      additionalProperties: false
+      required:
+      - id
+      - membershipId
+      - matrixUserId
+      - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        membershipId:
+          type: string
+          format: uuid
+          description: The blocked member.
+        matrixUserId:
+          type:
+          - string
+          - 'null'
+          maxLength: 255
+          description: The blocked member's Matrix user ID on this organisation's homeserver, to
+            filter timelines by sender. Null when Core cannot name it exactly, for example before the
+            workspace has a homeserver; clients then filter by `membershipId`.
+        createdAt:
+          type: string
+          format: date-time
+      examples:
+      - id: 01950000-0000-7000-8000-0000000000b1
+        membershipId: 01950000-0000-7000-8000-0000000000a2
+        matrixUserId: '@member-sub:acme.kodera.io'
         createdAt: '2026-01-01T12:00:00Z'
     ResolveAbuseReportRequest:
       type: object

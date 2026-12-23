@@ -976,6 +976,7 @@ AI_CONSENT_TABLE = "workspaces_memberaiconsent"
 CUSTOM_EMOJI_TABLE = "workspaces_workspacecustomemoji"
 SCHEDULED_MSG_TABLE = "workspaces_scheduledmessage"
 MEMBER_PREF_TABLE = "workspaces_memberworkspacepreference"
+USER_BLOCK_TABLE = "workspaces_workspaceuserblock"
 NOTICE_TABLE = "workspaces_channelnotice"
 ESPACE_OBJECTS = {
     ("column", "workspaces_channel", "room_state"),
@@ -1034,6 +1035,12 @@ def without_warm_pool(objects):
         ("function", "workspace_experience_cutoff_guard", ""),
         ("function", "workspace_experience_erasure_hook", ""),
         ("function", "account_experience_erasure_hook", ""),
+        ("trigger", "orgs_privacyerasure", "aa_07_workspace_user_block_erasure"),
+        ("trigger", "orgs_accounterasure", "aa_07_account_user_block_erasure"),
+        ("function", "workspace_user_block_scope", ""),
+        ("function", "workspace_user_block_cutoff_guard", ""),
+        ("function", "workspace_user_block_erasure_hook", ""),
+        ("function", "account_user_block_erasure_hook", ""),
     }
     return {
         key: value
@@ -1047,6 +1054,7 @@ def without_warm_pool(objects):
             CUSTOM_EMOJI_TABLE,
             SCHEDULED_MSG_TABLE,
             MEMBER_PREF_TABLE,
+            USER_BLOCK_TABLE,
         }
         and key not in template_app_shared
     }

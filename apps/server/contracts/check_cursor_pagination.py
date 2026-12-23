@@ -27,6 +27,7 @@ ERRORS = {"400": "MalformedRequest", "422": "ValidationError"}
 # Reviewed source inventory, independent of whatever page declarations survive.
 INVENTORY = {
     ("get", "/organisations/{organisation_id}/workspace/reports"): "listAbuseReports",
+    ("get", "/organisations/{organisation_id}/workspace/blocks"): "listWorkspaceUserBlocks",
     ("get", "/organisations/{organisation_id}/workspace/invite-links"): "listWorkspaceInviteLinks",
     ("get", "/notifications"): "listNotifications",
     ("get", "/organisations/{organisation_id}/workspace/documents"): "listWorkspaceDocuments",

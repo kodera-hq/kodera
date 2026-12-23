@@ -99,6 +99,7 @@ SELECT = (
     "workspaces_workspaceinvitelink",
     "workspaces_workspaceinviteredemption",
     "workspaces_workspaceabusereport",
+    "workspaces_workspaceuserblock",
     # Media attachment metadata, notification inbox and sealed push subscriptions/outbox enqueue.
     "media_attachment",
     "media_previewadmission",
@@ -276,6 +277,7 @@ INSERT = (
     "workspaces_workspaceinvitelink",
     "workspaces_workspaceinviteredemption",
     "workspaces_workspaceabusereport",
+    "workspaces_workspaceuserblock",
     # Media attachment sessions, notification inbox entries, push subscriptions and wakeup outbox.
     "media_attachment",
     "media_previewadmission",
@@ -1046,13 +1048,14 @@ UPDATE_COLUMNS = (
 # (trigger `docs_journal_guard` refuses deleting any uncovered update). Enterprise Edition operational
 # deletes cover single-use SAML RelayState consumption, expired SAML replay pruning, SCIM RFC 7644 §3.6
 # user/group deletion, group-membership unlinking, and active session revocation — never `ee_audit_ledger`
-# or `ee_audit_signing_key`.
+# or `ee_audit_signing_key`. A member's unblock deletes their own block; a block is never updated.
 DELETE = (
     "workspaces_workspacerole",
     "workspaces_workspacememberrole",
     "workspaces_workspacechannelroleoverride",
     "workspaces_workspacecategoryroleoverride",
     "workspaces_workspacemoderator",
+    "workspaces_workspaceuserblock",
     "docs_collectionrow",
     "identity_discoveryquotaevent",
     "identity_passportmagiclinktoken",

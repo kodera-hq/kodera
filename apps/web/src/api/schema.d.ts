@@ -3375,6 +3375,50 @@ export interface paths {
         patch: operations["resolveAbuseReport"];
         trace?: never;
     };
+    "/organisations/{organisation_id}/workspace/blocks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the members the caller has blocked
+         * @description Returns only the blocks the caller made, newest first. Any active workspace member may read their own list; nobody, administrators included, can read another member's list. A client hides the content of every listed member by `membershipId`, or by `matrixUserId` in a Matrix timeline. Responses are Cache-Control: no-store.
+         */
+        get: operations["listWorkspaceUserBlocks"];
+        put?: never;
+        /**
+         * Block a member
+         * @description Blocks one current member of the same workspace for the caller only. The blocked member is not notified and loses no access. Blocking a member twice is not an error: the first call answers `201`, and a later call with another key answers `200` with the existing block. A member who is not in this workspace answers `404`, whether or not they exist elsewhere, and blocking oneself answers `422`. Responses are Cache-Control: no-store. The audit entry names the block, never the blocked member.
+         */
+        post: operations["createWorkspaceUserBlock"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisation_id}/workspace/blocks/{membership_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Unblock a member
+         * @description Removes the caller's own block of this member, who may have left the workspace since. A member the caller does not currently block answers `404`. Responses are Cache-Control: no-store. The audit entry names the block, never the blocked member.
+         */
+        delete: operations["deleteWorkspaceUserBlock"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/organisations/{organisation_id}/workspace/invite-links": {
         parameters: {
             query?: never;
@@ -6828,6 +6872,36 @@ export interface components {
             /** @enum {string} */
             status: "open" | "resolved" | "dismissed";
             resolution: string | null;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        /** WorkspaceUserBlockRequest */
+        WorkspaceUserBlockRequest: {
+            /**
+             * Format: uuid
+             * @description The membership to block, in canonical lowercase form.
+             */
+            membershipId: string;
+        };
+        /**
+         * WorkspaceUserBlock
+         * @example {
+         *       "id": "01950000-0000-7000-8000-0000000000b1",
+         *       "membershipId": "01950000-0000-7000-8000-0000000000a2",
+         *       "matrixUserId": "@member-sub:acme.kodera.io",
+         *       "createdAt": "2026-01-01T12:00:00Z"
+         *     }
+         */
+        WorkspaceUserBlock: {
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: uuid
+             * @description The blocked member.
+             */
+            membershipId: string;
+            /** @description The blocked member's Matrix user ID on this organisation's homeserver, to filter timelines by sender. Null when Core cannot name it exactly, for example before the workspace has a homeserver; clients then filter by `membershipId`. */
+            matrixUserId: string | null;
             /** Format: date-time */
             createdAt: string;
         };
@@ -24473,6 +24547,156 @@ export interface operations {
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["ValidationError"];
             428: components["responses"]["PreconditionRequired"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    listWorkspaceUserBlocks: {
+        parameters: {
+            query?: {
+                /** @description Opaque cursor from `next_cursor` of a previous page. Never construct one. */
+                cursor?: components["parameters"]["Cursor"];
+                /** @description Page size. The server may return fewer items than asked; trust `has_more`. */
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of the caller's own blocks. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CursorPage"] & {
+                        data?: components["schemas"]["WorkspaceUserBlock"][];
+                    };
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    createWorkspaceUserBlock: {
+        parameters: {
+            query?: never;
+            header: {
+                /**
+                 * @description Client-generated key that makes this `POST` safe to retry. Use a UUID v4 per user
+                 *     intention, not per HTTP attempt: the console generates it when the button is rendered and
+                 *     keeps it across retries. Retry with the **same** key only after a `5xx` or a network
+                 *     failure, when the outcome is unknown; after any `4xx` the answer is final for that key and
+                 *     is replayed as it was, so a new attempt, after the cause is fixed, takes a **new** key.
+                 *
+                 *     The API stores the key with a fingerprint of the request body for 24 hours. A replay with
+                 *     the same key and the same body returns the first response verbatim, including its status,
+                 *     with `Idempotency-Replayed: true`. A replay with the same key and a different body is
+                 *     refused with `idempotency-key-reuse`, carrying `first_seen_at`.
+                 *
+                 *     The key is 16 to 255 visible ASCII characters (`0x21`–`0x7E`: no space, no control
+                 *     character, nothing outside ASCII). A missing or empty header is
+                 *     `400 idempotency-key-missing`; any other value outside that rule is
+                 *     `400 malformed-request`, without `errors[]`, whose pointers address the body.
+                 *
+                 *     `x-kodera-client-generated` marks it as a value the **client** produces, not one the
+                 *     caller of a generated method has to pass in. A code generator that honours the extension
+                 *     emits a key per request instead of adding a mandatory argument to every `POST` method
+                 *     that takes it; one that ignores it still gets a required header, which is what the wire
+                 *     needs. The extension changes no wire behaviour and is documented in
+                 *     `docs/api/CONVENTIONS.md` §8.
+                 */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceUserBlockRequest"];
+            };
+        };
+        responses: {
+            /** @description The caller had already blocked this member; the existing block. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    /**
+                     * @description `true` on a response replayed from the `Idempotency-Key` store (`docs/api/CONVENTIONS.md`
+                     *     §8), whatever its status, and sent on nothing else: never on a first answer, never on an
+                     *     operation that does not take `Idempotency-Key`. A shared response such as `Conflict`
+                     *     declares it because keyed `POST` operations use that response too; on a `GET`, `PATCH`,
+                     *     `DELETE`, `discoverRealm` or `previewInvitation` it is never present. Its value is never
+                     *     `false`.
+                     */
+                    "Idempotency-Replayed"?: "true";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceUserBlock"];
+                };
+            };
+            /** @description The member is now blocked. */
+            201: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    /**
+                     * @description `true` on a response replayed from the `Idempotency-Key` store (`docs/api/CONVENTIONS.md`
+                     *     §8), whatever its status, and sent on nothing else: never on a first answer, never on an
+                     *     operation that does not take `Idempotency-Key`. A shared response such as `Conflict`
+                     *     declares it because keyed `POST` operations use that response too; on a `GET`, `PATCH`,
+                     *     `DELETE`, `discoverRealm` or `previewInvitation` it is never present. Its value is never
+                     *     `false`.
+                     */
+                    "Idempotency-Replayed"?: "true";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceUserBlock"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    deleteWorkspaceUserBlock: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                membership_id: components["parameters"]["MembershipId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The member is no longer blocked. */
+            204: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             429: components["responses"]["RateLimited"];
         };
     };

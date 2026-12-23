@@ -235,6 +235,7 @@ def test_registered_schema_matches_migrations(schema):
             "0024_matrix_v12_room_id_guards",
             "0025_category_overrides_and_channel_delete",
             "0026_scheduled_message_retry_backoff",
+            "0027_workspace_user_blocks",
         }
 
 

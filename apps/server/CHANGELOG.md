@@ -4,6 +4,16 @@ Status: Active
 
 ## Unreleased
 
+- Core API 0.79.0 lets every active member block another member of their workspace, list their own
+  blocks and unblock (`GET`/`POST /api/v1/organisations/{organisation_id}/workspace/blocks`,
+  `DELETE .../workspace/blocks/{membership_id}`). A block is private to the member who made it:
+  clients hide the blocked member's content by `membershipId` or `matrixUserId`, and the audit log
+  never names the blocked member. Push wakeups carry no sender, so Core cannot suppress them for a
+  blocked member; clients filter after they sync.
+  **Upgrade step:** apply workspaces migration `0027_workspace_user_blocks` (one new table, no change
+  to existing columns) and grant `kodera_api` `SELECT`, `INSERT` and `DELETE` on
+  `workspaces_workspaceuserblock` before serving this release.
+
 - Core API 0.78.0 (`contract:breaking` closed-enum response expansion) adds `reminder` to
   `Notification.kind` (`mention`, `invitation`, `moderation`, `document`, `reminder`), aligning the
   OpenAPI contract with `PersonalReminder` inbox notifications emitted by `reminder_dispatcher` and

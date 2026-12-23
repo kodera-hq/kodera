@@ -5255,6 +5255,61 @@ export const EXAMPLES = {
     idempotent: false,
     requiresIfMatch: true,
   },
+  "listWorkspaceUserBlocks": {
+    operationId: "listWorkspaceUserBlocks",
+    method: "get",
+    path: "/organisations/{organisation_id}/workspace/blocks",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "data": [
+        {
+          "id": "01950000-0000-7000-8000-0000000000b1",
+          "membershipId": "01950000-0000-7000-8000-0000000000a2",
+          "matrixUserId": "@member-sub:acme.kodera.io",
+          "createdAt": "2026-01-01T12:00:00Z"
+        }
+      ],
+      "next_cursor": null,
+      "has_more": false
+    },
+    isList: true,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "createWorkspaceUserBlock": {
+    operationId: "createWorkspaceUserBlock",
+    method: "post",
+    path: "/organisations/{organisation_id}/workspace/blocks",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "id": "01950000-0000-7000-8000-0000000000b1",
+      "membershipId": "01950000-0000-7000-8000-0000000000a2",
+      "matrixUserId": "@member-sub:acme.kodera.io",
+      "createdAt": "2026-01-01T12:00:00Z"
+    },
+    isList: false,
+    idempotent: true,
+    requiresIfMatch: false,
+  },
+  "deleteWorkspaceUserBlock": {
+    operationId: "deleteWorkspaceUserBlock",
+    method: "delete",
+    path: "/organisations/{organisation_id}/workspace/blocks/{membership_id}",
+    status: 204,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: null,
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
   "listWorkspaceInviteLinks": {
     operationId: "listWorkspaceInviteLinks",
     method: "get",

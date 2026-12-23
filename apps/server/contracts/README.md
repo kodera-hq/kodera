@@ -610,3 +610,8 @@ the error and label-refusal assertions. Every remaining override has a deletion 
   `reminder`) so fired `PersonalReminder` inbox notifications match the published Core contract.
   The web client decodes and renders `reminder` in this release; native iOS and Android client
   decoder alignment follows separately.
+- `core-api.openapi.yaml` 0.78.0 → 0.79.0, additive: adds `listWorkspaceUserBlocks`,
+  `createWorkspaceUserBlock` (`GET`/`POST /organisations/{organisation_id}/workspace/blocks`) and
+  `deleteWorkspaceUserBlock` (`DELETE .../workspace/blocks/{membership_id}`), a member's private list
+  of blocked members. `WorkspaceUserBlock` carries `membershipId` and a nullable `matrixUserId`, so
+  clients filter Matrix timelines without another request.

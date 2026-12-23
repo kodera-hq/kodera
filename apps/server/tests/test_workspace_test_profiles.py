@@ -120,6 +120,7 @@ def test_workspace_registration_is_explicit_per_profile(profile, has_workspace):
             "WorkspaceQuota",
             "WorkspaceRole",
             "WorkspaceTemplateApplication",
+            "WorkspaceUserBlock",
         ]
         if has_workspace
         else []
