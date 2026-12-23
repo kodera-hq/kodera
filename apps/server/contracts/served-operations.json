@@ -232,6 +232,11 @@
       "path": "/organisations/{organisation_id}/workspace/roles"
     },
     {
+      "operation_id": "createWorkspaceUserBlock",
+      "method": "POST",
+      "path": "/organisations/{organisation_id}/workspace/blocks"
+    },
+    {
       "operation_id": "deleteBookingPage",
       "method": "DELETE",
       "path": "/organisations/{organisation_id}/workspace/calendar/booking-pages/{booking_page_id}"
@@ -295,6 +300,11 @@
       "operation_id": "deleteWorkspaceRole",
       "method": "DELETE",
       "path": "/organisations/{organisation_id}/workspace/roles/{role_id}"
+    },
+    {
+      "operation_id": "deleteWorkspaceUserBlock",
+      "method": "DELETE",
+      "path": "/organisations/{organisation_id}/workspace/blocks/{membership_id}"
     },
     {
       "operation_id": "discardConfidentialKeyBackup",
@@ -785,6 +795,11 @@
       "operation_id": "listWorkspaceRoles",
       "method": "GET",
       "path": "/organisations/{organisation_id}/workspace/roles"
+    },
+    {
+      "operation_id": "listWorkspaceUserBlocks",
+      "method": "GET",
+      "path": "/organisations/{organisation_id}/workspace/blocks"
     },
     {
       "operation_id": "markNotificationsRead",

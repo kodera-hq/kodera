@@ -64,6 +64,34 @@ def newest_tenant_not_deleted(organisation_id: UUID) -> Tenant | None:
     return tenants_not_deleted(organisation_id).order_by("-created_at", "-id").first()
 
 
+# The statuses in which a tenant's own workloads exist. `ordered` and `provisioning` have none yet,
+# `failed` cannot say, and a `decommissioning` tenant's services are stopped for good.
+PROVISIONED_STATUSES = frozenset({"ready", "active", "upgrading", "maintenance", "suspended"})
+
+
+def messaging_tenant_slugs(organisation_id: UUID) -> frozenset[str]:
+    """The slugs of the organisation's provisioned tenants that run their own homeserver, each
+    naming a distinct one (ADR-0023). A tenant on the shared profile has none of its own."""
+    return frozenset(
+        slug
+        for slug, apps, profile_ref, is_default_community in Tenant.objects.filter(
+            organisation_id=organisation_id, status__in=PROVISIONED_STATUSES
+        ).values_list("slug", "apps", "profile_ref", "is_default_community")
+        if "messaging" in apps and profile_ref != "espace-shared-v1" and not is_default_community
+    )
+
+
+def has_provisioned_shared_messaging_tenant(organisation_id: UUID) -> bool:
+    """Whether `organisation_id` has a provisioned tenant running messaging on the operator's
+    shared homeserver (shared-realm profile or default Community)."""
+    return any(
+        "messaging" in apps and (profile_ref == "espace-shared-v1" or is_default_community)
+        for apps, profile_ref, is_default_community in Tenant.objects.filter(
+            organisation_id=organisation_id, status__in=PROVISIONED_STATUSES
+        ).values_list("apps", "profile_ref", "is_default_community")
+    )
+
+
 MAX_SLUG = 32
 SUGGESTIONS = 3
 SUFFIXES = tuple(f"-{n}" for n in range(2, 12))

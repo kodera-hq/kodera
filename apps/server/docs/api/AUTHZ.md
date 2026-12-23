@@ -118,6 +118,7 @@ Read as: what each role may do to each resource. `own` means "rows belonging to 
 | `WorkspaceProfile` | read, update own | read, update own | read own | read own | — | — | — | — |
 | `WorkspaceAudit` | read own | read own | read own (view_audit_log grant) | read own (view_audit_log grant) | — | — | — | — |
 | `WorkspaceReport` | full own | full own | create, read, update own (queue requires moderator grant) | create, read, update own (queue requires moderator grant) | — | — | — | — |
+| `WorkspaceUserBlock` | create, read, delete self | create, read, delete self | create, read, delete self | create, read, delete self | — | — | — | — |
 | `WorkspaceInviteLink` | full own | full own | read, act own (preview and redeem only) | read, act own (preview and redeem only) | — | — | — | — |
 | `WorkspaceAttachment` | full own | full own | full own | full own | — | — | — | — |
 | `WorkspaceUnfurl` | create own | create own | create own | create own | — | — | — | — |
@@ -402,6 +403,11 @@ remediations (`remediateWorkspaceSecurityPosture`, `workspace:act`, contract 0.5
 current `org_owner` and `org_admin` memberships; role-permission remediation enforces the caller's
 workspace role hierarchy ceiling, coexistence bridge secrets remain manual-only, and every applied
 remediation appends an audit event.
+
+Member blocks (`listWorkspaceUserBlocks`, `createWorkspaceUserBlock`, `deleteWorkspaceUserBlock`,
+contract 0.79.0) are personal: every active, non-restricted member manages only their own list, no
+moderator grant is involved, and no role reads or removes another member's block. The audit entry
+names the block's identifier, never the blocked member, because administrators read that log.
 
 
 ## Partner and guest channel authority

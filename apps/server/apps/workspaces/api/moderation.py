@@ -9,7 +9,7 @@ from django.conf import settings
 from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest, HttpResponse
 
-from apps.workspaces import moderation as service
+from apps.workspaces import blocks, moderation as service
 from apps.workspaces.channel_sets import ChannelSetError
 from apps.workspaces.moderation_wire import link_wire, page, report_wire, tag
 from apps.workspaces.quota_http import respond_once
@@ -291,14 +291,71 @@ def resolve_report_senders(request: HttpRequest, organisation_id: UUID) -> HttpR
     return _serve(request, {"POST": post}, idempotent=False)
 
 
-def _page(request: HttpRequest, verified: Any, organisation_id: UUID, kind: str) -> HttpResponse:
-    allowed = {"cursor", "limit", "status"} if kind == "links" else {"cursor", "limit"}
+@declares(
+    Operation("GET", "listWorkspaceUserBlocks", "workspace_user_block:read"),
+    Operation("POST", "createWorkspaceUserBlock", "workspace_user_block:create"),
+)
+def user_blocks(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
+    def post(verified: Any, request_id: str) -> HttpResponse:
+        data = _body(request, {"membershipId"}, {"membershipId"})
+        body, created = blocks.create_block(
+            verified=verified,
+            organisation_id=organisation_id,
+            target_id=_canonical_uuid(data["membershipId"]),
+            request_id=request_id,
+        )
+        return _json(body, 201 if created else 200)
+
+    def get(verified: Any, _request_id: str) -> HttpResponse:
+        limit = _page_limit(request, {"cursor", "limit"})
+        return _json(
+            blocks.list_blocks(
+                verified=verified,
+                organisation_id=organisation_id,
+                cursor=request.GET.get("cursor"),
+                limit=limit,
+            )
+        )
+
+    return _serve(
+        request,
+        {
+            "POST": post,
+            "GET": get,
+            "AUTHORIZE": lambda verified: _authorize(verified, organisation_id),
+        },
+    )
+
+
+@declares(Operation("DELETE", "deleteWorkspaceUserBlock", "workspace_user_block:delete"))
+def user_block_detail(
+    request: HttpRequest, organisation_id: UUID, membership_id: UUID
+) -> HttpResponse:
+    def delete(verified: Any, request_id: str) -> HttpResponse:
+        blocks.delete_block(
+            verified=verified,
+            organisation_id=organisation_id,
+            target_id=membership_id,
+            request_id=request_id,
+        )
+        return HttpResponse(status=204)
+
+    return _serve(request, {"DELETE": delete})
+
+
+def _page_limit(request: HttpRequest, allowed: set[str]) -> int:
     if set(request.GET) - allowed or any(len(values) != 1 for _, values in request.GET.lists()):
         raise service.RefusalError(400)
     try:
-        limit = int(request.GET.get("limit", "50"))
+        return int(request.GET.get("limit", "50"))
     except ValueError:
         raise service.RefusalError(400) from None
+
+
+def _page(request: HttpRequest, verified: Any, organisation_id: UUID, kind: str) -> HttpResponse:
+    limit = _page_limit(
+        request, {"cursor", "limit", "status"} if kind == "links" else {"cursor", "limit"}
+    )
     return _json(
         page(
             verified=verified,

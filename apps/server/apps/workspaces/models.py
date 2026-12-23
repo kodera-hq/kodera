@@ -531,6 +531,38 @@ class WorkspaceAbuseReport(StoredModel):
         ]
 
 
+class WorkspaceUserBlock(StoredModel):
+    """One member's private choice to hide another member's content in this workspace."""
+
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="user_blocks")
+    blocker = models.ForeignKey(
+        "orgs.Membership",
+        on_delete=models.CASCADE,
+        related_name="workspace_blocks_initiated",
+    )
+    blocked = models.ForeignKey(
+        "orgs.Membership",
+        on_delete=models.CASCADE,
+        related_name="workspace_blocks_received",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("workspace", "blocker", "blocked"), name="workspace_user_block_unique"
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(blocker=models.F("blocked")),
+                name="workspace_user_block_no_self",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["workspace", "blocker", "created_at"], name="workspace_user_block_list"
+            )
+        ]
+
+
 class WorkspaceRole(StoredModel):
     workspace = models.ForeignKey(Workspace, on_delete=models.RESTRICT)
     organisation_id = models.UUIDField()

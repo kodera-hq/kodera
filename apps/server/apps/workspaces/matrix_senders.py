@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -10,20 +11,26 @@ from uuid import UUID
 from django.conf import settings
 from django.db.models import Q
 
-from apps.identity.selectors import realm_subjects
+from apps.identity.selectors import realm_subjects, subjects_of_users, users_by_lowered_subject
 from apps.orgs.selectors import (
     active_membership_ids_by_user,
     current_members,
     organisation_is_default_community,
     organisation_plan_tier_state,
 )
-from apps.tenancy.selectors import newest_tenant_not_deleted
+from apps.tenancy.selectors import (
+    has_provisioned_shared_messaging_tenant,
+    messaging_tenant_slugs,
+    newest_tenant_not_deleted,
+)
 
 from .channel_access import Access, may_view
 from .models import WorkspaceMemberRestriction
 
 MAX_RESOLVE_SENDERS = 50
 MAX_MATRIX_USER_ID_LEN = 255
+# The localpart grammar the tenant agent provisions accounts with (tenant_agent/synapse.py).
+_LOCALPART = re.compile(r"[a-z0-9._=\-/+]{1,255}")
 _TENANT_APP_SUBDOMAIN_LABELS = frozenset({"visio", "docs", "drive", "messaging", "grist"})
 
 
@@ -163,6 +170,81 @@ def subject_to_membership_maps(
         }
 
     return exact_map, lower_map
+
+
+def matrix_server_name(organisation_id: UUID) -> str | None:
+    """The one homeserver name new Matrix user IDs of `organisation_id` carry, or `None`.
+
+    `authoritative_matrix_domains` accepts every domain a sender may arrive with; this names the
+    single domain Core may write. ADR-0023: `{tenant slug}.{matrix domain}`, except for shared-realm
+    and default-community organisations, which live on the operator's own homeserver. Without that
+    operator setting the shared homeserver is unknown here, so no name is guessed. Nor is one before
+    a tenant with messaging is provisioned, or while the organisation has several homeservers.
+    """
+    plan_state = organisation_plan_tier_state(organisation_id=organisation_id)
+    if plan_state is None:
+        return None
+    slugs = messaging_tenant_slugs(organisation_id)
+    has_shared = has_provisioned_shared_messaging_tenant(organisation_id)
+    if plan_state[0] or organisation_is_default_community(organisation_id=organisation_id):
+        if slugs or not has_shared:
+            return None
+        configured_server = getattr(settings, "KODERA_SYNAPSE_SERVER_NAME", "")
+        return (configured_server or "").strip().lower() or None
+    suffix = (getattr(settings, "KODERA_MATRIX_DOMAIN_SUFFIX", "") or "").strip().lower()
+    if has_shared or len(slugs) != 1 or not suffix.lstrip("."):
+        return None
+    (slug,) = slugs
+    return f"{slug}.{suffix.lstrip('.')}"
+
+
+def matrix_user_ids_by_user(organisation_id: UUID, user_ids: Collection[UUID]) -> dict[UUID, str]:
+    """Each person's Matrix user ID in `organisation_id`, omitting anyone it cannot name exactly.
+
+    The localpart is the lowercased OIDC subject, as the tenant agent provisions it. Disabled
+    identities still resolve, because their past messages stay in timelines. A person with several
+    candidate subjects, a subject two people share once lowercased, an erased subject and a subject
+    that is not a localpart are all omitted: a wrong ID would hide someone else's messages.
+    """
+    wanted = set(user_ids)
+    if not wanted:
+        return {}
+    server_name = matrix_server_name(organisation_id)
+    if server_name is None:
+        return {}
+    usable: dict[UUID, set[str]] = {}
+    recorded: dict[UUID, set[str]] = {}
+    for user_id, subject, is_usable in subjects_of_users(
+        organisation_id=organisation_id, user_ids=wanted
+    ):
+        localpart = subject.lower()
+        recorded.setdefault(user_id, set()).add(localpart)
+        if is_usable:
+            usable.setdefault(user_id, set()).add(localpart)
+
+    candidates: dict[UUID, str] = {}
+    for user_id, localparts in recorded.items():
+        choices = usable.get(user_id, localparts)
+        if len(choices) != 1:
+            continue
+        (localpart,) = choices
+        if (
+            _LOCALPART.fullmatch(localpart)
+            and len(f"@{localpart}:{server_name}") <= MAX_MATRIX_USER_ID_LEN
+        ):
+            candidates[user_id] = localpart
+    if not candidates:
+        return {}
+
+    # Someone outside `user_ids` may share a localpart, so ask the whole realm about these alone.
+    owners = users_by_lowered_subject(
+        organisation_id=organisation_id, lowered_subjects=set(candidates.values())
+    )
+    return {
+        user_id: f"@{localpart}:{server_name}"
+        for user_id, localpart in candidates.items()
+        if owners.get(localpart) == {user_id}
+    }
 
 
 def resolve_visible_matrix_senders(

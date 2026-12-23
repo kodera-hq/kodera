@@ -33,6 +33,8 @@ urlpatterns = [
     path(ROOT + "reports", views.reports),
     path(ROOT + "reports/resolve-senders", views.resolve_report_senders),
     path(ROOT + "reports/<uuid:report_id>", views.report_detail),
+    path(ROOT + "blocks", views.user_blocks),
+    path(ROOT + "blocks/<uuid:membership_id>", views.user_block_detail),
     path(ROOT + "invite-links", views.links),
     path(ROOT + "invite-links/<uuid:invite_link_id>", views.link_detail),
     path("api/v1/workspace-invites/preview", views.preview),

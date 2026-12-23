@@ -409,6 +409,7 @@ def assert_image_boundary(ignore):
         "!apps/orgs/ops_events.py",
         "!apps/orgs/workspace_deletion.py",
         "!apps/orgs/api/privacy.py",
+        "!apps/workspaces/blocks.py",
         "!apps/workspaces/governance.py",
         "!apps/workspaces/iam.py",
         "!apps/workspaces/iam_validation.py",

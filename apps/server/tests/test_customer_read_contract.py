@@ -1182,7 +1182,8 @@ N4_PATH = "/organisations/{organisation_id}/bootstrap"
 # Rebound at 0.76.0: WorkspaceChannel.can_invite and Workspace caller capabilities; assurance guards unchanged.
 # Rebound at 0.77.0: Matrix Push Gateway (receiveMatrixPushNotify) and native push subscriptions; assurance guards unchanged.
 # Rebound at 0.78.0: Notification.kind enum adds reminder; assurance guards unchanged.
-N4_VERSION = "0.78.0"
+# Rebound at 0.79.0: member block operations and schemas; assurance guards unchanged.
+N4_VERSION = "0.79.0"
 # Rebound at 0.19.0 (2026-10-21, on top of 0.18.1): the notice-contacts delta and the Plan example's EU hosting.
 # Rebound at 0.22.0: the ten structure operations, their schemas and Problem.reason's first value;
 # then room_state on WorkspaceChannel, the starter's lounge (template version 2) and AppCode messaging;
@@ -1260,7 +1261,8 @@ N4_VERSION = "0.78.0"
 # Rebound at 0.76.0: WorkspaceChannel.can_invite and Workspace caller capabilities added.
 # Rebound at 0.77.0: Matrix Push Gateway (receiveMatrixPushNotify) and native push subscriptions added.
 # Rebound at 0.78.0: Notification.kind enum adds reminder.
-N4_OLD_CONTRACT = "3b10e42e785e42865b7946555bdba8723f338968e60cdb17e886a69bc9715bf3"
+# Rebound at 0.79.0: member block operations and schemas added.
+N4_OLD_CONTRACT = "248b5c52cf6a793ee41d8b41ec55894dcf50664c910e55b25145de01583ec791"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.

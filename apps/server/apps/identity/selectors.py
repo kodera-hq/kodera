@@ -5,11 +5,13 @@ is read by the staff readers at the end of this module and by nothing else
 (docs/specs/STAFF_IDENTITY.md §3).
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from uuid import UUID
 
 from django.db import connection
 from django.db.backends.base.base import BaseDatabaseWrapper
+from django.db.models.functions import Lower
 
 from .models import STAFF_REALM, Identity, User
 
@@ -185,6 +187,37 @@ def realm_subjects(*, organisation_id: UUID) -> tuple[tuple[UUID, str, bool], ..
         .order_by("id")
         .values_list("user_id", "subject", "enabled", "deleted_at")
     )
+
+
+def subjects_of_users(
+    *, organisation_id: UUID, user_ids: Collection[UUID]
+) -> tuple[tuple[UUID, str, bool], ...]:
+    """`realm_subjects` for these people only, tombstoned subjects left out."""
+    return tuple(
+        (user_id, subject, enabled and deleted_at is None)
+        for user_id, subject, enabled, deleted_at in Identity.objects.filter(
+            organisation_id=organisation_id, user_id__in=user_ids
+        )
+        .exclude(subject__startswith="erased:")
+        .order_by("id")
+        .values_list("user_id", "subject", "enabled", "deleted_at")
+    )
+
+
+def users_by_lowered_subject(
+    *, organisation_id: UUID, lowered_subjects: Collection[str]
+) -> dict[str, set[UUID]]:
+    """Everyone in the organisation's realm whose subject lowercases to one of these, disabled and
+    soft-deleted rows included. Two people under one key cannot be told apart by it."""
+    owners: dict[str, set[UUID]] = {}
+    for lowered, user_id in (
+        Identity.objects.filter(organisation_id=organisation_id)
+        .annotate(lowered_subject=Lower("subject"))
+        .filter(lowered_subject__in=lowered_subjects)
+        .values_list("lowered_subject", "user_id")
+    ):
+        owners.setdefault(lowered, set()).add(user_id)
+    return owners
 
 
 def realm_subjects_by_organisation(

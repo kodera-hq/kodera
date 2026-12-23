@@ -2,7 +2,7 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.78.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.79.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
@@ -22,6 +22,15 @@ Every `409`, `429` and `503` carries a required `Retry-After`. Its four
 problem types, `account-not-ready`, `access-ended`, `exchange-unavailable` and `header-too-large`,
 are registered in their own table of `apps/server/docs/api/CONVENTIONS.md` §14, not in §6. Neither
 the Core nor the Agent API changes.
+
+## Member blocks 0.79.0
+
+Adds a member's private list of blocked members, additive for every existing client:
+- `listWorkspaceUserBlocks` (`GET /organisations/{organisation_id}/workspace/blocks`) pages the caller's own blocks, newest first.
+- `createWorkspaceUserBlock` (`POST` on the same path, with `Idempotency-Key`) answers `201` for a new block and `200` when the member was already blocked, `422` for oneself and `404` for anyone outside the workspace.
+- `deleteWorkspaceUserBlock` (`DELETE /organisations/{organisation_id}/workspace/blocks/{membership_id}`) answers `204`, or `404` when the member is not blocked.
+
+`WorkspaceUserBlock` is `id`, `membershipId`, `matrixUserId` and `createdAt`. `matrixUserId` is always present and is `null` when Core cannot name the Matrix account exactly. Clients do the hiding; Core changes nothing for the blocked member.
 
 ## Personal reminder notification kind 0.78.0
 
