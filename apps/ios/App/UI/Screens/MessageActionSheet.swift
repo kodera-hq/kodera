@@ -14,6 +14,13 @@ struct MessageActionSheet: View {
         let submission: @MainActor @Sendable (String, UUID) async -> Result<AbuseReportReceipt, CoreSafetyError>
     }
 
+    @State private var activeBlock: BlockDraft?
+
+    private struct BlockDraft: Identifiable {
+        let id = UUID()
+        let submission: @MainActor @Sendable (UUID) async -> Result<BlockedMemberRecord, CoreSafetyError>
+    }
+
     let message: MatrixTimelineMessage
     let channelName: String
     let canReact: Bool
@@ -36,6 +43,7 @@ struct MessageActionSheet: View {
         let onReport: (() -> Void)? = self.onReport ?? submission.map { submit in
             { activeReport = ReportDraft(submission: submit) }
         }
+        let blockSubmission = safetyReportActions?.block(message)
         KSheetContainer(title: String(localized: "conversation.message_actions"), onDismiss: onDismiss) {
             if canReact {
                 quickReactions
@@ -67,12 +75,23 @@ struct MessageActionSheet: View {
                         if self.onReport != nil { onDismiss() }
                     }
                 }
+                if let blockSubmission {
+                    KListDivider()
+                    KSettingsRow(title: String(localized: "safety.block.title"), role: .destructive) {
+                        activeBlock = BlockDraft(submission: blockSubmission)
+                    }
+                    .accessibilityHint(Text("safety.block.hint"))
+                }
             }
         }
         .kSheetChrome(detents: [.medium, .large])
         .onAppear { safetyReportActions?.prepare?(message) }
         .sheet(item: $activeReport, onDismiss: onDismiss) { draft in
             ReportMessageSheet(onSubmit: draft.submission, onDismiss: { activeReport = nil })
+        }
+        .sheet(item: $activeBlock, onDismiss: onDismiss) { draft in
+            BlockUserSheet(name: message.senderDisplayName, onSubmit: draft.submission,
+                           onDismiss: { activeBlock = nil })
         }
     }
 

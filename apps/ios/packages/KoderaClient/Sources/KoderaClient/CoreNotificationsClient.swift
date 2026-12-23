@@ -98,7 +98,7 @@ public struct CoreNotificationsClient: Sendable {
         return .success(CoreNotificationPage(items: items, nextCursor: nextCursor, hasMore: hasMore))
     }
 
-    private static func date(_ value: StrictJSONValue?) -> Date? {
+    static func date(_ value: StrictJSONValue?) -> Date? {
         guard let text = value?.string,
               text.range(of: #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})\z"#,
                          options: .regularExpression) != nil else { return nil }

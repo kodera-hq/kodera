@@ -275,6 +275,221 @@ final class CoreSafetyClientTests: XCTestCase {
         }
     }
 
+    // MARK: Blocked members
+
+    private var blocksURL: String {
+        "https://core.test/api/v1/organisations/\(organisation.uuidString.lowercased())/workspace/blocks"
+    }
+    private func block(id: UUID? = nil, member: UUID? = nil, user: String = "\"@alice:atelier.kodera.io\"",
+                       createdAt: String = "2026-01-01T12:00:00Z") -> String {
+        """
+        {"id":"\((id ?? key).uuidString.lowercased())","membershipId":"\((member ?? membership).uuidString.lowercased())",\
+        "matrixUserId":\(user),"createdAt":"\(createdAt)"}
+        """
+    }
+    private func page(_ items: [String], hasMore: String = "false", cursor: String = "null") -> String {
+        "{\"data\":[\(items.joined(separator: ","))],\"has_more\":\(hasMore),\"next_cursor\":\(cursor)}"
+    }
+
+    func testListBlockedMembersExactRequestAndPagination() async throws {
+        let client = try client()
+        URLProtocolFixture.install(response(200, page([
+            block(), block(id: channel, member: organisation, user: "null", createdAt: "2026-01-02T12:00:00.250+01:00")
+        ], hasMore: "true", cursor: "\"next:page_2\"")))
+        let first = await client.listBlockedMembers(organisationId: organisation)
+        guard case let .success(result) = first else { return XCTFail("\(first)") }
+        XCTAssertEqual(result.items.map(\.id), [key, channel])
+        XCTAssertEqual(result.items.map(\.membershipId), [membership, organisation])
+        XCTAssertEqual(result.items.map(\.matrixUserId), ["@alice:atelier.kodera.io", nil])
+        XCTAssertEqual(result.items[0].createdAt, Date(timeIntervalSince1970: 1_767_268_800))
+        XCTAssertEqual(result.items[1].createdAt.timeIntervalSince1970, 1_767_351_600.25, accuracy: 0.001)
+        XCTAssertTrue(result.hasMore)
+        XCTAssertEqual(result.nextCursor, "next:page_2")
+        let request = try XCTUnwrap(URLProtocolFixture.requests.first)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.url?.absoluteString, blocksURL + "?limit=50")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+
+        URLProtocolFixture.install(response(200, page([])))
+        let last = await client.listBlockedMembers(organisationId: organisation, cursor: "next_page-2", limit: 200)
+        XCTAssertEqual(last, .success(BlockedMembersPage(items: [], hasMore: false, nextCursor: nil)))
+        let components = try XCTUnwrap(URLProtocolFixture.requests.first?.url.flatMap {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)
+        })
+        XCTAssertEqual(Set(components.queryItems ?? []), [URLQueryItem(name: "limit", value: "200"),
+                                                          URLQueryItem(name: "cursor", value: "next_page-2")])
+    }
+
+    func testBlockMemberExactRequestForNewAndExistingBlocks() async throws {
+        let client = try client()
+        for (status, user, expected) in [(201, "\"@alice:atelier.kodera.io\"", "@alice:atelier.kodera.io" as String?),
+                                         (200, "null", nil)] {
+            URLProtocolFixture.install(response(status, block(user: user)))
+            let result = await client.blockMember(organisationId: organisation, membershipId: membership,
+                                                  idempotencyKey: key)
+            guard case let .success(record) = result else { return XCTFail("\(result)") }
+            XCTAssertEqual(record.membershipId, membership)
+            XCTAssertEqual(record.matrixUserId, expected)
+            let request = try XCTUnwrap(URLProtocolFixture.requests.first)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.absoluteString, blocksURL)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), key.uuidString.lowercased())
+            XCTAssertEqual(try json(request), ["membershipId": membership.uuidString.lowercased()])
+        }
+    }
+
+    func testUnblockMemberExactRequestAndEmptyReply() async throws {
+        let client = try client()
+        URLProtocolFixture.install(response(204))
+        let result = await client.unblockMember(organisationId: organisation, membershipId: membership)
+        guard case .success = result else { return XCTFail("\(result)") }
+        let request = try XCTUnwrap(URLProtocolFixture.requests.first)
+        XCTAssertEqual(URLProtocolFixture.requests.count, 1)
+        XCTAssertEqual(request.httpMethod, "DELETE")
+        XCTAssertEqual(request.url?.absoluteString, blocksURL + "/" + membership.uuidString.lowercased())
+        XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+        XCTAssertNil(request.httpBody)
+        XCTAssertNil(request.httpBodyStream)
+        // Only an empty 204 confirms that the member is no longer blocked.
+        for (status, body) in [(200, ""), (201, ""), (202, ""), (200, block())] {
+            URLProtocolFixture.install(response(status, body))
+            let refused = await client.unblockMember(organisationId: organisation, membershipId: membership)
+            guard case .failure(.protocolViolation) = refused else { return XCTFail("HTTP \(status): \(refused)") }
+        }
+    }
+
+    func testBlockedMemberProtocolViolationsFailClosed() async throws {
+        let client = try client()
+        let hexMember = UUID(uuidString: "00000000-0000-7000-8000-0000000000cd")!
+        let hexID = hexMember.uuidString.lowercased()
+        let valid = block(member: hexMember)
+        let invalidRecords = [
+            "{}", "[]", "null",
+            valid.replacingOccurrences(of: hexID, with: hexID.uppercased()),
+            valid.replacingOccurrences(of: hexID, with: "not-a-uuid"),
+            valid.replacingOccurrences(of: hexID, with: nilID.uuidString),
+            valid.replacingOccurrences(of: key.uuidString.lowercased(), with: nilID.uuidString),
+            valid.replacingOccurrences(of: "\"id\"", with: "\"identifier\""),
+            valid.replacingOccurrences(of: "\"createdAt\"", with: "\"created\""),
+            valid.replacingOccurrences(of: "\"matrixUserId\":\"@alice:atelier.kodera.io\",", with: ""),
+            valid.replacingOccurrences(of: "\"matrixUserId\"", with: "\"userId\""),
+            valid.replacingOccurrences(of: "\"createdAt\"", with: "\"displayName\":\"Alice\",\"createdAt\""),
+            block(member: hexMember, user: "\"alice\""),
+            block(member: hexMember, user: "\"\""),
+            block(member: hexMember, user: "7"),
+            block(member: hexMember, createdAt: "yesterday"),
+            block(member: hexMember, createdAt: "2026-02-30T12:00:00Z")
+        ]
+        for record in invalidRecords {
+            URLProtocolFixture.install(response(201, record))
+            let blocked = await client.blockMember(organisationId: organisation, membershipId: hexMember, idempotencyKey: key)
+            XCTAssertEqual(blocked, .failure(.protocolViolation), record)
+            URLProtocolFixture.install(response(200, page([record])))
+            let listed = await client.listBlockedMembers(organisationId: organisation)
+            XCTAssertEqual(listed, .failure(.protocolViolation), record)
+        }
+        // A record about somebody else, a repeated key, or an unexpected status confirms nothing.
+        for (status, body) in [(201, block(member: channel)), (201, "not json"), (202, valid), (204, ""),
+                               (201, valid.replacingOccurrences(of: "\"createdAt\"", with: "\"id\":\"\(hexID)\",\"createdAt\""))] {
+            URLProtocolFixture.install(response(status, body))
+            let blocked = await client.blockMember(organisationId: organisation, membershipId: hexMember, idempotencyKey: key)
+            XCTAssertEqual(blocked, .failure(.protocolViolation), "HTTP \(status): \(body)")
+        }
+        for body in ["{}", "[]", "not json", "{\"data\":[],\"next_cursor\":null}",
+                     "{\"data\":{},\"has_more\":false,\"next_cursor\":null}",
+                     page([], hasMore: "\"false\""), page([], hasMore: "true"),
+                     page([], hasMore: "true", cursor: "\"\""), page([], hasMore: "true", cursor: "\"a b\""),
+                     page([], hasMore: "true", cursor: "7"),
+                     page([valid, block(id: channel, member: hexMember)])] {
+            URLProtocolFixture.install(response(200, body))
+            let listed = await client.listBlockedMembers(organisationId: organisation)
+            XCTAssertEqual(listed, .failure(.protocolViolation), body)
+        }
+    }
+
+    func testBlockedMembersPageLongerThanRequestedIsRefused() async throws {
+        let client = try client()
+        let items = [block(), block(id: channel, member: organisation)]
+        URLProtocolFixture.install(response(200, page(items)))
+        let refused = await client.listBlockedMembers(organisationId: organisation, limit: 1)
+        XCTAssertEqual(refused, .failure(.protocolViolation))
+        URLProtocolFixture.install(response(200, page(items)))
+        let accepted = await client.listBlockedMembers(organisationId: organisation, limit: 2)
+        guard case let .success(result) = accepted else { return XCTFail("\(accepted)") }
+        XCTAssertEqual(result.items.map(\.membershipId), [membership, organisation])
+    }
+
+    func testBlockedMemberInvalidInputRejectedBeforeTokensOrNetwork() async throws {
+        let tokens = FakeTokens()
+        let client = try client(tokens)
+        URLProtocolFixture.install(.hold)
+        for (org, cursor, limit) in [(nilID, nil, 50), (organisation, nil, 0), (organisation, nil, 201),
+                                     (organisation, nil, -1), (organisation, "", 50), (organisation, "a b", 50),
+                                     (organisation, "a&limit=1", 50),
+                                     (organisation, String(repeating: "a", count: 513), 50)] as [(UUID, String?, Int)] {
+            let listed = await client.listBlockedMembers(organisationId: org, cursor: cursor, limit: limit)
+            XCTAssertEqual(listed, .failure(.invalidInput))
+        }
+        for (org, member, key) in [(nilID, membership, self.key), (organisation, nilID, self.key),
+                                   (organisation, membership, nilID)] {
+            let blocked = await client.blockMember(organisationId: org, membershipId: member, idempotencyKey: key)
+            XCTAssertEqual(blocked, .failure(.invalidInput))
+        }
+        for (org, member) in [(nilID, membership), (organisation, nilID)] {
+            let unblocked = await client.unblockMember(organisationId: org, membershipId: member)
+            guard case .failure(.invalidInput) = unblocked else { return XCTFail("\(unblocked)") }
+        }
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
+        let requested = await tokens.requested
+        XCTAssertEqual(requested, 0)
+    }
+
+    func testBlockedMemberHTTPErrorsAndAuthRefresh() async throws {
+        for (status, expected) in [(400, CoreSafetyError.rejected), (403, .forbidden), (404, .notFound),
+                                   (409, .conflict), (422, .rejected), (429, .unavailable), (500, .unavailable),
+                                   (503, .unavailable)] {
+            let tokens = FakeTokens()
+            let client = try client(tokens)
+            URLProtocolFixture.install(response(status))
+            let listed = await client.listBlockedMembers(organisationId: organisation)
+            XCTAssertEqual(listed, .failure(expected), "HTTP \(status)")
+            let blocked = await client.blockMember(organisationId: organisation, membershipId: membership, idempotencyKey: key)
+            XCTAssertEqual(blocked, .failure(expected), "HTTP \(status)")
+            let unblocked = await client.unblockMember(organisationId: organisation, membershipId: membership)
+            guard case let .failure(error) = unblocked else { return XCTFail("HTTP \(status)") }
+            XCTAssertEqual(error, expected, "HTTP \(status)")
+            XCTAssertEqual(URLProtocolFixture.requests.count, 3)
+            let refreshes = await tokens.forcedRefreshes
+            let localEnds = await tokens.localEnds
+            XCTAssertEqual(refreshes, 0)
+            XCTAssertEqual(localEnds, 0)
+        }
+
+        // One refresh replays the same body under the same key.
+        let refreshTokens = FakeTokens()
+        let refreshClient = try client(refreshTokens)
+        URLProtocolFixture.install(sequence: [response(401), response(201, block())])
+        let retried = await refreshClient.blockMember(organisationId: organisation, membershipId: membership, idempotencyKey: key)
+        guard case .success = retried else { return XCTFail("\(retried)") }
+        let requests = URLProtocolFixture.requests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(try json(requests[0]), try json(requests[1]))
+        XCTAssertEqual(requests.map { $0.value(forHTTPHeaderField: "Idempotency-Key") },
+                       [key.uuidString.lowercased(), key.uuidString.lowercased()])
+        let refreshes = await refreshTokens.forcedRefreshes
+        XCTAssertEqual(refreshes, 1)
+
+        for notWiped in [false, true] {
+            let tokens = FakeTokens(keepsStoredCopy: notWiped)
+            let client = try client(tokens)
+            URLProtocolFixture.install(response(401))
+            let listed = await client.listBlockedMembers(organisationId: organisation)
+            XCTAssertEqual(listed, .failure(notWiped ? .signedOutNotWiped : .signedOut))
+            let localEnds = await tokens.localEnds
+            XCTAssertEqual(localEnds, 1)
+        }
+    }
+
     // MARK: resolveReportSenders
 
     func testResolveReportSendersExactRequestDeduplicationAndSubsetResponse() async throws {

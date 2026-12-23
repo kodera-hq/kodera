@@ -175,6 +175,8 @@ final class AppSessionModel: ObservableObject {
     let directMessagesController = DirectMessagesController()
     let invitationsController = InvitationsController()
     let workspaceSearchCache = WorkspaceSearchCache()
+    let blockedMembersController = BlockedMembersController()
+    private let blockedMembersReader: BlockedMembersController.PageReader
     var activeChannelScope: ChannelConversationScope? {
         activeConfidentialConversation?.scope ?? activeConversation?.scope
     }
@@ -341,6 +343,7 @@ final class AppSessionModel: ObservableObject {
          matrixSsoAuthorizerFactory: (@MainActor (SessionFence) -> MatrixSsoAuthorizer)? = nil,
          matrixProtocolClass: URLProtocol.Type? = nil,
          fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil,
+         blockedMembersReader: @escaping BlockedMembersController.PageReader = BlockedMembersController.readFromCore,
          proximityRadioSession: VoluntaryProximityRadioSession? = nil,
          matrixSessionExchange: MatrixSessionExchangeWiring = .production,
          matrixAccessEndedStore: (any MatrixAccessEndedStore)? = nil,
@@ -417,6 +420,7 @@ final class AppSessionModel: ObservableObject {
         self.channels = channels
         self.requesterFactory = requesterFactory
         self.fetchWorkspace = fetchWorkspace
+        self.blockedMembersReader = blockedMembersReader
         self.sessionVault = sessionVault
         self.conversationTransportFactory = conversationTransportFactory
         self.confidentialFeatureGate = confidentialFeatureGate
@@ -456,6 +460,7 @@ final class AppSessionModel: ObservableObject {
                 return try await self.requestProductionVoiceGrant(for: target)
             }
         }
+        blockedMembersController.onBlockedSendersChanged = { [weak self] in self?.applyBlockedSenders() }
         channels.onChange = { [weak self] state in
             defer { self?.router.consumePendingDeepLink() }
             self?.readAttemptID = state.readAttemptID
@@ -568,6 +573,7 @@ final class AppSessionModel: ObservableObject {
                     }
                 } else {
                     self.startWorkspaceMessages(organisationId: snapshot.organisationId)
+                    self.loadBlockedMembersIfNeeded()
                 }
             }
             if let self {
@@ -670,6 +676,7 @@ final class AppSessionModel: ObservableObject {
     /// Cancels and drains all session, workspace, channel and foreground maintenance tasks for test teardown.
     func stopForTeardown() async {
         let resolutionTasks = Array(reportSenderResolution.tasks.values)
+        let blockedMembersTask = blockedMembersController.loadTask
         queuedSpaceSwitch = nil
         activeSpaceSwitchTask?.cancel()
         activeSpaceSwitchTask = nil
@@ -694,6 +701,8 @@ final class AppSessionModel: ObservableObject {
             task.cancel()
             await task.value
         }
+        blockedMembersTask?.cancel()
+        await blockedMembersTask?.value
         _ = await startTask?.value
         await maintenanceTask?.value
         await stopObservingSessionEnds()
@@ -1278,6 +1287,10 @@ final class AppSessionModel: ObservableObject {
         if returning {
             if signOutFinishing { retrySignOut() }
             startForegroundMaintenance()
+            // The member may have blocked or unblocked somebody on another device meanwhile. While the workspace
+            // itself is still loading, its arrival reads the list.
+            blockedMembersController.expire()
+            refreshBlockedMembers()
             pushCoordinator.reconcileIfAuthorized { [weak self] in self?.currentPushOwnerContext() }
         }
     }
@@ -1769,7 +1782,8 @@ final class AppSessionModel: ObservableObject {
               channels.loadedOrganisation?.id == conversation.scope.organisationId else { return }
         var seen: Set<String> = []
         var candidates: [String] = []
-        for message in conversation.messages {
+        // Hidden messages included: a block without a user ID is matched through this very resolution.
+        for message in conversation.loadedMessages {
             guard !message.isRedacted,
                   message.deliveryStatus == .sent,
                   let eventId = message.eventId, !eventId.isEmpty,
@@ -1894,6 +1908,8 @@ final class AppSessionModel: ObservableObject {
                     }
                     if changed {
                         self.reportSendersRevision &+= 1
+                        self.blockedMembersController.recordResolvedSenders(
+                            self.reportSenderResolution.resolved, organisationId: organisationId)
                     }
                 case let .failure(error):
                     if !error.isRetryable {
@@ -1948,6 +1964,127 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
+    // MARK: Blocked members
+
+    /// The members blocked in the loaded organisation, as the server last confirmed them.
+    var blockedMembers: [BlockedMemberRecord] { blockedMembersController.members }
+
+    /// Who may read or change the blocks right now: the signed-in requester and the organisation on screen.
+    private func blockedMembersOwner() -> (requester: CoreRequester, organisationId: UUID)? {
+        guard case .signedIn = phase, !signingOut, !requestingAccountDeletion,
+              let requester = core?.requester, !requester.isInvalidated,
+              let loaded = channels.loadedOrganisation?.id, !workspaceIsSignedOut(loaded),
+              TrustPolicy.canonicalNonNilUUID(loaded), let organisationId = UUID(uuidString: loaded) else { return nil }
+        return (requester, organisationId)
+    }
+
+    /// A workspace reload keeps the list it has; another organisation, a new session or an earlier failure reads it.
+    private func loadBlockedMembersIfNeeded() {
+        guard let owner = blockedMembersOwner() else { return }
+        if blockedMembersController.organisationId == owner.organisationId {
+            switch blockedMembersController.loadState {
+            case .loading, .loaded: return
+            case .idle, .failed: break
+            }
+        }
+        refreshBlockedMembers()
+    }
+
+    @discardableResult
+    func refreshBlockedMembers() -> Task<Void, Never>? {
+        guard let owner = blockedMembersOwner() else { return nil }
+        let requester = owner.requester
+        return blockedMembersController.refresh(organisationId: owner.organisationId, requester: requester,
+                                                reader: blockedMembersReader) { [weak self] error in
+            guard let self, self.core?.requester === requester else { return }
+            self.applySafetySessionEnd(error)
+        }
+    }
+
+    /// Hides the member's messages as soon as the server confirms the block. `sender` is the verified sender the
+    /// membership was resolved from, needed when the server has no user ID for the member.
+    func blockUser(membershipId: UUID, sender: String? = nil, idempotencyKey: UUID) async
+        -> Result<BlockedMemberRecord, CoreSafetyError> {
+        guard let owner = blockedMembersOwner() else { return .failure(.unavailable) }
+        let result = await blockedMembersController.block(
+            membershipId: membershipId, sender: sender, organisationId: owner.organisationId,
+            idempotencyKey: idempotencyKey, requester: owner.requester)
+        guard core?.requester === owner.requester else { return .failure(.unavailable) }
+        if case let .failure(error) = result { settleBlockFailure(error) }
+        return result
+    }
+
+    private func settleBlockFailure(_ error: CoreSafetyError) {
+        applySafetySessionEnd(error)
+        // The server may have accepted a change whose answer was lost: its list says so, once read after the change.
+        guard error.isRetryable else { return }
+        blockedMembersController.noteAmbiguousMutation()
+        refreshBlockedMembers()
+    }
+
+    /// Shows the member's messages again once the server confirms that they are no longer blocked.
+    func unblockUser(membershipId: UUID) async -> Result<Void, CoreSafetyError> {
+        guard let owner = blockedMembersOwner() else { return .failure(.unavailable) }
+        let result = await blockedMembersController.unblock(
+            membershipId: membershipId, organisationId: owner.organisationId, requester: owner.requester)
+        guard core?.requester === owner.requester else { return .failure(.unavailable) }
+        if case let .failure(error) = result { settleBlockFailure(error) }
+        return result
+    }
+
+    /// Offered exactly where reporting is: another member's sent message whose sender is a verified membership.
+    func blockSubmission(for message: MatrixTimelineMessage) ->
+        (@MainActor @Sendable (UUID) async -> Result<BlockedMemberRecord, CoreSafetyError>)? {
+        guard reportSubmission(for: message) != nil, let conversation = activeConversation,
+              let membershipId = resolvedReportMembershipId(for: conversation, sender: message.sender),
+              let owner = blockedMembersOwner() else { return nil }
+        let sender = message.sender
+        // The message is not checked again: a list read between two attempts may already have hidden it.
+        return { [weak self] key in
+            guard let self, let current = self.blockedMembersOwner(), current.requester === owner.requester,
+                  current.organisationId == owner.organisationId else { return .failure(.unavailable) }
+            return await self.blockUser(membershipId: membershipId, sender: sender, idempotencyKey: key)
+        }
+    }
+
+    /// Captured when the sheet is offered, so an old sheet never acts for a new account or organisation.
+    var blockedUsersActions: BlockedUsersActions? {
+        guard let owner = blockedMembersOwner() else { return nil }
+        let isCurrent: @MainActor (AppSessionModel) -> Bool = { session in
+            guard let current = session.blockedMembersOwner() else { return false }
+            return current.requester === owner.requester && current.organisationId == owner.organisationId
+        }
+        return BlockedUsersActions(generation: sessionEpoch.current, controller: blockedMembersController,
+                                   refresh: { [weak self] in
+            guard let self, isCurrent(self) else { return }
+            await self.refreshBlockedMembers()?.value
+        }, unblock: { [weak self] membershipId in
+            guard let self, isCurrent(self) else { return .failure(.unavailable) }
+            return await self.unblockUser(membershipId: membershipId)
+        }, name: { [weak self] record in
+            guard let self, let sender = self.blockedMembersController.sender(for: record) else { return nil }
+            let known = self.directMessagesController.knownRoster.first { $0.userId == sender }?.displayName
+            return known.flatMap { $0.isEmpty ? nil : $0 } ?? MatrixTimelineReducer.displayName(fromSender: sender)
+        })
+    }
+
+    private func applyBlockedSenders() {
+        let senders = blockedMembersController.blockedSenders
+        // Cached messages do not say who sent them, so the rooms are cached again as they are opened.
+        if let organisationId = channels.loadedOrganisation?.id { workspaceSearchCache.clearOrganisation(organisationId) }
+        directMessagesController.setBlockedSenders(senders)
+        activeConversation?.setBlockedSenders(senders)
+        // An open search drops the results it shows and searches again.
+        searchInvalidationRevision &+= 1
+    }
+
+    /// Forgets every block at an account or organisation boundary. A conversation still open is about to close and
+    /// keeps its own filter until then, so nothing hidden shows up on the way out.
+    private func resetBlockedMembers() {
+        blockedMembersController.reset()
+        directMessagesController.setBlockedSenders([])
+    }
+
     private func applySafetySessionEnd(_ error: CoreSafetyError) {
         guard error == .signedOut || error == .signedOutNotWiped else { return }
         resetReportSenderResolution()
@@ -1968,6 +2105,8 @@ final class AppSessionModel: ObservableObject {
             phase = .signedOut
             noticeKey = wiped ? "session.ended" : "session.not_wiped"
         }
+        // Whichever path ended the session above, no block outlives it.
+        resetBlockedMembers()
         if error == .signedOutNotWiped { sessionNotWiped() }
     }
 
@@ -3199,6 +3338,7 @@ final class AppSessionModel: ObservableObject {
             fence: conversationFence,
             initialForeground: isSceneVisible,
             failedSends: failedSends,
+            blockedSenders: blockedMembersController.blockedSenders,
             onAuthenticatedSync: { [weak self] roomId, batch in
                 guard !conversationFence.isInvalidated else { return }
                 self?.recordObservedChannelRoom(
@@ -3309,6 +3449,7 @@ final class AppSessionModel: ObservableObject {
         workspaceMessages = .idle
         // Incoming invitations belong to the signed-in account, not the lost workspace.
         resetParityControllers(clearPendingIncoming: false)
+        resetBlockedMembers()
         searchInvalidationRevision &+= 1
     }
 
@@ -3378,6 +3519,7 @@ final class AppSessionModel: ObservableObject {
         resolvedTenantSlug = nil
         workspaceMessages = .idle
         resetParityControllers(clearPendingIncoming: !preservingPendingDeepLink)
+        resetBlockedMembers()
         searchInvalidationRevision &+= 1
         retiring.invalidate()
         replaceFailedSends()
@@ -3760,6 +3902,7 @@ final class AppSessionModel: ObservableObject {
             fence: conversationFence,
             initialForeground: isSceneVisible,
             failedSends: failedSends,
+            blockedSenders: blockedMembersController.blockedSenders,
             onAuthenticatedSync: { [weak self] syncedRoomId, batch in
                 guard !conversationFence.isInvalidated else { return }
                 self?.consumeMatrixEncryptionEvidence(scope: scope, roomId: syncedRoomId, batch: batch)

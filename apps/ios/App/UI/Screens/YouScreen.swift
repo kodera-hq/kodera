@@ -9,6 +9,7 @@ struct YouScreen: View {
     @State private var showsAppearance = false
     @State private var showsAccountDeletion = false
     @State private var presentedNotifications: NotificationsInboxActions? = nil
+    @State private var presentedBlockedUsers: BlockedUsersActions? = nil
 
     let member: OrganisationChannelsLoader.Member
     let hasLoadedWorkspace: Bool
@@ -19,6 +20,7 @@ struct YouScreen: View {
     let onSignOut: () -> Void
     var onRequestAccountDeletion: ((String?, UUID) async -> Result<AccountDeletionReceipt, CoreSafetyError>)? = nil
     var notificationsActions: NotificationsInboxActions? = nil
+    var blockedUsersActions: BlockedUsersActions? = nil
 #if DEBUG
     var onOpenDiagnostics: (() -> Void)? = nil
     var onOpenKeyBackup: (() -> Void)? = nil
@@ -89,6 +91,10 @@ struct YouScreen: View {
             NotificationsInboxSheet(actions: actions, onDismiss: { presentedNotifications = nil })
                 .id(actions.generation)
         }
+        .sheet(item: $presentedBlockedUsers) { actions in
+            BlockedUsersSheet(actions: actions, onDismiss: { presentedBlockedUsers = nil })
+                .id(actions.generation)
+        }
     }
 
     private var memberCard: some View {
@@ -143,6 +149,13 @@ struct YouScreen: View {
                 KSettingsRow(title: String(localized: "notifications.title"), accessory: .chevron) {
                     presentedNotifications = notificationsActions
                 }
+                KListDivider()
+            }
+            if let blockedUsersActions {
+                KSettingsRow(title: String(localized: "safety.blocked.title"), accessory: .chevron) {
+                    presentedBlockedUsers = blockedUsersActions
+                }
+                .accessibilityHint(Text("safety.blocked.hint"))
                 KListDivider()
             }
             KSettingsRow(

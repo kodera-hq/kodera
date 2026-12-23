@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Block a workspace member from the actions of one of their channel messages. Their messages, quotes of them, search results, and conversation previews are hidden once the block is confirmed, and come back when you unblock them from You, under Blocked users.
 - Decode and display due personal reminder notifications (`Notification.kind = "reminder"`, emitted by the server's personal-reminder dispatcher) in the notifications inbox with localized English and French copy while preserving forward-compatible skipping of unknown kinds.
 - Add Camera V1 to ordinary voice channels with opt-in local camera publishing (always starting off, never carried across rooms, reconnects, or backgrounding), front/back camera switching, adaptive video stage layouts (1/2/4/6-tile grid, spotlight/pin, receive-only screen share with 1x–4x pinch-to-zoom), Picture-in-Picture for active remote video, CallKit video call updates, and localized camera permission prompts.
 - Add workspace and channel capability controls (`can_invite`, `can_create_channel`, `can_manage_workspace`, and workspace flags), ordinary attachment download/preview/export with integrity verification and in-flight upload cancellation, the new Messages tab for direct conversations and pending direct invitations with a real workspace member picker, client-side in-conversation and workspace search over ordinary messages, and production workspace/channel/email invitations with fragment-only incoming invite handling and cross-account isolation on sign-out.

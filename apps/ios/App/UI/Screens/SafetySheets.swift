@@ -7,17 +7,33 @@ struct SafetyReportActions: Sendable {
     let submission: @MainActor @Sendable (MatrixTimelineMessage) ->
         (@MainActor @Sendable (String, UUID) async -> Result<AbuseReportReceipt, CoreSafetyError>)?
     let prepare: (@MainActor @Sendable (MatrixTimelineMessage) -> Void)?
+    let block: @MainActor @Sendable (MatrixTimelineMessage) ->
+        (@MainActor @Sendable (UUID) async -> Result<BlockedMemberRecord, CoreSafetyError>)?
 
     init(
         revision: UInt64 = 0,
         submission: @escaping @MainActor @Sendable (MatrixTimelineMessage) ->
             (@MainActor @Sendable (String, UUID) async -> Result<AbuseReportReceipt, CoreSafetyError>)?,
-        prepare: (@MainActor @Sendable (MatrixTimelineMessage) -> Void)? = nil
+        prepare: (@MainActor @Sendable (MatrixTimelineMessage) -> Void)? = nil,
+        block: @escaping @MainActor @Sendable (MatrixTimelineMessage) ->
+            (@MainActor @Sendable (UUID) async -> Result<BlockedMemberRecord, CoreSafetyError>)? = { _ in nil }
     ) {
         self.revision = revision
         self.submission = submission
         self.prepare = prepare
+        self.block = block
     }
+}
+
+/// Belongs to the session and organisation it was offered for; see `AppSessionModel.blockedUsersActions`.
+struct BlockedUsersActions: Identifiable {
+    let id = UUID()
+    let generation: UInt64
+    let controller: BlockedMembersController
+    let refresh: @MainActor () async -> Void
+    let unblock: @MainActor (UUID) async -> Result<Void, CoreSafetyError>
+    /// What the member is called in this workspace, when it is known.
+    let name: @MainActor (BlockedMemberRecord) -> String?
 }
 
 private struct SafetyReportActionsKey: EnvironmentKey {
@@ -165,6 +181,150 @@ struct ReportMessageSheet: View {
             case let .failure(failure): error = failure
             }
         }
+    }
+}
+
+/// Confirms a block. The key is kept until the sheet closes, so trying again repeats the same request.
+struct BlockUserSheet: View {
+    let name: String
+    let onSubmit: (UUID) async -> Result<BlockedMemberRecord, CoreSafetyError>
+    let onDismiss: () -> Void
+    @State private var idempotencyKey = UUID()
+    @State private var submitting = false
+    @State private var error: CoreSafetyError?
+
+    var body: some View {
+        KSheetContainer(title: String(localized: "safety.block.title"), onDismiss: submitting ? nil : onDismiss) {
+            KCard {
+                Text(verbatim: name)
+                    .font(NativeTypography.emphasis)
+                Text("safety.block.explanation")
+                    .font(NativeTypography.body)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error { SafetyErrorBanner(error: error) }
+            if let error, !error.isRetryable {
+                KButton(Text("kit.sheet.close"), fullWidth: true, action: onDismiss)
+            } else {
+                KButton(error == nil ? Text("safety.block.title") : Text("session.retry"), variant: .destructive,
+                        isLoading: submitting, isEnabled: !submitting, fullWidth: true) {
+                    error = nil
+                    submitting = true
+                }
+            }
+        }
+        .kSheetChrome(detents: [.medium, .large])
+        .interactiveDismissDisabled(submitting)
+        .task(id: submitting) {
+            guard submitting else { return }
+            let result = await onSubmit(idempotencyKey)
+            // The message goes with the block, and this sheet with the message: say it before checking for that.
+            if case .success = result { ChannelConversationModel.postAnnouncement("safety.block.done") }
+            guard !Task.isCancelled else { return }
+            submitting = false
+            switch result {
+            case .success: onDismiss()
+            case let .failure(failure): error = failure
+            }
+        }
+    }
+}
+
+/// The members blocked in the current workspace, each with a way to unblock them.
+struct BlockedUsersSheet: View {
+    @ObservedObject var controller: BlockedMembersController
+    let actions: BlockedUsersActions
+    let onDismiss: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var refreshing = true
+    @State private var unblocking: UUID?
+    @State private var error: CoreSafetyError?
+
+    init(actions: BlockedUsersActions, onDismiss: @escaping () -> Void) {
+        self.controller = actions.controller
+        self.actions = actions
+        self.onDismiss = onDismiss
+    }
+
+    private var loadFailed: Bool {
+        if case .failed = controller.loadState { return !refreshing }
+        return false
+    }
+
+    var body: some View {
+        KSheetContainer(title: String(localized: "safety.blocked.title"),
+                        onDismiss: unblocking == nil ? onDismiss : nil) {
+            if let error { SafetyErrorBanner(error: error) }
+            if !controller.members.isEmpty {
+                KListGroup(footer: String(localized: "safety.blocked.footer")) {
+                    ForEach(Array(controller.members.enumerated()), id: \.element.membershipId) { index, record in
+                        if index > 0 { KListDivider() }
+                        row(record)
+                    }
+                }
+            } else if controller.loadState == .loaded, !refreshing {
+                KEmptyState(icon: .person, title: Text("safety.blocked.empty_title"),
+                            message: Text("safety.blocked.empty_message"))
+            }
+            if refreshing {
+                ProgressView { Text("safety.blocked.loading").font(NativeTypography.body) }
+                    .frame(maxWidth: .infinity)
+            } else if loadFailed {
+                KBanner(String(localized: "safety.blocked.load_failed"), tone: .warn, announcesOnAppear: true)
+                KButton(Text("session.retry"), variant: .secondary, isEnabled: unblocking == nil, fullWidth: true) {
+                    refreshing = true
+                }
+            }
+        }
+        .kSheetChrome(detents: [.large])
+        .interactiveDismissDisabled(unblocking != nil)
+        .task(id: refreshing) {
+            guard refreshing else { return }
+            await actions.refresh()
+            guard !Task.isCancelled else { return }
+            refreshing = false
+        }
+        .task(id: unblocking) {
+            guard let membershipId = unblocking else { return }
+            let result = await actions.unblock(membershipId)
+            guard !Task.isCancelled else { return }
+            unblocking = nil
+            switch result {
+            case .success: ChannelConversationModel.postAnnouncement("safety.blocked.unblocked")
+            case let .failure(failure): error = failure
+            }
+        }
+    }
+
+    /// Several members can be without a name: the end of the membership ID tells them apart. Its start is a
+    /// timestamp, the same for memberships created within about a minute.
+    static func unnamedLabel(for membershipId: UUID) -> String {
+        String(localized: "safety.blocked.unnamed") + " (\(membershipId.uuidString.lowercased().suffix(8)))"
+    }
+
+    private func row(_ record: BlockedMemberRecord) -> some View {
+        let name = actions.name(record) ?? Self.unnamedLabel(for: record.membershipId)
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: KoderaTokens.Space.s3))
+            : AnyLayout(HStackLayout(spacing: KoderaTokens.Space.s3))
+        return layout {
+            VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
+                Text(verbatim: name)
+                    .font(NativeTypography.emphasis)
+                Text(verbatim: String(localized: "safety.blocked.since") + " "
+                    + record.createdAt.formatted(date: .abbreviated, time: .omitted))
+                    .font(NativeTypography.caption)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            KButton(Text("safety.blocked.unblock"), variant: .secondary, size: .sm,
+                    isLoading: unblocking == record.membershipId, isEnabled: unblocking == nil) {
+                error = nil
+                unblocking = record.membershipId
+            }
+            .accessibilityLabel(Text(verbatim: String(localized: "safety.blocked.unblock") + " " + name))
+        }
+        .padding(KoderaTokens.Space.s4)
     }
 }
 

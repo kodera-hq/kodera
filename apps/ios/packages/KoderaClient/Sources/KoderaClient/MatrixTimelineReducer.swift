@@ -383,7 +383,10 @@ public struct MatrixTimelineReducer: Sendable {
                   targetEventIdByEditEventId[event.eventId] == nil else {
                 return
             }
-            let candidateBody = Self.stripEditPrefix(event.newContentBody ?? event.body ?? "")
+            // An edited reply can repeat the quote its original carried. Elsewhere a leading quote is the author's own.
+            let editedBody = Self.stripEditPrefix(event.newContentBody ?? event.body ?? "")
+            let isReply = entries[targetIdx].replyToEventId != nil || event.replyToEventId != nil
+            let candidateBody = isReply ? Self.stripReplyFallback(editedBody) : editedBody
             var history = editsByTargetEventId[targetEventId] ?? []
             history.append(EditRecord(
                 editEventId: event.eventId,
@@ -626,9 +629,11 @@ public struct MatrixTimelineReducer: Sendable {
         return text
     }
 
-    private static func stripReplyFallback(_ raw: String) -> String {
-        guard raw.hasPrefix("> ") else { return raw }
-        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
+    /// Removes the quoted lines a Matrix reply puts before its own text, also behind the `* ` that marks an edit.
+    public static func stripReplyFallback(_ raw: String) -> String {
+        let text = raw.hasPrefix("* > ") ? stripEditPrefix(raw) : raw
+        guard text.hasPrefix("> ") else { return raw }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         var index = 0
         while index < lines.count, lines[index].hasPrefix(">") {
             index += 1
