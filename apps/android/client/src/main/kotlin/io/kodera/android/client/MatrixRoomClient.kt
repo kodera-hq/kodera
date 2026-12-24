@@ -1008,9 +1008,11 @@ class MatrixRoomClient private constructor(
                         it.type == "m.room.message" && !it.isRedactedUnsigned
                     }
                 }
+                // A reply repeats the words it answers, whose author this person may have blocked.
+                val lastBody = lastMessage?.let(MatrixTimelineReducer::previewBody)?.trim()
                 val lastPreview = when {
                     isEncrypted || lastMessage == null -> null
-                    !lastMessage.body.isNullOrBlank() -> lastMessage.body.trim().take(140)
+                    !lastBody.isNullOrEmpty() -> lastBody.take(140)
                     lastMessage.attachments.isNotEmpty() -> lastMessage.attachments.first().filename
                     else -> null
                 }
@@ -1023,6 +1025,7 @@ class MatrixRoomClient private constructor(
                     avatarMxc = singleAvatar,
                     lastPreview = lastPreview,
                     lastTimestampMs = lastMessage?.originServerTs,
+                    lastPreviewSender = if (lastPreview == null) null else lastMessage?.sender,
                 )
             }
             if (batchEncrypted.isNotEmpty()) {

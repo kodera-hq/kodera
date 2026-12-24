@@ -334,8 +334,25 @@ class ChannelConversationController internal constructor(
         }
     }
 
-    var messages by mutableStateOf<List<MatrixTimelineMessage>>(emptyList())
-        private set
+    /** The whole loaded timeline; [messages] leaves out what [hiddenSenders] wrote. */
+    @Volatile private var loadedMessages: List<MatrixTimelineMessage> = emptyList()
+    @Volatile private var hiddenSenders: Set<String> = emptySet()
+    private var visibleMessages by mutableStateOf<List<MatrixTimelineMessage>>(emptyList())
+    var messages: List<MatrixTimelineMessage>
+        get() = visibleMessages
+        private set(value) {
+            loadedMessages = value
+            visibleMessages = value.withoutSenders(hiddenSenders, ownUserId)
+        }
+
+    /** Hides the messages of these Matrix users at once, and shows again those of anyone no longer listed. */
+    internal fun hideSenders(senders: Set<String>) {
+        if (isCleared || senders == hiddenSenders) return
+        hiddenSenders = senders
+        visibleMessages = loadedMessages.withoutSenders(senders, ownUserId)
+        if (activeReplyTarget?.let { it.sender in senders && it.sender != ownUserId } == true) activeReplyTarget = null
+    }
+
     var localSendSequence by mutableIntStateOf(0)
         private set
     var composerText by mutableStateOf("")

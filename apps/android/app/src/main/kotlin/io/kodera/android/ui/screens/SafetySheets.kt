@@ -11,6 +11,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -19,9 +20,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import io.kodera.android.R
@@ -32,6 +35,8 @@ import io.kodera.android.client.SafetyFailure
 import io.kodera.android.client.TransportFailure
 import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.client.MatrixTimelineMessage
+import io.kodera.android.session.BlockMemberAction
+import io.kodera.android.session.BlockedMembersController
 import io.kodera.android.ui.kit.KBanner
 import io.kodera.android.ui.kit.KBannerTone
 import io.kodera.android.ui.kit.KButton
@@ -52,6 +57,7 @@ internal typealias ReportMessageSubmission = (String, String, (SafetyOutcome<Abu
 internal class SafetyReportActions(
     val submission: (MatrixTimelineMessage) -> ReportMessageSubmission?,
     val prepare: ((MatrixTimelineMessage) -> Unit)? = null,
+    val block: ((MatrixTimelineMessage) -> BlockMemberAction?)? = null,
 )
 internal val LocalSafetyReportActions = staticCompositionLocalOf<SafetyReportActions?> { null }
 
@@ -215,6 +221,76 @@ internal fun ReportMessageSheet(
                 }, loading = busy, enabled = valid, fullWidth = true)
             KButton(stringResource(R.string.kit_sheet_close), dismiss, variant = KButtonVariant.Secondary,
                 enabled = !busy, fullWidth = true)
+        }
+    }
+}
+
+/** The action already binds a verified membership, and its state outlives this sheet and a configuration change. */
+@Composable
+internal fun BlockMemberSheet(action: BlockMemberAction, onDismissRequest: () -> Unit) {
+    val busy = action.isBlocking
+    val dismiss = {
+        if (!busy) {
+            action.dismissFailure()
+            onDismissRequest()
+        }
+    }
+    if (action.isBlocked) {
+        LaunchedEffect(Unit) { onDismissRequest() }
+        return
+    }
+    KSheet(onDismissRequest = dismiss, title = stringResource(R.string.safety_block_user),
+        subtitle = action.displayName, skipPartiallyExpanded = true) {
+        KBanner(stringResource(R.string.safety_block_explanation), KBannerTone.Info, Modifier.fillMaxWidth())
+        SafetyError(action.failure)
+        if (action.failure?.isRetryable == false) {
+            KButton(stringResource(R.string.kit_sheet_close), dismiss, fullWidth = true)
+        } else {
+            KButton(stringResource(if (action.failure == null) R.string.safety_block_user else R.string.session_retry),
+                onClick = { if (!busy) action.block() }, variant = KButtonVariant.Destructive, loading = busy, fullWidth = true)
+            KButton(stringResource(R.string.kit_sheet_close), dismiss, variant = KButtonVariant.Secondary,
+                enabled = !busy, fullWidth = true)
+        }
+    }
+}
+
+/** The people this person has blocked in the active organisation, and the way back for each of them. */
+@Composable
+internal fun BlockedMembersSheet(blocks: BlockedMembersController, onDismissRequest: () -> Unit) {
+    val palette = LocalKoderaPalette.current
+    val locale = LocalConfiguration.current.locales.takeUnless { it.isEmpty }?.get(0)
+    LaunchedEffect(blocks) { blocks.prepareManagement() }
+    KSheet(onDismissRequest = onDismissRequest, title = stringResource(R.string.safety_blocked_users),
+        skipPartiallyExpanded = true) {
+        val members = blocks.members
+        Text(stringResource(R.string.safety_blocked_explanation), color = palette.ink2, style = NativeTypography.mobile.footnote)
+        if (blocks.isLoading && members.isEmpty()) {
+            Text(stringResource(R.string.safety_blocked_loading), color = palette.ink2, style = NativeTypography.mobile.body,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
+        if (blocks.loadFailure != null) {
+            KBanner(stringResource(R.string.safety_blocked_load_error), KBannerTone.Warn,
+                Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite })
+            KButton(stringResource(R.string.session_retry), { blocks.load() }, variant = KButtonVariant.Secondary,
+                loading = blocks.isLoading, fullWidth = true)
+        }
+        for (member in members) {
+            key(member.membershipId) {
+                val name = blocks.displayName(member.membershipId) ?: stringResource(R.string.safety_blocked_unnamed)
+                KCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(name, color = palette.ink, style = NativeTypography.mobile.headline)
+                    Text(stringResource(R.string.safety_blocked_since, notificationTime(member.createdAt, locale)),
+                        color = palette.ink2, style = NativeTypography.mobile.footnote)
+                    SafetyError(blocks.failure(member.membershipId))
+                    val unblockLabel = stringResource(R.string.safety_unblock_named, name)
+                    KButton(stringResource(R.string.safety_unblock), { blocks.unblock(member.membershipId) },
+                        modifier = Modifier.semantics { contentDescription = unblockLabel },
+                        variant = KButtonVariant.Secondary, loading = blocks.isPending(member.membershipId), fullWidth = true)
+                }
+            }
+        }
+        if (members.isEmpty() && blocks.hasLoaded && blocks.loadFailure == null) {
+            Text(stringResource(R.string.safety_blocked_empty), color = palette.ink2, style = NativeTypography.mobile.body)
         }
     }
 }

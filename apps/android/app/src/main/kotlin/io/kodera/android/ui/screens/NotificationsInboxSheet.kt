@@ -226,7 +226,7 @@ internal fun NotificationsInboxSheet(actions: NotificationsActions, onDismissReq
 }
 
 /** Calendar and offset ranges were checked by the client, including offsets beyond ZoneOffset's range. */
-private fun notificationTime(value: String, locale: Locale?): String {
+internal fun notificationTime(value: String, locale: Locale?): String {
     val local = LocalDateTime.parse(value.take(19))
     val offset = if (value.endsWith('Z')) 0 else value.takeLast(6).let {
         val seconds = it.substring(1, 3).toInt() * 3600 + it.substring(4, 6).toInt() * 60

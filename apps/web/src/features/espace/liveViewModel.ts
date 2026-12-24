@@ -142,6 +142,8 @@ export interface EspaceStoreLike {
   getSearchVault?: () => Promise<EspaceVault | undefined>
   getOutboxStatus?: (roomId?: string) => readonly OutboxStatusEntry[]
   setWorkspaceContext?: (context: WorkspaceRuntimeContext) => void
+  /** Everyone who wrote in the room's loaded events, the people the member blocked included. */
+  getSenders?: (roomId: string) => ReadonlySet<string>
   markConfidentialRoom?: (roomId: string) => void
   getConfidentialMediaSession?: (roomId: string) => ConfidentialMediaSession | null
   canSendMessage?: (roomId: string) => boolean

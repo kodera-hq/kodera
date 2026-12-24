@@ -242,7 +242,7 @@ fun SignedInScreen(
     val safetyController = SessionController.safetyController(member, workspace)
     val deletionSubmit = onRequestAccountDeletion ?: safetyController?.let { it::requestAccountDeletion }
     val reportActions = remember(safetyController) {
-        safetyController?.let { SafetyReportActions(it::reportSubmission, it::prepareReportActions) }
+        safetyController?.let { SafetyReportActions(it::reportSubmission, it::prepareReportActions, it::blockAction) }
     }
     val reduceMotion = LocalKoderaReduceMotion.current
     // One owner for the #proximity presence: switching tabs or opening a conversation keeps it alive, and
@@ -679,6 +679,7 @@ fun SignedInScreen(
                                         },
                                     workspaceSignOutNotice = workspaceSignOutNotice,
                                     onDiagnostics = { router.openDiagnostics() },
+                                    blockedMembers = safetyController?.blockedMembers,
                                 )
                             }
                         }

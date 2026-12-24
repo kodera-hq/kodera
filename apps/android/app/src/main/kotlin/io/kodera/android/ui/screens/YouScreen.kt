@@ -33,6 +33,7 @@ import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.confidential.backup.KeyBackupEntryGate
 import io.kodera.android.confidential.backup.KeyBackupModel
 import io.kodera.android.diagnostics.DeveloperDiagnostics
+import io.kodera.android.session.BlockedMembersController
 import io.kodera.android.session.MemberState
 import io.kodera.android.session.NotificationsActions
 import io.kodera.android.session.ProfileSection
@@ -76,6 +77,7 @@ internal fun YouScreen(
     onRequestAccountDeletion: ((String?, String, (SafetyOutcome<AccountDeletionReceipt>) -> Unit) -> Unit)? = null,
     notificationsActions: NotificationsActions? = remember(member) { SessionController.notificationsActions(member) },
     keyBackupModelFactory: (() -> KeyBackupModel?)? = if (BuildConfig.DEBUG) KeyBackupEntryGate.currentFactory() else null,
+    blockedMembers: BlockedMembersController? = null,
 ) {
     // REL-10: key backup entry point is unconditionally hidden in Release builds.
     val effectiveKeyBackupFactory = resolveKeyBackupEntryFactory(keyBackupModelFactory)
@@ -85,6 +87,7 @@ internal fun YouScreen(
     val theme = uiPreferences?.themePreference?.collectAsState()?.value ?: ThemePreference.Default
     var appearanceOpen by rememberSaveable { mutableStateOf(false) }
     var deletionOpen by rememberSaveable { mutableStateOf(false) }
+    var blockedMembersOpen by rememberSaveable { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
@@ -118,6 +121,14 @@ internal fun YouScreen(
                                 onClick = { inboxActions = notificationsActions },
                             )
                         }
+                        if (blockedMembers != null) {
+                            KListDivider()
+                            KSettingsRow(
+                                title = stringResource(R.string.safety_blocked_users),
+                                accessory = KSettingsRowAccessory.Chevron,
+                                onClick = { blockedMembersOpen = true },
+                            )
+                        }
                         if (effectiveKeyBackupFactory != null) {
                             KListDivider()
                             KSettingsRow(
@@ -139,6 +150,9 @@ internal fun YouScreen(
 
     if (deletionOpen && onRequestAccountDeletion != null) {
         AccountDeletionSheet(onDismissRequest = { deletionOpen = false }, onSubmit = onRequestAccountDeletion)
+    }
+    if (blockedMembersOpen && blockedMembers != null) {
+        BlockedMembersSheet(blockedMembers, onDismissRequest = { blockedMembersOpen = false })
     }
     inboxActions?.let { captured ->
         NotificationsInboxSheet(captured, onDismissRequest = { inboxActions = null })

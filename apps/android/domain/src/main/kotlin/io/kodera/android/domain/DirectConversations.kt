@@ -19,7 +19,15 @@ data class DirectSummary(
     val avatarMxc: String? = null,
     val lastPreview: String? = null,
     val lastTimestampMs: Long? = null,
-)
+    /**
+     * The Matrix user ID of whoever wrote [lastPreview]. In a group it may be someone [userIds] does not
+     * list: `m.direct` can know only the person who sent the invitation.
+     */
+    val lastPreviewSender: String? = null,
+) {
+    /** The same conversation without the words of its last message. */
+    fun withoutPreview(): DirectSummary = copy(lastPreview = null, lastPreviewSender = null)
+}
 
 /** A pending direct-message room invitation received over `/sync`. */
 data class PendingDirectInvite(

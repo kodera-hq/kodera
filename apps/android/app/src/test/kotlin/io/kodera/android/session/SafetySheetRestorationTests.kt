@@ -112,6 +112,34 @@ class SafetySheetRestorationTests : DebugComposeTest() {
         compose.onNodeWithText(text(R.string.safety_report_sent)).assertIsDisplayed()
     }
 
+    @Test fun blockSheetClosesAndForgetsItsActionWhenBlockingBecomesUnavailable() {
+        fun action(blocked: MutableList<String>, name: String) = object : BlockMemberAction {
+            override val displayName = name
+            override val isBlocked = false
+            override val isBlocking = false
+            override val failure: SafetyFailure? = null
+            override fun block() { blocked += name }
+            override fun dismissFailure() {}
+        }
+        val blocked = mutableListOf<String>()
+        var onBlock by mutableStateOf<BlockMemberAction?>(action(blocked, "before"))
+        val message = MatrixTimelineMessage("event", "\$event:example.test", null, "@sender:example.test",
+            "Sender", "Message", 0L, MatrixDeliveryStatus.SENT)
+        compose.setContent { KoderaTheme {
+            MessageActionSheet(message, false, {}, null, null, {}, {}, onReport = null, onBlock = onBlock)
+        } }
+        compose.onNodeWithText(text(R.string.safety_block_user)).performClick()
+        compose.onNodeWithText(text(R.string.safety_block_explanation)).assertIsDisplayed()
+
+        compose.runOnIdle { onBlock = null }
+        compose.onNodeWithText(text(R.string.safety_block_explanation)).assertDoesNotExist()
+        compose.runOnIdle { onBlock = action(blocked, "after") }
+        compose.onNodeWithText(text(R.string.safety_block_explanation)).assertDoesNotExist()
+        compose.onNodeWithText(text(R.string.safety_block_user)).performClick()
+        button(R.string.safety_block_user).performClick()
+        compose.runOnIdle { assertEquals(listOf("after"), blocked) }
+    }
+
     @Test fun messageActionSheetPreparesReportAndRecomposesLiveWhenSenderResolves() {
         val f = ReportResolverFixture()
         f.roomEventsByChannel[ReportResolverFixture.CHANNEL_A] = listOf(

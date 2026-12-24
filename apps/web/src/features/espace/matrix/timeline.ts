@@ -151,6 +151,9 @@ export function isValidReactionKey(key: unknown): key is string {
 
 const PILL = /<a\s+href="https:\/\/matrix\.to\/#\/(@[^"/?]+)"\s*>@?([^<]{1,80})<\/a>/giu
 
+/** The HTML form of the quote a reply starts with (Matrix rich reply fallback). */
+const QUOTED_HTML = /^(?:\s|\* )*<mx-reply>[\s\S]*?<\/mx-reply>/iu
+
 function decodeEntities(text: string): string {
   return text
     .replace(/&lt;/gu, '<')
@@ -169,7 +172,8 @@ function mentionPillsOf(content: Record<string, unknown>): MentionPill[] {
   const html = content.formatted_body
   if (typeof html !== 'string' || html.length > 65_536) return []
   const pills = new Map<string, MentionPill>()
-  for (const match of html.matchAll(PILL)) {
+  // The names in a reply's quote are not named by the reply.
+  for (const match of html.replace(QUOTED_HTML, '').matchAll(PILL)) {
     let userId: string
     try {
       userId = decodeURIComponent(match[1]!)
@@ -270,14 +274,36 @@ function collectRelations(events: readonly TimelineEvent[]) {
   return { edits, reactions, pollResponses, pollEnds }
 }
 
+/**
+ * How a Matrix reply names the person it quotes: `> <@user:server> …`, or `> * <@user:server> …`
+ * for an emote, after a `* ` when it is the text of an edit.
+ */
+const QUOTED_SENDER = /^(?:\* )?> (?:\* )?<@[^>\s]+>/u
+
+/**
+ * A reply's own words, without the quote some clients put before them (Matrix rich reply
+ * fallback). The quoted person may be one the member blocked, and `replyTo` already says which
+ * message is answered. A quote the member typed names no Matrix account, and stays.
+ */
+export function withoutReplyFallback(body: string): string {
+  if (!QUOTED_SENDER.test(body)) return body
+  const lines = body.split('\n')
+  let at = 1
+  while (at < lines.length && lines[at]!.startsWith('>')) at += 1
+  if (lines[at] === '') at += 1
+  return lines.slice(at).join('\n')
+}
+
 /** The text and files a message shows: the files' fallback line is not shown as text twice. */
 function messageText(
   event: TimelineEvent,
   redacted: boolean,
-  edited: string | undefined
+  edited: string | undefined,
+  isReply: boolean
 ): { body: string; attachments?: AttachmentRef[] } {
   if (redacted) return { body: '' }
-  const body = edited ?? text(event.content) ?? ''
+  const said = edited ?? text(event.content) ?? ''
+  const body = isReply ? withoutReplyFallback(said) : said
   const attachments = attachmentRefsOf(event.content)
   if (attachments.length === 0) return { body }
   return { body: body === attachmentsFallback(attachments) ? '' : body, attachments }
@@ -329,6 +355,8 @@ function toMessageView(
     inReply !== null && typeof inReply === 'object'
       ? (inReply as { event_id?: unknown }).event_id
       : undefined
+  const isReply = typeof replyTo === 'string'
+  const fileName = text(event.content) ?? ''
   const poll = !redacted ? pollPayloadOf(event.content) : undefined
   const pollResponseMap = poll !== undefined ? pollResponses?.get(event.event_id) : undefined
   const pollEndSet = poll !== undefined ? pollEnds?.get(event.event_id) : undefined
@@ -337,7 +365,7 @@ function toMessageView(
     eventId: event.event_id,
     sender: event.sender,
     ...(event.sender_name === undefined ? {} : { senderName: event.sender_name }),
-    ...messageText(event, redacted, edit?.body),
+    ...messageText(event, redacted, edit?.body, isReply),
     ...(poll === undefined ? {} : { poll }),
     ...(pollResponseMap === undefined || pollResponseMap.size === 0
       ? {}
@@ -345,13 +373,13 @@ function toMessageView(
     ...(pollEndSet === undefined || pollEndSet.size === 0 ? {} : { pollEndedBy: [...pollEndSet] }),
     ...(!redacted &&
     ['m.file', 'm.image', 'm.audio', 'm.video'].includes(String(event.content.msgtype))
-      ? { attachment: { name: text(event.content) ?? '' } }
+      ? { attachment: { name: isReply ? withoutReplyFallback(fileName) : fileName } }
       : {}),
     ts: event.origin_server_ts,
     edited: !redacted && edit !== undefined,
     redacted,
     delivery: event.local ?? 'sent',
-    replyTo: typeof replyTo === 'string' ? replyTo : null,
+    replyTo: isReply ? replyTo : null,
     ...(!redacted && event.sender !== me && mentions(current, me) ? { mentionsMe: true } : {}),
     ...(!redacted && mentionsRoom(current) ? { mentionsRoom: true } : {}),
     ...mentionedUsersOf(current, redacted),

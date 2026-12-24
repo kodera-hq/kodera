@@ -76,6 +76,9 @@ import io.kodera.android.ui.screens.SafetyAttemptState
 import io.kodera.android.client.AccountDeletionReceipt
 import io.kodera.android.client.AccountDeletionStatus
 import io.kodera.android.client.AbuseReportReceipt
+import io.kodera.android.client.BlockedMemberRecord
+import io.kodera.android.client.BlockedMembersPage
+import io.kodera.android.client.MembershipsOutcome
 import io.kodera.android.client.SafetyFailure
 import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.client.CoreWorkspaceClient
@@ -405,6 +408,12 @@ class SessionController internal constructor(
     private val reportMembershipId: ((organisationId: String, sender: String) -> String?)? = null,
     private val requestResolveSenders: (CoreSafetyClient, String, String, List<String>) -> SafetyOutcome<Map<String, String>> =
         CoreSafetyClient::resolveReportSenders,
+    private val requestListBlocks: (CoreSafetyClient, String, String?, Int) -> SafetyOutcome<BlockedMembersPage> =
+        CoreSafetyClient::listBlockedMembers,
+    private val requestBlock: (CoreSafetyClient, String, String, String) -> SafetyOutcome<BlockedMemberRecord> =
+        CoreSafetyClient::blockMember,
+    private val requestUnblock: (CoreSafetyClient, String, String) -> SafetyOutcome<Unit> =
+        CoreSafetyClient::unblockMember,
     /** Optional debug/test seam supplying a live confidential conversation controller. */
     private val confidentialConversationFactory: ((
         ChannelConversationScope,
@@ -942,8 +951,16 @@ class SessionController internal constructor(
     var pendingInviteTarget by mutableStateOf<io.kodera.android.app.DeepLinkTarget?>(null)
         private set
     private val cachedTimelineMessages = mutableStateMapOf<String, List<MatrixTimelineMessage>>()
+    /** The cache keeps whole timelines, so an unblock restores them; search never sees a hidden sender's messages. */
     val cachedSearchMessages: Map<String, List<MatrixTimelineMessage>>
-        get() = cachedTimelineMessages.toMap()
+        get() {
+            val hidden = blockedMembers?.hiddenSenders.orEmpty()
+            return if (hidden.isEmpty()) cachedTimelineMessages.toMap()
+                else cachedTimelineMessages.toMap().mapValues { (_, messages) -> messages.withoutSenders(hidden) }
+        }
+    /** The active organisation's blocked members; null outside a loaded workspace. */
+    internal var blockedMembers by mutableStateOf<BlockedMembersController?>(null)
+        private set
     private var directOverviewTransport: MatrixChannelConversationTransport? = null
 
     fun offerPendingInvite(target: io.kodera.android.app.DeepLinkTarget) {
@@ -1197,6 +1214,7 @@ class SessionController internal constructor(
         closeChannel()
         if (changingOrg) rotateSessionFence()
         resetParityControllers(clearPendingInvite = false)
+        if (changingOrg) clearBlockedMembers()
         if (phase is SessionPhase.SignedIn) {
             ensureProductionInviteController()
         }
@@ -1699,6 +1717,7 @@ class SessionController internal constructor(
         clearReportSenderCache()
         closeChannel()
         resetParityControllers(clearPendingInvite = true)
+        clearBlockedMembers()
         if (disconnectVoice) {
             if (useVoiceBarrier) {
                 disconnectVoiceCallWithBarrier { }
@@ -3180,11 +3199,13 @@ class SessionController internal constructor(
             if (message.isRedacted || message.deliveryStatus != MatrixDeliveryStatus.SENT) continue
             val eventId = message.eventId
             if (eventId == null || eventId.isBlank()) continue
-            val sender = message.sender
-            if (sender == ownUserId || !CoreSafetyClient.isValidMatrixUserId(sender)) continue
-            if (sender in cache.resolved || sender in cache.settled || sender in cache.inFlight) continue
-            if (!retryTransientFailures && sender in cache.retryableFailed) continue
-            toResolve.add(sender)
+            // Someone blocked may have written nothing here, and only reacted.
+            for (sender in listOf(message.sender) + message.reactions.flatMap { it.senders }) {
+                if (sender == ownUserId || !CoreSafetyClient.isValidMatrixUserId(sender)) continue
+                if (sender in cache.resolved || sender in cache.settled || sender in cache.inFlight) continue
+                if (!retryTransientFailures && sender in cache.retryableFailed) continue
+                toResolve.add(sender)
+            }
         }
         if (toResolve.isEmpty()) return
         if (retryTransientFailures) cache.retryableFailed.removeAll(toResolve)
@@ -3230,7 +3251,10 @@ class SessionController internal constructor(
                                             }
                                         }
                                     }
-                                    if (changed) reportSendersRevision++
+                                    if (changed) {
+                                        reportSendersRevision++
+                                        blockedMembers?.onSendersResolved()
+                                    }
                                 }
                                 is SafetyOutcome.Refused -> {
                                     if (outcome.error.isRetryable) {
@@ -3288,6 +3312,80 @@ class SessionController internal constructor(
             }
             else reportAbuse(membershipId, scope.channelId, eventId, reason, key, completion)
         }
+    }
+
+    /** A message whose sender may be reported names a verified member, who may be blocked too. */
+    internal fun blockAction(message: MatrixTimelineMessage): BlockMemberAction? {
+        requireMain()
+        if (reportSubmission(message) == null) return null
+        val conversation = activeConversation ?: return null
+        val requester = core?.requester ?: return null
+        val owner = generation ?: return null
+        val organisationId = conversation.scope.organisationId
+        val blocks = blockedMembers?.takeIf {
+            it.owner === owner && it.organisationId == organisationId && it.isSupported
+        } ?: return null
+        val membershipId = lookupReportMembershipId(owner, requester, conversation.scope, conversation, message.sender)
+            ?: return null
+        return blocks.action(membershipId, message.sender, message.senderDisplayName)
+    }
+
+    /** The same owner and organisation keep their list, across a renewed session included; anything else starts anew. */
+    private fun ensureBlockedMembers(organisationId: String): BlockedMembersController? {
+        val owner = generation ?: return null
+        blockedMembers?.let { if (it.owner === owner && it.organisationId == organisationId) return it }
+        clearBlockedMembers()
+        if (!BlockedMembersController.canServe(organisationId)) return null
+        return BlockedMembersController(
+            owner = owner,
+            organisationId = organisationId,
+            mainExecutor = main,
+            workerExecutor = workers,
+            clientProvider = {
+                core?.requester?.takeIf { !it.isClosed && !requestingAccountDeletion }?.let(::CoreSafetyClient)
+            },
+            isCurrent = {
+                !closed && phase is SessionPhase.SignedIn && generation === owner && !owner.isRetired &&
+                    activeMemberOrganisation?.id == organisationId
+            },
+            requestList = requestListBlocks,
+            requestBlock = { client, membershipId, key -> requestBlock(client, organisationId, membershipId, key) },
+            requestUnblock = { client, membershipId -> requestUnblock(client, organisationId, membershipId) },
+            fetchNames = { missing -> blockedMemberNames(organisationId, missing) },
+            resolvedSenders = {
+                reportSenderCache?.takeIf { it.owner === owner && it.organisationId == organisationId && !it.invalidated }
+                    ?.resolved.orEmpty()
+            },
+            onHiddenSendersChanged = { hidden ->
+                activeConversation?.takeIf { it.scope.organisationId == organisationId }?.hideSenders(hidden)
+                directMessagesController?.takeIf { it.organisationId == organisationId }?.hideSenders(hidden)
+            },
+        ).also { blockedMembers = it }
+    }
+
+    private fun clearBlockedMembers() {
+        blockedMembers?.close()
+        blockedMembers = null
+    }
+
+    private fun hiddenSendersIn(organisationId: String): Set<String> =
+        blockedMembers?.takeIf { it.owner === generation && it.organisationId == organisationId }?.hiddenSenders.orEmpty()
+
+    /** Blocks, on a worker. Bounded: names are a courtesy, and a member not found keeps a generic label. */
+    private fun blockedMemberNames(organisationId: String, missing: Set<String>): Map<String, String> {
+        val found = HashMap<String, String>()
+        var cursor: String? = null
+        var pagesLeft = 10
+        while (pagesLeft-- > 0) {
+            val outcome = core?.memberships?.fetch(organisationId, cursor, 200) as? MembershipsOutcome.Loaded ?: break
+            for (member in outcome.page.members) {
+                val name = member.displayName
+                if (member.id in missing && !name.isNullOrBlank()) found[member.id] = name
+            }
+            cursor = outcome.page.nextCursor
+            if (found.size == missing.size || !outcome.page.hasMore || cursor == null) break
+        }
+        return found
     }
 
     /** The caller supplies a verified Core membership; Core rechecks target and channel visibility. */
@@ -4113,6 +4211,7 @@ class SessionController internal constructor(
                             if (!hasPendingFailedIssuerCleanups()) workspaceSignOutNotice = null
                             rotateSessionFence()
                             closeChannel()
+                            clearBlockedMembers()
                         }
                         activeMemberProfile = outcome.profile
                         activeMemberOrganisation = organisation
@@ -4142,6 +4241,7 @@ class SessionController internal constructor(
                             activeMemberOrganisation = null
                             workspace = WorkspaceViewState.Hidden
                             closeChannel()
+                            clearBlockedMembers()
                             configureSessionCoordinators(null)
                         }
                         member = MemberState.of(outcome.failure)
@@ -4821,8 +4921,14 @@ class SessionController internal constructor(
         ) {
             closeChannel()
             resetParityControllers(clearPendingInvite = false)
+            clearBlockedMembers()
             ensureProductionInviteController()
             disconnectVoiceCallForSessionBoundary()
+        }
+        // After everything that may close the workspace, and on every refresh: other devices block people too.
+        if (nextWorkspace != null && nextWorkspace.state == WorkspaceState.INITIALISED &&
+            nextWorkspace.setup.state == WorkspaceSetupState.READY) {
+            ensureBlockedMembers(nextWorkspace.organisationId)?.load()
         }
     }
 
@@ -4966,8 +5072,10 @@ class SessionController internal constructor(
                 }
             },
         )
+        conversation.hideSenders(hiddenSendersIn(scope.organisationId))
         activeConversationMatrixSession = conversation to establishedConversationSession
         activeConversation = conversation
+        blockedMembers?.loadIfFailed()
         val knownRoomId = roomToChannelHints.entries.firstOrNull { (_, hint) ->
             hint.organisationId == scope.organisationId && hint.channelId == scope.channelId &&
                 (hint.canonicalIssuer == null || activeSpaceIssuer == null || hint.canonicalIssuer == activeSpaceIssuer)
@@ -5083,8 +5191,10 @@ class SessionController internal constructor(
                 }
             },
         )
+        conversation.hideSenders(hiddenSendersIn(scope.organisationId))
         activeConversationMatrixSession = conversation to establishedConversationSession
         activeConversation = conversation
+        blockedMembers?.loadIfFailed()
         val dmRoomId = scope.directRoomId
         if (dmRoomId != null) {
             recordRoomRouteHint(
@@ -5207,7 +5317,7 @@ class SessionController internal constructor(
                         }
                     }
                 },
-            )
+            ).also { it.hideSenders(hiddenSendersIn(organisationId)) }
         }
         ensureProductionInviteController()
     }
@@ -8107,6 +8217,8 @@ class SessionController internal constructor(
         disconnectVoiceCallForSessionBoundary()
         stopWorkspaceMessages()
         if (clearExchangeAccounts) {
+            // Every end of a session comes through here; only a rebuild for the same owner keeps the list.
+            clearBlockedMembers()
             pendingWorkspaceSignOuts.clear()
             runningWorkspaceSignOuts.clear()
             if (!hasPendingFailedIssuerCleanups()) {
