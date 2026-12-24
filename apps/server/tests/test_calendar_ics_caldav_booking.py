@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import pytest
 from django.test import RequestFactory
@@ -37,6 +38,7 @@ from apps.calendar.ics import (
     IcsFormatError,
     IcsFreeBusy,
     IcsFreeBusyPeriod,
+    RecurrenceTruncationError,
     canonicalize_rrule,
     expand_event_occurrences,
     fold_content_line,
@@ -767,6 +769,134 @@ class TestSovereignBookingCalculatorAndHttpGuards:
             now=datetime(2026, 6, 1, 0, 0, tzinfo=UTC),
         )
 
+    def test_slot_conflicts_across_disjoint_busy_intervals_and_touching_edges(self) -> None:
+        def at(hour: int, minute: int = 0) -> datetime:
+            return datetime(2026, 6, 8, hour, minute, tzinfo=UTC)
+
+        slots = compute_available_slots(
+            availability_windows=parse_availability_windows(
+                [{"weekday": 0, "start": "09:00", "end": "13:00"}]
+            ),
+            timezone="UTC",
+            duration_minutes=30,
+            buffer_minutes=0,
+            range_start=at(0),
+            range_end=at(23),
+            busy_intervals=[
+                (at(12, 10), at(12, 15)),
+                (at(8), at(9)),  # Ends exactly when the first slot starts.
+                (at(9, 30), at(10)),
+                (at(10, 45), at(11, 15)),
+            ],
+            now=at(0),
+        )
+        offered = [s.starts_at.strftime("%H:%M") for s in slots]
+        assert offered == ["09:00", "10:00", "11:30", "12:30"]
+
+    @pytest.mark.parametrize(
+        ("day", "start", "end", "duration", "expected_utc", "refused_utc"),
+        [
+            pytest.param(
+                "2027-03-28",
+                "02:00",
+                "03:00",
+                30,
+                [],
+                # 03:00 and 03:30 CEST: the instants the missing 02:00 and 02:30 normalize to.
+                ["2027-03-28T01:00", "2027-03-28T01:30", "2027-03-28T00:00", "2027-03-28T00:30"],
+                id="spring-window-entirely-inside-gap",
+            ),
+            pytest.param(
+                "2027-03-28",
+                "01:00",
+                "04:00",
+                30,
+                ["2027-03-28T00:00", "2027-03-28T00:30", "2027-03-28T01:00", "2027-03-28T01:30"],
+                ["2027-03-27T23:30", "2027-03-28T02:00"],
+                id="spring-window-around-gap",
+            ),
+            pytest.param(
+                "2027-03-28",
+                "01:00",
+                "02:45",
+                45,
+                ["2027-03-28T00:00"],
+                # 01:45 CET would run until 03:30 CEST, past the 02:45 close.
+                ["2027-03-28T00:45"],
+                id="spring-slot-jumps-past-window-end",
+            ),
+            pytest.param(
+                "2027-10-31",
+                "01:00",
+                "04:00",
+                30,
+                [
+                    "2027-10-30T23:00",
+                    "2027-10-30T23:30",
+                    "2027-10-31T00:00",
+                    "2027-10-31T00:30",
+                    "2027-10-31T02:00",
+                    "2027-10-31T02:30",
+                ],
+                # Before opening, the repeated 02:00 and 02:30 CET, then closing time.
+                ["2027-10-30T22:30", "2027-10-31T01:00", "2027-10-31T01:30", "2027-10-31T03:00"],
+                id="fall-window-around-repeated-hour",
+            ),
+            pytest.param(
+                "2027-10-31",
+                "02:05",
+                "04:00",
+                45,
+                ["2027-10-31T00:05"],
+                # 02:50 CEST would fall back to 02:00 CET, before the 02:05 opening.
+                ["2027-10-31T00:50"],
+                id="fall-slot-drops-before-window-start",
+            ),
+        ],
+    )
+    def test_paris_dst_transitions_keep_slots_unique_and_inside_local_window(
+        self,
+        day: str,
+        start: str,
+        end: str,
+        duration: int,
+        expected_utc: list[str],
+        refused_utc: list[str],
+    ) -> None:
+        noon = datetime.fromisoformat(f"{day}T12:00").replace(tzinfo=UTC)
+        assert noon.weekday() == 6
+        windows = parse_availability_windows([{"weekday": 6, "start": start, "end": end}])
+        now = noon - timedelta(days=3)
+
+        slots = compute_available_slots(
+            # A repeated window must not repeat its instants either.
+            availability_windows=windows * 2,
+            timezone="Europe/Paris",
+            duration_minutes=duration,
+            buffer_minutes=0,
+            range_start=noon - timedelta(days=1),
+            range_end=noon + timedelta(days=1),
+            busy_intervals=[],
+            now=now,
+        )
+        assert [s.starts_at.strftime("%Y-%m-%dT%H:%M") for s in slots] == expected_utc
+
+        def accepted(raw: str) -> bool:
+            starts_at = datetime.fromisoformat(raw).replace(tzinfo=UTC)
+            return slot_matches_availability(
+                availability_windows=windows,
+                timezone="Europe/Paris",
+                duration_minutes=duration,
+                buffer_minutes=0,
+                starts_at=starts_at,
+                ends_at=starts_at + timedelta(minutes=duration),
+                busy_intervals=[],
+                now=now,
+            )
+
+        assert [raw for raw in expected_utc if not accepted(raw)] == []
+        assert [raw for raw in refused_utc if accepted(raw)] == []
+
     @pytest.mark.parametrize("duration", [15, 30, 45, 60])
     def test_supported_booking_durations_and_validation_guards(self, duration: int) -> None:
         validate_duration_and_buffer(duration_minutes=duration, buffer_minutes=10)
@@ -856,8 +986,6 @@ def test_far_past_recurrence_fast_forwards_without_losing_interval_alignment(rul
     assert found
     assert all(window <= begin < window + timedelta(days=14) for begin, _ in found)
     # The original local time survives historical timezone offsets and DST.
-    from zoneinfo import ZoneInfo
-
     anchor = start.astimezone(ZoneInfo("Europe/Paris"))
     assert all(
         begin.astimezone(ZoneInfo("Europe/Paris")).time() == anchor.time() for begin, _ in found
@@ -891,6 +1019,95 @@ def test_rrule_count_keeps_historical_count_and_bounds_candidate_evaluations():
                 + ",".join(str(day) for day in range(1, 32)),
                 **kwargs,
             )
+
+
+@pytest.mark.parametrize("interval", [1, 2, 3, 7, 10, 14])
+@pytest.mark.parametrize("byday", [(), ("MO",), ("TU",), ("MO", "WE", "SU")])
+@pytest.mark.parametrize("count", [1, 8, 287, 366])
+def test_counted_daily_expansion_matches_a_full_replay(interval, byday, count):
+    zone = ZoneInfo("Europe/Paris")
+    anchor = datetime(2021, 7, 5, 10, tzinfo=zone)  # Monday
+    duration = timedelta(hours=30)
+    codes = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+    replayed = []
+    # A weekday that matches at all recurs within 7 steps, so this reaches every COUNT.
+    for step in range(7 * count):
+        begin = anchor + timedelta(days=step * interval)
+        if len(replayed) < count and (not byday or codes[begin.weekday()] in byday):
+            replayed.append((begin.astimezone(UTC), begin.astimezone(UTC) + duration))
+
+    rule = f"FREQ=DAILY;INTERVAL={interval};COUNT={count}"
+    if byday:
+        rule += f";BYDAY={','.join(byday)}"
+    probes = [anchor + timedelta(days=days) for days in (0, 9, 400, 1999, 2002, 2555)]
+    probes += [begin for begin, _ in replayed[-1:]]
+    for probe in probes:
+        window_start = probe.astimezone(UTC) - timedelta(days=1)
+        window_end = window_start + timedelta(days=16)
+        assert expand_event_occurrences(
+            starts_at=anchor,
+            ends_at=anchor.astimezone(UTC) + duration,
+            rrule=rule,
+            timezone="Europe/Paris",
+            window_start=window_start,
+            window_end=window_end,
+            fail_on_truncation=True,
+        ) == [(s, e) for s, e in replayed if s < window_end and e > window_start]
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "FREQ=DAILY;INTERVAL=7;BYDAY=TU",
+        "FREQ=DAILY;INTERVAL=7;BYDAY=TU;COUNT=366",
+        "FREQ=MONTHLY;INTERVAL=12;BYMONTHDAY=30",
+        "FREQ=MONTHLY;INTERVAL=12;BYMONTHDAY=30;COUNT=366",
+    ],
+)
+def test_rule_that_never_matches_is_empty_rather_than_truncated(rule):
+    start = datetime(2021, 2, 15, 10, tzinfo=UTC)  # Monday in February
+    assert (
+        expand_event_occurrences(
+            starts_at=start,
+            ends_at=start + timedelta(hours=1),
+            rrule=rule,
+            window_start=datetime(2026, 12, 27, tzinfo=UTC),
+            window_end=datetime(2027, 3, 27, tzinfo=UTC),
+            fail_on_truncation=True,
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("bound", "rule"),
+    [
+        ("MAX_RRULE_ITERATIONS", "FREQ=DAILY"),
+        ("MAX_RRULE_ITERATIONS", "FREQ=WEEKLY;BYDAY=MO"),
+        ("MAX_RRULE_ITERATIONS", "FREQ=MONTHLY"),
+        ("MAX_OCCURRENCE_EXPANSIONS", "FREQ=DAILY"),
+    ],
+)
+def test_expansion_bound_is_partial_by_default_and_raises_on_request(rule, bound):
+    from apps.calendar import ics
+
+    start = datetime(2026, 6, 1, 10, tzinfo=UTC)
+    kwargs = dict(
+        starts_at=start,
+        ends_at=start + timedelta(hours=1),
+        rrule=rule,
+        window_start=start,
+        window_end=start + timedelta(days=120),
+    )
+    complete = expand_event_occurrences(**kwargs, fail_on_truncation=True)
+    with patch.object(ics, bound, 3):
+        assert expand_event_occurrences(**kwargs) == complete[:3]
+        with pytest.raises(RecurrenceTruncationError):
+            expand_event_occurrences(**kwargs, fail_on_truncation=True)
+    # A bound that is exactly sufficient hides nothing.
+    if bound == "MAX_OCCURRENCE_EXPANSIONS":
+        with patch.object(ics, bound, len(complete)):
+            assert expand_event_occurrences(**kwargs, fail_on_truncation=True) == complete
 
 
 def test_host_busy_expansion_deadline_fails_closed(monkeypatch):
