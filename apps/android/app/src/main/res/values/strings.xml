@@ -459,6 +459,17 @@
     <string name="safety_not_found">This item is no longer available.</string>
     <string name="safety_conflict">This request conflicts with an earlier action. Close this window and check your account.</string>
     <string name="safety_try_again">We could not confirm the result. Try again to check the same request.</string>
+    <string name="safety_block_user">Block user</string>
+    <string name="safety_block_explanation">You will no longer see this person’s messages in this workspace. They are not told. You can unblock them at any time from the You tab.</string>
+    <string name="safety_blocked_users">Blocked users</string>
+    <string name="safety_blocked_explanation">You do not see messages from these people in this workspace.</string>
+    <string name="safety_blocked_loading">Loading blocked users…</string>
+    <string name="safety_blocked_load_error">The full list could not be loaded. People you already blocked stay hidden.</string>
+    <string name="safety_blocked_empty">You have not blocked anyone.</string>
+    <string name="safety_blocked_unnamed">Blocked member</string>
+    <string name="safety_blocked_since">Blocked %1$s</string>
+    <string name="safety_unblock">Unblock</string>
+    <string name="safety_unblock_named">Unblock %1$s</string>
 
     <!-- Notifications inbox -->
     <string name="notifications_title">Notifications</string>

@@ -16,6 +16,7 @@ import {
   type EspaceStoreLike,
 } from './liveViewModel'
 import { createEspaceStore } from './matrix/store'
+import { useBlockedMembers } from './useBlockedMembers'
 import { useForegroundPresence } from './useForegroundPresence'
 import { useMicActivity } from './useMicActivity'
 import { useStoreSlice } from './useStoreSlice'
@@ -212,6 +213,15 @@ export function useEspaceRuntime({
 
   const snapshot = useSyncExternalStore(activeStore.subscribe, activeStore.getSnapshot)
   useTabTitle(snapshot.rooms)
+  // An injected store has its own people, whom this member's list says nothing of.
+  useBlockedMembers({
+    store: activeStore,
+    snapshot,
+    organisationId,
+    channelId: activeChannelId,
+    userId: injectedStore === undefined ? session?.userId : undefined,
+    lifetime: authLifetime,
+  })
 
   // The store asks the directory; the view only says which channels it shows.
   const readyChannels = readyChannelIds(workspace).join(' ')

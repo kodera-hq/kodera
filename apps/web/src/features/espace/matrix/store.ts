@@ -66,6 +66,10 @@ import { channelRoomAlias, isChannelId, serverNameOf } from '../homeserver'
 import { isNamedProfile, safeDisplayName } from '../memberName'
 import { isMatrixUserId } from '../roomInvitations'
 import {
+  filterBlockedTimelineEvents,
+  isBlockedSender,
+} from '../../workspace/moderation/userBlocksApi'
+import {
   directMap,
   directPeople,
   directRooms,
@@ -81,6 +85,7 @@ import {
   occupancyOf,
   threadView,
   roomViews,
+  withoutReplyFallback,
   type MessageView,
   type Occupancy,
   type TimelineEvent,
@@ -310,7 +315,38 @@ export interface WorkspaceRuntimeContext {
   readonly confidentialChannelIds?: ReadonlySet<string> | undefined
   readonly archivedChannelIds?: ReadonlySet<string> | undefined
   readonly membershipActive?: boolean | undefined
+  /** The people the member blocked, given whole each time; absent leaves them as they are. */
+  readonly blocked?: BlockedSenders | undefined
 }
+
+/** Who the member blocked: by Matrix account, or by the membership known to be behind one. */
+export interface BlockedSenders {
+  readonly matrixIds: ReadonlySet<string>
+  readonly membershipIds: ReadonlySet<string>
+  readonly senderToMembership: ReadonlyMap<string, string>
+}
+
+const NOBODY_BLOCKED: BlockedSenders = {
+  matrixIds: new Set(),
+  membershipIds: new Set(),
+  senderToMembership: new Map(),
+}
+
+/** The member's own messages are never hidden, whatever the list says. */
+const blockedOthers = (blocked: BlockedSenders, me: string): BlockedSenders => ({
+  matrixIds: new Set([...blocked.matrixIds].filter((sender) => sender !== me)),
+  membershipIds: blocked.membershipIds,
+  senderToMembership: new Map([...blocked.senderToMembership].filter(([sender]) => sender !== me)),
+})
+
+const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
+  a.size === b.size && [...a].every((value) => b.has(value))
+
+const sameBlocked = (a: BlockedSenders, b: BlockedSenders) =>
+  sameSet(a.matrixIds, b.matrixIds) &&
+  sameSet(a.membershipIds, b.membershipIds) &&
+  a.senderToMembership.size === b.senderToMembership.size &&
+  [...a.senderToMembership].every(([sender, id]) => b.senderToMembership.get(sender) === id)
 
 interface InternalOutboxEntry {
   readonly clientTxnId: string
@@ -554,6 +590,9 @@ export class EspaceStore {
   readonly #timelines = new Map<string, readonly MessageView[]>()
   /** What this device kept of each room, shown until the room's first sync replaces it. */
   readonly #cached = new Map<string, readonly MessageView[]>()
+  /** Each kept timeline without the blocked people, while the blocked stay the same. */
+  #cachedShown = new WeakMap<readonly MessageView[], readonly MessageView[]>()
+  #blocked: BlockedSenders = NOBODY_BLOCKED
   readonly #cachedBoundaries = new Map<string, VerifiedPlaintextBoundary>()
   #hydratedSidebarRooms: readonly RoomSummary[] = []
   readonly #cache: TimelineCache | undefined
@@ -709,6 +748,9 @@ export class EspaceStore {
     this.#refreshToken = session.refreshToken
     this.#refresh = session.refresh
     this.#me = session.userId
+    // A session given no list starts from nobody, never from the list of another session.
+    if (options.blocked === undefined) this.#blocked = NOBODY_BLOCKED
+    else this.#blocked = blockedOthers(options.blocked, this.#me)
     const server = session.userId.slice(session.userId.indexOf(':') + 1)
     this.#services = new Set(SERVICE_LOCALPARTS.map((localpart) => `@${localpart}:${server}`))
     // Fence the actual transport, inside refresh retries and after any SDK await/scheduler.
@@ -1240,6 +1282,7 @@ export class EspaceStore {
           .finally(() => this.#typingCleanup.delete(roomId))
       }
     }
+    this.#forgetBlocked()
     this.#stopped = true
     // While starting, the end of the start halts; a start that failed has no sync to stop.
     if (this.#starting === null || this.#started) this.#halt()
@@ -1340,7 +1383,191 @@ export class EspaceStore {
     if (shouldSchedule && this.#outbox.size > 0) {
       this.#schedule()
     }
+    if (context.blocked !== undefined) this.#setBlocked(context.blocked)
   }
+
+  /** Hides the blocked people's messages at once, and brings back those of the unblocked. */
+  #setBlocked(given: BlockedSenders): void {
+    const blocked = blockedOthers(given, this.#me)
+    if (this.#stopped || sameBlocked(this.#blocked, blocked)) return
+    this.#blocked = blocked
+    this.#cachedShown = new WeakMap()
+    for (const roomId of this.#timelines.keys()) this.#dirty.add(roomId)
+    // The snapshot is the token for the getters: a new one makes the screens read again, also
+    // where only what this device kept is shown.
+    this.#snapshot = { ...this.#snapshot }
+    this.#schedule()
+  }
+
+  /**
+   * Drops the block list with the session it belongs to. All the store still holds in memory loses
+   * the blocked people first: the list may be newer than the last rebuild, and a stopped store
+   * rebuilds nothing.
+   */
+  #forgetBlocked(): void {
+    if (this.#blocked === NOBODY_BLOCKED) return
+    for (const roomId of this.#cached.keys())
+      this.#cached.set(roomId, this.#cachedTimeline(roomId) ?? NONE)
+    for (const [roomId, events] of this.#eventsByRoom) {
+      const shown = this.#withoutBlocked(events)
+      if (shown === events) continue
+      this.#eventsByRoom.set(roomId, [...shown])
+      this.#draw(roomId, shown)
+    }
+    const invites = this.#snapshot.invites.filter((invite) => !this.#isBlockedInvite(invite))
+    if (invites.length !== this.#snapshot.invites.length)
+      this.#snapshot = { ...this.#snapshot, invites }
+    // Read last: a stopped store keeps giving this list.
+    this.getDirects()
+    this.#blocked = NOBODY_BLOCKED
+    this.#cachedShown = new WeakMap()
+  }
+
+  /** A blocked person's invitation to talk; one to a room of several people is not theirs alone. */
+  #isBlockedInvite({ direct, inviter }: InviteView): boolean {
+    return direct === true && inviter !== null && this.#isBlocked(inviter)
+  }
+
+  /**
+   * Sets a room's timeline and all its threads from the events the member may see, in one pass
+   * (`roomViews`), and gives the timeline.
+   */
+  #draw(roomId: string, shown: readonly TimelineEvent[]): readonly MessageView[] {
+    const { timeline: next, threads: repliesByRoot } = roomViews(shown, this.#me)
+    const timeline = reuse(this.#timelines.get(roomId), next, (m) => m.key)
+    this.#timelines.set(roomId, timeline)
+    const prevThreads = this.#threads.get(roomId)
+    const nextThreads = new Map<string, readonly MessageView[]>()
+    for (const msg of next) {
+      const replies = repliesByRoot.get(msg.eventId) ?? []
+      if (replies.length > 0 || prevThreads?.has(msg.eventId)) {
+        nextThreads.set(
+          msg.eventId,
+          reuse(prevThreads?.get(msg.eventId), replies, (m) => m.key)
+        )
+      }
+    }
+    this.#threads.set(roomId, nextThreads)
+    return timeline
+  }
+
+  #isBlocked(sender: string): boolean {
+    const { matrixIds, membershipIds, senderToMembership } = this.#blocked
+    return isBlockedSender(sender, matrixIds, membershipIds, senderToMembership)
+  }
+
+  #withoutBlocked(events: readonly TimelineEvent[]): readonly TimelineEvent[] {
+    const { matrixIds, membershipIds, senderToMembership } = this.#blocked
+    return filterBlockedTimelineEvents(events, matrixIds, membershipIds, senderToMembership)
+  }
+
+  #hasBlockedMembers(): boolean {
+    return this.#blocked.matrixIds.size > 0 || this.#blocked.membershipIds.size > 0
+  }
+
+  /**
+   * Sanitizes one cached message view before first sync when any member is blocked: cached replies
+   * drop any legacy reply-fallback quote, aggregate reactions are withheld until live sync carries
+   * per-sender attribution, and poll votes / mentions exclude blocked senders.
+   */
+  #sanitizeCachedMessage(message: MessageView): MessageView {
+    const body = message.replyTo !== null ? withoutReplyFallback(message.body) : message.body
+    const attachment =
+      message.replyTo !== null && message.attachment !== undefined
+        ? { ...message.attachment, name: withoutReplyFallback(message.attachment.name) }
+        : message.attachment
+    let pollResponses: Readonly<Record<string, readonly number[]>> | undefined =
+      message.pollResponses
+    let pollResponsesChanged = false
+    if (pollResponses !== undefined) {
+      if (this.#blocked.membershipIds.size > 0) {
+        pollResponses = undefined
+        pollResponsesChanged = true
+      } else {
+        const entries = Object.entries(pollResponses)
+        const keptEntries = entries.filter(([voter]) => !this.#isBlocked(voter))
+        if (keptEntries.length !== entries.length) {
+          pollResponses = keptEntries.length > 0 ? Object.fromEntries(keptEntries) : undefined
+          pollResponsesChanged = true
+        }
+      }
+    }
+    const mentionPills =
+      message.mentionPills !== undefined
+        ? message.mentionPills.filter((pill) => !this.#isBlocked(pill.userId))
+        : undefined
+    const mentionPillsChanged =
+      mentionPills !== undefined && mentionPills.length !== message.mentionPills!.length
+    const mentionedUsers =
+      message.mentionedUsers !== undefined
+        ? message.mentionedUsers.filter((id) => !this.#isBlocked(id))
+        : undefined
+    const mentionedUsersChanged =
+      mentionedUsers !== undefined && mentionedUsers.length !== message.mentionedUsers!.length
+    const reactionsChanged = message.reactions.length > 0
+    const bodyChanged = body !== message.body
+    const attachmentChanged =
+      attachment !== message.attachment && attachment?.name !== message.attachment?.name
+    if (
+      !bodyChanged &&
+      !attachmentChanged &&
+      !reactionsChanged &&
+      !pollResponsesChanged &&
+      !mentionPillsChanged &&
+      !mentionedUsersChanged
+    ) {
+      return message
+    }
+    const next: MessageView = {
+      ...message,
+      body,
+      reactions: reactionsChanged ? [] : message.reactions,
+    }
+    if (attachmentChanged && attachment !== undefined) next.attachment = attachment
+    if (pollResponsesChanged) {
+      if (pollResponses === undefined) delete next.pollResponses
+      else next.pollResponses = pollResponses
+    }
+    if (mentionPillsChanged) {
+      if (mentionPills!.length === 0) delete next.mentionPills
+      else next.mentionPills = mentionPills
+    }
+    if (mentionedUsersChanged) {
+      if (mentionedUsers!.length === 0) delete next.mentionedUsers
+      else next.mentionedUsers = mentionedUsers
+    }
+    return next
+  }
+
+  /** What this device kept of a room, without the blocked people or their cached traces. */
+  #cachedTimeline(roomId: string): readonly MessageView[] | undefined {
+    const kept = this.#cached.get(roomId)
+    if (kept === undefined) return undefined
+    const known = this.#cachedShown.get(kept)
+    if (known !== undefined) return known
+    if (!this.#hasBlockedMembers()) {
+      this.#cachedShown.set(kept, kept)
+      return kept
+    }
+    let changed = false
+    const shown: MessageView[] = []
+    for (const message of kept) {
+      if (this.#isBlocked(message.sender)) {
+        changed = true
+        continue
+      }
+      const sanitized = this.#sanitizeCachedMessage(message)
+      if (sanitized !== message) changed = true
+      shown.push(sanitized)
+    }
+    const result = changed ? shown : kept
+    this.#cachedShown.set(kept, result)
+    return result
+  }
+
+  /** Everyone who wrote in the room's loaded events, the blocked included. */
+  getSenders = (roomId: string): ReadonlySet<string> =>
+    new Set((this.#eventsByRoom.get(roomId) ?? []).map((event) => event.sender))
 
   /** One room's messages, oldest first; the same array until one of them changes. */
   getTimeline = (roomId: string): readonly MessageView[] => {
@@ -1353,12 +1580,12 @@ export class EspaceStore {
     }
     const boundary = this.getRoomBoundary(roomId)
     if (permitsPlaintext(boundary)) {
-      return this.#timelines.get(roomId) ?? this.#cached.get(roomId) ?? NONE
+      return this.#timelines.get(roomId) ?? this.#cachedTimeline(roomId) ?? NONE
     }
     if (boundary === 'unknown') {
       const attested = this.#cachedBoundaries.get(roomId)
       if (attested === 'ordinary' || attested === 'community') {
-        return this.#cached.get(roomId) ?? NONE
+        return this.#cachedTimeline(roomId) ?? NONE
       }
     }
     return NONE
@@ -1481,7 +1708,7 @@ export class EspaceStore {
     if (cached !== undefined) return cached
     const events = this.#eventsByRoom.get(roomId)
     if (events === undefined) return NONE
-    const computed = threadView(events, rootEventId, this.#me)
+    const computed = threadView(this.#withoutBlocked(events), rootEventId, this.#me)
     if (computed.length === 0) return NONE
     let map = byRoom
     if (map === undefined) {
@@ -1520,6 +1747,8 @@ export class EspaceStore {
   }
 
   #rebuild(): void {
+    // The block list went with the session: a rebuild would bring back everyone it hid.
+    if (this.#stopped) return
     const all = this.#client.getRooms().filter((room) => !room.isSpaceRoom())
     // getSnapshot is also the subscription token for the timeline and thread getters.
     // A room's messages can change without changing its sidebar summary: publishing only
@@ -1594,10 +1823,10 @@ export class EspaceStore {
       const events = this.#events(room)
       this.#eventsByRoom.set(roomId, events)
       this.#histories.set(roomId, this.#historyOf(room))
-      // One pass over the room for its timeline and all its threads (`roomViews`).
-      const { timeline: next, threads: repliesByRoot } = roomViews(events, this.#me)
-      const timeline = reuse(this.#timelines.get(roomId), next, (m) => m.key)
-      this.#timelines.set(roomId, timeline)
+      // The blocked people are left out of the views, hence of what the device keeps of them.
+      // `#eventsByRoom` still holds everyone's raw events, in memory: `getSenders` reads them, and
+      // an unblock shows them again.
+      const timeline = this.#draw(roomId, this.#withoutBlocked(events))
       this.#cached.delete(roomId)
       this.#cachedBoundaries.set(roomId, boundary)
       this.#cache?.save(roomId, timeline)
@@ -1605,18 +1834,6 @@ export class EspaceStore {
       const pins = pinnedOf(room.currentState.getStateEvents(PINNED_EVENTS, '')?.getContent())
       const knownPins = this.#pins.get(roomId)
       this.#pins.set(roomId, knownPins !== undefined && sameIds(knownPins, pins) ? knownPins : pins)
-      const prevThreads = this.#threads.get(roomId)
-      const nextThreads = new Map<string, readonly MessageView[]>()
-      for (const msg of next) {
-        const replies = repliesByRoot.get(msg.eventId) ?? []
-        if (replies.length > 0 || prevThreads?.has(msg.eventId)) {
-          nextThreads.set(
-            msg.eventId,
-            reuse(prevThreads?.get(msg.eventId), replies, (m) => m.key)
-          )
-        }
-      }
-      this.#threads.set(roomId, nextThreads)
     }
     this.#dirty.clear()
     // Summaries are cheap; unread counts arrive with every sync, so all are recomputed and the
@@ -1636,16 +1853,18 @@ export class EspaceStore {
               !this.#isRoomMarkedConfidential(r.roomId)
           )
         : reuse(this.#snapshot.rooms, joinedSummaries, (r) => r.roomId)
+    const received = all
+      .filter((room) => room.getMyMembership() === 'invite')
+      .map((room) => ({
+        roomId: room.roomId,
+        name: room.name,
+        inviter: room.currentState.getMember(this.#me)?.events.member?.getSender() ?? null,
+        direct: this.#isDirectInvite(room),
+      }))
+    // A blocked person's invitation to talk is not shown, but it stands: an unblock shows it again.
     const invites = reuse(
       this.#snapshot.invites,
-      all
-        .filter((room) => room.getMyMembership() === 'invite')
-        .map((room) => ({
-          roomId: room.roomId,
-          name: room.name,
-          inviter: room.currentState.getMember(this.#me)?.events.member?.getSender() ?? null,
-          direct: this.#isDirectInvite(room),
-        })),
+      received.filter((invite) => !this.#isBlockedInvite(invite)),
       (r) => r.roomId
     )
     for (const room of rooms) {
@@ -1654,11 +1873,11 @@ export class EspaceStore {
       this.#clearJoinTimer(room.roomId)
       if (this.#joins.delete(room.roomId)) this.#joinsChanged = true
     }
-    const currentInviteIds = new Set(invites.map((invite) => invite.roomId))
+    const currentInviteIds = new Set(received.map((invite) => invite.roomId))
     for (const seenId of this.#seenInvites) {
       if (!currentInviteIds.has(seenId)) this.#seenInvites.delete(seenId)
     }
-    for (const invite of invites) {
+    for (const invite of received) {
       if (!this.#seenInvites.has(invite.roomId)) {
         this.#seenInvites.add(invite.roomId)
         this.#joinSettled.delete(invite.roomId)
@@ -1675,7 +1894,7 @@ export class EspaceStore {
       this.#loadOwnProfileIfMissing()
       this.#ensureMentionRules()
       this.#syncWantedJoins(rooms)
-      this.#recheck(rooms, invites)
+      this.#recheck(rooms, received)
       if (this.#liveSyncEpoch > 0) {
         this.#scheduleSidebarVaultSave(rooms)
         void this.#replayOutbox()
@@ -3418,7 +3637,9 @@ export class EspaceStore {
    */
   getDirects = (): readonly DirectSummary[] => {
     const snapshot = this.#snapshot
-    if (this.#directs?.snapshot === snapshot) return this.#directs.list
+    // A stopped store has forgotten the blocked people; the list it last gave still leaves them out.
+    if (this.#directs !== null && (this.#stopped || this.#directs.snapshot === snapshot))
+      return this.#directs.list
     const rooms = directRooms(
       directMap(this.#client.getAccountData(EventType.Direct)?.getContent())
     )
@@ -3433,7 +3654,8 @@ export class EspaceStore {
         roomId,
         userIds,
         name: names.join(', '),
-        unread: summary.unread,
+        // Nothing of a blocked person's is left to read in a conversation held with them alone.
+        unread: userIds.length === 1 && this.#isBlocked(userIds[0]!) ? 0 : summary.unread,
         ...(avatarMxc === undefined ? {} : { avatarMxc }),
       })
     }

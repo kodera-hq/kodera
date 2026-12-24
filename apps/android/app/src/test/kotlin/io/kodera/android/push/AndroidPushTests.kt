@@ -543,6 +543,7 @@ class AndroidPushTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = SessionStorage.sessionDirectory(root),
             voiceMediaEngine = voiceMedia,
@@ -932,6 +933,7 @@ class AndroidPushTests {
                 fetchMember = {
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId ->
                     WorkspaceOutcome.Loaded(
                         WorkspaceSnapshot(
@@ -1012,6 +1014,7 @@ class AndroidPushTests {
             fetchMember = {
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 WorkspaceOutcome.Loaded(
                     WorkspaceSnapshot(
@@ -1115,6 +1118,7 @@ class AndroidPushTests {
             fetchMember = {
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity, orgBeta)))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 WorkspaceOutcome.Loaded(
                     WorkspaceSnapshot(
@@ -1217,6 +1221,7 @@ class AndroidPushTests {
                 fetchMember = {
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId ->
                     WorkspaceOutcome.Loaded(
                         WorkspaceSnapshot(
@@ -1324,6 +1329,7 @@ class AndroidPushTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 WorkspaceOutcome.Loaded(
                     WorkspaceSnapshot(
@@ -1415,6 +1421,7 @@ class AndroidPushTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 WorkspaceOutcome.Loaded(
                     WorkspaceSnapshot(
@@ -1563,6 +1570,7 @@ class AndroidPushTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgOnB) else listOf(orgOnA)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 WorkspaceOutcome.Loaded(
                     WorkspaceSnapshot(
@@ -1781,6 +1789,7 @@ class AndroidPushTests {
             fetchMember = {
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 WorkspaceOutcome.Loaded(
                     WorkspaceSnapshot(
@@ -1906,6 +1915,7 @@ class AndroidPushTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 WorkspaceOutcome.Loaded(
                     WorkspaceSnapshot(
@@ -2049,6 +2059,7 @@ class AndroidPushTests {
             fetchMember = {
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 WorkspaceOutcome.Loaded(
                     WorkspaceSnapshot(
@@ -2165,6 +2176,7 @@ class AndroidPushTests {
             fetchMember = {
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "Member", listOf(orgCommunity)))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 WorkspaceOutcome.Loaded(
                     WorkspaceSnapshot(

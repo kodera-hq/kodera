@@ -28,10 +28,12 @@ import io.kodera.android.client.MatrixTimelineMessage
 import io.kodera.android.client.SafetyFailure
 import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.domain.ReactionKeyValidator
+import io.kodera.android.session.BlockMemberAction
 import io.kodera.android.ui.kit.KIconName
 import io.kodera.android.ui.kit.KListDivider
 import io.kodera.android.ui.kit.KListGroup
 import io.kodera.android.ui.kit.KSettingsRow
+import io.kodera.android.ui.kit.KSettingsRowRole
 import io.kodera.android.ui.kit.KSheet
 import io.kodera.android.ui.kit.kHitTarget
 import io.kodera.android.ui.theme.LocalKoderaPalette
@@ -49,6 +51,8 @@ internal fun MessageActionSheet(
     onDismiss: () -> Unit,
     // Supplied only when the host has verified the target Core membership and bound it to this event.
     onReport: ReportMessageSubmission? = LocalSafetyReportActions.current?.submission?.invoke(message),
+    // Same rule as reporting: null unless the sender is a verified member of this organisation.
+    onBlock: BlockMemberAction? = LocalSafetyReportActions.current?.block?.invoke(message),
 ) {
     val safetyReportActions = LocalSafetyReportActions.current
     var reportOpen by rememberSaveable(message.key) { mutableStateOf(false) }
@@ -58,6 +62,15 @@ internal fun MessageActionSheet(
         ReportMessageSheet(onDismissRequest = onDismiss, onSubmit = activeReportSubmission ?: { _, _, completion ->
             completion(SafetyOutcome.Refused(SafetyFailure.Forbidden))
         })
+        return
+    }
+    var blockOpen by rememberSaveable(message.key) { mutableStateOf(false) }
+    // Only the current action is ever used: one kept from before could belong to a list that is gone.
+    LaunchedEffect(onBlock == null) {
+        if (onBlock == null) blockOpen = false
+    }
+    if (blockOpen && onBlock != null) {
+        BlockMemberSheet(onBlock, onDismissRequest = onDismiss)
         return
     }
     LaunchedEffect(safetyReportActions, message.key, message.eventId, message.sender) {
@@ -113,6 +126,11 @@ internal fun MessageActionSheet(
                     activeReportSubmission = onReport
                     reportOpen = true
                 })
+            }
+            if (onBlock != null && !onBlock.isBlocked) {
+                KListDivider()
+                KSettingsRow(stringResource(R.string.safety_block_user), role = KSettingsRowRole.Destructive,
+                    onClick = { blockOpen = true })
             }
         }
     }

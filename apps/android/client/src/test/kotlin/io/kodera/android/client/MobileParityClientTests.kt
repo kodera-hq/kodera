@@ -389,7 +389,7 @@ class MobileParityClientTests {
                                                         {"type":"m.room.member","state_key":"@alice:acme.kodera.test","content":{"membership":"join","displayname":"Alice Dupont"}}
                                                     ]},
                                                     "timeline":{"events":[
-                                                        {"type":"m.room.message","event_id":"${'$'}ev1","sender":"@alice:acme.kodera.test","origin_server_ts":1700000000000,"content":{"msgtype":"m.text","body":"Bonjour!"}}
+                                                        {"type":"m.room.message","event_id":"${'$'}ev1","sender":"@alice:acme.kodera.test","origin_server_ts":1700000000000,"content":{"msgtype":"m.text","body":"> <@eve:acme.kodera.test> Quoted words\n> and more\n\nBonjour!","m.relates_to":{"m.in_reply_to":{"event_id":"${'$'}ev0"}}}}
                                                     ]},
                                                     "unread_notifications":{"notification_count":3}
                                                 },
@@ -523,6 +523,40 @@ class MobileParityClientTests {
                     val overview = client.syncDirectOverview(hsOrigin, matrixToken, "@me:acme.kodera.test")
                     assertEquals(2, roomBatchCalls)
                     assertEquals(totalRooms, overview.joinedDirects.size)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun syncDirectOverviewNamesWhoWroteThePreviewAndLeavesOutTheWordsTheyQuote() {
+        // The group's `m.direct` entry knows only Bob; Eve wrote its last message.
+        fun room(event: String) = """{"state":{"events":[]},"timeline":{"events":[$event]}}"""
+        val byEve = """{"type":"m.room.message","event_id":"${'$'}e1","sender":"@eve:acme.kodera.test","origin_server_ts":2,"content":{"msgtype":"m.text","body":"Hello all"}}"""
+        val editedText = "* > <@eve:acme.kodera.test> Quoted words\\n\\nCorrected"
+        val editedReply = """{"type":"m.room.message","event_id":"${'$'}e2","sender":"@bob:acme.kodera.test","origin_server_ts":1,"content":{"msgtype":"m.text","body":"$editedText","m.new_content":{"msgtype":"m.text","body":"$editedText"},"m.relates_to":{"rel_type":"m.replace","event_id":"${'$'}e0"}}}"""
+        WireFixture { WireReply(200, "{}".toByteArray(), jsonHeaders) }.use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val stub = MatrixHttpStub { req ->
+                    val decoded = java.net.URLDecoder.decode(req.url, "UTF-8")
+                    val rooms = if (decoded.contains("\"rooms\":[")) {
+                        """"rooms":{"join":{"!group:acme.kodera.test":${room(byEve)},"!edited:acme.kodera.test":${room(editedReply)},"!empty:acme.kodera.test":${room("")}}}"""
+                    } else {
+                        """"account_data":{"events":[{"type":"m.direct","content":{"@bob:acme.kodera.test":["!group:acme.kodera.test","!edited:acme.kodera.test","!empty:acme.kodera.test"]}}]}"""
+                    }
+                    MatrixHttpReply(200, """{"next_batch":"s1",$rooms}""".toByteArray())
+                }
+                MatrixRoomClient(requester, LoopbackPolicy.REFUSE, httpStub = stub).use { client ->
+                    val directs = client.syncDirectOverview(hsOrigin, matrixToken, "@me:acme.kodera.test")
+                        .joinedDirects.associateBy { it.roomId }
+                    val group = directs.getValue("!group:acme.kodera.test")
+                    assertEquals(listOf("@bob:acme.kodera.test"), group.userIds)
+                    assertEquals("Hello all", group.lastPreview)
+                    assertEquals("@eve:acme.kodera.test", group.lastPreviewSender)
+                    val edited = directs.getValue("!edited:acme.kodera.test")
+                    assertEquals("Corrected", edited.lastPreview)
+                    assertEquals("@bob:acme.kodera.test", edited.lastPreviewSender)
+                    assertNull(directs.getValue("!empty:acme.kodera.test").lastPreviewSender)
                 }
             }
         }

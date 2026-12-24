@@ -20,6 +20,8 @@ data class MatrixReactionSummary(
     val count: Int,
     val isSelectedByMe: Boolean,
     val myReactionEventId: String?,
+    /** Everyone counted in [count], so that a reader can leave some of them out. */
+    val senders: Set<String> = emptySet(),
 )
 
 data class MatrixTimelineMessage(
@@ -295,7 +297,9 @@ class MatrixTimelineReducer(ownUserId: String) {
             ) {
                 return
             }
-            val candidate = stripEditPrefix(event.newContentBody ?: event.body ?: "")
+            val edited = stripEditPrefix(event.newContentBody ?: event.body ?: "")
+            // An edit does not repeat the reply relation: the message it replaces has it.
+            val candidate = if (target.replyToEventId != null) stripReplyFallback(edited) else edited
             val history = editsByTargetEventId.getOrPut(targetEventId) { ArrayList() }
             history.add(EditRecord(event.eventId, candidate, event.originServerTs))
             targetEventIdByEditEventId[event.eventId] = targetEventId
@@ -494,6 +498,7 @@ class MatrixTimelineReducer(ownUserId: String) {
                 count = senders.size,
                 isSelectedByMe = senders.contains(ownUserId),
                 myReactionEventId = ownReactionByKey[key],
+                senders = senders.toSet(),
             )
         }
     }
@@ -544,9 +549,30 @@ class MatrixTimelineReducer(ownUserId: String) {
             return text
         }
 
+        /**
+         * How a reply names the person it quotes: `> <@user:server> …`, or `> * <@user:server> …` for an emote,
+         * after a `* ` when it is the text of an edit.
+         */
+        private val QUOTED_SENDER = Regex("^(?:\\* )?> (?:\\* )?<@[^>\\s]+>")
+
+        /** What [event] itself says, without the words of the message it answers. */
+        internal fun previewBody(event: MatrixRawTimelineEvent): String? {
+            val edited = if (event.relationType == "m.replace") {
+                event.newContentBody ?: event.body?.let(::stripEditPrefix)
+            } else {
+                event.body
+            }
+            val raw = edited ?: return null
+            // An edited reply may repeat the quote without repeating the reply relation.
+            val quotes = event.replyToEventId != null || QUOTED_SENDER.containsMatchIn(raw)
+            return if (quotes) stripReplyFallback(raw) else raw
+        }
+
+        /** The text of a reply without the quote it starts with, `> …` or, in an edit, `* > …`. For replies only. */
         private fun stripReplyFallback(raw: String): String {
-            if (!raw.startsWith("> ")) return raw
-            val lines = raw.split('\n')
+            val quoted = if (raw.startsWith("* > ")) stripEditPrefix(raw) else raw
+            if (!quoted.startsWith("> ")) return raw
+            val lines = quoted.split('\n')
             var idx = 0
             while (idx < lines.size && lines[idx].startsWith(">")) idx++
             if (idx < lines.size && lines[idx].isEmpty()) idx++

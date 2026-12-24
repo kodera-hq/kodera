@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Block a member from the actions of one of their channel messages, and see or unblock the people you blocked from the You tab. Their messages, reactions, direct message previews and invitations are hidden at once in that workspace, and come back when you unblock them.
 - Decode and display due personal reminder notifications (`Notification.kind = "reminder"`, emitted by the server's personal-reminder dispatcher) in the notifications inbox with localized English and French copy while preserving forward-compatible skipping of unknown kinds.
 - Add Multi-Spaces with a per-issuer Android Keystore-sealed OIDC account store (canonical-issuer AEAD AAD binding, atomic owner-only writes, one-time idempotent migration from single-issuer storage, and verified backup/transfer exclusions), deterministic Community-first Space Rail and compact workspace switcher, shared-realm and dedicated-realm hot-switching with inline re-auth, active-space-only sync, active-call leave guard before switching, scoped per-workspace sign-out preserving sibling spaces, and adaptive tablet 2-pane (`600dp`) / 3-pane (`840dp`) split-view layouts via Compose `BoxWithConstraints`.
 - Add Camera V1 in ordinary voice channels with opt-in local camera publishing (front/back switch, always starting off and never carried across channels), adaptive video stage grid and spotlight/pinning, pinch-to-zoom for received screen shares, Android Picture-in-Picture with mute/leave actions, background/Data Saver video pause, and Android 14+ runtime camera foreground-service gating.

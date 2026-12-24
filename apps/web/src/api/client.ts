@@ -336,6 +336,32 @@ export function enterpriseCoreApi() {
   return client
 }
 
+// Workspace user-block routes share the same session, problem handling and native transport while
+// `schema.d.ts` catches up with Core API 0.79.0.
+type BlocksResponse = { responses: { 200: { content: { 'application/json': unknown } } } }
+type BlocksPaths = Record<
+  `/organisations/{organisation_id}/workspace/blocks${'' | '/{membership_id}'}`,
+  {
+    get: BlocksResponse
+    post: BlocksResponse & { requestBody: { content: { 'application/json': unknown } } }
+    delete: { responses: { 204: { content?: never } } }
+  }
+>
+
+const blockClients = new Map<string, ReturnType<typeof createClient<BlocksPaths>>>()
+
+export function workspaceBlocksCoreApi() {
+  const baseUrl = coreApiUrl()
+  const bundled = typeof isDesktopBundledOrigin === 'function' && isDesktopBundledOrigin()
+  const key = baseUrl + (bundled ? '|desktop' : '|web')
+  const existing = blockClients.get(key)
+  if (existing !== undefined) return existing
+  const client = createClient<BlocksPaths>({ baseUrl, ...coreTransport(bundled) })
+  client.use(middleware)
+  blockClients.set(key, client)
+  return client
+}
+
 type OwnerClaimConsume = operations['consumeOwnerClaim']
 type OwnerClaimBody = OwnerClaimConsume['requestBody']['content']['application/json']
 type OwnerClaimKey = OwnerClaimConsume['parameters']['header']['Idempotency-Key']

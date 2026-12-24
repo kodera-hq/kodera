@@ -16,6 +16,10 @@ import org.junit.Test
 
 internal class ReportResolverFixture(
     manualReportMembershipId: ((organisationId: String, sender: String) -> String?)? = null,
+    /** What Core answers to every list of blocks, the first one at sign-in included. */
+    var listBlocksHandler: (String, String?) -> SafetyOutcome<BlockedMembersPage> = { _, _ ->
+        SafetyOutcome.Accepted(BlockedMembersPage(emptyList(), hasMore = false, nextCursor = null))
+    },
 ) {
     val workers = SafetyTaskQueue()
     val main = SafetyTaskQueue()
@@ -37,6 +41,12 @@ internal class ReportResolverFixture(
     var reportHandler: (ReportCall) -> SafetyOutcome<AbuseReportReceipt> = { call ->
         SafetyOutcome.Accepted(AbuseReportReceipt(RECEIPT_ID, call.membershipId, call.reason, AbuseReportStatus.Open))
     }
+
+    val listBlocksCalls = mutableListOf<Pair<String, String?>>()
+    val blockCalls = mutableListOf<Triple<String, String, String>>()
+    val unblockCalls = mutableListOf<Pair<String, String>>()
+    var blockHandler: (String) -> SafetyOutcome<BlockedMemberRecord> = { SafetyOutcome.Refused(SafetyFailure.Unavailable) }
+    var unblockHandler: (String) -> SafetyOutcome<Unit> = { SafetyOutcome.Accepted(Unit) }
 
     val roomEventsByChannel = linkedMapOf<String, List<MatrixRawTimelineEvent>>()
     val roomFailureByChannel = linkedMapOf<String, MatrixClientError?>()
@@ -133,6 +143,18 @@ internal class ReportResolverFixture(
         requestResolveSenders = { _, orgId, channelId, senders ->
             resolveCalls += Triple(orgId, channelId, senders.toList())
             resolveHandler(orgId, channelId, senders)
+        },
+        requestListBlocks = { _, orgId, cursor, _ ->
+            listBlocksCalls += orgId to cursor
+            listBlocksHandler(orgId, cursor)
+        },
+        requestBlock = { _, orgId, membershipId, key ->
+            blockCalls += Triple(orgId, membershipId, key)
+            blockHandler(membershipId)
+        },
+        requestUnblock = { _, orgId, membershipId ->
+            unblockCalls += orgId to membershipId
+            unblockHandler(membershipId)
         },
     )
 
@@ -869,6 +891,9 @@ class ReportSenderResolverSessionTests {
             requestResolveSenders = { _, _, _, senders ->
                 prodResolveCalls += senders.toList()
                 SafetyOutcome.Accepted(mapOf(ReportResolverFixture.ALICE to ReportResolverFixture.ALICE_MEMBERSHIP))
+            },
+            requestListBlocks = { _, _, _, _ ->
+                SafetyOutcome.Accepted(BlockedMembersPage(emptyList(), hasMore = false, nextCursor = null))
             },
         )
         prodController.onForeground()

@@ -11,6 +11,16 @@ enum class AbuseReportStatus { Open, Resolved, Dismissed }
 data class AccountDeletionReceipt(val id: String, val status: AccountDeletionStatus)
 data class AbuseReportReceipt(val id: String, val membershipId: String, val reason: String, val status: AbuseReportStatus)
 
+/** One member the signed-in person has blocked. [matrixUserId] is null until Core knows their messaging identity. */
+data class BlockedMemberRecord(
+    val id: String,
+    val membershipId: String,
+    val matrixUserId: String?,
+    val createdAt: String,
+)
+
+data class BlockedMembersPage(val items: List<BlockedMemberRecord>, val hasMore: Boolean, val nextCursor: String?)
+
 sealed interface SafetyFailure {
     data object Rejected : SafetyFailure
     data object Forbidden : SafetyFailure
@@ -112,6 +122,45 @@ class CoreSafetyClient(private val requester: CoreRequester) {
         )
     }
 
+    /** One page of the members this person has blocked in the organisation, exactly as Core ordered them. */
+    fun listBlockedMembers(
+        organisationId: String,
+        cursor: String? = null,
+        limit: Int = DEFAULT_BLOCKS_PAGE_SIZE,
+    ): SafetyOutcome<BlockedMembersPage> {
+        if (!uuid(organisationId) || limit !in 1..MAX_BLOCKS_PAGE_SIZE ||
+            (cursor != null && !CoreNotificationsClient.validCursor(cursor))) return rejected()
+        val query = listOf("limit" to limit.toString()) + if (cursor == null) emptyList() else listOf("cursor" to cursor)
+        return map(requester.get(blocksPath(organisationId), query) { response ->
+            read(response, setOf(200)) { data -> blockedPage(data, limit) }
+        })
+    }
+
+    /** membershipId must come from verified Core membership data. A replay or an existing block answers the same record. */
+    fun blockMember(
+        organisationId: String,
+        membershipId: String,
+        idempotencyKey: String,
+    ): SafetyOutcome<BlockedMemberRecord> {
+        if (!uuid(organisationId) || !uuid(membershipId) || !uuid(idempotencyKey)) return rejected()
+        val body = JsonObject().apply { addProperty("membershipId", membershipId) }
+        return map(requester.post(blocksPath(organisationId), body.toString().toByteArray(Charsets.UTF_8), idempotencyKey) { response ->
+            read(response, setOf(201, 200)) { data ->
+                blockedRecord(StrictJson.parse(data, CoreRequester.BODY_LIMIT)).also {
+                    if (it.membershipId != membershipId) refused()
+                }
+            }
+        })
+    }
+
+    /** NotFound means the member was not blocked; the caller decides whether that already satisfies the intention. */
+    fun unblockMember(organisationId: String, membershipId: String): SafetyOutcome<Unit> {
+        if (!uuid(organisationId) || !uuid(membershipId)) return rejected()
+        return map(requester.delete("${blocksPath(organisationId)}/$membershipId") { response ->
+            read(response, setOf(204)) { data -> if (data.isNotEmpty()) refused() }
+        })
+    }
+
     private fun <T> read(response: Response, statuses: Set<Int>, decode: (ByteArray) -> T): SafetyOutcome<T> {
         if (response.code in statuses) {
             val body = CoreRequester.bounded(response.body.byteStream())
@@ -140,7 +189,11 @@ class CoreSafetyClient(private val requester: CoreRequester) {
 
     companion object {
         const val MAX_RESOLVE_REPORT_SENDERS_BATCH_SIZE = 50
+        const val DEFAULT_BLOCKS_PAGE_SIZE = 50
+        const val MAX_BLOCKS_PAGE_SIZE = 200
         private const val DELETIONS = "/api/v1/me/privacy/deletions"
+        private val BLOCK_FIELDS = setOf("id", "membershipId", "matrixUserId", "createdAt")
+        private fun blocksPath(organisationId: String) = "/api/v1/organisations/$organisationId/workspace/blocks"
 
         fun isValidMatrixUserId(value: String): Boolean {
             if (value.length !in 4..255 || !value.startsWith("@")) return false
@@ -195,6 +248,32 @@ class CoreSafetyClient(private val requester: CoreRequester) {
                 else -> refused()
             }
             return AbuseReportReceipt(id, membershipId, reason, status)
+        }
+        private fun blockedRecord(value: JsonValue): BlockedMemberRecord {
+            val root = value.objectValue()
+            // The contract closes this record to exactly these four fields: none missing, none unknown.
+            if (root.size != 4 || root.keys != BLOCK_FIELDS) refused()
+            val id = requiredUuid(root, "id")
+            val membershipId = requiredUuid(root, "membershipId")
+            val matrixUserId = when (val sender = root["matrixUserId"] ?: refused()) {
+                JsonValue.NullValue -> null
+                else -> sender.stringValue().also { if (!isValidMatrixUserId(it)) refused() }
+            }
+            val createdAt = required(root, "createdAt").also { if (!CoreNotificationsClient.validTimestamp(it)) refused() }
+            return BlockedMemberRecord(id, membershipId, matrixUserId, createdAt)
+        }
+        private fun blockedPage(data: ByteArray, limit: Int): BlockedMembersPage {
+            val root = StrictJson.parse(data, CoreRequester.BODY_LIMIT).objectValue()
+            val items = (root["data"]?.arrayValue() ?: refused()).map(::blockedRecord)
+            if (items.size > limit || items.distinctBy { it.membershipId }.size != items.size) refused()
+            val hasMore = root["has_more"]?.booleanValue() ?: refused()
+            val nextCursor = when (val value = root["next_cursor"] ?: refused()) {
+                JsonValue.NullValue -> null
+                else -> value.stringValue().also { if (!CoreNotificationsClient.validCursor(it)) refused() }
+            }
+            // A page that promises more without saying where, or the reverse, cannot be read as a complete list.
+            if (hasMore != (nextCursor != null)) refused()
+            return BlockedMembersPage(immutableCopy(items), hasMore, nextCursor)
         }
         private fun resolvedSenders(
             data: ByteArray,

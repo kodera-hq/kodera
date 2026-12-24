@@ -833,7 +833,13 @@ class SessionControllerTests {
                     } finally { workerReadStep.remove() }
                 }
             },
-            fetchMember = { me.read() }, fetchWorkspace = { client, id ->
+            fetchMember = { me.read() },
+            requestListBlocks = { _, _, _, _ ->
+                io.kodera.android.client.SafetyOutcome.Accepted(
+                    io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)
+                )
+            },
+            fetchWorkspace = { client, id ->
                 clients.add(client); requestedIds.add(id); channels.read()
             }, voluntaryProximityController = radio, fetchProximity = fetchProximity, clockUnixSeconds = clockUnixSeconds,
             checkInProximity = { _, id, token, ttl, note -> onCheckInToken(token); checkIn(id, ttl, note) },
@@ -2191,7 +2197,12 @@ class SessionControllerTests {
                 try { revokePush(coordinator, deviceId) } finally { revokingPushTasks -= task }
             }, matrixHttpStub = matrixHttpStub, matrixSsoAuthorizer = ssoAuthorizer,
             matrixSessionExchange = exchange, signOutIntents = intents, clockUnixSeconds = { clockMs() / 1000L },
-            fetchTenant = { _, id -> tenantReads.incrementAndGet(); tenants(id) })
+            fetchTenant = { _, id -> tenantReads.incrementAndGet(); tenants(id) },
+            requestListBlocks = { _, _, _, _ ->
+                io.kodera.android.client.SafetyOutcome.Accepted(
+                    io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)
+                )
+            })
             .also { it.telecomCoordinator.provisionMatrixPusher(pusher) }
 
         init {

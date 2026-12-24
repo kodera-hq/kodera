@@ -1,5 +1,6 @@
 package io.kodera.android.client
 
+import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import io.kodera.android.domain.LoopbackPolicy
@@ -472,6 +473,202 @@ class CoreSafetyClientTests {
             val outcome = client.resolveReportSenders(organisation, channel, listOf(alice)) as SafetyOutcome.Refused
             assertTrue(outcome.error is SafetyFailure.Transport)
             assertTrue(outcome.error.isRetryable)
+        }
+    }
+
+    private val blocksPath = "/api/v1/organisations/$organisation/workspace/blocks"
+    private val blockedAt = "2026-01-05T10:00:00Z"
+    private fun block(membershipId: String = membership, sender: String? = "@alice:tenant.kodera.io", id: String = requestId) =
+        """{"id":"$id","membershipId":"$membershipId","matrixUserId":${sender?.let { "\"$it\"" } ?: "null"},"createdAt":"$blockedAt"}"""
+    private fun blocks(vararg records: String, more: Boolean = false, cursor: String? = null) =
+        """{"data":[${records.joinToString(",")}],"has_more":$more,"next_cursor":${cursor?.let { "\"$it\"" } ?: "null"}}"""
+
+    @Test fun listBlockedMembersReadsPagesAndForwardsTheServerCursor() {
+        var body = blocks(block(), block(channel, null, key), more = true, cursor = "eyJhIjoxfQ.b_c-d")
+        withClient(answer = { reply(200, body) }) { client, wire, _ ->
+            assertEquals(
+                SafetyOutcome.Accepted(BlockedMembersPage(
+                    listOf(
+                        BlockedMemberRecord(requestId, membership, "@alice:tenant.kodera.io", blockedAt),
+                        BlockedMemberRecord(key, channel, null, blockedAt),
+                    ),
+                    hasMore = true,
+                    nextCursor = "eyJhIjoxfQ.b_c-d",
+                )),
+                client.listBlockedMembers(organisation),
+            )
+            body = blocks()
+            assertEquals(
+                SafetyOutcome.Accepted(BlockedMembersPage(emptyList(), hasMore = false, nextCursor = null)),
+                client.listBlockedMembers(organisation, "eyJhIjoxfQ.b_c-d", 200),
+            )
+            assertEquals("$blocksPath?limit=50", wire.requests[0].target)
+            assertEquals("$blocksPath?limit=200&cursor=eyJhIjoxfQ.b_c-d", wire.requests[1].target)
+            wire.requests.forEach {
+                assertEquals("GET", it.method)
+                assertTrue(it.body.isEmpty())
+                assertNull(it.headers["idempotency-key"])
+            }
+        }
+    }
+
+    /** Otherwise valid records that do not hold exactly the four fields of the contract. */
+    private fun recordsWithOtherFields(): Map<String, String> {
+        fun changed(change: JsonObject.() -> Unit) = JsonParser.parseString(block()).asJsonObject.apply(change).toString()
+        return mapOf(
+            "an extra field" to changed { addProperty("reason", "spam") },
+            "an extra null field" to changed { add("displayName", JsonNull.INSTANCE) },
+            "no matrixUserId" to changed { remove("matrixUserId") },
+            "another field in place of matrixUserId" to changed {
+                remove("matrixUserId")
+                addProperty("matrix_user_id", "@alice:tenant.kodera.io")
+            },
+        )
+    }
+
+    @Test fun listBlockedMembersRefusesAnyMalformedPageAsAWhole() {
+        var body = blocks()
+        withClient(answer = { reply(200, body) }) { client, _, _ ->
+            val valid = block()
+            val invalid = listOf(
+                "{}", "[]", "not json", blocks(valid) + "{}",
+                """{"has_more":false,"next_cursor":null}""",
+                """{"data":[],"next_cursor":null}""",
+                """{"data":[],"has_more":false}""",
+                """{"data":{},"has_more":false,"next_cursor":null}""",
+                """{"data":[],"has_more":"false","next_cursor":null}""",
+                """{"data":[],"has_more":false,"next_cursor":7}""",
+                """{"data":[],"data":[],"has_more":false,"next_cursor":null}""",
+                blocks(valid, more = true),
+                blocks(valid, more = false, cursor = "next"),
+                blocks(valid, more = true, cursor = ""),
+                blocks(valid, more = true, cursor = "not a cursor"),
+                blocks(valid, more = true, cursor = "x".repeat(513)),
+                blocks(valid, block(id = key)),
+                blocks(valid, "null"),
+                blocks(valid, block(nil)),
+                blocks(block(id = nil)),
+                blocks(block("not-a-uuid")),
+                blocks(block(sender = "alice")),
+                blocks(block(sender = "")),
+                blocks(valid.replace("\"@alice:tenant.kodera.io\"", "12")),
+                blocks(valid.replace(blockedAt, "2026-13-05T10:00:00Z")),
+                blocks(valid.replace(blockedAt, "yesterday")),
+            )
+            for (page in invalid) {
+                body = page
+                assertEquals(page.take(120), SafetyOutcome.Refused(SafetyFailure.ProtocolViolation),
+                    client.listBlockedMembers(organisation))
+            }
+            for (field in listOf("id", "membershipId", "matrixUserId", "createdAt")) {
+                body = blocks(JsonParser.parseString(valid).asJsonObject.apply { remove(field) }.toString())
+                assertEquals(field, SafetyOutcome.Refused(SafetyFailure.ProtocolViolation), client.listBlockedMembers(organisation))
+            }
+            for ((case, record) in recordsWithOtherFields()) {
+                body = blocks(record)
+                assertEquals(case, SafetyOutcome.Refused(SafetyFailure.ProtocolViolation), client.listBlockedMembers(organisation))
+            }
+            body = blocks(valid, block(channel, null, key))
+            assertEquals("more than asked for", SafetyOutcome.Refused(SafetyFailure.ProtocolViolation),
+                client.listBlockedMembers(organisation, limit = 1))
+        }
+    }
+
+    @Test fun blockMemberSendsOnlyTheMembershipAndKeepsItsKeyForNewAndExistingBlocks() {
+        var code = 201
+        withClient(answer = { reply(code, block()) }) { client, wire, _ ->
+            val expected = SafetyOutcome.Accepted(BlockedMemberRecord(requestId, membership, "@alice:tenant.kodera.io", blockedAt))
+            assertEquals(expected, client.blockMember(organisation, membership, key))
+            code = 200
+            assertEquals(expected, client.blockMember(organisation, membership, key))
+            wire.requests.forEach {
+                assertEquals("POST", it.method)
+                assertEquals(blocksPath, it.target)
+                assertEquals(key, it.headers["idempotency-key"])
+                assertEquals("application/json", it.headers["content-type"])
+                assertEquals(JsonParser.parseString("""{"membershipId":"$membership"}"""),
+                    JsonParser.parseString(it.body.toString(Charsets.UTF_8)))
+            }
+        }
+    }
+
+    @Test fun blockMemberRefusesAReceiptForSomeoneElseOrAMalformedOne() {
+        var body = block()
+        withClient(answer = { reply(201, body) }) { client, _, _ ->
+            for (invalid in listOf("{}", "[]", block(channel), block(id = nil), block() + "{}",
+                block().replaceFirst("{", "{\"id\":\"$key\","), block().replace(blockedAt, ""))) {
+                body = invalid
+                assertEquals(invalid, SafetyOutcome.Refused(SafetyFailure.ProtocolViolation),
+                    client.blockMember(organisation, membership, key))
+            }
+            for ((case, record) in recordsWithOtherFields()) {
+                body = record
+                assertEquals(case, SafetyOutcome.Refused(SafetyFailure.ProtocolViolation),
+                    client.blockMember(organisation, membership, key))
+            }
+            body = block(sender = null)
+            assertNull((client.blockMember(organisation, membership, key) as SafetyOutcome.Accepted).receipt.matrixUserId)
+        }
+    }
+
+    @Test fun unblockMemberAcceptsOnlyAnEmptyNoContentAnswer() {
+        var code = 204
+        withClient(answer = { reply(code) }) { client, wire, _ ->
+            assertEquals(SafetyOutcome.Accepted(Unit), client.unblockMember(organisation, membership))
+            val request = wire.requests.single()
+            assertEquals("DELETE", request.method)
+            assertEquals("$blocksPath/$membership", request.target)
+            assertNull(request.headers["idempotency-key"])
+            for (status in listOf(200, 201, 202)) {
+                code = status
+                assertEquals("status $status", SafetyOutcome.Refused(SafetyFailure.ProtocolViolation),
+                    client.unblockMember(organisation, membership))
+            }
+        }
+    }
+
+    @Test fun blockCallsMapHttpRefusalsAndEndTheSessionOnRepeatedUnauthorized() {
+        var code = 400
+        withClient(answer = { reply(code) }) { client, wire, tokens ->
+            for ((status, failure) in listOf(400 to SafetyFailure.Rejected, 422 to SafetyFailure.Rejected,
+                403 to SafetyFailure.Forbidden, 404 to SafetyFailure.NotFound, 409 to SafetyFailure.Conflict,
+                429 to SafetyFailure.Unavailable, 500 to SafetyFailure.Unavailable, 503 to SafetyFailure.Unavailable,
+                302 to SafetyFailure.ProtocolViolation)) {
+                code = status
+                val expected = SafetyOutcome.Refused(failure)
+                assertEquals("list $status", expected, client.listBlockedMembers(organisation))
+                assertEquals("block $status", expected, client.blockMember(organisation, membership, key))
+                assertEquals("unblock $status", expected, client.unblockMember(organisation, membership))
+            }
+            assertEquals(0, tokens.forcedRefreshes.get())
+            code = 401
+            val before = wire.requests.size
+            assertEquals(SafetyOutcome.SignedOut, client.listBlockedMembers(organisation))
+            assertEquals(SafetyOutcome.SignedOut, client.blockMember(organisation, membership, key))
+            assertEquals(SafetyOutcome.SignedOut, client.unblockMember(organisation, membership))
+            assertEquals(before + 6, wire.requests.size)
+            assertEquals(3, tokens.signOuts.get())
+        }
+    }
+
+    @Test fun blockCallsRejectInvalidInputBeforeTokensOrNetwork() {
+        val tokens = FakeTokens()
+        CoreRequester("https://core.test", LoopbackPolicy.REFUSE, tokens).use { requester ->
+            val client = CoreSafetyClient(requester)
+            val expected = SafetyOutcome.Refused(SafetyFailure.Rejected)
+            for (id in listOf(nil, "bad", "$organisation/elsewhere", organisation.replace("11111111", "AAAAAAAA"))) {
+                assertEquals(expected, client.listBlockedMembers(id))
+                assertEquals(expected, client.blockMember(id, membership, key))
+                assertEquals(expected, client.blockMember(organisation, id, key))
+                assertEquals(expected, client.blockMember(organisation, membership, id))
+                assertEquals(expected, client.unblockMember(id, membership))
+                assertEquals(expected, client.unblockMember(organisation, id))
+            }
+            for (limit in listOf(-1, 0, 201)) assertEquals(expected, client.listBlockedMembers(organisation, limit = limit))
+            for (cursor in listOf("", "a b", "a&limit=1", "x".repeat(513))) {
+                assertEquals(expected, client.listBlockedMembers(organisation, cursor))
+            }
+            assertEquals(0, tokens.requested.get())
         }
     }
 }

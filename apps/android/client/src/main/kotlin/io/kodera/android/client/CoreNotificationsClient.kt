@@ -94,7 +94,7 @@ class CoreNotificationsClient(private val requester: CoreRequester) {
 
         fun validCursor(value: String): Boolean = value.toByteArray(Charsets.UTF_8).size in 1..512 && cursorPattern.matches(value)
 
-        private fun validTimestamp(value: String): Boolean {
+        fun validTimestamp(value: String): Boolean {
             val parts = timestamp.matchEntire(value)?.groupValues ?: return false
             return try {
                 LocalDate.of(parts[1].toInt(), parts[2].toInt(), parts[3].toInt())

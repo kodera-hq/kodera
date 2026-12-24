@@ -140,6 +140,58 @@ describe('the timeline Espace draws', () => {
     ])
   })
 
+  describe('the quote a reply starts with', () => {
+    const CAROL = '@carol:kodera.test'
+    const quote = `> <${CAROL}> hidden words\n> second line\n\n`
+    const inReply = { 'm.relates_to': { 'm.in_reply_to': { event_id: '$1' } } }
+    const bodyOf = (events: RawEvent[]) => timelineView(events, ME)[0]!.body
+
+    it.each([
+      ['a reply', `${quote}answer\n> kept`, 'answer\n> kept'],
+      ['a reply to an emote', `> * <${CAROL}> waves\n\nanswer`, 'answer'],
+      ['a reply marked as an edit', `* ${quote}answer`, 'answer'],
+      ['a reply without words of its own', `> <${CAROL}> hidden words`, ''],
+      ['a reply that quotes by hand', '> cited\n\nanswer', '> cited\n\nanswer'],
+    ])('is left out of %s, and nothing else is', (_case, body, own) => {
+      expect(bodyOf([message('$2', body, BOB, inReply)])).toBe(own)
+    })
+
+    it.each([`${quote}new`, `* ${quote}new`])('is left out of an edited reply (%#)', (body) => {
+      const events = [message('$2', `${quote}old`, BOB, inReply), edit('$e', '$2', body, BOB)]
+      expect(timelineView(events, ME)[0]).toMatchObject({ body: 'new', edited: true })
+    })
+
+    it('is left out of a reply in a thread', () => {
+      const relation = { rel_type: 'm.thread', event_id: '$1', 'm.in_reply_to': { event_id: '$1' } }
+      const events = [message('$2', `${quote}answer`, BOB, { 'm.relates_to': relation })]
+      expect(threadView(events, '$1', ME)[0]!.body).toBe('answer')
+    })
+
+    it('is no name for the file a reply carries, and mentions nobody', () => {
+      const link = `<a href="https://matrix.to/#/${CAROL}">Carol</a>`
+      const replyTag = 'mx' + '-reply'
+      const view = timelineView(
+        [
+          message('$2', `${quote}plan.pdf`, BOB, {
+            ...inReply,
+            msgtype: 'm.file',
+            format: 'org.matrix.custom.html',
+            formatted_body: `<${replyTag}><blockquote>${link} hidden words</blockquote></${replyTag}>plan.pdf`,
+          }),
+        ],
+        ME
+      )[0]!
+      expect(view.attachment).toEqual({ name: 'plan.pdf' })
+      expect(view.mentionPills).toBeUndefined()
+    })
+
+    it('stays in a message that answers none, edited or not', () => {
+      const own = '> cited\n\nand more'
+      expect(bodyOf([message('$2', own, BOB)])).toBe(own)
+      expect(bodyOf([message('$2', 'old', BOB), edit('$e', '$2', own, BOB)])).toBe(own)
+    })
+  })
+
   it('keeps a row’s key across sending, and says how far each message got', () => {
     const view = timelineView(
       [

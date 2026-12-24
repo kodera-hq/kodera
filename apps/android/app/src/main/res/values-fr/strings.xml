@@ -459,6 +459,17 @@
     <string name="safety_not_found">Cet élément n’est plus disponible.</string>
     <string name="safety_conflict">Cette demande est incompatible avec une action précédente. Fermez cette fenêtre et vérifiez votre compte.</string>
     <string name="safety_try_again">Nous n’avons pas pu confirmer le résultat. Réessayez pour vérifier la même demande.</string>
+    <string name="safety_block_user">Bloquer cette personne</string>
+    <string name="safety_block_explanation">Vous ne verrez plus les messages de cette personne dans cet espace. Elle n’en sera pas informée. Vous pouvez la débloquer à tout moment depuis l’onglet Vous.</string>
+    <string name="safety_blocked_users">Personnes bloquées</string>
+    <string name="safety_blocked_explanation">Vous ne voyez pas les messages de ces personnes dans cet espace.</string>
+    <string name="safety_blocked_loading">Chargement des personnes bloquées…</string>
+    <string name="safety_blocked_load_error">Impossible de charger toute la liste. Les personnes déjà bloquées restent masquées.</string>
+    <string name="safety_blocked_empty">Vous n’avez bloqué personne.</string>
+    <string name="safety_blocked_unnamed">Personne bloquée</string>
+    <string name="safety_blocked_since">Blocage : %1$s</string>
+    <string name="safety_unblock">Débloquer</string>
+    <string name="safety_unblock_named">Débloquer %1$s</string>
 
     <!-- Notifications inbox -->
     <string name="notifications_title">Notifications</string>

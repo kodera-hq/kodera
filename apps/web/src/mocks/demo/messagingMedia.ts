@@ -32,6 +32,7 @@ export const MESSAGING_DEMO_ROUTES: readonly string[] = [
   'POST /organisations/:organisation_id/workspace/invite-links',
   'DELETE /organisations/:organisation_id/workspace/invite-links/:invite_link_id',
   'GET /organisations/:organisation_id/workspace/reports',
+  'POST /organisations/:organisation_id/workspace/reports/resolve-senders',
   'PATCH /organisations/:organisation_id/workspace/reports/:report_id',
   'POST /organisations/:organisation_id/workspace/moderation',
   'POST /workspace-invites/preview',
@@ -112,6 +113,7 @@ export function messagingDemoHandlers(
       missing
     ),
     http.get(`${base}/organisations/:organisation_id/workspace/reports`, empty),
+    http.post(`${base}/organisations/:organisation_id/workspace/reports/resolve-senders`, missing),
     http.patch(`${base}/organisations/:organisation_id/workspace/reports/:report_id`, missing),
     http.post(`${base}/organisations/:organisation_id/workspace/moderation`, refused),
     http.post(`${base}/workspace-invites/preview`, missing),
