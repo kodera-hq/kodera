@@ -79,6 +79,10 @@ export function createCollabServer({
   origins,
   pollMilliseconds = 1000,
   awarenessAuthCacheMs = 2000,
+  // Matches the four pooled database connections: more would only queue behind them.
+  pollConcurrency = 4,
+  maxConnections = 64,
+  maxConnectionsPerOrg = Math.min(32, maxConnections),
   maxUnauthenticated = 24,
   maxUnauthenticatedPerIp = 2,
   maxRooms = 32,
@@ -118,6 +122,12 @@ export function createCollabServer({
     else if (error instanceof Refused) close(socket, 1008)
     else if (error instanceof LockBusy) close(socket, 1013, 'lock-busy')
     else close(socket, 1013)
+  }
+  // Not a refusal: the socket closes 1013, so the client backs off and retries with a new ticket.
+  function requireOrganisationCapacity(organisation) {
+    let admitted = 0
+    for (const peer of connections) if (peer.claims?.organisation === organisation) admitted += 1
+    if (admitted >= maxConnectionsPerOrg) throw new Error('organisation connection capacity reached')
   }
   async function emitAwareness(socket, work) {
     const now = performance.now()
@@ -266,6 +276,27 @@ export function createCollabServer({
       failure(socket, error)
     }
   }
+  /** Relay one committed plaintext update, or the whole persisted state to a socket that missed an earlier revision. */
+  async function relayUpdate(target, packet, revision) {
+    if (target.revision >= revision) return
+    if (target.revision === revision - 1) {
+      await store.emit(target.claims, () => {
+        // A concurrent refresh may have delivered this revision while the policy fence was acquired.
+        if (target.revision !== revision - 1) return
+        send(target, packet);target.revision = revision
+      })
+      return
+    }
+    await store.deliver(target.claims, ({state, revision: persisted}) => {
+      send(target, updateFrame(state));target.revision = persisted
+    }, target.revision)
+  }
+  async function pollConnections() {
+    const pending = [...connections]
+    let next = 0
+    async function worker() { while (next < pending.length) await refresh(pending[next++]) }
+    await Promise.all(Array.from({length: Math.min(pollConcurrency, pending.length)}, worker))
+  }
   async function refreshRoom(document) {
     const room = rooms.get(document)
     if (!room || room.refreshing) return
@@ -275,7 +306,7 @@ export function createCollabServer({
   }
   server.on('upgrade', (request, socket, head) => {
     const clientIp = resolveUpgradeClientIp(socket.remoteAddress, request.headers['x-forwarded-for'])
-    if (request.url !== '/documents/collab' || typeof request.headers.origin !== 'string' || !origins.has(request.headers.origin) || connections.size >= 64 || unauthenticated >= maxUnauthenticated || (clientIp !== null && (unauthenticatedByIp.get(clientIp) ?? 0) >= maxUnauthenticatedPerIp)) {
+    if (request.url !== '/documents/collab' || typeof request.headers.origin !== 'string' || !origins.has(request.headers.origin) || connections.size >= maxConnections || unauthenticated >= maxUnauthenticated || (clientIp !== null && (unauthenticatedByIp.get(clientIp) ?? 0) >= maxUnauthenticatedPerIp)) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
       return
     }
@@ -317,8 +348,12 @@ export function createCollabServer({
           } else {
             throw new TicketRefused()
           }
+          // Refuse a full organisation before it spends a ticket or a pooled database connection,
+          // then again on admission, where the check and the claim are one synchronous step.
+          requireOrganisationCapacity(claims.organisation)
           await enqueueDelivery(socket, () => store.admit(claims, payload => {
             if (socket.readyState !== WebSocket.OPEN) return
+            requireOrganisationCapacity(claims.organisation)
             if ([...connections].filter(peer => peer.claims?.identity === claims.identity).length >= 4) {
               throw new Error('connection capacity reached')
             }
@@ -522,8 +557,7 @@ export function createCollabServer({
           const packet = updateFrame(result.update)
           for (const target of [...room.connections]) {
             if (target.readyState !== WebSocket.OPEN) continue
-            try { await store.emit(target.claims, () => { send(target, packet);target.revision = result.revision }) }
-            catch (error) { failure(target, error) }
+            try { await relayUpdate(target, packet, result.revision) } catch (error) { failure(target, error) }
           }
         } else if (message.kind === 'awareness') {
           await emitAwareness(socket, () => applyAwarenessUpdate(room.awareness, receive(message.body, socket, room), socket))
@@ -557,7 +591,7 @@ export function createCollabServer({
   const poll = setInterval(() => {
     if (polling) return
     polling = true
-    void (async () => { try { for (const socket of [...connections]) await refresh(socket) } finally { polling = false } })()
+    void pollConnections().finally(() => { polling = false })
   }, pollMilliseconds)
   poll.unref()
   return {

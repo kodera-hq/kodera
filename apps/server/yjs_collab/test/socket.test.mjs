@@ -197,6 +197,47 @@ test('two editor sockets converge while a viewer update closes and is audited', 
   } finally { for (const peer of peers) peer.doc.destroy();await fixtureValue.close() }
 })
 
+test('a reader that missed a REST replacement receives the full state with the next live edit, not only its delta', async () => {
+  const value = await fixture()
+  const {store, service} = value, peers = [], delivered = []
+  const held = claims => [...service.wss.clients].find(peer => peer.claims?.membership === claims.membership)?.revision
+  try {
+    const readerClaims = store.claims('viewer'), editorClaims = store.claims('editor')
+    const reader = await connect(value, readerClaims);peers.push(reader)
+    const editor = await connect(value, editorClaims);peers.push(editor)
+    // The editor answers its admission with a sync step 2, which commits and relays one revision.
+    await until(() => store.revision === 2 && held(readerClaims) === 2 && held(editorClaims) === 2)
+
+    // REST commits a replacement; its notification has not arrived and no poll has run.
+    replace(store.doc, '# Example\n\nReplaced elsewhere\n')
+    store.revision += 1
+    // Only the editor resynchronizes.
+    const vector = encoding.createEncoder()
+    encoding.writeVarUint(vector, 0);encoding.writeVarUint(vector, 0)
+    encoding.writeVarUint8Array(vector, Y.encodeStateVector(editor.doc))
+    editor.socket.send(encoding.toUint8Array(vector))
+    await until(() => inspect(editor.doc).markdown.includes('Replaced elsewhere'))
+    assert.equal(held(readerClaims), 2)
+    assert.equal(held(editorClaims), 3)
+
+    const deliver = store.deliver.bind(store)
+    store.deliver = async (claims, ...rest) => { delivered.push(claims.membership);return deliver(claims, ...rest) }
+    edit(editor, ' Live')
+    await until(() => held(readerClaims) === 4)
+    await until(() => inspect(reader.doc).markdown.includes('Live'))
+    assert.match(inspect(reader.doc).markdown, /Replaced elsewhere Live/)
+    assert.doesNotMatch(inspect(reader.doc).markdown, /Initial text/)
+    assert.equal(inspect(reader.doc).markdown, inspect(store.doc).markdown)
+    assert.deepEqual(delivered, [readerClaims.membership])
+
+    // Contiguous again, so the following edit is relayed without another state load.
+    edit(editor, ' Again')
+    await until(() => inspect(reader.doc).markdown.includes('Again'))
+    assert.equal(held(readerClaims), 5)
+    assert.equal(delivered.length, 1)
+  } finally { for (const peer of peers) peer.doc.destroy();await value.close() }
+})
+
 test('a redeemed ticket cannot admit a second socket, including another service instance', async () => {
   const value = await fixture()
   const other = createCollabServer({key: value.key, store: value.store, origins: new Set(['https://community.example.org'])})
@@ -752,6 +793,45 @@ test('refused 5th socket for same identity does not leak an empty room and per-o
     await service.shutdown()
     store.doc.destroy()
   }
+})
+
+test('an organisation at its connection quota is told to retry while another organisation still collaborates', async () => {
+  const value = await fixture(100000, {maxConnectionsPerOrg: 2, maxUnauthenticatedPerIp: 8})
+  value.store.guard = function (claims) {
+    if (this.roles.get(claims.membership) !== claims.role) throw new TicketRefused(4403)
+  }
+  const peers = []
+  const join = async claims => {
+    const peer = await connect(value, claims)
+    peers.push(peer)
+    return peer
+  }
+  try {
+    const noisy = [await join(value.store.claims('viewer')), await join(value.store.claims('viewer'))]
+    await until(() => noisy.every(peer => peer.synced()))
+
+    const refusedClaims = value.store.claims('viewer', {document: randomUUID()})
+    const refused = await join(refusedClaims)
+    assert.equal((await once(refused.socket, 'close'))[0], 1013)
+    assert.equal(refused.synced(), false)
+    assert.equal(value.service.rooms.has(refusedClaims.document), false)
+    assert.equal(value.store.redeemed.has(refusedClaims.nonce), false, 'a full organisation must not spend the ticket')
+
+    const other = {organisation: randomUUID(), document: randomUUID()}
+    const first = await join(value.store.claims('editor', other))
+    const second = await join(value.store.claims('editor', other))
+    await until(() => first.synced() && second.synced())
+    edit(first, ' Unaffected')
+    await until(() => inspect(second.doc).markdown.includes('Unaffected'))
+    assert.ok(noisy.every(peer => peer.socket.readyState === WebSocket.OPEN))
+
+    const left = once(noisy[0].socket, 'close')
+    noisy[0].socket.close()
+    await left
+    await until(() => value.service.wss.clients.size === 3)
+    const readmitted = await join(value.store.claims('viewer'))
+    await until(readmitted.synced)
+  } finally { for (const peer of peers) peer.doc.destroy();await value.close() }
 })
 
 test('viewer vector sync flood closes 1008 before exhausting persisted inspection workers', async () => {

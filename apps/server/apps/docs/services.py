@@ -961,17 +961,21 @@ def reconcile_template_document(
             created = True
         else:
             existing_snap = DocumentSnapshot.objects.filter(document=row).first()
-            if existing_snap is None:
+            if existing_snap is None or bytes(existing_snap.state) in (b"", b"\x00\x00"):
                 if transformed is None:
                     raise RefusalError(503, "service-unavailable")
-                DocumentSnapshot.objects.create(
-                    document=row, sequence=0, head_sequence=0, state=transformed.snapshot
-                )
-            elif bytes(existing_snap.state) in (b"", b"\x00\x00"):
-                if transformed is None:
-                    raise RefusalError(503, "service-unavailable")
-                existing_snap.state = transformed.snapshot
-                existing_snap.save(update_fields=["state", "updated_at"])
+                if existing_snap is None:
+                    DocumentSnapshot.objects.create(
+                        document=row, sequence=0, head_sequence=0, state=transformed.snapshot
+                    )
+                else:
+                    existing_snap.state = transformed.snapshot
+                    existing_snap.save(update_fields=["state", "updated_at"])
+                # Open collaboration sockets compare revisions, so repaired bytes need a new one.
+                row.revision += 1
+                row.save(update_fields=["revision", "updated_at"])
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_notify('kodera_docs',%s)", [str(row.id)])
 
         if collection_id is not None:
             collection = Collection.objects.filter(

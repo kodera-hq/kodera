@@ -60,6 +60,28 @@ export class Store {
       throw error instanceof TicketRefused || error instanceof Refused ? error : lockBusy ? new LockBusy(error) : new Unavailable(error)
     } finally { client.release(discard) }
   }
+  /**
+   * Whether a delivery to a socket holding `known` would certainly be empty, decided from the
+   * cursors alone: no state bytes, no journal rows and no row locks. The single statement reads one
+   * consistent snapshot; a commit it does not see still raises its own notification and next poll.
+   */
+  async unchanged(client, claims, known) {
+    if (known.head === null) return false
+    // An unbootstrapped socket may still be owed a current-epoch checkpoint that did not advance
+    // the head. Only the stored header can tell, unless that same checkpoint was already sent.
+    // A tracked revision is no substitute: relayed updates advance it past an unseen checkpoint.
+    if (claims.confidential && !known.bootstrapped && known.snapshotEpoch !== claims.epoch) return false
+    const cursors = await client.query(`SELECT s.sequence,s.head_sequence,d.revision FROM docs_documentsnapshot s
+      JOIN docs_document d ON d.id=s.document_id WHERE d.id=$1`, [claims.document])
+    if (cursors.rowCount !== 1) throw new Unavailable()
+    const row = cursors.rows[0], base = number(row.sequence), head = number(row.head_sequence)
+    if (head < base || head - base > 256) throw new Unavailable()
+    // Plaintext sockets are marked by the document revision they hold, not by a journal head.
+    if (!claims.confidential) return number(row.revision) === known.head
+    return head <= known.head && (known.bootstrapped || known.snapshotBase === base)
+  }
+  // The row locks keep a concurrent compaction from replacing the snapshot and pruning its journal
+  // between these two READ COMMITTED statements. Every path that loads state must take them.
   async binary(client, document) {
     const snapshot = await client.query(`SELECT s.state,s.sequence,s.head_sequence,d.revision FROM docs_documentsnapshot s
       JOIN docs_document d ON d.id=s.document_id WHERE d.id=$1 FOR NO KEY UPDATE OF d,s`, [document])
@@ -99,29 +121,22 @@ export class Store {
     return this.deliver(claims, consumer)
   }
   async deliver(claims, consumer, knownMarker = null) {
+    const marker = knownMarker !== null && typeof knownMarker === 'object' ? knownMarker : {head: knownMarker}
+    const knownHead = marker.head
+    const knownDeliveredHead = marker.deliveredHead ?? null
+    const knownSnapshotEpoch = marker.snapshotEpoch ?? null
+    const knownSnapshotBase = marker.snapshotBase ?? null
+    const knownBootstrapped = Boolean(marker.epochBootstrapped)
     return this.transaction(claims, async client => {
+      // The transaction has already run the current-policy fence, so an idle poll still evicts.
+      if (await this.unchanged(client, claims, {
+        head: knownHead,
+        snapshotEpoch: knownSnapshotEpoch,
+        snapshotBase: knownSnapshotBase,
+        bootstrapped: knownBootstrapped,
+      })) return
       const state = await this.binary(client, claims.document)
       if (claims.confidential) {
-        const knownHead =
-          knownMarker !== null && typeof knownMarker === 'object'
-            ? knownMarker.head
-            : knownMarker
-        const knownDeliveredHead =
-          knownMarker !== null && typeof knownMarker === 'object'
-            ? knownMarker.deliveredHead ?? null
-            : null
-        const knownSnapshotEpoch =
-          knownMarker !== null && typeof knownMarker === 'object'
-            ? knownMarker.snapshotEpoch ?? null
-            : null
-        const knownSnapshotBase =
-          knownMarker !== null && typeof knownMarker === 'object'
-            ? knownMarker.snapshotBase ?? null
-            : null
-        const knownBootstrapped =
-          knownMarker !== null && typeof knownMarker === 'object'
-            ? Boolean(knownMarker.epochBootstrapped)
-            : false
         const snapHeader = state.snapshot.length > 0 ? storedKde1Header(state.snapshot, 3) : null
         const updHeaders = state.updates.map(part => storedKde1Header(part, 0))
         const hasMatchingSnapshot = snapHeader !== null && snapHeader.epoch === claims.epoch
@@ -192,7 +207,7 @@ export class Store {
         })
         return
       }
-      if (knownMarker !== null && state.revision === knownMarker) return
+      if (knownHead !== null && state.revision === knownHead) return
       const value = await work({operation: 'inspect-persisted', snapshot: state.snapshot.toString('base64'), updates: state.updates.map(part => part.toString('base64')), nonce: randomUUID()})
       alive(claims)
       // The synchronous socket enqueue happens while membership, identity and

@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from workspace_safety.test_moderation import world as world
 
 from apps.docs import engine, services
@@ -197,6 +197,48 @@ def test_markdown_replacement_preserves_history_across_database_compaction(world
     with pytest.raises(RefusalError) as stale:
         patch(world, created, {"title": "Stale title"})
     assert stale.value.status == 412
+
+
+@pytest.mark.parametrize("damage", ["empty", "missing"])
+def test_template_snapshot_repair_advances_the_revision_and_notifies_open_sockets(
+    world, native_engine, damage
+):
+    org, workspace, members, _ = world
+    row = Document.objects.get(pk=create(world, "Starter")["id"])
+    snapshots = DocumentSnapshot.objects.filter(document=row)
+    if damage == "empty":
+        snapshots.update(state=b"\x00\x00")
+    else:
+        snapshots.delete()
+    notified = []
+
+    def capture(execute, sql, params, many, context):
+        if "pg_notify('kodera_docs'" in sql:
+            notified.append(list(params))
+        return execute(sql, params, many, context)
+
+    def reconcile():
+        with connection.execute_wrapper(capture):
+            return services.reconcile_template_document(
+                workspace_id=workspace.id,
+                organisation_id=org.id,
+                creator_membership_id=members[0].id,
+                actor_identity_id=Identity.objects.get(user_id=members[0].user_id).id,
+                title_text="Starter",
+                markdown_text="# Starter\n\nRepaired text\n",
+            )
+
+    assert reconcile() == (row.id, False)
+    repaired = Document.objects.get(pk=row.pk)
+    assert repaired.revision == row.revision + 1
+    assert repaired.updated_at > row.updated_at
+    assert notified == [[str(row.id)]]
+    assert "Repaired text" in engine.transform(snapshot=bytes(snapshots.get().state)).markdown
+
+    # An intact snapshot is neither rewritten nor announced again.
+    assert reconcile() == (row.id, False)
+    assert Document.objects.get(pk=row.pk).revision == repaired.revision
+    assert len(notified) == 1
 
 
 def test_scoped_backlinks_and_prefix_search_hide_restricted_sources(world, native_engine):
