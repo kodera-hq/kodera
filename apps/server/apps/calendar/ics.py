@@ -38,6 +38,10 @@ class IcsFormatError(ValueError):
     """Input violates RFC 5545 framing, byte bounds, or injection safety."""
 
 
+class RecurrenceTruncationError(IcsFormatError):
+    """A work bound stopped an expansion before its COUNT, UNTIL, or window end was reached."""
+
+
 @dataclass(frozen=True)
 class IcsAttendee:
     email: str
@@ -414,8 +418,14 @@ def expand_event_occurrences(
     timezone: str = "UTC",
     window_start: datetime,
     window_end: datetime,
+    fail_on_truncation: bool = False,
 ) -> list[tuple[datetime, datetime]]:
-    """Expand an event (and optional DAILY/WEEKLY/MONTHLY RRULE) within [window_start, window_end)."""
+    """Expand an event (and optional DAILY/WEEKLY/MONTHLY RRULE) within [window_start, window_end).
+
+    Work is bounded. With `fail_on_truncation`, reaching a bound while occurrences may still be
+    missing raises `RecurrenceTruncationError` instead of returning a partial list. Callers that
+    treat a missing occurrence as free time must set it.
+    """
     start_utc = _ensure_utc(starts_at)
     end_utc = _ensure_utc(ends_at)
     win_start = _ensure_utc(window_start)
@@ -437,14 +447,32 @@ def expand_event_occurrences(
     emitted_total = 0
     iterations = 0
     candidate_evals = 0
+    truncated = False
     # Keep one local period before the earliest overlapping occurrence. This preserves
     # interval alignment, weekday/month-day sets and DST transitions without replaying history.
     near_date = (win_start - duration).astimezone(zone).date()
+    # Loops also stop one local period after the window, so a rule whose BYDAY or BYMONTHDAY never
+    # matches ends there instead of exhausting its iteration bound.
+    end_date = win_end.astimezone(zone).date()
     skip = 0
-    if rule.count is None and near_date > local_anchor.date():
-        if rule.freq == "DAILY":
+    if rule.freq == "DAILY":
+        if near_date > local_anchor.date():
             skip = max(0, (near_date - local_anchor.date()).days // rule.interval - 1)
-        elif rule.freq == "WEEKLY":
+        if rule.count is not None:
+            # Weekdays repeat every 7 steps, so whole skipped cycles hold a known occurrence count.
+            matches_per_cycle = sum(
+                not rule.byday
+                or ALLOWED_WEEKDAYS[(local_anchor.weekday() + step * rule.interval) % 7]
+                in rule.byday
+                for step in range(7)
+            )
+            cycles = skip // 7
+            skip = cycles * 7
+            emitted_total = cycles * matches_per_cycle
+            if emitted_total >= rule.count:
+                return []
+    elif rule.count is None and near_date > local_anchor.date():
+        if rule.freq == "WEEKLY":
             skip = max(0, (near_date - local_anchor.date()).days // (7 * rule.interval) - 1)
         elif rule.freq == "MONTHLY":
             months = (
@@ -453,7 +481,7 @@ def expand_event_occurrences(
             skip = max(0, months // rule.interval - 1)
 
     def maybe_emit(local_dt: datetime) -> bool:
-        nonlocal emitted_total
+        nonlocal emitted_total, truncated
         occ_start = local_dt.astimezone(UTC)
         if occ_start < start_utc:
             return True
@@ -462,22 +490,26 @@ def expand_event_occurrences(
         emitted_total += 1
         occ_end = occ_start + duration
         if occ_start < win_end and occ_end > win_start:
+            if len(results) >= MAX_OCCURRENCE_EXPANSIONS:
+                truncated = True
+                return False
             results.append((occ_start, occ_end))
         if rule.count is not None and emitted_total >= rule.count:
             return False
-        if occ_start >= win_end or len(results) >= MAX_OCCURRENCE_EXPANSIONS:
-            return False
-        return True
+        return occ_start < win_end
 
     def evaluate_candidate() -> None:
         nonlocal candidate_evals
         candidate_evals += 1
         if candidate_evals > MAX_RRULE_CANDIDATE_EVALS:
-            raise IcsFormatError("RRULE candidate evaluation limit exceeded")
+            raise RecurrenceTruncationError("RRULE candidate evaluation limit exceeded")
 
+    # Each loop's `else` runs only when the iteration bound, not a `break`, ended it.
     if rule.freq == "DAILY":
         cursor_date = local_anchor.date() + timedelta(days=skip * rule.interval)
         while iterations < MAX_RRULE_ITERATIONS:
+            if (cursor_date - end_date).days > 1:
+                break
             iterations += 1
             evaluate_candidate()
             if rule.byday and ALLOWED_WEEKDAYS[cursor_date.weekday()] not in rule.byday:
@@ -487,6 +519,8 @@ def expand_event_occurrences(
             if not maybe_emit(cand):
                 break
             cursor_date += timedelta(days=rule.interval)
+        else:
+            truncated = True
     elif rule.freq == "WEEKLY":
         target_weekdays = (
             sorted(WEEKDAY_TO_INDEX[code] for code in rule.byday)
@@ -513,6 +547,8 @@ def expand_event_occurrences(
             if stop:
                 break
             week_monday += timedelta(days=7 * rule.interval)
+        else:
+            truncated = True
     elif rule.freq == "MONTHLY":
         target_days = sorted(rule.bymonthday) if rule.bymonthday else [local_anchor.day]
         year, month = divmod(
@@ -520,6 +556,8 @@ def expand_event_occurrences(
         )
         month += 1
         while iterations < MAX_RRULE_ITERATIONS:
+            if (year - end_date.year) * 12 + month - end_date.month > 1:
+                break
             iterations += 1
             _, max_day = py_calendar.monthrange(year, month)
             stop = False
@@ -539,7 +577,11 @@ def expand_event_occurrences(
             month_index = (year * 12 + (month - 1)) + rule.interval
             year, month = divmod(month_index, 12)
             month += 1
+        else:
+            truncated = True
 
+    if truncated and fail_on_truncation:
+        raise RecurrenceTruncationError("RRULE expansion limit exceeded")
     return results
 
 

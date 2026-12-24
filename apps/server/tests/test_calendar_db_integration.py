@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+import time_machine
 from django.db import IntegrityError, connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import RequestFactory, override_settings
@@ -650,6 +651,249 @@ def test_cancelled_or_inactive_booking_reservations_release_host_slots(world, op
         calendar_services._collect_host_busy_intervals(pages[1], range_start=start, range_end=end)
         == []
     )
+
+
+def _seed_busy_host(world, *, kind: str, filler_count: int) -> datetime:
+    """Give one host `filler_count` harmless rows, then one last row occupying the returned slot."""
+    org, workspace, members, _ = world
+    slot = (timezone.now() + timedelta(days=2)).replace(hour=10, minute=0, second=0, microsecond=0)
+    pages = [
+        BookingPage.objects.create(
+            organisation=org,
+            workspace=workspace,
+            host_membership=members[0],
+            slug=slug,
+            title="Consultation",
+            timezone="UTC",
+            duration_minutes=30,
+            buffer_minutes=0,
+            availability_windows=[{"weekday": slot.weekday(), "start": "09:00", "end": "13:00"}],
+        )
+        for slug in ("busy-host-public", "busy-host-other")
+    ]
+    # Fillers are consecutive minutes from 14:00 the day before: inside the queried range, outside
+    # bookable hours, and disjoint because PostgreSQL refuses overlapping reservations.
+    first = slot - timedelta(hours=20)
+    if kind == "recurring":
+        first -= timedelta(days=700)
+    minute = timedelta(minutes=1)
+    intervals = [
+        (first + index * minute, first + (index + 1) * minute) for index in range(filler_count)
+    ]
+    intervals.append((slot, slot + timedelta(minutes=30)))
+    if kind == "reservation":
+        BookingSlotReservation.objects.bulk_create(
+            BookingSlotReservation(
+                organisation=org,
+                workspace=workspace,
+                booking_page=pages[1],
+                uid=f"busy-host-{index}",
+                guest_name="Test Guest",
+                guest_email="guest@example.test",
+                starts_at=start,
+                ends_at=end,
+                buffered_starts_at=start,
+                buffered_ends_at=end,
+                cancellation_token_sha256=b"0" * 32,
+            )
+            for index, (start, end) in enumerate(intervals)
+        )
+    else:
+        CalendarEvent.objects.bulk_create(
+            CalendarEvent(
+                organisation=org,
+                workspace=workspace,
+                organizer_membership=members[0],
+                uid=f"busy-host-{index}",
+                title="Private appointment",
+                starts_at=start,
+                ends_at=end,
+                timezone="UTC",
+                rrule="FREQ=DAILY" if kind == "recurring" else "",
+            )
+            for index, (start, end) in enumerate(intervals)
+        )
+    return slot
+
+
+def _public_booking_responses(slot: datetime):
+    """Read the slot's day, then try to reserve the slot, through the public HTTP views."""
+    slug = "busy-host-public"
+    day = slot.replace(hour=0)
+    rf = RequestFactory()
+    listing = calendar_views.public_booking_page(
+        rf.get(
+            f"/api/v1/booking/{slug}",
+            {"from": day.isoformat(), "to": (day + timedelta(days=1)).isoformat()},
+        ),
+        booking_slug=slug,
+    )
+    reserving = calendar_views.public_booking_reservations(
+        rf.post(
+            f"/api/v1/booking/{slug}/reservations",
+            data=json.dumps(
+                {
+                    "startsAt": slot.isoformat(),
+                    "guestName": "Late Guest",
+                    "guestEmail": "late@example.test",
+                }
+            ),
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY="idem-busy-host-001",
+        ),
+        booking_slug=slug,
+    )
+    return listing, reserving
+
+
+@pytest.mark.parametrize("kind", ["one_off", "recurring", "reservation"])
+def test_busy_row_past_five_hundred_still_blocks_its_slot(world, kind):
+    slot = _seed_busy_host(world, kind=kind, filler_count=500)
+
+    listing, reserving = _public_booking_responses(slot)
+
+    assert listing.status_code == 200
+    offered = [item["startsAt"][11:16] for item in json.loads(listing.content)["slots"]]
+    assert offered == ["09:00", "09:30", "10:30", "11:00", "11:30", "12:00", "12:30"]
+    assert reserving.status_code == 409
+    assert json.loads(reserving.content)["reason"] == "slot_unavailable"
+    assert not BookingSlotReservation.objects.filter(guest_email="late@example.test").exists()
+
+
+@pytest.mark.parametrize("kind", ["one_off", "recurring", "reservation"])
+def test_busy_rows_beyond_ceiling_refuse_availability_and_booking(world, monkeypatch, kind):
+    slot = _seed_busy_host(world, kind=kind, filler_count=3)
+
+    # Exactly at the ceiling every row is still checked.
+    monkeypatch.setattr(calendar_services, "MAX_HOST_BUSY_ROWS", 4)
+    listing, reserving = _public_booking_responses(slot)
+    assert (listing.status_code, reserving.status_code) == (200, 409)
+
+    # One row over, neither endpoint may answer from an incomplete view.
+    monkeypatch.setattr(calendar_services, "MAX_HOST_BUSY_ROWS", 3)
+    for response in _public_booking_responses(slot):
+        assert response.status_code == 503
+        assert response["Retry-After"] == "1"
+        problem = json.loads(response.content)
+        assert problem.pop("request_id")
+        assert problem == {
+            "type": "https://kodera.io/problems/availability-busy",
+            "title": "Workspace calendar request refused",
+            "status": 503,
+            "retry_after_s": 1,
+        }
+    assert not BookingSlotReservation.objects.filter(guest_email="late@example.test").exists()
+
+
+def test_series_starting_after_the_range_do_not_count_toward_the_ceiling(world, monkeypatch):
+    slot = _seed_busy_host(world, kind="one_off", filler_count=0)
+    CalendarEvent.objects.create(
+        organisation=world[0],
+        workspace=world[1],
+        organizer_membership=world[2][0],
+        uid="busy-host-future-series",
+        title="Future series",
+        starts_at=slot + timedelta(days=30),
+        ends_at=slot + timedelta(days=30, minutes=30),
+        timezone="UTC",
+        rrule="FREQ=DAILY",
+    )
+    monkeypatch.setattr(calendar_services, "MAX_HOST_BUSY_ROWS", 1)
+
+    listing, reserving = _public_booking_responses(slot)
+
+    assert (listing.status_code, reserving.status_code) == (200, 409)
+
+
+def _add_host_series(
+    world, *, starts_at: datetime, rrule: str, duration: timedelta = timedelta(minutes=30)
+) -> None:
+    CalendarEvent.objects.create(
+        organisation=world[0],
+        workspace=world[1],
+        organizer_membership=world[2][0],
+        uid="busy-host-series",
+        title="Private series",
+        starts_at=starts_at,
+        ends_at=starts_at + duration,
+        timezone="UTC",
+        rrule=rrule,
+    )
+
+
+@pytest.mark.parametrize(
+    ("slot", "occupied"),
+    [
+        (datetime(2026, 12, 28, 10, tzinfo=UTC), True),  # 287th Monday
+        (datetime(2028, 7, 3, 10, tzinfo=UTC), True),  # 366th and last Monday
+        (datetime(2028, 7, 10, 10, tzinfo=UTC), False),  # first Monday after COUNT
+    ],
+)
+def test_counted_daily_byday_series_blocks_every_occurrence_and_nothing_after(
+    world, slot, occupied
+):
+    with time_machine.travel(slot - timedelta(days=4), tick=False):
+        BookingPage.objects.create(
+            organisation=world[0],
+            workspace=world[1],
+            host_membership=world[2][0],
+            slug="busy-host-public",
+            title="Consultation",
+            timezone="UTC",
+            duration_minutes=30,
+            buffer_minutes=0,
+            availability_windows=[{"weekday": 0, "start": "09:00", "end": "13:00"}],
+        )
+        _add_host_series(
+            world,
+            starts_at=datetime(2021, 7, 5, 10, tzinfo=UTC),
+            rrule="FREQ=DAILY;BYDAY=MO;COUNT=366",
+        )
+        listing, reserving = _public_booking_responses(slot)
+
+    assert listing.status_code == 200
+    offered = [item["startsAt"][11:16] for item in json.loads(listing.content)["slots"]]
+    free = ["09:00", "09:30", "10:30", "11:00", "11:30", "12:00", "12:30"]
+    assert offered == (free if occupied else sorted([*free, "10:00"]))
+    assert reserving.status_code == (409 if occupied else 201)
+    if occupied:
+        assert json.loads(reserving.content)["reason"] == "slot_unavailable"
+    assert BookingSlotReservation.objects.filter(guest_email="late@example.test").exists() is (
+        not occupied
+    )
+
+
+@pytest.mark.parametrize("bound", ["iterations", "candidates", "occurrences"])
+def test_recurrence_work_bound_refuses_availability_and_booking(world, bound):
+    slot = _seed_busy_host(world, kind="one_off", filler_count=0)
+    # Real rules that exhaust each production bound before COUNT or the window end.
+    if bound == "iterations":
+        _add_host_series(
+            world,
+            starts_at=datetime(10, 2, 15, 10, tzinfo=UTC),
+            rrule="FREQ=MONTHLY;INTERVAL=12;COUNT=1;BYMONTHDAY=30",
+        )
+    elif bound == "candidates":
+        _add_host_series(
+            world,
+            starts_at=datetime(604, 2, 29, 10, tzinfo=UTC),
+            rrule="FREQ=MONTHLY;INTERVAL=12;COUNT=366;BYMONTHDAY=29,30,31",
+        )
+    else:
+        _add_host_series(
+            world,
+            starts_at=slot - timedelta(days=800),
+            duration=timedelta(days=400),
+            rrule="FREQ=DAILY",
+        )
+
+    for response in _public_booking_responses(slot):
+        assert response.status_code == 503
+        assert response["Retry-After"] == "1"
+        assert json.loads(response.content)["type"] == (
+            "https://kodera.io/problems/availability-busy"
+        )
+    assert not BookingSlotReservation.objects.filter(guest_email="late@example.test").exists()
 
 
 def test_non_organizer_admin_cannot_relax_busy_only_event_visibility(world):

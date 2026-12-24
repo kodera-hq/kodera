@@ -11,7 +11,7 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
-from django.db.models import F, Q
+from django.db.models import F, Q, QuerySet
 from django.utils import timezone
 
 from apps.media.context import (
@@ -59,6 +59,7 @@ from .ics import (
     IcsAttendee,
     IcsEvent,
     IcsFormatError,
+    RecurrenceTruncationError,
     canonicalize_rrule,
     expand_event_occurrences,
     serialize_calendar,
@@ -75,6 +76,8 @@ ADMINS = frozenset({"org_owner", "org_admin"})
 ALLOWED_VISIBILITIES = frozenset({"workspace", "private", "busy_only"})
 MAX_ACTIVE_RESERVATIONS_PER_GUEST = 5
 MAX_ACTIVE_RESERVATIONS_PER_PAGE = 200
+# Ceiling per conflict-check query. Exceeding it refuses the request instead of truncating.
+MAX_HOST_BUSY_ROWS = 5_000
 
 
 def _visibility_from_ics_class(cls_val: str) -> str:
@@ -1136,6 +1139,14 @@ def _ensure_public_host_active(page: BookingPage) -> None:
         raise CalendarRefusalError(404, None, "not-found")
 
 
+def _complete_rows_or_refuse[RowT](rows: QuerySet[Any, RowT]) -> list[RowT]:
+    """Load every conflict-check row, refusing when the ceiling would hide busy time."""
+    loaded = list(rows[: MAX_HOST_BUSY_ROWS + 1])
+    if len(loaded) > MAX_HOST_BUSY_ROWS:
+        raise CalendarRefusalError(503, None, "availability-busy")
+    return loaded
+
+
 def _collect_host_busy_intervals(
     page: BookingPage,
     *,
@@ -1148,15 +1159,16 @@ def _collect_host_busy_intervals(
     padded_end = range_end + timedelta(days=1)
     busy: list[tuple[datetime, datetime]] = []
 
-    host_events = (
+    # No occurrence precedes its series start, so later series cannot affect this range.
+    host_events = _complete_rows_or_refuse(
         CalendarEvent.objects.filter(
             workspace_id=page.workspace_id,
             organizer_membership_id=page.host_membership_id,
         )
         .exclude(status="cancelled")
-        .filter(Q(rrule__gt="") | Q(starts_at__lt=padded_end, ends_at__gt=padded_start))
+        .filter(Q(rrule__gt="") | Q(ends_at__gt=padded_start), starts_at__lt=padded_end)
         .order_by("starts_at", "id")
-        .only("starts_at", "ends_at", "rrule", "timezone")[:500]
+        .only("starts_at", "ends_at", "rrule", "timezone")
     )
 
     def check_deadline() -> None:
@@ -1166,29 +1178,34 @@ def _collect_host_busy_intervals(
     for ev in host_events:
         check_deadline()
         if ev.rrule:
-            busy.extend(
-                expand_event_occurrences(
+            try:
+                occurrences = expand_event_occurrences(
                     starts_at=ev.starts_at,
                     ends_at=ev.ends_at,
                     rrule=ev.rrule,
                     timezone=ev.timezone,
                     window_start=padded_start,
                     window_end=padded_end,
+                    fail_on_truncation=True,
                 )
-            )
+            except RecurrenceTruncationError:
+                raise CalendarRefusalError(503, None, "availability-busy") from None
+            busy.extend(occurrences)
         elif ev.starts_at < padded_end and ev.ends_at > padded_start:
             busy.append((ev.starts_at, ev.ends_at))
 
     check_deadline()
     page_buf = timedelta(minutes=page.buffer_minutes)
-    reservations = BookingSlotReservation.objects.filter(
-        workspace_id=page.workspace_id,
-        booking_page__host_membership_id=page.host_membership_id,
-        booking_page__active=True,
-        status="confirmed",
-        buffered_starts_at__lt=padded_end,
-        buffered_ends_at__gt=padded_start,
-    ).values_list("starts_at", "ends_at", "buffered_starts_at", "buffered_ends_at")[:500]
+    reservations = _complete_rows_or_refuse(
+        BookingSlotReservation.objects.filter(
+            workspace_id=page.workspace_id,
+            booking_page__host_membership_id=page.host_membership_id,
+            booking_page__active=True,
+            status="confirmed",
+            buffered_starts_at__lt=padded_end,
+            buffered_ends_at__gt=padded_start,
+        ).values_list("starts_at", "ends_at", "buffered_starts_at", "buffered_ends_at")
+    )
     for r_start, r_end, r_buf_start, r_buf_end in reservations:
         effective_start = min(r_start, r_buf_start + page_buf)
         effective_end = max(r_end, r_buf_end - page_buf)

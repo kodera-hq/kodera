@@ -6,9 +6,10 @@ import hashlib
 import hmac
 import re
 import secrets
-from collections.abc import Sequence
+from bisect import bisect_left
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, time as dt_time, timedelta
+from datetime import UTC, date, datetime, time as dt_time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -133,6 +134,41 @@ def _merge_intervals(
     return merged
 
 
+def _wall_clock(instant: datetime, zone: ZoneInfo) -> datetime:
+    return instant.astimezone(zone).replace(tzinfo=None)
+
+
+def _window_slot_starts(
+    window: AvailabilityWindow,
+    *,
+    local_day: date,
+    zone: ZoneInfo,
+    duration_minutes: int,
+) -> Iterator[datetime]:
+    """Yield the UTC slot starts whose whole duration stays inside the local window.
+
+    Wall times skipped by a spring-forward transition do not exist and are never offered. Wall
+    times repeated by a fall-back transition resolve to their first occurrence only.
+    """
+    midnight = datetime.combine(local_day, dt_time.min)
+    opens = midnight + timedelta(minutes=window.start_minute)
+    closes = midnight + timedelta(minutes=window.end_minute)
+    last_start_minute = window.end_minute - duration_minutes
+    last_offset = timedelta(minutes=duration_minutes - 1)
+    for minute in range(window.start_minute, last_start_minute + 1, duration_minutes):
+        wall_start = midnight + timedelta(minutes=minute)
+        start_utc = wall_start.replace(tzinfo=zone).astimezone(UTC)
+        if _wall_clock(start_utc, zone) != wall_start:
+            continue
+        # A transition inside the slot shifts its wall clock, possibly out of the window and back.
+        if _wall_clock(start_utc + last_offset, zone) != wall_start + last_offset and not all(
+            opens <= _wall_clock(start_utc + timedelta(minutes=offset), zone) < closes
+            for offset in range(duration_minutes)
+        ):
+            continue
+        yield start_utc
+
+
 def compute_available_slots(
     *,
     availability_windows: Sequence[AvailabilityWindow],
@@ -174,6 +210,7 @@ def compute_available_slots(
             if b_e > b_s
         ]
     )
+    busy_starts = [busy_s for busy_s, _ in expanded_busy]
 
     windows_by_day: dict[int, list[AvailabilityWindow]] = {}
     for win in availability_windows:
@@ -183,33 +220,30 @@ def compute_available_slots(
     local_last_day = end_utc.astimezone(zone).date() + timedelta(days=1)
 
     slots: list[PublicAvailableSlot] = []
-    step_minutes = duration_minutes
+    seen_starts: set[datetime] = set()
 
     while local_day <= local_last_day and len(slots) < MAX_SLOTS_RETURNED:
         day_windows = windows_by_day.get(local_day.weekday(), ())
         for win in day_windows:
-            cursor_min = win.start_minute
-            while cursor_min + duration_minutes <= win.end_minute:
-                sh, sm = divmod(cursor_min, 60)
-                local_slot_start = datetime.combine(local_day, dt_time(sh, sm), tzinfo=zone)
-                slot_start_utc = local_slot_start.astimezone(UTC)
+            for slot_start_utc in _window_slot_starts(
+                win, local_day=local_day, zone=zone, duration_minutes=duration_minutes
+            ):
                 slot_end_utc = slot_start_utc + duration_delta
-
-                if slot_start_utc >= earliest_allowed and slot_end_utc <= end_utc:
-                    conflict = any(
-                        slot_start_utc < busy_e and slot_end_utc > busy_s
-                        for busy_s, busy_e in expanded_busy
-                    )
-                    if not conflict:
-                        slots.append(
-                            PublicAvailableSlot(
-                                starts_at=slot_start_utc,
-                                ends_at=slot_end_utc,
-                            )
-                        )
-                        if len(slots) >= MAX_SLOTS_RETURNED:
-                            break
-                cursor_min += step_minutes
+                if (
+                    slot_start_utc in seen_starts
+                    or slot_start_utc < earliest_allowed
+                    or slot_end_utc > end_utc
+                ):
+                    continue
+                seen_starts.add(slot_start_utc)
+                # Merged intervals are sorted and disjoint, so only the last one starting before
+                # the slot ends can overlap it.
+                preceding = bisect_left(busy_starts, slot_end_utc)
+                if preceding and expanded_busy[preceding - 1][1] > slot_start_utc:
+                    continue
+                slots.append(PublicAvailableSlot(starts_at=slot_start_utc, ends_at=slot_end_utc))
+                if len(slots) >= MAX_SLOTS_RETURNED:
+                    break
             if len(slots) >= MAX_SLOTS_RETURNED:
                 break
         local_day += timedelta(days=1)
