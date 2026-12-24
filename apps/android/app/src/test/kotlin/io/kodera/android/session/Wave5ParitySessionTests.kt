@@ -1029,6 +1029,7 @@ class Wave5ParitySessionTests {
                 onMainThread = { Thread.currentThread() === testThread },
                 workers = workers,
                 fetchMember = { MeOutcome.Member(memberProfile) },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, _ -> WorkspaceOutcome.Loaded(snapshot) },
                 rustSessionVault = vault,
                 sessionStateDir = sessionDir,
@@ -1223,6 +1224,7 @@ class Wave5ParitySessionTests {
                 onMainThread = { Thread.currentThread() === testThread },
                 workers = workers,
                 fetchMember = { MeOutcome.Member(memberProfile) },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, _ -> WorkspaceOutcome.Loaded(snapshot) },
                 rustSessionVault = vault,
                 sessionStateDir = sessionDir,
@@ -1291,7 +1293,9 @@ class Wave5ParitySessionTests {
             service = KoderaSignInService(configuration, InMemoryTokenStore(), backend),
             main = Executor { mainQueue.add(it) },
             onMainThread = { Thread.currentThread() === testThread }, workers = workers,
-            fetchMember = { MeOutcome.Member(profile) }, fetchWorkspace = { _, _ -> answer.get() },
+            fetchMember = { MeOutcome.Member(profile) },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
+            fetchWorkspace = { _, _ -> answer.get() },
             conversationTransportFactory = { _, _, _, _, _, _ -> null },
         )
         try {
@@ -1366,7 +1370,9 @@ class Wave5ParitySessionTests {
             service = KoderaSignInService(configuration, InMemoryTokenStore(), backend),
             main = Executor { mainQueue.add(it) },
             onMainThread = { Thread.currentThread() === testThread }, workers = workers,
-            fetchMember = { MeOutcome.Member(profile) }, fetchWorkspace = { _, _ -> answer.get() },
+            fetchMember = { MeOutcome.Member(profile) },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
+            fetchWorkspace = { _, _ -> answer.get() },
             conversationTransportFactory = { _, _, _, _, _, _ -> transport },
         )
         try {
@@ -1490,7 +1496,9 @@ class Wave5ParitySessionTests {
             service = KoderaSignInService(configuration, InMemoryTokenStore(), backend),
             main = Executor { mainQueue.add(it) },
             onMainThread = { Thread.currentThread() === testThread }, workers = workers,
-            fetchMember = { MeOutcome.Member(profile) }, fetchWorkspace = { _, _ -> workspaceAnswer.get() },
+            fetchMember = { MeOutcome.Member(profile) },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
+            fetchWorkspace = { _, _ -> workspaceAnswer.get() },
             conversationTransportFactory = { _, _, _, _, _, _ -> fakeTransport },
         )
         try {

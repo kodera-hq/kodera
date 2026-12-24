@@ -141,8 +141,14 @@ class SessionOwnerBindingTests {
                     assertFalse(checkNotNull(currentRequester).isClosed)
                     assertEquals("G2", app.label())
                     assertEquals(SessionPhase.SignedIn(replacement.session), app.controller.phase)
-                    assertEquals(listOf("/api/v1/me", "/api/v1/organisations/6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f/workspace"),
-                        wire.requests.filter { it.authorization == "Bearer synthetic-G2" }.map { it.target })
+                    assertEquals(
+                        listOf(
+                            "/api/v1/me",
+                            "/api/v1/organisations/6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f/workspace",
+                            "/api/v1/organisations/6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f/workspace/blocks?limit=200",
+                        ),
+                        wire.requests.filter { it.authorization == "Bearer synthetic-G2" }.map { it.target },
+                    )
                 } finally { hold.release.countDown() }
             }
         }
@@ -209,18 +215,22 @@ private class OwnerHttpFixture : AutoCloseable {
                     check(hold.release.await(10, TimeUnit.SECONDS)) { "held HTTP not released" }
                 }
                 val label = authorization?.removePrefix("Bearer synthetic-") ?: "Missing"
-                val body = if (target == "/api/v1/organisations/6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f/workspace") {
-                    """{"organisation_id":"6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f","state":"initialised",
-                    "setup":{"state":"ready","reason":null},"can_initialise":false,"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd",
-                    "categories":[{"id":"0192f3a4-5b6c-7d8e-9f01-23456789abce","name":"Synthetic","template_key":null,
-                    "channels":[{"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcf","kind":"text","name":"$label","template_key":null,
-                    "topic":"","lifecycle":"active","room_state":"ready"}]}],"uncategorised_channels":[]}"""
-                } else {
-                    check(target == "/api/v1/me") { "Unexpected fixture target: $target" }
-                    """{"id":"11111111-2222-4333-8444-555555555555","email":"member@example.test",
-                    "display_name":"$label","organisations":[{"organisation":{
-                    "id":"6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f","slug":"acme-sa","name":"Synthetic organisation","realm":"acme-sa"},
-                    "role":"org_member","state":"active"}]}"""
+                val body = when (target) {
+                    "/api/v1/organisations/6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f/workspace" ->
+                        """{"organisation_id":"6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f","state":"initialised",
+                        "setup":{"state":"ready","reason":null},"can_initialise":false,"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd",
+                        "categories":[{"id":"0192f3a4-5b6c-7d8e-9f01-23456789abce","name":"Synthetic","template_key":null,
+                        "channels":[{"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcf","kind":"text","name":"$label","template_key":null,
+                        "topic":"","lifecycle":"active","room_state":"ready"}]}],"uncategorised_channels":[]}"""
+                    "/api/v1/organisations/6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f/workspace/blocks?limit=200" ->
+                        """{"data":[],"has_more":false,"next_cursor":null}"""
+                    else -> {
+                        check(target == "/api/v1/me") { "Unexpected fixture target: $target" }
+                        """{"id":"11111111-2222-4333-8444-555555555555","email":"member@example.test",
+                        "display_name":"$label","organisations":[{"organisation":{
+                        "id":"6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f","slug":"acme-sa","name":"Synthetic organisation","realm":"acme-sa"},
+                        "role":"org_member","state":"active"}]}"""
+                    }
                 }.toByteArray(Charsets.UTF_8)
                 val head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
                 socket.getOutputStream().apply { write(head.toByteArray(Charsets.US_ASCII)); write(body); flush() }

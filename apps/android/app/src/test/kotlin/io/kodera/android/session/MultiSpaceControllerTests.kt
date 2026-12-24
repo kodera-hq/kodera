@@ -226,6 +226,7 @@ class MultiSpaceControllerTests {
                     )
                 )
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId ->
                 fetchedWorkspaces += orgId
                 WorkspaceOutcome.Loaded(workspaceOf(orgId))
@@ -472,6 +473,7 @@ class MultiSpaceControllerTests {
                     )
                 )
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = SessionStorage.sessionDirectory(root),
         )
@@ -543,6 +545,7 @@ class MultiSpaceControllerTests {
                     )
                 )
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = SessionStorage.sessionDirectory(root),
         )
@@ -623,6 +626,7 @@ class MultiSpaceControllerTests {
                     )
                 )
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             clockUnixSeconds = nowSeconds::get,
             rustSessionVault = vault,
@@ -830,6 +834,7 @@ class MultiSpaceControllerTests {
                         )
                     )
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 rustSessionVault = vault3,
                 sessionStateDir = sessionDir,
@@ -896,6 +901,7 @@ class MultiSpaceControllerTests {
                     )
                 )
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             rustSessionVault = vault,
             sessionStateDir = sessionDir,
@@ -988,6 +994,7 @@ class MultiSpaceControllerTests {
                     )
                 )
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = SessionStorage.sessionDirectory(root),
         )
@@ -1040,6 +1047,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity, orgSharedAcme)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "member@kodera.test", "Member", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = SessionStorage.sessionDirectory(root),
         )
@@ -1147,6 +1155,7 @@ class MultiSpaceControllerTests {
                     )
                 )
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             rustSessionVault = vault,
             sessionStateDir = sessionDir,
@@ -1250,6 +1259,7 @@ class MultiSpaceControllerTests {
                 fetchMember = {
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", listOf(orgBeta)))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 rustSessionVault = failingVault,
                 sessionStateDir = sessionDir,
@@ -1431,6 +1441,7 @@ class MultiSpaceControllerTests {
                 else listOf(orgCommunity, orgSharedAcme, orgCommSameId)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             rustSessionVault = vault,
             sessionStateDir = sessionDir,
@@ -1537,6 +1548,7 @@ class MultiSpaceControllerTests {
                     )
                 )
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = SessionStorage.sessionDirectory(root),
         )
@@ -1598,6 +1610,7 @@ class MultiSpaceControllerTests {
                 }
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = SessionStorage.sessionDirectory(root),
         )
@@ -1705,6 +1718,7 @@ class MultiSpaceControllerTests {
                     )
                 }
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             rustSessionVault = vault,
             sessionStateDir = sessionDir,
@@ -1873,6 +1887,7 @@ class MultiSpaceControllerTests {
                     )
                 )
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = sessionDir,
         )
@@ -1988,6 +2003,7 @@ class MultiSpaceControllerTests {
                 }
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = sessionDir,
         )
@@ -2078,6 +2094,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             rustSessionVault = vault,
             sessionStateDir = sessionDir,
@@ -2222,6 +2239,7 @@ class MultiSpaceControllerTests {
                     val orgs = if (activeIssuer == issuerBeta) listOf(sharedOrgBeta) else listOf(sharedOrgComm)
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 rustSessionVault = vault1,
                 sessionStateDir = sessionDir,
@@ -2270,6 +2288,7 @@ class MultiSpaceControllerTests {
                 onMainThread = { true },
                 workers = immediate,
                 fetchMember = { MeOutcome.SignedOut },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 rustSessionVault = makeVault(recordSealed = true),
                 sessionStateDir = sessionDir,
@@ -2314,6 +2333,7 @@ class MultiSpaceControllerTests {
                 onMainThread = { true },
                 workers = immediate,
                 fetchMember = { MeOutcome.SignedOut },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 rustSessionVault = unmatchedVault,
                 sessionStateDir = sessionDir,
@@ -2392,6 +2412,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             voiceMediaEngine = mediaEngine,
             voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
@@ -2485,6 +2506,7 @@ class MultiSpaceControllerTests {
                     val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 voiceMediaEngine = pipMediaEngine,
                 voiceSystemCallBridge = pipBridge,
@@ -2565,6 +2587,7 @@ class MultiSpaceControllerTests {
                     val orgs = if (activeIssuer == issuerBeta) listOf(betaDupOrg) else listOf(commDupOrg, orgSharedAcme)
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 sessionStateDir = sessionDir,
             )
@@ -2600,6 +2623,7 @@ class MultiSpaceControllerTests {
                 fetchMember = {
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", listOf(commDupOrg, orgSharedAcme)))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 sessionStateDir = sessionDir,
             )
@@ -2651,6 +2675,7 @@ class MultiSpaceControllerTests {
                 fetchMember = {
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", listOf(orgCommunity, orgSharedAcme)))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 sessionStateDir = sessionDir,
             )
@@ -2674,6 +2699,7 @@ class MultiSpaceControllerTests {
                 fetchMember = {
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", listOf(orgCommunity, orgSharedAcme)))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 sessionStateDir = sessionDir,
             )
@@ -2730,6 +2756,7 @@ class MultiSpaceControllerTests {
                 }
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             sessionStateDir = sessionDir,
         )
@@ -2810,6 +2837,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             rustSessionVault = vault,
             sessionStateDir = sessionDir,
@@ -2932,6 +2960,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             voiceMediaEngine = throwingMediaEngine,
             voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
@@ -3044,6 +3073,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             voiceMediaEngine = throwingMediaEngine,
             voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
@@ -3153,6 +3183,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             rustSessionVault = vault,
             sessionStateDir = sessionDir,
@@ -3262,6 +3293,7 @@ class MultiSpaceControllerTests {
                     val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 voiceMediaEngine = mediaEngine,
                 voiceSystemCallBridge = bridge,
@@ -3354,6 +3386,7 @@ class MultiSpaceControllerTests {
                     val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 voiceMediaEngine = throwingMediaEngine,
                 voiceSystemCallBridge = bridge,
@@ -3422,6 +3455,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             voiceMediaEngine = mediaEngine,
             voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
@@ -3525,6 +3559,7 @@ class MultiSpaceControllerTests {
             fetchMember = {
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", listOf(orgCommunity)))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             fetchTenant = { _, _ ->
                 io.kodera.android.client.TenantResolution.Tenant(
@@ -3664,6 +3699,7 @@ class MultiSpaceControllerTests {
                     val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 voiceMediaEngine = mediaEngine,
                 voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
@@ -3765,6 +3801,7 @@ class MultiSpaceControllerTests {
                     val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                     MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
                 },
+                requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                 fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                 voiceMediaEngine = mediaEngine,
                 voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
@@ -3879,6 +3916,7 @@ class MultiSpaceControllerTests {
                         val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                         MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
                     },
+                    requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                     fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                     rustSessionVault = vault,
                     sessionStateDir = SessionStorage.sessionDirectory(root),
@@ -3989,6 +4027,7 @@ class MultiSpaceControllerTests {
                         val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                         MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
                     },
+                    requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
                     fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
                     rustSessionVault = vault,
                     sessionStateDir = SessionStorage.sessionDirectory(root),
@@ -4094,6 +4133,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
         )
         try {
@@ -4230,6 +4270,7 @@ class MultiSpaceControllerTests {
                 val orgs = if (activeIssuer == issuerBeta) listOf(orgBeta) else listOf(orgCommunity)
                 MeOutcome.Member(MemberProfile("66666666-6666-4666-8666-666666666666", "m@kodera.test", "M", orgs))
             },
+            requestListBlocks = { _, _, _, _ -> io.kodera.android.client.SafetyOutcome.Accepted(io.kodera.android.client.BlockedMembersPage(emptyList(), false, null)) },
             fetchWorkspace = { _, orgId -> WorkspaceOutcome.Loaded(workspaceOf(orgId)) },
             voiceMediaEngine = mediaEngine,
             voiceGrantProvider = VoiceCallGrantProvider { RoomAccessOutcome.Granted(grant) },
