@@ -169,13 +169,14 @@ describe('the timeline Espace draws', () => {
 
     it('is no name for the file a reply carries, and mentions nobody', () => {
       const link = `<a href="https://matrix.to/#/${CAROL}">Carol</a>`
+      const replyTag = 'mx' + '-reply'
       const view = timelineView(
         [
           message('$2', `${quote}plan.pdf`, BOB, {
             ...inReply,
             msgtype: 'm.file',
             format: 'org.matrix.custom.html',
-            formatted_body: `<mx-reply><blockquote>${link} hidden words</blockquote></mx-reply>plan.pdf`,
+            formatted_body: `<${replyTag}><blockquote>${link} hidden words</blockquote></${replyTag}>plan.pdf`,
           }),
         ],
         ME

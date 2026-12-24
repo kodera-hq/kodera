@@ -4,7 +4,7 @@
 // These paths are not in the generated `schema.d.ts` yet, so nothing vouches for the shape of an
 // answer: every one is checked here, and a malformed one is an error, never a shorter list.
 
-import { coreApi } from '../../../api/client'
+import { coreApi, workspaceBlocksCoreApi } from '../../../api/client'
 import { isMatrixUserId } from '../../espace/roomInvitations'
 import { POLL_END_EVENT } from '../../polls/pollState'
 
@@ -72,13 +72,13 @@ interface BlocksInit {
   signal?: AbortSignal
 }
 
-/** One cast, here: the session, the problem handling and the transport stay the shared client's. */
+/** Shares the Core session, problem handling and transport until `schema.d.ts` carries these paths. */
 function send(
   method: 'get' | 'post' | 'delete',
   path: typeof BLOCKS | typeof BLOCK,
   init: BlocksInit
 ): Promise<{ data?: unknown; response: Response }> {
-  const request = coreApi().request as unknown as (
+  const request = workspaceBlocksCoreApi().request as unknown as (
     method: string,
     path: string,
     init: BlocksInit

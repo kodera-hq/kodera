@@ -5,6 +5,8 @@ import io.kodera.android.auth.ConnectionPolicy
 import io.kodera.android.auth.SessionStorage
 import io.kodera.android.auth.url
 import io.kodera.android.client.AuthorizationBackend
+import io.kodera.android.client.BlockedMembersPage
+import io.kodera.android.client.CoreSafetyClient
 import io.kodera.android.client.FreshToken
 import io.kodera.android.client.InMemoryTokenStore
 import io.kodera.android.client.KoderaSignInService
@@ -19,6 +21,7 @@ import io.kodera.android.client.PersistedMatrixSession
 import io.kodera.android.client.RoomAccessOutcome
 import io.kodera.android.client.RoomGrant
 import io.kodera.android.client.RustSessionVault
+import io.kodera.android.client.SafetyOutcome
 import io.kodera.android.client.SessionFence
 import io.kodera.android.client.SessionKeys
 import io.kodera.android.client.SessionVaultBinding
@@ -93,6 +96,9 @@ class VoiceSessionLifecycleTests {
         roomState = ChannelRoomState.READY,
         isConfidential = true,
     )
+
+    private val noBlocks: (CoreSafetyClient, String, String?, Int) -> SafetyOutcome<BlockedMembersPage> =
+        { _, _, _, _ -> SafetyOutcome.Accepted(BlockedMembersPage(emptyList(), false, null)) }
 
     private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -191,6 +197,7 @@ class VoiceSessionLifecycleTests {
             workers = direct,
             fetchMember = { MeOutcome.Member(testProfile()) },
             fetchWorkspace = { _, id -> WorkspaceOutcome.Loaded(if (id == orgA) workspaceA else workspaceB) },
+            requestListBlocks = noBlocks,
             conversationTransportFactory = { _, _, _, _, _, _ -> ConversationCallTransport() },
             voiceMediaEngine = fakeEngine,
             voiceGrantProvider = VoiceCallGrantProvider {
@@ -293,6 +300,7 @@ class VoiceSessionLifecycleTests {
                 workers = direct,
                 fetchMember = { MeOutcome.Member(testProfile()) },
                 fetchWorkspace = { _, _ -> WorkspaceOutcome.Loaded(workspaceA) },
+                requestListBlocks = noBlocks,
                 rustSessionVault = vault,
                 sessionStateDir = tempDir,
                 matrixHttpStub = stub,
@@ -365,6 +373,7 @@ class VoiceSessionLifecycleTests {
                     testWorkspace(orgA, listOf(textChan, voiceChan.copy(isConfidential = voiceNowConfidential)))
                 )
             },
+            requestListBlocks = noBlocks,
             conversationTransportFactory = { _, _, _, _, _, _ -> ConversationCallTransport() },
             voiceMediaEngine = fakeEngine,
             voiceGrantProvider = VoiceCallGrantProvider {
@@ -419,6 +428,7 @@ class VoiceSessionLifecycleTests {
                 workers = direct,
                 fetchMember = { MeOutcome.Member(testProfile()) },
                 fetchWorkspace = { _, _ -> WorkspaceOutcome.Loaded(workspaceA) },
+                requestListBlocks = noBlocks,
                 rustSessionVault = vault,
                 sessionStateDir = tempDir,
                 signOutIntents = intents,
@@ -517,6 +527,7 @@ class VoiceSessionLifecycleTests {
                 workers = direct,
                 fetchMember = { MeOutcome.Member(testProfile()) },
                 fetchWorkspace = { _, _ -> WorkspaceOutcome.Loaded(workspaceA) },
+                requestListBlocks = noBlocks,
                 rustSessionVault = vault,
                 sessionStateDir = tempDir,
                 matrixSsoAuthorizer = { ssoReq ->
@@ -633,6 +644,7 @@ class VoiceSessionLifecycleTests {
                 workers = direct,
                 fetchMember = { MeOutcome.Member(testProfile()) },
                 fetchWorkspace = { _, _ -> WorkspaceOutcome.Loaded(workspaceA) },
+                requestListBlocks = noBlocks,
                 rustSessionVault = vault,
                 sessionStateDir = tempDir,
                 matrixHttpStub = stub,
@@ -734,6 +746,7 @@ class VoiceSessionLifecycleTests {
                 workers = direct,
                 fetchMember = { MeOutcome.Member(testProfile()) },
                 fetchWorkspace = { _, _ -> WorkspaceOutcome.Loaded(workspaceA) },
+                requestListBlocks = noBlocks,
                 rustSessionVault = vault,
                 sessionStateDir = tempDir,
                 matrixHttpStub = stub,
@@ -797,6 +810,7 @@ class VoiceSessionLifecycleTests {
             workers = direct,
             fetchMember = { MeOutcome.Member(testProfile()) },
             fetchWorkspace = { _, _ -> WorkspaceOutcome.Loaded(workspaceA) },
+            requestListBlocks = noBlocks,
             voiceMediaEngine = fakeEngine,
             voiceGrantProvider = VoiceCallGrantProvider {
                 RoomAccessOutcome.Granted(RoomGrant("wss://acme-sa.kodera.test", "ephemeral-jwt", listenOnly = false))
