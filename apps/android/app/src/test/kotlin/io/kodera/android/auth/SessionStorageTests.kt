@@ -46,15 +46,16 @@ class SessionStorageTests {
 
     @Test fun testTheSessionFileResolvesUnderFilesDir() {
         val file = SessionStorage.sessionFile(filesDir)
-        assertEquals(filesDir.canonicalFile, file.parentFile.parentFile.canonicalFile)
+        val fileDir = checkNotNull(file.parentFile)
+        assertEquals(filesDir.canonicalFile, checkNotNull(fileDir.parentFile).canonicalFile)
         assertEquals("core-session.bin", file.name)
 
         val rustVault = SessionStorage.rustVaultFile(filesDir)
-        assertEquals(file.parentFile.canonicalFile, rustVault.parentFile.canonicalFile)
+        assertEquals(fileDir.canonicalFile, checkNotNull(rustVault.parentFile).canonicalFile)
         assertEquals("rust-vault.bin", rustVault.name)
 
         val sessionDir = SessionStorage.sessionDirectory(filesDir)
-        assertEquals(checkNotNull(file.parentFile).canonicalFile, sessionDir.canonicalFile)
+        assertEquals(fileDir.canonicalFile, sessionDir.canonicalFile)
         assertEquals(sessionDir.canonicalFile, checkNotNull(SessionStorage.vaultDeviceIdFile(sessionDir).parentFile).canonicalFile)
         assertEquals(sessionDir.canonicalFile, checkNotNull(SessionStorage.pushDeviceIdFile(sessionDir).parentFile).canonicalFile)
         assertEquals(sessionDir.canonicalFile, checkNotNull(SessionStorage.pushStateFile(filesDir).parentFile).canonicalFile)
@@ -64,7 +65,7 @@ class SessionStorageTests {
     }
 
     @Test fun testTheBackupAndTransferRulesExcludeTheSessionDirectory() {
-        val excluded = SessionStorage.sessionFile(filesDir).parentFile.relativeTo(filesDir).path
+        val excluded = checkNotNull(SessionStorage.sessionFile(filesDir).parentFile).relativeTo(filesDir).path
         val extraction = document("data_extraction_rules.xml")
         assertEquals("data-extraction-rules", extraction.tagName)
         for (section in listOf("cloud-backup", "device-transfer")) {

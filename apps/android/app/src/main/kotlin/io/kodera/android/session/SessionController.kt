@@ -773,7 +773,7 @@ class SessionController internal constructor(
                     val reauthenticatedLive = !markerStillOnDisk &&
                         (activeLiveCanon == failedIssuer || svc?.hasStoredGrant(failedIssuer) == true)
                     if (reauthenticatedLive) {
-                        val cleared = runCatching { svc?.oidcStore?.clearPendingVaultRetirement(failedIssuer) != false }.getOrDefault(false)
+                        val cleared = runCatching { svc.oidcStore?.clearPendingVaultRetirement(failedIssuer) != false }.getOrDefault(false)
                         if (cleared) retriedVaultSucceeded += failedIssuer else vaultRetryComplete = false
                         continue
                     }
@@ -2404,7 +2404,7 @@ class SessionController internal constructor(
                 )
             } else true
             val oidcRetired = if (retireDedicatedIssuer && sealed && !shared) {
-                service?.signOutIssuer(owner.session.issuer) == true
+                service.signOutIssuer(owner.session.issuer)
             } else true
             main.execute {
                 pendingSpaceTransitionCallbacks = (pendingSpaceTransitionCallbacks - 1).coerceAtLeast(0)
@@ -3603,7 +3603,7 @@ class SessionController internal constructor(
                         multiIssuer && signOutIntents != null ->
                             wiped && runCatching { owner.forgetLocalGrantForSignOut() }.isSuccess
                         multiIssuer ->
-                            wiped && (service?.signOutAllStrict() == true)
+                            wiped && service.signOutAllStrict()
                         signOutIntents == null -> forgottenBeforeWipe
                         else -> wiped && runCatching { owner.forgetLocalGrantForSignOut() }.isSuccess
                     }
@@ -3630,7 +3630,7 @@ class SessionController internal constructor(
                     if (grantForgotten && !pendingSignOutOwners.replace(owner, false, true)) owner.signOut()
                     val replayed = grantForgotten && replaySignOuts(owner)
                     if (multiIssuer) {
-                        allMultiGrantsWiped = service?.signOutAllStrict() == true
+                        allMultiGrantsWiped = service.signOutAllStrict()
                         synchronized(vaultStateLock) {
                             if (grantForgotten && allMultiGrantsWiped && wiped && pushSafeToClearId && pushStateWipedOk &&
                                 !globalWipeFailed && pendingMarkerRetirements.isEmpty()
@@ -6253,8 +6253,9 @@ class SessionController internal constructor(
 
             if (stateStore != null && loadedState != null && (!loadedState.signedInActive || loadedState.tapHmacKeyBase64.isNullOrBlank())) {
                 runCatching {
-                    val key = stateStore.getOrCreateTapHmacKey()
-                    if (!loadedState.signedInActive && key != null) {
+                    // Throws when the key cannot be read or sealed, so the state is never activated without one.
+                    stateStore.getOrCreateTapHmacKey()
+                    if (!loadedState.signedInActive) {
                         stateStore.update { prev -> prev.copy(signedInActive = true) }
                     }
                 }
@@ -7923,7 +7924,7 @@ class SessionController internal constructor(
             stateDirDeletionSynced = false
         }
         if (key in pendingFlagDeleteSyncs || !stateDirDeletionSynced) {
-            val dir = flag.absoluteFile.parentFile
+            val dir = flag.absoluteFile.parentFile ?: throw java.io.IOException("clean-up flag has no directory")
             if (dir.isDirectory) syncDirectory(dir.toPath())
             pendingFlagDeleteSyncs -= key
             stateDirDeletionSynced = true
