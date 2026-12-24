@@ -102,6 +102,7 @@ import {
   isPreconditionRequiredError,
   listWorkspaceDocumentBacklinks,
   listWorkspaceDocuments,
+  SupersededMetadataWriteError,
   updateWorkspaceDocument,
   updateWorkspaceDocumentMetadata,
 } from './workspaceDocumentsApi'
@@ -216,6 +217,7 @@ interface PageWriteConflict {
 }
 
 type RemotePatch = { title?: string; markdown?: string; parentId?: string | null }
+type MetadataPatch = Omit<RemotePatch, 'markdown'>
 
 /** One page's debounced write: its timer, the fields it carries, and the write itself. */
 interface ScheduledSave {
@@ -264,6 +266,23 @@ function withoutEntry<V>(map: ReadonlyMap<string, V>, key: string): ReadonlyMap<
   const next = new Map(map)
   next.delete(key)
   return next
+}
+
+/**
+ * The page is no longer the one being edited. Its metadata write in flight gives up its 412 retry,
+ * and the title or move it still owes, waiting on a debounce or a queue, may no longer start one:
+ * by the time it leaves, the server may hold a newer title that a retry would overwrite.
+ */
+function retireMetadata(
+  docId: string,
+  writes: ReadonlyMap<string, AbortController>,
+  dirtyPatches: ReadonlyMap<string, RemotePatch>,
+  retired: Map<string, Set<keyof MetadataPatch>>
+): void {
+  writes.get(docId)?.abort()
+  const dirty = dirtyPatches.get(docId)
+  const fields = (['title', 'parentId'] as const).filter((field) => dirty?.[field] !== undefined)
+  if (fields.length > 0) retired.set(docId, new Set(fields))
 }
 
 function conflictKindOf(error: unknown): PageWriteConflict['kind'] | null {
@@ -536,6 +555,21 @@ export function WorkspaceCollaborativeDocs({
   // write page A still owes the server.
   const saveTimersRef = useRef<Map<string, ScheduledSave>>(new Map())
   const inFlightSavesRef = useRef<Map<symbol, string>>(new Map())
+  // Pages with a title or parent write in flight, each with the newest fields waiting behind it.
+  const metadataQueuesRef = useRef<Map<string, MetadataPatch>>(new Map())
+  // What cancels the 412 retry of each page's metadata write in flight.
+  const metadataWritesRef = useRef<Map<string, AbortController>>(new Map())
+  // Per page, the fields last edited before it was left: they are sent once, never retried on 412.
+  const retiredMetadataRef = useRef<Map<string, Set<keyof MetadataPatch>>>(new Map())
+  // The newest body write in flight per page, with every field it carries. Only a newer body write
+  // or a re-read replaces it; a rename or a move never does.
+  const bodyWritesRef = useRef<Map<string, RemotePatch>>(new Map())
+  // Body failures waiting for the answer of a rename or move that left after the body did.
+  const heldBodyErrorsRef = useRef<Map<string, unknown>>(new Map())
+  // Pages whose newest body write failed, until another one leaves.
+  const [failedBodies, setFailedBodies] = useState<ReadonlySet<string>>(() => new Set())
+  const saveScope = JSON.stringify([organisationId, driveContext?.workspaceId, currentUser.id])
+  const saveScopeRef = useRef(saveScope)
   const writeGenerationsRef = useRef<ReadonlyMap<string, number>>(new Map())
   const docsRef = useRef<readonly WorkspacePageRecord[]>(docs)
   const onDocumentsLoadedRef = useRef(onDocumentsLoaded)
@@ -557,12 +591,31 @@ export function WorkspaceCollaborativeDocs({
     const blockedPlaintext =
       Boolean(confidential?.required) ||
       (roomBoundary !== undefined && !permitsPlaintext(roomBoundary))
+    if (blockedPlaintext) {
+      const queues = metadataQueuesRef.current
+      for (const docId of queues.keys()) queues.set(docId, {})
+      for (const write of metadataWritesRef.current.values()) write.abort()
+    }
     if (blockedPlaintext && scheduled.size > 0) {
       for (const save of scheduled.values()) clearTimeout(save.timer)
       scheduled.clear()
       if (inFlightSavesRef.current.size === 0) setIsSavingRemote(false)
     }
   }, [confidential, roomBoundary])
+
+  // A 412 retry goes out with whatever version the server holds, so nothing but this surface keeps
+  // it from overwriting a newer title. Once the surface is gone, or shows another workspace or
+  // page, it no longer can, and the retry is given up.
+  useLayoutEffect(() => {
+    saveScopeRef.current = saveScope
+    const writes = metadataWritesRef.current
+    const dirtyPatches = dirtyPatchesRef.current
+    const retired = retiredMetadataRef.current
+    return () => {
+      for (const docId of new Set([...writes.keys(), ...dirtyPatches.keys()]))
+        retireMetadata(docId, writes, dirtyPatches, retired)
+    }
+  }, [saveScope])
 
   useLayoutEffect(() => {
     // Revoke the source cache before filtering detaches its controller.
@@ -709,6 +762,20 @@ export function WorkspaceCollaborativeDocs({
   }
   const activeDocId = currentDoc?.id
   const activeDocRole = currentDoc?.role
+  const pageEditorOpen =
+    editorSurface === 'blocks' ||
+    editorSurface === 'markdown' ||
+    editorSurface === 'whiteboard' ||
+    editorSurface === 'collections'
+  useLayoutEffect(() => {
+    // With nothing selected the first page is open, so that is the one being left.
+    const openDocId = activeDocId ?? selectedId
+    if (!pageEditorOpen || openDocId === undefined) return
+    const writes = metadataWritesRef.current
+    const dirtyPatches = dirtyPatchesRef.current
+    const retired = retiredMetadataRef.current
+    return () => retireMetadata(openDocId, writes, dirtyPatches, retired)
+  }, [activeDocId, pageEditorOpen, selectedId])
   // Sidebar room boundaries block plaintext actions, but only document protection owns its cache.
   const sessionBoundary = activeDocId?.startsWith('channel:') ? roomBoundary : suppliedRoomBoundary
   const sessionBoundaryRef = useRef(sessionBoundary)
@@ -1517,6 +1584,22 @@ export function WorkspaceCollaborativeDocs({
     noteWriteRefusal(docId, kind)
   }
 
+  /** A page already in conflict says its draft is unsaved; the generic error would add nothing. */
+  const reportBodyFailure = (docId: string, error: unknown): void => {
+    if (conflictsRef.current.has(docId) && conflictKindOf(error) === null) return
+    reportWriteFailure(docId, error)
+  }
+
+  /** Whatever the body write before this one answers no longer speaks for the page. */
+  const supersedeBodyWrite = (docId: string, next?: RemotePatch): void => {
+    if (next) bodyWritesRef.current.set(docId, next)
+    else bodyWritesRef.current.delete(docId)
+    heldBodyErrorsRef.current.delete(docId)
+    setFailedBodies((prev) =>
+      prev.has(docId) ? new Set([...prev].filter((id) => id !== docId)) : prev
+    )
+  }
+
   const hasPendingOrInFlightSaves = (): boolean =>
     saveTimersRef.current.size > 0 || inFlightSavesRef.current.size > 0
 
@@ -1525,12 +1608,170 @@ export function WorkspaceCollaborativeDocs({
     if (!hasPendingOrInFlightSaves()) setIsSavingRemote(false)
   }
 
+  /** Forgets the writes this page still owes: its debounced one, queued metadata and a 412 retry. */
   const cancelScheduledSave = (documentId: string): void => {
+    metadataWritesRef.current.get(documentId)?.abort()
+    if (metadataQueuesRef.current.has(documentId)) metadataQueuesRef.current.set(documentId, {})
     const scheduled = saveTimersRef.current.get(documentId)
     if (scheduled === undefined) return
     clearTimeout(scheduled.timer)
     saveTimersRef.current.delete(documentId)
     settleSavingIndicator()
+  }
+
+  /** Clears the fields a write has just saved, unless a newer edit already replaced them. */
+  const settleDirtyFields = (docId: string, saved: RemotePatch): void => {
+    const dirty = dirtyPatchesRef.current.get(docId)
+    if (!dirty) return
+    const remaining = { ...dirty }
+    for (const field of ['title', 'markdown', 'parentId'] as const) {
+      if (remaining[field] === saved[field]) delete remaining[field]
+    }
+    if (Object.keys(remaining).length) dirtyPatchesRef.current.set(docId, remaining)
+    else dirtyPatchesRef.current.delete(docId)
+  }
+
+  /**
+   * The part of a metadata write the member still wants: a field edited again, already saved or
+   * given up for the server's version is left out. `null` when nothing of it is left to send, or
+   * when the page may no longer send plaintext at all.
+   */
+  const wantedMetadata = (docId: string, fields: MetadataPatch): MetadataPatch | null => {
+    if (!permitsRemoteBodyWrite()) return null
+    if (conflictsRef.current.get(docId)?.kind === 'version-conflict') return null
+    const dirty = dirtyPatchesRef.current.get(docId)
+    const wanted: MetadataPatch = {}
+    if (fields.title !== undefined && fields.title === dirty?.title) wanted.title = fields.title
+    if (fields.parentId !== undefined && fields.parentId === dirty?.parentId)
+      wanted.parentId = fields.parentId
+    return Object.keys(wanted).length > 0 ? wanted : null
+  }
+
+  /**
+   * The part of a refused metadata write to send again or report. A field that a body write in
+   * flight also carries is left to that write; a body write without it says nothing about it.
+   */
+  const owedMetadata = (docId: string, fields: MetadataPatch): MetadataPatch | null => {
+    const owed = wantedMetadata(docId, fields)
+    const body = bodyWritesRef.current.get(docId)
+    if (owed === null || body === undefined) return owed
+    if (owed.title === body.title) delete owed.title
+    if (owed.parentId === body.parentId) delete owed.parentId
+    return Object.keys(owed).length > 0 ? owed : null
+  }
+
+  /** Sends one metadata write; resolves to the fields the write queued behind it must carry. */
+  const sendMetadata = async (
+    organisation: string,
+    docId: string,
+    fields: MetadataPatch
+  ): Promise<MetadataPatch> => {
+    const metadata = wantedMetadata(docId, fields)
+    if (metadata === null) return {}
+    const etag = etagsRef.current.get(docId)
+    if (!etag) {
+      noteWriteRefusal(docId, 'version-required')
+      return {}
+    }
+    const generation = supersedeWrites(docId)
+    const write = new AbortController()
+    metadataWritesRef.current.set(docId, write)
+    // A write leaving a surface that is already gone, or carrying an edit made before its page was
+    // left, is sent once, under its `If-Match`.
+    const retired = retiredMetadataRef.current.get(docId)
+    if (
+      !mountedRef.current ||
+      saveScopeRef.current !== saveScope ||
+      (metadata.title !== undefined && retired?.has('title')) ||
+      (metadata.parentId !== undefined && retired?.has('parentId'))
+    )
+      write.abort()
+    // A retry may leave with fewer fields; only those that did leave count as saved.
+    let sent = metadata
+    let retried = false
+    const stillWanted = (): MetadataPatch | null => {
+      const wanted = write.signal.aborted ? null : owedMetadata(docId, metadata)
+      if (wanted !== null) sent = wanted
+      retried = wanted !== null
+      return wanted
+    }
+    try {
+      const { document: saved, etag: nextEtag } = await updateWorkspaceDocumentMetadata(
+        organisation,
+        docId,
+        etag,
+        metadata,
+        { stillWanted, signal: write.signal }
+      )
+      const moved =
+        sent.parentId !== undefined &&
+        sent.parentId === dirtyPatchesRef.current.get(docId)?.parentId
+      settleDirtyFields(docId, sent)
+      if (writeGenerationOf(docId) !== generation) {
+        // A body write left meanwhile. A retry was saved on top of it, so its version is the newer.
+        if (retried && !write.signal.aborted && nextEtag && !conflictsRef.current.has(docId))
+          etagsRef.current.set(docId, nextEtag)
+        return {}
+      }
+      if (nextEtag) etagsRef.current.set(docId, nextEtag)
+      if (moved)
+        commitDocs((prev) =>
+          prev.map((d) => (d.id === docId ? { ...d, parentId: saved.parentId } : d))
+        )
+    } catch (error) {
+      if (error instanceof SupersededMetadataWriteError) return {}
+      const owed = owedMetadata(docId, metadata)
+      if (owed === null) return {}
+      // The write waiting behind this one retries what it could not save, and reports for both. A
+      // cancelled retry is not resumed that way: the page keeps its draft, in conflict.
+      const cancelled = write.signal.aborted && isPreconditionFailedError(error)
+      if (!cancelled && Object.keys(metadataQueuesRef.current.get(docId) ?? {}).length > 0)
+        return owed
+      // Reported even if a body write left since: that one did not carry these fields.
+      reportWriteFailure(docId, error)
+    } finally {
+      metadataWritesRef.current.delete(docId)
+      if (writeGenerationOf(docId) === generation) supersedeWrites(docId)
+    }
+    return {}
+  }
+
+  /**
+   * Saves a title or parent change. One such write per page is in flight at a time; those made
+   * meanwhile fold into a single one that leaves after it, so they reach the server in order.
+   */
+  const saveMetadata = async (
+    organisation: string,
+    docId: string,
+    fields: MetadataPatch
+  ): Promise<void> => {
+    const queues = metadataQueuesRef.current
+    const queued = queues.get(docId)
+    if (queued !== undefined) {
+      queues.set(docId, { ...queued, ...fields })
+      return
+    }
+    const saveToken = Symbol(docId)
+    inFlightSavesRef.current.set(saveToken, docId)
+    setIsSavingRemote(true)
+    try {
+      let next = fields
+      while (Object.keys(next).length > 0) {
+        queues.set(docId, {})
+        const owed = await sendMetadata(organisation, docId, next)
+        next = { ...owed, ...queues.get(docId) }
+      }
+    } finally {
+      queues.delete(docId)
+      inFlightSavesRef.current.delete(saveToken)
+      const held = heldBodyErrorsRef.current
+      if (held.has(docId)) {
+        const bodyError = held.get(docId)
+        held.delete(docId)
+        reportBodyFailure(docId, bodyError)
+      }
+      settleSavingIndicator()
+    }
   }
 
   const scheduleRemotePatch = (docId: string, nextPatch: RemotePatch) => {
@@ -1548,6 +1789,7 @@ export function WorkspaceCollaborativeDocs({
       ...nextPatch,
     }
     dirtyPatchesRef.current.set(docId, { ...dirtyPatchesRef.current.get(docId), ...patch })
+    if (nextPatch.title !== undefined) retiredMetadataRef.current.get(docId)?.delete('title')
     setIsSavingRemote(true)
     const run = () => {
       if (saveTimersRef.current.get(docId)?.run === run) saveTimersRef.current.delete(docId)
@@ -1561,53 +1803,69 @@ export function WorkspaceCollaborativeDocs({
         settleSavingIndicator()
         return
       }
-      const etag = etagsRef.current.get(docId)
       const dirtyParentId = dirtyPatchesRef.current.get(docId)?.parentId
       if (dirtyParentId !== undefined) patch.parentId = dirtyParentId
       else delete patch.parentId
+      const { markdown, ...metadata } = patch
+      if (markdown === undefined) {
+        void saveMetadata(organisationId, docId, metadata)
+        return
+      }
+      const etag = etagsRef.current.get(docId)
       if (!etag) {
         settleSavingIndicator()
         noteWriteRefusal(docId, 'version-required')
         return
       }
+      // A body write is not queued. It takes along the title still waiting for its turn, which
+      // would otherwise leave later and hide this write's own answer.
+      const queuedTitle = metadataQueuesRef.current.get(docId)?.title
+      if (queuedTitle !== undefined) patch.title ??= queuedTitle
+      if (metadataQueuesRef.current.has(docId)) metadataQueuesRef.current.set(docId, {})
       const generation = supersedeWrites(docId)
-      const { markdown, ...metadata } = patch
       const saveToken = Symbol(docId)
       inFlightSavesRef.current.set(saveToken, docId)
+      supersedeBodyWrite(docId, patch)
+      const isNewestBody = () => bodyWritesRef.current.get(docId) === patch
+      const awaitsNewerMetadata = () =>
+        writeGenerationOf(docId) !== generation && metadataQueuesRef.current.has(docId)
+      const forgetBodyWrite = () => {
+        inFlightSavesRef.current.delete(saveToken)
+        if (isNewestBody()) bodyWritesRef.current.delete(docId)
+      }
+      const failBody = (error: unknown) => {
+        if (!isNewestBody()) return
+        setFailedBodies((prev) => new Set(prev).add(docId))
+        // Reported once the rename or move that left since has answered, whatever its answer is.
+        if (awaitsNewerMetadata()) heldBodyErrorsRef.current.set(docId, error)
+        else reportBodyFailure(docId, error)
+      }
       let save: ReturnType<typeof updateWorkspaceDocument>
       try {
-        save =
-          markdown === undefined
-            ? updateWorkspaceDocumentMetadata(organisationId, docId, etag, metadata)
-            : updateWorkspaceDocument(organisationId, docId, etag, patch)
+        save = updateWorkspaceDocument(organisationId, docId, etag, patch)
       } catch (error) {
-        inFlightSavesRef.current.delete(saveToken)
+        failBody(error)
+        forgetBodyWrite()
         settleSavingIndicator()
-        if (writeGenerationOf(docId) === generation) reportWriteFailure(docId, error)
         return
       }
       void save
         .then(({ etag: nextEtag }) => {
-          if (writeGenerationOf(docId) !== generation) return
-          if (nextEtag) etagsRef.current.set(docId, nextEtag)
-          const dirty = dirtyPatchesRef.current.get(docId)
-          if (dirty) {
-            const remaining = { ...dirty }
-            for (const field of ['title', 'markdown', 'parentId'] as const) {
-              if (remaining[field] === patch[field]) delete remaining[field]
-            }
-            if (Object.keys(remaining).length) dirtyPatchesRef.current.set(docId, remaining)
-            else dirtyPatchesRef.current.delete(docId)
-          }
-          forgetConflict(docId)
+          if (!isNewestBody()) return
+          settleDirtyFields(docId, patch)
+          // No write leaves a page in conflict, so a conflict found here is about a rename or move
+          // this write did not carry. It stays reported.
+          if (conflictsRef.current.has(docId)) return
+          // The version is then the rename's or move's to bring.
+          if (awaitsNewerMetadata()) return
+          // The version changed while this write was in flight only if a retry was saved after it.
+          if (nextEtag && etagsRef.current.get(docId) === etag)
+            etagsRef.current.set(docId, nextEtag)
         })
-        .catch((error: unknown) => {
-          if (writeGenerationOf(docId) !== generation) return
-          reportWriteFailure(docId, error)
-        })
+        .catch(failBody)
         .finally(() => {
           if (writeGenerationOf(docId) === generation) supersedeWrites(docId)
-          inFlightSavesRef.current.delete(saveToken)
+          forgetBodyWrite()
           settleSavingIndicator()
         })
     }
@@ -1625,6 +1883,7 @@ export function WorkspaceCollaborativeDocs({
     const docId = activeDocId
     if (!docId || !activeConflict || !organisationId) return
     cancelScheduledSave(docId)
+    supersedeBodyWrite(docId)
     const generation = supersedeWrites(docId)
 
     try {
@@ -1666,6 +1925,7 @@ export function WorkspaceCollaborativeDocs({
     if (!docId || !activeConflict || !draft || !organisationId) return
     const savedDraft = { title: draft.title, markdown: draft.markdown }
     cancelScheduledSave(docId)
+    supersedeBodyWrite(docId)
     supersedeWrites(docId)
 
     try {
@@ -1717,7 +1977,8 @@ export function WorkspaceCollaborativeDocs({
   const handleTitleChange = (nextTitle: string) => {
     if (!currentDoc || effectiveRole === 'viewer') return
     if (nextTitle.length > 120) return
-    setTreeError(null)
+    // A rename does not save the body, so it does not dismiss the error of one that failed.
+    if (!failedBodies.has(currentDoc.id)) setTreeError(null)
     commitDocs((prev) => prev.map((d) => (d.id === currentDoc.id ? { ...d, title: nextTitle } : d)))
     if (nextTitle.trim().length > 0) {
       scheduleRemotePatch(currentDoc.id, { title: nextTitle })
@@ -1767,50 +2028,16 @@ export function WorkspaceCollaborativeDocs({
     }
     const mutated = reparentDocument(docs, targetDoc.id, nextParentId)
     if (!mutated.ok) return
-    setTreeError(null)
+    if (!failedBodies.has(targetDoc.id)) setTreeError(null)
     commitDocs(() => mutated.docs)
 
     if (isRemoteMode && organisationId) {
-      const generation = supersedeWrites(targetDoc.id)
+      retiredMetadataRef.current.get(targetDoc.id)?.delete('parentId')
       dirtyPatchesRef.current.set(targetDoc.id, {
         ...dirtyPatchesRef.current.get(targetDoc.id),
         parentId: nextParentId,
       })
-      const etag = etagsRef.current.get(targetDoc.id)
-      if (!etag) {
-        noteWriteRefusal(targetDoc.id, 'version-required')
-        return
-      }
-      const saveToken = Symbol(targetDoc.id)
-      inFlightSavesRef.current.set(saveToken, targetDoc.id)
-      setIsSavingRemote(true)
-      try {
-        const { document: saved, etag: nextEtag } = await updateWorkspaceDocumentMetadata(
-          organisationId,
-          targetDoc.id,
-          etag,
-          { parentId: nextParentId }
-        )
-        if (writeGenerationOf(targetDoc.id) !== generation) return
-        if (nextEtag) etagsRef.current.set(targetDoc.id, nextEtag)
-        const remaining = { ...dirtyPatchesRef.current.get(targetDoc.id) }
-        delete remaining.parentId
-        if (Object.keys(remaining).length) dirtyPatchesRef.current.set(targetDoc.id, remaining)
-        else dirtyPatchesRef.current.delete(targetDoc.id)
-        const scheduled = saveTimersRef.current.get(targetDoc.id)
-        if (scheduled) delete scheduled.patch.parentId
-        commitDocs((prev) =>
-          prev.map((d) => (d.id === targetDoc.id ? { ...d, parentId: saved.parentId } : d))
-        )
-        forgetConflict(targetDoc.id)
-      } catch (error) {
-        if (writeGenerationOf(targetDoc.id) !== generation) return
-        reportWriteFailure(targetDoc.id, error)
-      } finally {
-        if (writeGenerationOf(targetDoc.id) === generation) supersedeWrites(targetDoc.id)
-        inFlightSavesRef.current.delete(saveToken)
-        settleSavingIndicator()
-      }
+      await saveMetadata(organisationId, targetDoc.id, { parentId: nextParentId })
     }
   }
 
@@ -2510,17 +2737,20 @@ export function WorkspaceCollaborativeDocs({
                 <span data-testid="docs-save-state" className="font-mono text-xs text-c-ink-3">
                   {isSavingRemote
                     ? driveCopy.saveStateSaving
-                    : !canSeedRestMarkdown && isRemoteMode
-                      ? collabSnapshot.status === 'synced'
-                        ? driveCopy.saveStateSaved
-                        : collabSnapshot.status === 'offline-buffered'
-                          ? t('console.docs.collab.status-offline')
-                          : collabSnapshot.status === 'reconnecting'
-                            ? t('console.docs.collab.status-reconnecting')
-                            : collabSnapshot.status === 'forbidden'
-                              ? t('console.docs.collab.status-readonly')
-                              : t('console.docs.collab.status-connecting')
-                      : driveCopy.saveStateSaved}
+                    : activeConflict !== undefined ||
+                        (canSeedRestMarkdown && failedBodies.has(currentDoc.id))
+                      ? driveCopy.saveStateUnsaved
+                      : !canSeedRestMarkdown && isRemoteMode
+                        ? collabSnapshot.status === 'synced'
+                          ? driveCopy.saveStateSaved
+                          : collabSnapshot.status === 'offline-buffered'
+                            ? t('console.docs.collab.status-offline')
+                            : collabSnapshot.status === 'reconnecting'
+                              ? t('console.docs.collab.status-reconnecting')
+                              : collabSnapshot.status === 'forbidden'
+                                ? t('console.docs.collab.status-readonly')
+                                : t('console.docs.collab.status-connecting')
+                        : driveCopy.saveStateSaved}
                 </span>
               </div>
             ) : (

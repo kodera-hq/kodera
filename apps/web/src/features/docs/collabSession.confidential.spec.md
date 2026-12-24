@@ -24,6 +24,8 @@ A required session accepts only the `KDE1` envelope prefix. Incoming plaintext s
 failed authentication, wrong context/epoch or replay closes and quarantines the socket with
 `forbidden` status, cancels reconnect work and retires its cipher. No plaintext resync is emitted
 from a protected path. The ordinary sync protocol still controls viewer/editor write behavior.
+An outage is not a refusal: when Core is unreachable or answers 502, 503 or 504 to the ticket
+request, the session keeps its cipher and retries, still with no local or plaintext fallback.
 
 `collabSession.confidential.test.ts` verifies two peers against actual WebCrypto through an
 in-memory opaque relay, encrypted awareness, absence of document substrings on observed binary

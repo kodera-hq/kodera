@@ -5,6 +5,7 @@ import { maySeedFromMarkdown } from './collabSession'
 import {
   isPreconditionFailedError,
   putWorkspaceCollectionRow,
+  SupersededMetadataWriteError,
   updateWorkspaceDocumentMetadata,
 } from './workspaceDocumentsApi'
 
@@ -28,6 +29,84 @@ describe('a document title or parent change', () => {
     expect(update).toHaveBeenNthCalledWith(1, ORG, DOC, '"read-on-open"', { title: 'Renamed' })
     expect(update).toHaveBeenNthCalledWith(2, ORG, DOC, '"fresh-1"', { title: 'Renamed' })
   })
+
+  it('never re-reads nor retries a title replaced before the 412 came back', async () => {
+    const update = vi.fn().mockRejectedValue(stale())
+    const get = vi.fn()
+    await expect(
+      updateWorkspaceDocumentMetadata(
+        ORG,
+        DOC,
+        '"t"',
+        { title: 'Title A' },
+        { update, get, stillWanted: () => null }
+      )
+    ).rejects.toBeInstanceOf(SupersededMetadataWriteError)
+    expect(get).not.toHaveBeenCalled()
+    expect(update).toHaveBeenCalledTimes(1)
+  })
+
+  it('never retries a title replaced while the fresh tag was being read', async () => {
+    let title = 'Title A'
+    const update = vi.fn().mockRejectedValue(stale())
+    const get = vi.fn(async () => {
+      title = 'Title B'
+      return saved('"fresh-1"')
+    })
+    await expect(
+      updateWorkspaceDocumentMetadata(
+        ORG,
+        DOC,
+        '"t"',
+        { title: 'Title A' },
+        { update, get, stillWanted: (body) => (body.title === title ? body : null) }
+      )
+    ).rejects.toBeInstanceOf(SupersededMetadataWriteError)
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(update).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries only the part of the write that nothing replaced', async () => {
+    const update = vi.fn().mockRejectedValueOnce(stale()).mockResolvedValueOnce(saved('"fresh-2"'))
+    const get = vi.fn().mockResolvedValue(saved('"fresh-1"'))
+    await updateWorkspaceDocumentMetadata(
+      ORG,
+      DOC,
+      '"t"',
+      { title: 'Title A', parentId: null },
+      { update, get, stillWanted: () => ({ parentId: null }) }
+    )
+    expect(update).toHaveBeenLastCalledWith(ORG, DOC, '"fresh-1"', { parentId: null })
+  })
+
+  it.each(['before the 412 came back', 'during the re-read'] as const)(
+    'gives up a retry cancelled %s, with the refusal it was for',
+    async (moment) => {
+      const refusal = stale()
+      const cancel = new AbortController()
+      const update = vi.fn(async () => {
+        if (moment === 'before the 412 came back') cancel.abort()
+        throw refusal
+      })
+      // As `fetch` does: the read rejects on its own once its signal is aborted.
+      const get = vi.fn(async (_org: string, _doc: string, signal?: AbortSignal) => {
+        cancel.abort()
+        signal?.throwIfAborted()
+        return saved('"fresh-1"')
+      })
+      await expect(
+        updateWorkspaceDocumentMetadata(
+          ORG,
+          DOC,
+          '"t"',
+          { title: 'Title A' },
+          { update, get, signal: cancel.signal }
+        )
+      ).rejects.toBe(refusal)
+      expect(get).toHaveBeenCalledTimes(moment === 'during the re-read' ? 1 : 0)
+      expect(update).toHaveBeenCalledTimes(1)
+    }
+  )
 
   it('does not retry any refusal other than a stale tag', async () => {
     const forbidden = new ApiProblem({ status: 403, type: 'forbidden' } as never)

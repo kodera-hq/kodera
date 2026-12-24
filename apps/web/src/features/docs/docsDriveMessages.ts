@@ -45,6 +45,7 @@ export interface DocsDriveCopy {
   readonly exportMarkdown: string
   readonly saveStateSaved: string
   readonly saveStateSaving: string
+  readonly saveStateUnsaved: string
   readonly outlineTitle: string
   readonly outlineToggle: string
   readonly outlineEmpty: string
@@ -139,6 +140,7 @@ const MESSAGES: Readonly<Record<'fr' | 'en', DocsDriveCopy>> = {
     exportMarkdown: 'Télécharger en Markdown (.md)',
     saveStateSaved: 'Enregistré',
     saveStateSaving: 'Enregistrement…',
+    saveStateUnsaved: 'Non enregistré',
     outlineTitle: 'Plan de la page',
     outlineToggle: 'Afficher ou masquer le plan de la page',
     outlineEmpty: 'Ajoutez un titre H1, H2 ou H3 pour structurer le plan.',
@@ -231,6 +233,7 @@ const MESSAGES: Readonly<Record<'fr' | 'en', DocsDriveCopy>> = {
     exportMarkdown: 'Download Markdown (.md)',
     saveStateSaved: 'Saved',
     saveStateSaving: 'Saving…',
+    saveStateUnsaved: 'Not saved',
     outlineTitle: 'Page outline',
     outlineToggle: 'Show or hide page outline',
     outlineEmpty: 'Add an H1, H2, or H3 heading to populate the outline.',
