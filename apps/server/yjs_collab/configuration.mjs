@@ -28,5 +28,15 @@ export function configuration(environment) {
   }
   const port = environment.KODERA_COLLAB_PORT === undefined ? 8098 : Number(environment.KODERA_COLLAB_PORT)
   if (!Number.isInteger(port) || port < 1 || port > 65535) fail()
-  return {key, connectionString, origins, port}
+  function limit(name, fallback, maximum) {
+    const value = environment[name]
+    if (value === undefined) return fallback
+    if (!/^[1-9][0-9]{0,3}$/.test(value) || Number(value) > maximum) fail()
+    return Number(value)
+  }
+  // Each socket may buffer 2 MiB outbound, so 64 fit the default 768 MiB container beside the
+  // worker heaps. Raise the total only together with the container memory limit.
+  const maxConnections = limit('KODERA_COLLAB_MAX_CONNECTIONS', 64, 4096)
+  const maxConnectionsPerOrg = limit('KODERA_COLLAB_MAX_CONNECTIONS_PER_ORG', Math.min(32, maxConnections), maxConnections)
+  return {key, connectionString, origins, port, maxConnections, maxConnectionsPerOrg}
 }

@@ -17,3 +17,21 @@ test('native service requires explicit application settings and exact HTTPS orig
     {PGOPTIONS: '-c session_authorization=kodera_collab'},
   ]) assert.throws(() => configuration({...settings(), ...patch}), /collaboration configuration refused/)
 })
+test('connection capacity is bounded and one organisation cannot be granted more than the service', () => {
+  const capacity = patch => {
+    const {maxConnections, maxConnectionsPerOrg} = configuration({...settings(), ...patch})
+    return [maxConnections, maxConnectionsPerOrg]
+  }
+  assert.deepEqual(capacity({}), [64, 32])
+  assert.deepEqual(capacity({KODERA_COLLAB_MAX_CONNECTIONS: '512', KODERA_COLLAB_MAX_CONNECTIONS_PER_ORG: '128'}), [512, 128])
+  assert.deepEqual(capacity({KODERA_COLLAB_MAX_CONNECTIONS: '4096'}), [4096, 32])
+  assert.deepEqual(capacity({KODERA_COLLAB_MAX_CONNECTIONS: '20'}), [20, 20])
+  assert.deepEqual(capacity({KODERA_COLLAB_MAX_CONNECTIONS_PER_ORG: '64'}), [64, 64])
+  for (const name of ['KODERA_COLLAB_MAX_CONNECTIONS', 'KODERA_COLLAB_MAX_CONNECTIONS_PER_ORG']) {
+    for (const value of ['', '0', '-1', '1.5', '1e2', '0x10', ' 64', 'unlimited', '4097', '99999']) {
+      assert.throws(() => configuration({...settings(), [name]: value}), /collaboration configuration refused/, `${name}=${value}`)
+    }
+  }
+  assert.throws(() => configuration({...settings(), KODERA_COLLAB_MAX_CONNECTIONS_PER_ORG: '65'}), /collaboration configuration refused/)
+  assert.throws(() => configuration({...settings(), KODERA_COLLAB_MAX_CONNECTIONS: '40',KODERA_COLLAB_MAX_CONNECTIONS_PER_ORG: '41'}), /collaboration configuration refused/)
+})

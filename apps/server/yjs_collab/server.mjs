@@ -13,7 +13,13 @@ export async function start(environment) {
   try {
     await assertDatabaseBoundary(pool)
   } catch (error) { await pool.end();throw error }
-  const service = createCollabServer({key: config.key, store: new Store(pool), origins: config.origins})
+  const service = createCollabServer({
+    key: config.key,
+    store: new Store(pool),
+    origins: config.origins,
+    maxConnections: config.maxConnections,
+    maxConnectionsPerOrg: config.maxConnectionsPerOrg,
+  })
   let stopping = false, listener = null, reconnect = null
   async function listen() {
     if (stopping) return
