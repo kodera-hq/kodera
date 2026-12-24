@@ -35,10 +35,16 @@ validated and sealed for protocol compatibility.
 
 Run the bounded worker command `python manage.py dispatch_push --settings config.settings.deploy_push_worker --key-file
 /run/kodera/push-vapid.pem --subject mailto:operations@example.org --max-jobs 100`
-in its separately provisioned worker process. It reloads the application signing
-key for each claimed job and requires its public point to match discovery. The
-API receives neither that file nor its contents. No worker credential or live
-provider is provisioned by these source changes.
+in its separately provisioned worker process. It loads the application signing
+key when a batch reaches its first Web Push job. The key is reused for that batch
+only once `--subject` is valid and the key's public point matches discovery;
+otherwise the next Web Push job loads it again. An unusable key or subject retries
+only the Web Push jobs, within their ten attempts: APNs, FCM and UnifiedPush jobs in
+the same batch are still dispatched, and the command then exits non-zero. A
+deployment without Web Push subscriptions may omit `--key-file` and `--subject`;
+omitting them does not restrict which transports the worker claims. The API
+receives neither that file nor its contents.
+No worker credential or live provider is provisioned by these source changes.
 
 The tests inspect provider request bytes, verify VAPID signatures, exercise
 current-member cursor/read boundaries and check dead-endpoint/replacement/lease

@@ -1,5 +1,6 @@
 """A leased outbox whose only provider effect is a body-free device wakeup."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Literal
@@ -24,6 +25,10 @@ from .services import (
     public_key,
     subscription_data,
 )
+
+# Either an already loaded VAPID key or a loader that only Web Push delivery may call. A loader
+# reports an unusable key as `OSError` or `ValueError`, which retries that Web Push job alone.
+VapidKey = ec.EllipticCurvePrivateKey | Callable[[], ec.EllipticCurvePrivateKey]
 
 
 @dataclass(frozen=True)
@@ -114,7 +119,7 @@ def finish(job: Claim, result: push.Result) -> None:
 
 def dispatch_claim(
     job: Claim,
-    private_key: ec.EllipticCurvePrivateKey,
+    private_key: VapidKey,
     subject: str,
     *,
     registry: providers.PushProviderRegistry | None = None,
@@ -146,10 +151,15 @@ def dispatch_claim(
                 )
                 result = push.Result(native_result.outcome, native_result.retry_after)
             else:
-                if push.public_key(private_key) != public_key():
+                signer = (
+                    private_key
+                    if isinstance(private_key, ec.EllipticCurvePrivateKey)
+                    else private_key()
+                )
+                if push.public_key(signer) != public_key():
                     raise RefusalError(503, "service-unavailable")
                 data = subscription_data(subscription)
-                result = push.send(data["endpoint"], private_key, subject)
+                result = push.send(data["endpoint"], signer, subject)
     except outbound.BlockedTargetError:
         result = push.Result("refused")
     except (outbound.FetchError, OSError, RefusalError, ValueError):
@@ -158,7 +168,7 @@ def dispatch_claim(
 
 
 def dispatch_one(
-    private_key: ec.EllipticCurvePrivateKey,
+    private_key: VapidKey,
     subject: str,
     *,
     registry: providers.PushProviderRegistry | None = None,

@@ -10,11 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from customer_http_fixtures import http_signer as http_signer
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.db import DatabaseError, connection
 from django.test import RequestFactory, override_settings
 from django.utils import timezone
@@ -32,7 +33,7 @@ from apps.notifications.api import views as notification_views
 from apps.notifications.models import PresenceLease, PushOutbox, PushSubscription
 from apps.workspaces import moderation
 from dev.image_context import image_files
-from workspace_media.test_notification_services import configured as configured
+from workspace_media.test_notification_services import configured as configured, notice, register
 
 pytestmark = pytest.mark.django_db
 
@@ -868,6 +869,283 @@ def test_dispatch_push_command_wires_load_provider_registry_from_env(
     )
     assert len(spy_up.calls) == 1
     assert PushOutbox.objects.get().state == "delivered"
+
+
+def _pem(key, password: bytes | None = None) -> bytes:
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(password)
+        if password
+        else serialization.NoEncryption(),
+    )
+
+
+def _queue_wakeups(world, *transports: str) -> None:
+    """Queue one wakeup per listed transport, claimable in the listed order."""
+    for transport in transports:
+        if transport == "webpush":
+            register(world, endpoint=f"https://push.example.org/{uuid4()}")
+            continue
+        material = {
+            "apns": {"platform": "ios", "token": "5a5a5a5a" * 8},
+            "fcm": {"platform": "android", "token": "fcm_batch_token_" + "B" * 40},
+            "unifiedpush": {"platform": "android", "endpoint": "https://ntfy.example.org/batch"},
+        }[transport]
+        service.put_subscription(
+            verified=world[3][3],
+            device_id=uuid4(),
+            body={"transport": transport, "appId": "io.kodera.app", **material},
+            request_id=str(uuid4()),
+        )
+    notice(world)
+    rows: dict[str, list[PushOutbox]] = {}
+    for row in PushOutbox.objects.select_related("subscription"):
+        rows.setdefault(row.subscription.transport, []).append(row)
+    start = timezone.now() - timedelta(minutes=1)
+    for position, transport in enumerate(transports):
+        PushOutbox.objects.filter(pk=rows[transport].pop().pk).update(
+            available_at=start + timedelta(seconds=position)
+        )
+
+
+@pytest.fixture
+def native_spies(monkeypatch):
+    apns, fcm, unifiedpush = _RecordingApns(), _RecordingFcm(), _RecordingUnifiedPush()
+    monkeypatch.setattr(
+        providers,
+        "load_provider_registry_from_env",
+        lambda _env: providers.PushProviderRegistry(apns=apns, fcm=fcm, unifiedpush=unifiedpush),
+    )
+    return apns, fcm, unifiedpush
+
+
+@pytest.fixture
+def web_sends(monkeypatch):
+    calls = []
+    monkeypatch.setattr(push, "send", lambda *args: calls.append(args) or push.Result("delivered"))
+    return calls
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "unset",
+        "absent",
+        "empty",
+        "garbage",
+        "oversized",
+        "encrypted",
+        "curve",
+        "rsa",
+        "mismatched",
+        "undiscovered",
+        "no-subject",
+        "mailto:ops",
+        "https://localhost",
+    ],
+)
+def test_unusable_vapid_configuration_retries_only_the_web_push_job_of_a_mixed_batch(
+    world, configured, settings, tmp_path, native_spies, web_sends, defect
+):
+    apns, fcm, unifiedpush = native_spies
+    key_file = tmp_path / "vapid.pem"
+    content = {
+        "unset": None,
+        "absent": None,
+        "empty": b"",
+        "garbage": b"not a private key",
+        "oversized": _pem(configured) + b"\n" * 16384,
+        "encrypted": _pem(configured, b"synthetic-passphrase"),
+        "curve": _pem(ec.generate_private_key(ec.SECP384R1())),
+        "rsa": _pem(rsa.generate_private_key(public_exponent=65537, key_size=2048)),
+        "mismatched": _pem(ec.generate_private_key(ec.SECP256R1())),
+    }.get(defect, _pem(configured))
+    if content is not None:
+        key_file.write_bytes(content)
+    options: dict[str, object] = {} if defect == "unset" else {"key_file": key_file}
+    if defect.startswith(("mailto:", "https:")):
+        options["subject"] = defect
+    elif defect != "no-subject":
+        options["subject"] = "mailto:operations@example.org"
+    # The Web Push job is claimed first, ahead of every native job.
+    _queue_wakeups(world, "webpush", "apns", "fcm", "unifiedpush")
+    if defect == "undiscovered":
+        settings.KODERA_PUSH_VAPID_PUBLIC_KEY = None
+    stdout = io.StringIO()
+    before = timezone.now()
+
+    with pytest.raises(CommandError) as failure:
+        call_command("dispatch_push", stdout=stdout, max_jobs=10, **options)
+
+    # Exact output: no key path, key material or parser message is disclosed.
+    assert str(failure.value) == "the worker VAPID key is unavailable"
+    assert stdout.getvalue() == "Processed 4 push outbox jobs\n"
+    assert web_sends == []
+    assert len(apns.calls) == len(fcm.calls) == len(unifiedpush.calls) == 1
+    jobs = {row.subscription.transport: row for row in PushOutbox.objects.all()}
+    assert {name: (row.state, row.attempts) for name, row in jobs.items()} == {
+        "webpush": ("pending", 1),
+        "apns": ("delivered", 1),
+        "fcm": ("delivered", 1),
+        "unifiedpush": ("delivered", 1),
+    }
+    web = jobs["webpush"]
+    assert web.lease_id is None and web.lease_expires_at is None
+    assert web.available_at >= before + timedelta(seconds=60)
+    assert web.subscription.revoked_at is None
+
+    # Once the configuration is repaired, a later run delivers the retained Web Push job.
+    settings.KODERA_PUSH_VAPID_PUBLIC_KEY = push.public_key(configured)
+    key_file.write_bytes(_pem(configured))
+    PushOutbox.objects.filter(pk=web.pk).update(available_at=before)
+    call_command(
+        "dispatch_push",
+        stdout=io.StringIO(),
+        key_file=key_file,
+        subject="mailto:operations@example.org",
+    )
+    web.refresh_from_db()
+    assert (web.state, web.attempts) == ("delivered", 2)
+    assert len(web_sends) == len(apns.calls) == len(fcm.calls) == len(unifiedpush.calls) == 1
+
+
+@pytest.mark.parametrize("defect", ["mismatched", "corrupt"])
+def test_vapid_key_repaired_during_a_batch_signs_the_next_web_push_job(
+    world, configured, tmp_path, native_spies, web_sends, defect
+):
+    apns, _, _ = native_spies
+    key_file = tmp_path / "vapid.pem"
+    key_file.write_bytes(
+        _pem(ec.generate_private_key(ec.SECP256R1()))
+        if defect == "mismatched"
+        else b"not a private key"
+    )
+    _queue_wakeups(world, "webpush", "apns", "webpush")
+    first, _, second = PushOutbox.objects.order_by("available_at")
+
+    def repair(**_kwargs):
+        key_file.write_bytes(_pem(configured))
+        return providers.DeliveryResult("delivered")
+
+    # The operator replaces the file while the native job between both Web Push jobs is sent.
+    apns.on_send = repair
+
+    # The first job was still affected, so the run alerts the operator.
+    with pytest.raises(CommandError, match="^the worker VAPID key is unavailable$"):
+        call_command(
+            "dispatch_push",
+            stdout=io.StringIO(),
+            key_file=key_file,
+            subject="mailto:operations@example.org",
+        )
+
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert (first.state, first.attempts) == ("pending", 1)
+    assert (second.state, second.attempts) == ("delivered", 1)
+    assert [push.public_key(signer) for _, signer, _ in web_sends] == [push.public_key(configured)]
+
+
+@pytest.mark.parametrize(
+    "previous_attempts,settled", [(8, ("pending", 9)), (9, ("failed", 10))], ids=["ninth", "tenth"]
+)
+def test_unusable_vapid_key_fails_a_web_push_job_only_at_its_tenth_attempt(
+    world, configured, native_spies, web_sends, previous_attempts, settled
+):
+    _queue_wakeups(world, "webpush", "apns")
+    PushOutbox.objects.update(attempts=previous_attempts)
+
+    with pytest.raises(CommandError, match="^the worker VAPID key is unavailable$"):
+        call_command("dispatch_push", stdout=io.StringIO())
+
+    jobs = {row.subscription.transport: row for row in PushOutbox.objects.all()}
+    web, native = jobs["webpush"], jobs["apns"]
+    assert (web.state, web.attempts) == settled
+    assert web.lease_id is None and web.lease_expires_at is None
+    assert web.subscription.revoked_at is None
+    assert (native.state, native.attempts) == ("delivered", previous_attempts + 1)
+    assert web_sends == []
+
+
+@pytest.mark.parametrize("subject", ["mailto:ops", "https://localhost", "https://[malformed"])
+def test_invalid_vapid_subject_is_never_a_permanent_refusal(
+    world, configured, monkeypatch, subject
+):
+    monkeypatch.setattr(outbound, "request", lambda *a, **k: pytest.fail("the wakeup was sent"))
+    _queue_wakeups(world, "webpush")
+
+    # An already loaded key bypasses the command's loader and reaches the request builder.
+    assert dispatcher.dispatch_one(configured, subject)
+
+    job = PushOutbox.objects.get()
+    assert (job.state, job.attempts) == ("pending", 1)
+
+
+@pytest.mark.parametrize("transports", [("unifiedpush",), ("apns", "fcm", "unifiedpush")])
+def test_native_only_batch_needs_no_vapid_configuration(
+    world, configured, settings, native_spies, web_sends, transports
+):
+    settings.KODERA_PUSH_VAPID_PUBLIC_KEY = None
+    _queue_wakeups(world, *transports)
+    stdout = io.StringIO()
+
+    call_command("dispatch_push", stdout=stdout)
+
+    count = len(transports)
+    assert stdout.getvalue() == f"Processed {count} push outbox jobs\n"
+    assert [len(spy.calls) for spy in native_spies] == [
+        int(name in transports) for name in ("apns", "fcm", "unifiedpush")
+    ]
+    assert web_sends == []
+    assert list(PushOutbox.objects.values_list("state", "attempts")) == [("delivered", 1)] * count
+
+
+def test_valid_vapid_key_is_loaded_once_and_signs_every_web_push_job(
+    world, configured, tmp_path, monkeypatch, native_spies
+):
+    apns, fcm, _ = native_spies
+    key_file = tmp_path / "vapid.pem"
+    key_file.write_bytes(_pem(configured))
+    _queue_wakeups(world, "webpush", "apns", "webpush", "fcm")
+    loads, sent = [], []
+    load = serialization.load_pem_private_key
+
+    def record_load(raw, password):
+        loads.append(raw)
+        return load(raw, password=password)
+
+    def request(destination, **kwargs):
+        sent.append((destination, kwargs))
+        return SimpleNamespace(close=lambda: None), SimpleNamespace(
+            status=201, close=lambda: None, getheader=lambda _name, default=None: default
+        )
+
+    monkeypatch.setattr(serialization, "load_pem_private_key", record_load)
+    monkeypatch.setattr(outbound, "request", request)
+
+    call_command(
+        "dispatch_push",
+        stdout=io.StringIO(),
+        key_file=key_file,
+        subject="mailto:operations@example.org",
+    )
+
+    assert len(loads) == 1
+    assert len(apns.calls) == len(fcm.calls) == 1
+    assert list(PushOutbox.objects.values_list("state", "attempts")) == [("delivered", 1)] * 4
+    assert len({destination.url for destination, _ in sent}) == len(sent) == 2
+    for _, kwargs in sent:
+        assert kwargs["method"] == "POST" and kwargs["body"] == b""
+        token, public = kwargs["headers"]["Authorization"].removeprefix("vapid t=").split(", k=")
+        claims = jwt.decode(
+            token,
+            configured.public_key(),
+            algorithms=["ES256"],
+            audience="https://push.example.org",
+        )
+        assert claims["sub"] == "mailto:operations@example.org"
+        assert public == push.public_key(configured)
 
 
 def test_api_writer_role_runs_native_subscriptions_and_gateway_outbox_enqueue(world, configured):

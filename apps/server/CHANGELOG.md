@@ -4,6 +4,15 @@ Status: Active
 
 ## Unreleased
 
+- `dispatch_push` loads the VAPID private key only when a batch reaches a Web Push job, and reuses
+  it for that batch once valid. A missing or invalid key now retries the Web Push jobs alone instead
+  of aborting the batch and consuming attempts of APNs, FCM and UnifiedPush jobs. A key that does
+  not match the discovery public key and an invalid `--subject` are handled the same way; an
+  `https:` subject with a blocked host is now retried up to the normal attempt ceiling instead of
+  failing Web Push jobs immediately as a permanent refusal. The command exits
+  non-zero in all these cases, after settling every claimed job. `--key-file` and `--subject` are
+  optional for native-only workers.
+
 - Core API 0.78.0 (`contract:breaking` closed-enum response expansion) adds `reminder` to
   `Notification.kind` (`mention`, `invitation`, `moderation`, `document`, `reminder`), aligning the
   OpenAPI contract with `PersonalReminder` inbox notifications emitted by `reminder_dispatcher` and

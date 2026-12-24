@@ -89,6 +89,29 @@ def public_key(private_key: ec.EllipticCurvePrivateKey) -> str:
     )
 
 
+def validate_subject(subject: str) -> None:
+    """Refuse a VAPID contact URI that is not a `mailto:` address or a public `https:` URL.
+
+    The contact is worker configuration, so a blocked URL is never reported as a blocked endpoint:
+    that would permanently refuse the subscriber's job.
+    """
+    if (
+        not isinstance(subject, str)
+        or len(subject) > 2048
+        or any(ord(c) < 33 or ord(c) > 126 for c in subject)
+    ):
+        raise SubscriptionRefusedError()
+    try:
+        contact = urlsplit(subject)
+        if contact.scheme == "https":
+            outbound.target(subject, https_only=True)
+            return
+    except ValueError:
+        raise SubscriptionRefusedError() from None
+    if contact.scheme != "mailto" or "@" not in contact.path or contact.query or contact.fragment:
+        raise SubscriptionRefusedError()
+
+
 def headers(
     endpoint: str,
     private_key: ec.EllipticCurvePrivateKey,
@@ -97,21 +120,9 @@ def headers(
     now: datetime,
 ) -> dict[str, str]:
     destination = outbound.target(endpoint, https_only=True)
-    if (
-        now.tzinfo is None
-        or not isinstance(subject, str)
-        or len(subject) > 2048
-        or any(ord(c) < 33 or ord(c) > 126 for c in subject)
-    ):
+    if now.tzinfo is None:
         raise SubscriptionRefusedError()
-    contact = urlsplit(subject)
-    if contact.scheme == "mailto":
-        if "@" not in contact.path or contact.query or contact.fragment:
-            raise SubscriptionRefusedError()
-    elif contact.scheme == "https":
-        outbound.target(subject, https_only=True)
-    else:
-        raise SubscriptionRefusedError()
+    validate_subject(subject)
     key = public_key(private_key)
     token = jwt.encode(
         {
