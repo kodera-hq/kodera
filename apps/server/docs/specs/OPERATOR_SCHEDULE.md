@@ -129,6 +129,27 @@ budget (`--budget-s 10`).
   `retry_attempts` on each row before releasing its lease, stopping retries once the attempt cap
   is reached so failing rows never head-of-line block healthy reminders or scheduled messages in
   subsequent passes.
+- **Database failure after a send.** If Matrix accepted a scheduled message but a transient database
+  error (`OperationalError`, `InterfaceError`) loses the commit, the row returns to `pending` with
+  its `matrix_event_id` and backoff, outside the attempt cap. Once the backoff has passed, the next
+  pass rechecks authority and commits `delivered` without sending again, or redacts the event if
+  authority was revoked. Until then the author cannot edit or cancel it (`409`). An expired lease on
+  such a row does not count toward the cap either. Any other post-send error still refuses the
+  message and redacts the event.
+- **Erasure while a commit is outstanding.** Core purge deletes scheduled messages, and with them
+  the only record of an event that still has to be redacted:
+  - If an organisation or account erasure cutoff already exists when the row would return to
+    `pending`, the row becomes `obsolete` and its event is redacted at once.
+  - If the cutoff arrives during the backoff, the next `dispatch_scheduled_messages` run claims the
+    row ahead of all other work and ignores `retry_after`.
+  - `privacy_purge_core` and `privacy_purge_account_core` refuse to run before `purge_not_before`,
+    but they do not check for outstanding events. Between the cutoff and Core purge, run
+    `dispatch_scheduled_messages` with a configured Matrix transport until it reports `obsoleted`
+    as `0`, at least 60 seconds after the cutoff so that an abandoned lease has expired. The
+    periodic pass does this when the time between cutoff and purge spans a few passes.
+  - Redaction is attempted once. `redacted_compensating` counts only redactions the homeserver
+    accepted; a failed or skipped one is logged as `compensating_scheduled_redaction_failed` or
+    `compensating_scheduled_redaction_skipped`, and an operator must redact that event by hand.
 - **Delivery-time revalidation.** Both dispatchers recheck active membership, account erasure,
   channel confidentiality boundaries, and workspace/partner access policies immediately before
   firing; confidential or erased targets refuse delivery fail-closed.

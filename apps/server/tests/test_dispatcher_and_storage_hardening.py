@@ -250,6 +250,7 @@ def test_claim_dead_letters_expired_leases_at_retry_cap():
         mentions_json=[],
         thread_root_event_id="",
         matrix_txn_id="txn-crash",
+        matrix_event_id="",
         state=sd.ScheduledMessage.State.IN_FLIGHT,
         retry_attempts=sd.MAX_RETRY_ATTEMPTS - 1,
     )
