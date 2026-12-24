@@ -735,7 +735,8 @@ def update_scheduled_message(
         if row is None:
             raise RefusalError(404)
         _verify_if_match(if_match, _scheduled_wire(row))
-        if row.state != ScheduledMessage.State.PENDING:
+        # A pending row with an event ID is already in the room; only its commit is being retried.
+        if row.state != ScheduledMessage.State.PENDING or row.matrix_event_id:
             raise RefusalError(409, "scheduled_message_not_editable")
 
         _assert_plaintext_target(
@@ -804,7 +805,8 @@ def cancel_scheduled_message(
         raise RefusalError(404)
     if row.state == ScheduledMessage.State.CANCELLED:
         return
-    if row.state != ScheduledMessage.State.PENDING:
+    # A pending row with an event ID is already in the room; only its commit is being retried.
+    if row.state != ScheduledMessage.State.PENDING or row.matrix_event_id:
         raise RefusalError(409, "scheduled_message_not_cancellable")
 
     row.state = ScheduledMessage.State.CANCELLED

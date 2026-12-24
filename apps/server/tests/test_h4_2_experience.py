@@ -16,7 +16,14 @@ from uuid import uuid4
 import pytest
 from customer_http_fixtures import http_signer as http_signer
 from django.core.management import call_command
-from django.db import connection, transaction
+from django.db import (
+    DataError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    connection,
+    transaction,
+)
 from django.test import override_settings
 from django.utils import timezone
 from test_access_tokens import frozen_clock as frozen_clock
@@ -31,7 +38,7 @@ from apps.notifications.models import Notification, PersonalReminder
 from apps.orgs.account_erasure_services import begin_account_erasure, purge_account_core
 from apps.orgs.erasure_services import advance_erasure, begin_erasure, database_now
 from apps.orgs.privacy_models import PrivacyErasure
-from apps.workspaces import scheduled_dispatcher, services as workspace_services
+from apps.workspaces import experience, scheduled_dispatcher, services as workspace_services
 from apps.workspaces.custom_emojis import (
     CustomEmojiValidationError,
     sanitize_custom_emoji_webp,
@@ -48,6 +55,7 @@ from apps.workspaces.models import (
     WorkspaceCustomEmoji,
     WorkspaceMemberRestriction,
 )
+from apps.workspaces.moderation import RefusalError
 from core.db import api_writer_role
 from dev.api_writer_role import grant_statements
 
@@ -1965,6 +1973,592 @@ def test_stale_scheduled_worker_cannot_overwrite_replacement_lease(world: Any) -
     sched_post_err.refresh_from_db()
     assert sched_post_err.state == ScheduledMessage.State.REFUSED_POLICY
     assert sched_post_err.failure_reason == "commit_RuntimeError"
+
+
+def _due_scheduled(world: Any, author: Any, channel: Channel) -> ScheduledMessage:
+    org, workspace, _, _ = world
+    return ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=channel,
+        room_id=f"!room-{channel.id}:acme.kodera.io",
+        author=author,
+        body="Accepted by Matrix before the commit",
+        deliver_at=timezone.now() - timedelta(minutes=2),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+    )
+
+
+def _fail_post_send_commit(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, *, org: Any, transport: Any
+) -> dict[str, int]:
+    """Dispatch once with `error` raised inside the post-send transaction, after authority passed."""
+
+    def fail(**_kwargs: Any) -> None:
+        raise error
+
+    with monkeypatch.context() as patched:
+        patched.setattr(scheduled_dispatcher, "lock_erasure_cutoff_fences", fail)
+        return scheduled_dispatcher.dispatch_scheduled_messages(
+            matrix_client=transport, organisation_id=org.id, max_jobs=5
+        )
+
+
+def _make_retry_due(row: ScheduledMessage) -> None:
+    ScheduledMessage.objects.filter(pk=row.pk).update(
+        retry_after=timezone.now() - timedelta(seconds=1)
+    )
+
+
+@pytest.mark.parametrize("error_type", [OperationalError, InterfaceError])
+def test_scheduled_transient_commit_error_keeps_event_and_retries_only_the_commit(
+    world: Any, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    org, workspace, members, _ = world
+    row = _due_scheduled(world, members[1], _create_channel(workspace, name="Transient"))
+    transport = FakeMatrixReplayTransport()
+
+    failed = _fail_post_send_commit(
+        monkeypatch, error_type("connection lost"), org=org, transport=transport
+    )
+    assert failed == {
+        "delivered": 0,
+        "refused_policy": 0,
+        "obsoleted": 0,
+        "retryable": 1,
+        "redacted_compensating": 0,
+    }
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.PENDING
+    assert row.lease_id is None and row.lease_expires_at is None
+    assert row.retry_after is not None and row.retry_after > timezone.now()
+    assert row.retry_attempts == 1
+    assert row.matrix_event_id == "$evt-1"
+    assert row.failure_reason == f"commit_{error_type.__name__}"
+
+    _make_retry_due(row)
+    retried = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport, organisation_id=org.id, max_jobs=5
+    )
+    assert retried["delivered"] == 1
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.DELIVERED
+    assert row.matrix_event_id == "$evt-1"
+    assert row.failure_reason == ""
+    assert len(transport.sent) == 1
+    assert transport.redacted == []
+
+
+def test_scheduled_transient_commit_errors_never_dead_letter_an_accepted_message(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, workspace, members, _ = world
+    row = _due_scheduled(world, members[1], _create_channel(workspace, name="Long outage"))
+    attempts = scheduled_dispatcher.MAX_RETRY_ATTEMPTS - 1
+    ScheduledMessage.objects.filter(pk=row.pk).update(retry_attempts=attempts)
+    transport = FakeMatrixReplayTransport()
+
+    failed = _fail_post_send_commit(
+        monkeypatch, OperationalError("failover"), org=org, transport=transport
+    )
+    assert failed["retryable"] == 1 and failed["refused_policy"] == 0
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.PENDING
+    assert row.retry_attempts == attempts
+    assert transport.redacted == []
+
+
+def test_scheduled_unreachable_database_leaves_lease_for_same_txn_retry(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, workspace, members, _ = world
+    row = _due_scheduled(world, members[1], _create_channel(workspace, name="DB down"))
+    transport = FakeMatrixReplayTransport()
+
+    def unreachable(*_args: Any, **_kwargs: Any) -> str:
+        raise OperationalError("still down")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(scheduled_dispatcher, "_release_scheduled_lease", unreachable)
+        failed = _fail_post_send_commit(
+            monkeypatch, OperationalError("down"), org=org, transport=transport
+        )
+    assert set(failed.values()) == {0}
+    assert transport.redacted == []
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.IN_FLIGHT
+
+    ScheduledMessage.objects.filter(pk=row.pk).update(
+        lease_expires_at=timezone.now() - timedelta(seconds=1)
+    )
+    retried = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport, organisation_id=org.id, max_jobs=5
+    )
+    assert retried["delivered"] == 1
+    assert [sent["txn_id"] for sent in transport.sent] == [row.matrix_txn_id] * 2
+    assert transport.redacted == []
+
+
+@pytest.mark.parametrize("revocation", ["ban", "erasure"])
+def test_scheduled_revocation_during_commit_backoff_redacts_the_accepted_event(
+    world: Any, monkeypatch: pytest.MonkeyPatch, revocation: str
+) -> None:
+    org, workspace, members, tokens = world
+    author = members[3]
+    row = _due_scheduled(world, author, _create_channel(workspace, name="Revoked later"))
+    transport = FakeMatrixReplayTransport()
+    _fail_post_send_commit(monkeypatch, OperationalError("down"), org=org, transport=transport)
+    _make_retry_due(row)
+
+    if revocation == "ban":
+        WorkspaceMemberRestriction.objects.create(
+            workspace=workspace, membership=author, banned=True
+        )
+        outcome, reason = "refused_policy", "member_banned_or_kicked"
+    else:
+        begin_account_erasure(
+            verified=replace(tokens[3], auth_time=int(database_now().timestamp())),
+            confirmation="delete",
+            instruction_ref="ERA-201",
+            instruction_sha256="c" * 64,
+            purge_not_before=database_now(),
+            actor_identity_id=identity_services.ensure_rehearsal_operator_identity(),
+        )
+        outcome, reason = "obsoleted", "account_erasure_cutoff"
+
+    summary = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport, organisation_id=org.id, max_jobs=5
+    )
+    assert summary[outcome] == 1 and summary["redacted_compensating"] == 1
+    assert len(transport.sent) == 1
+    assert transport.redacted == [
+        {
+            "room_id": row.room_id,
+            "event_id": "$evt-1",
+            "txn_id": f"{row.matrix_txn_id}-redact",
+            "reason": reason,
+        }
+    ]
+    row.refresh_from_db()
+    assert row.failure_reason == reason
+
+
+@pytest.mark.parametrize("error_type", [OperationalError, DataError])
+def test_scheduled_proven_refusal_redacts_even_when_its_commit_fails(
+    world: Any, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    org, workspace, members, _ = world
+    author = members[3]
+    row = _due_scheduled(world, author, _create_channel(workspace, name="Refused then lost"))
+
+    def ban(_room: str, _txn: str, _event: str) -> None:
+        WorkspaceMemberRestriction.objects.create(
+            workspace=workspace, membership=author, banned=True
+        )
+
+    transport = FakeMatrixReplayTransport(on_send=ban)
+    finish = scheduled_dispatcher._finish_lease
+    calls: list[str] = []
+
+    def fail_first(job: Any, **kwargs: Any) -> bool:
+        calls.append(kwargs["state"])
+        if len(calls) == 1:
+            raise error_type("write lost")
+        return finish(job, **kwargs)
+
+    monkeypatch.setattr(scheduled_dispatcher, "_finish_lease", fail_first)
+    summary = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport, organisation_id=org.id, max_jobs=5
+    )
+    assert summary["refused_policy"] == 1 and summary["redacted_compensating"] == 1
+    assert summary["retryable"] == 0
+    assert [entry["event_id"] for entry in transport.redacted] == ["$evt-1"]
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.REFUSED_POLICY
+    assert row.failure_reason == "member_banned_or_kicked"
+
+
+@pytest.mark.parametrize("error_type", [IntegrityError, DataError])
+def test_scheduled_deterministic_commit_error_still_fails_closed(
+    world: Any, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    org, workspace, members, _ = world
+    row = _due_scheduled(world, members[1], _create_channel(workspace, name="Deterministic"))
+    transport = FakeMatrixReplayTransport()
+    summary = _fail_post_send_commit(
+        monkeypatch, error_type("rejected"), org=org, transport=transport
+    )
+    assert summary["refused_policy"] == 1 and summary["redacted_compensating"] == 1
+    assert len(transport.redacted) == 1
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.REFUSED_POLICY
+    assert row.failure_reason == f"commit_{error_type.__name__}"
+
+
+def _begin_erasure(world: Any, scope: str, *, purge_not_before: Any) -> Any:
+    """Admit an erasure cutoff for `members[3]` (`account`) or the whole organisation."""
+    org, _, _, tokens = world
+    admission: dict[str, Any] = {
+        "instruction_ref": "ERA-301",
+        "instruction_sha256": "d" * 64,
+        "purge_not_before": purge_not_before,
+        "actor_identity_id": identity_services.ensure_rehearsal_operator_identity(),
+    }
+    if scope == "organisation":
+        return begin_erasure(organisation_id=org.id, **admission)
+    return begin_account_erasure(
+        verified=replace(tokens[3], auth_time=int(database_now().timestamp())),
+        confirmation="delete",
+        **admission,
+    )
+
+
+@pytest.mark.parametrize("error_type", [OperationalError, InterfaceError])
+def test_scheduled_proven_refusal_survives_a_failed_cutoff_recheck(
+    world: Any, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    org, workspace, members, _ = world
+    author = members[1]
+    row = _due_scheduled(world, author, _create_channel(workspace, name="Recheck lost"))
+    transport = FakeMatrixReplayTransport()
+    verdicts = iter([("ok", "", None), ("refused_policy", "member_muted", author.user_id)])
+
+    def recheck_unavailable(**_kwargs: Any) -> str | None:
+        raise error_type("connection lost")
+
+    monkeypatch.setattr(
+        scheduled_dispatcher, "_evaluate_delivery_authority", lambda **_kwargs: next(verdicts)
+    )
+    monkeypatch.setattr(scheduled_dispatcher, "privacy_cutoff_reason", recheck_unavailable)
+    summary = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport, organisation_id=org.id, max_jobs=1
+    )
+    assert summary["refused_policy"] == 1 and summary["redacted_compensating"] == 1
+    assert summary["retryable"] == 0
+    assert [(entry["event_id"], entry["reason"]) for entry in transport.redacted] == [
+        ("$evt-1", "member_muted")
+    ]
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.REFUSED_POLICY
+    assert row.failure_reason == "member_muted"
+
+
+def test_scheduled_proven_refusal_redacts_when_the_refusal_can_never_be_stored(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, workspace, members, _ = world
+    author = members[3]
+    row = _due_scheduled(world, author, _create_channel(workspace, name="Refusal unstorable"))
+
+    def ban(_room: str, _txn: str, _event: str) -> None:
+        WorkspaceMemberRestriction.objects.create(
+            workspace=workspace, membership=author, banned=True
+        )
+
+    def reject_write(*_args: Any, **_kwargs: Any) -> bool:
+        raise DataError("rejected")
+
+    transport = FakeMatrixReplayTransport(on_send=ban)
+    monkeypatch.setattr(scheduled_dispatcher, "_finish_lease", reject_write)
+    summary = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport, organisation_id=org.id, max_jobs=1
+    )
+    assert summary["refused_policy"] == 0 and summary["redacted_compensating"] == 1
+    assert [entry["reason"] for entry in transport.redacted] == ["member_banned_or_kicked"]
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.IN_FLIGHT
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize("over_cap", [-1, 0, 3])
+def test_scheduled_expired_lease_on_accepted_event_is_never_dead_lettered(
+    world: Any, over_cap: int, revoked: bool
+) -> None:
+    org, workspace, members, _ = world
+    author = members[3]
+    row = _due_scheduled(world, author, _create_channel(workspace, name="Accepted, lease lost"))
+    attempts = scheduled_dispatcher.MAX_RETRY_ATTEMPTS + over_cap
+    ScheduledMessage.objects.filter(pk=row.pk).update(
+        state=ScheduledMessage.State.IN_FLIGHT,
+        lease_id=uuid4(),
+        lease_expires_at=timezone.now() - timedelta(seconds=1),
+        matrix_event_id="$evt-accepted",
+        retry_attempts=attempts,
+    )
+    if revoked:
+        WorkspaceMemberRestriction.objects.create(
+            workspace=workspace, membership=author, banned=True
+        )
+    transport = FakeMatrixReplayTransport()
+    summary = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport, organisation_id=org.id, max_jobs=5
+    )
+    assert transport.sent == []
+    row.refresh_from_db()
+    assert row.retry_attempts == attempts
+    if revoked:
+        assert summary["refused_policy"] == 1 and summary["redacted_compensating"] == 1
+        assert [entry["event_id"] for entry in transport.redacted] == ["$evt-accepted"]
+        assert row.state == ScheduledMessage.State.REFUSED_POLICY
+        assert row.failure_reason == "member_banned_or_kicked"
+    else:
+        assert summary["delivered"] == 1 and summary["refused_policy"] == 0
+        assert transport.redacted == []
+        assert row.state == ScheduledMessage.State.DELIVERED
+        assert row.matrix_event_id == "$evt-accepted"
+
+
+def test_scheduled_unexpected_error_on_accepted_event_is_never_dead_lettered(world: Any) -> None:
+    org, workspace, members, _ = world
+    row = _due_scheduled(world, members[1], _create_channel(workspace, name="Accepted, crash"))
+    attempts = scheduled_dispatcher.MAX_RETRY_ATTEMPTS - 1
+    ScheduledMessage.objects.filter(pk=row.pk).update(
+        matrix_event_id="$evt-accepted", retry_attempts=attempts
+    )
+
+    class CrashingResolver(FakeMatrixReplayTransport):
+        def resolve_channel_room(self, channel_id: Any) -> str:
+            raise ValueError("corrupted upstream frame")
+
+    summary = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=CrashingResolver(), organisation_id=org.id, max_jobs=5
+    )
+    assert summary["retryable"] == 1 and summary["refused_policy"] == 0
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.PENDING
+    assert row.matrix_event_id == "$evt-accepted"
+    assert row.retry_attempts == attempts
+
+
+def test_scheduled_claimed_job_without_channel_redacts_its_accepted_event(world: Any) -> None:
+    org, workspace, members, _ = world
+    lease = uuid4()
+    row = ScheduledMessage.objects.create(
+        organisation=org,
+        workspace=workspace,
+        channel=None,
+        room_id="!unbound:acme.kodera.io",
+        author=members[1],
+        body="Accepted without a channel binding",
+        deliver_at=timezone.now() - timedelta(minutes=2),
+        matrix_txn_id=f"kodera-sched-{uuid4().hex}",
+        matrix_event_id="$evt-accepted",
+        state=ScheduledMessage.State.IN_FLIGHT,
+        lease_id=lease,
+        lease_expires_at=timezone.now() + timedelta(minutes=1),
+    )
+    transport = FakeMatrixReplayTransport()
+    counts = {"refused_policy": 0, "redacted_compensating": 0}
+    scheduled_dispatcher._process_claimed_scheduled_job(
+        job=scheduled_dispatcher.ClaimedScheduledJob(
+            id=row.id,
+            organisation_id=org.id,
+            workspace_id=workspace.id,
+            channel_id=None,
+            room_id=row.room_id,
+            author_id=row.author_id,
+            body=row.body,
+            mentions=(),
+            thread_root_event_id="",
+            matrix_txn_id=row.matrix_txn_id,
+            lease_id=lease,
+            retry_attempts=0,
+            matrix_event_id=row.matrix_event_id,
+        ),
+        matrix_client=transport,
+        mid_flight_hook=None,
+        counts=counts,
+        skipped_ids=set(),
+    )
+    assert counts == {"refused_policy": 1, "redacted_compensating": 1}
+    assert transport.redacted == [
+        {
+            "room_id": "!unbound:acme.kodera.io",
+            "event_id": "$evt-accepted",
+            "txn_id": f"{row.matrix_txn_id}-redact",
+            "reason": "channel_binding_required",
+        }
+    ]
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.REFUSED_POLICY
+    assert row.failure_reason == "channel_binding_required"
+
+
+@pytest.mark.parametrize("scope", ["account", "organisation"])
+def test_scheduled_erasure_cutoff_redacts_accepted_event_without_waiting_for_backoff(
+    world: Any, monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    org, workspace, members, _ = world
+    channel = _create_channel(workspace, name="Erased in backoff")
+    row = _due_scheduled(world, members[3], channel)
+    transport = FakeMatrixReplayTransport()
+    _fail_post_send_commit(monkeypatch, OperationalError("down"), org=org, transport=transport)
+    retry_after = timezone.now() + timedelta(minutes=10)
+    ScheduledMessage.objects.filter(pk=row.pk).update(retry_after=retry_after)
+
+    waiting = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport, organisation_id=org.id, max_jobs=5
+    )
+    assert set(waiting.values()) == {0}
+
+    # Another message is already due: the erased author's event must still be handled first.
+    _due_scheduled(world, members[1], channel)
+    _begin_erasure(world, scope, purge_not_before=database_now() + timedelta(days=1))
+    summary = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport, organisation_id=org.id, max_jobs=1
+    )
+    assert summary["obsoleted"] == 1 and summary["redacted_compensating"] == 1
+    assert len(transport.sent) == 1
+    assert transport.redacted == [
+        {
+            "room_id": row.room_id,
+            "event_id": "$evt-1",
+            "txn_id": f"{row.matrix_txn_id}-redact",
+            "reason": f"{scope}_erasure_cutoff",
+        }
+    ]
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.OBSOLETE
+    assert row.failure_reason == f"{scope}_erasure_cutoff"
+    assert row.retry_after == retry_after > timezone.now()
+
+
+@pytest.mark.parametrize("purged", [False, True])
+def test_scheduled_erasure_found_while_recovering_redacts_at_once(world: Any, purged: bool) -> None:
+    org, workspace, members, _ = world
+    row = _due_scheduled(world, members[3], _create_channel(workspace, name="Erased in recovery"))
+    transport = FakeMatrixReplayTransport()
+
+    def erase_then_lose_connection(_job: Any, _event_id: str) -> None:
+        erasure = _begin_erasure(world, "account", purge_not_before=database_now())
+        if purged:
+            purge_account_core(erasure.id)
+        raise OperationalError("connection lost")
+
+    summary = scheduled_dispatcher.dispatch_scheduled_messages(
+        matrix_client=transport,
+        organisation_id=org.id,
+        max_jobs=5,
+        mid_flight_hook=erase_then_lose_connection,
+    )
+    assert summary["obsoleted"] == 1 and summary["redacted_compensating"] == 1
+    assert summary["retryable"] == 0
+    reason = "erasure_purged" if purged else "account_erasure_cutoff"
+    assert [(entry["event_id"], entry["reason"]) for entry in transport.redacted] == [
+        ("$evt-1", reason)
+    ]
+    stored = ScheduledMessage.objects.filter(pk=row.pk).first()
+    if purged:
+        assert stored is None
+    else:
+        assert stored is not None
+        assert stored.state == ScheduledMessage.State.OBSOLETE
+        assert stored.failure_reason == reason
+
+
+@pytest.mark.parametrize("error_type", [DataError, RuntimeError])
+def test_scheduled_deterministic_requeue_error_fails_closed(
+    world: Any, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    org, workspace, members, _ = world
+    row = _due_scheduled(world, members[1], _create_channel(workspace, name="Requeue rejected"))
+    transport = FakeMatrixReplayTransport()
+
+    def reject_requeue(*_args: Any, **_kwargs: Any) -> str:
+        raise error_type("rejected")
+
+    monkeypatch.setattr(scheduled_dispatcher, "_release_scheduled_lease", reject_requeue)
+    summary = _fail_post_send_commit(
+        monkeypatch, OperationalError("down"), org=org, transport=transport
+    )
+    reason = f"requeue_{error_type.__name__}"
+    assert summary["refused_policy"] == 1 and summary["redacted_compensating"] == 1
+    assert [(entry["event_id"], entry["reason"]) for entry in transport.redacted] == [
+        ("$evt-1", reason)
+    ]
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.REFUSED_POLICY
+    assert row.failure_reason == reason
+
+
+def test_scheduled_redaction_count_excludes_failed_and_skipped_redactions(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, workspace, members, _ = world
+    _due_scheduled(world, members[1], _create_channel(workspace, name="Redaction refused"))
+
+    class RedactionRefused(FakeMatrixReplayTransport):
+        def redact_message(
+            self, *, room_id: str, event_id: str, txn_id: str, reason: str = "authority_revoked"
+        ) -> str:
+            raise RuntimeError("homeserver unavailable")
+
+    summary = _fail_post_send_commit(
+        monkeypatch, DataError("rejected"), org=org, transport=RedactionRefused()
+    )
+    assert summary["refused_policy"] == 1 and summary["redacted_compensating"] == 0
+
+    class RedactionUnconfirmed(FakeMatrixReplayTransport):
+        def redact_message(
+            self, *, room_id: str, event_id: str, txn_id: str, reason: str = "authority_revoked"
+        ) -> str | None:  # type: ignore[override]
+            return None
+
+    assert (
+        scheduled_dispatcher.try_compensating_redact(
+            RedactionUnconfirmed(),
+            room_id="!room:acme.kodera.io",
+            event_id="$evt-404",
+            txn_id="txn-404",
+            reason="revoked",
+        )
+        is False
+    )
+
+    transport = FakeMatrixReplayTransport()
+    for room_id, event_id, accepted in (
+        ("", "$evt-1", False),
+        ("!room:acme.kodera.io", "", False),
+        ("!room:acme.kodera.io", "$evt-1", True),
+    ):
+        assert (
+            scheduled_dispatcher.try_compensating_redact(
+                transport, room_id=room_id, event_id=event_id, txn_id="txn", reason="revoked"
+            )
+            is accepted
+        )
+    assert len(transport.redacted) == 1
+
+
+@override_settings(KODERA_MATRIX_REPLAY_TRANSPORT_FACTORY=FakeMatrixReplayTransport)
+def test_scheduled_message_awaiting_commit_retry_cannot_be_edited_or_cancelled(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, workspace, members, tokens = world
+    row = _due_scheduled(world, members[3], _create_channel(workspace, name="Already sent"))
+    _fail_post_send_commit(
+        monkeypatch, OperationalError("down"), org=org, transport=FakeMatrixReplayTransport()
+    )
+    target: dict[str, Any] = {
+        "verified": tokens[3],
+        "organisation_id": org.id,
+        "scheduled_message_id": row.id,
+        "request_id": str(uuid4()),
+    }
+    with pytest.raises(RefusalError) as not_editable:
+        experience.update_scheduled_message(**target, data={"body": "Too late"})
+    assert (not_editable.value.status, not_editable.value.kind) == (
+        409,
+        "scheduled_message_not_editable",
+    )
+    with pytest.raises(RefusalError) as not_cancellable:
+        experience.cancel_scheduled_message(**target)
+    assert (not_cancellable.value.status, not_cancellable.value.kind) == (
+        409,
+        "scheduled_message_not_cancellable",
+    )
+    row.refresh_from_db()
+    assert row.state == ScheduledMessage.State.PENDING
 
 
 def test_claim_clears_retry_after_so_expired_lease_does_not_jump_ahead(world: Any) -> None:

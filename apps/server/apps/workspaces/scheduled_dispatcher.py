@@ -13,8 +13,8 @@ from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from django.conf import settings
-from django.db import connection, transaction
-from django.db.models import Q
+from django.db import IntegrityError, InterfaceError, OperationalError, connection, transaction
+from django.db.models import Case, Q, Value, When
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -23,6 +23,7 @@ from apps.orgs.selectors import (
     lock_erasure_cutoff_fences,
     membership_delivery_state,
     organisation_delivery_state,
+    privacy_cutoff_condition,
     privacy_cutoff_reason,
 )
 from apps.orgs.workspace_members import for_workspace
@@ -45,12 +46,20 @@ RETRY_BASE_DELAY_SECONDS = 30
 RETRY_MAX_DELAY_SECONDS = 900
 MAX_RETRY_ATTEMPTS = 10
 INFRA_BACKOFF_CAP_ATTEMPTS = 6
+# Lost connections, failovers, lock and statement timeouts, deadlocks, serialization failures.
+# `IntegrityError`, `DataError` and `ProgrammingError` are deterministic and stay fail-closed.
+TRANSIENT_DB_ERRORS = (OperationalError, InterfaceError)
 _monotonic: Callable[[], float] = time.monotonic
 
 
 def _retry_delay_seconds(attempts: int) -> int:
     exponent = min(max(attempts - 1, 0), 5)
     return min(RETRY_BASE_DELAY_SECONDS * (2**exponent), RETRY_MAX_DELAY_SECONDS)
+
+
+def _uncapped_attempts(attempts: int) -> int:
+    """Next attempt count for a failure that lengthens the backoff but never exhausts the cap."""
+    return max(attempts, min(attempts + 1, INFRA_BACKOFF_CAP_ATTEMPTS))
 
 
 class MatrixReplayTransport(Protocol):
@@ -85,7 +94,11 @@ class MatrixReplayClient(SynapseRoomDirectoryClient):
             {"reason": reason[:200]},
             ok=(200, 404),
         )
-        if isinstance(answer, dict) and isinstance(answer.get("event_id"), str):
+        if (
+            isinstance(answer, dict)
+            and isinstance(answer.get("event_id"), str)
+            and answer["event_id"]
+        ):
             return answer["event_id"]
         return None
 
@@ -125,18 +138,30 @@ def try_compensating_redact(
     event_id: str,
     txn_id: str,
     reason: str,
-) -> None:
-    """Best-effort Matrix redaction when authority or GDPR erasure revokes a mid-flight send."""
+) -> bool:
+    """Best-effort Matrix redaction when authority or GDPR erasure revokes a mid-flight send.
+
+    Return whether the homeserver accepted the redaction; a skipped or failed one is logged.
+    """
     redact_fn = getattr(matrix_client, "redact_message", None)
-    if callable(redact_fn):
-        try:
-            redact_fn(room_id=room_id, event_id=event_id, txn_id=txn_id, reason=reason)
-        except Exception:  # noqa: BLE001 - best-effort compensating redaction before refusing
-            logging.getLogger(__name__).warning(
-                "compensating_scheduled_redaction_failed room_id=%s event_id=%s",
-                room_id,
-                event_id,
-            )
+    if not room_id or not event_id or not callable(redact_fn):
+        logging.getLogger(__name__).warning(
+            f"compensating_scheduled_redaction_skipped room_id={room_id} event_id={event_id}",
+        )
+        return False
+    try:
+        redaction_id = redact_fn(room_id=room_id, event_id=event_id, txn_id=txn_id, reason=reason)
+    except Exception:  # noqa: BLE001 - best-effort compensating redaction before refusing
+        logging.getLogger(__name__).warning(
+            f"compensating_scheduled_redaction_failed room_id={room_id} event_id={event_id}",
+        )
+        return False
+    if not isinstance(redaction_id, str) or not redaction_id:
+        logging.getLogger(__name__).warning(
+            f"compensating_scheduled_redaction_unconfirmed room_id={room_id} event_id={event_id}",
+        )
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +178,18 @@ class ClaimedScheduledJob:
     matrix_txn_id: str
     lease_id: UUID
     retry_attempts: int
+    # Set when Matrix accepted the message on an earlier attempt whose commit was lost.
+    matrix_event_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RevokedEmission:
+    """An event Matrix accepted earlier whose row was refused or erased before it was committed."""
+
+    room_id: str
+    event_id: str
+    matrix_txn_id: str
+    reason: str
 
 
 def _evaluate_delivery_authority(
@@ -265,9 +302,20 @@ def _claim_next(
     organisation_id: UUID | None = None,
     now: datetime | None = None,
     exclude_ids: set[UUID] | None = None,
-) -> tuple[str, ClaimedScheduledJob | None]:
-    """Claim one due scheduled message or transition it immediately if revoked/erased."""
+) -> tuple[str, ClaimedScheduledJob | RevokedEmission | None]:
+    """Claim one due scheduled message or transition it immediately if revoked/erased.
+
+    A revoked row whose event Matrix already accepted also returns that event for redaction, which
+    the caller performs after this transaction has committed. Once an erasure cutoff exists, such a
+    row is claimed first and without waiting for `retry_after`: Core purge deletes the row, and with
+    it the only record of the event to redact.
+    """
     ref = timezone.now() if now is None else now
+    erased_emission = (
+        Q(state=ScheduledMessage.State.PENDING)
+        & ~Q(matrix_event_id="")
+        & privacy_cutoff_condition(organisation_ref="organisation_id", membership_ref="author_id")
+    )
     with transaction.atomic():
         qs = ScheduledMessage.objects.select_for_update(skip_locked=True).filter(
             (
@@ -275,12 +323,14 @@ def _claim_next(
                 & (Q(retry_after__isnull=True) | Q(retry_after__lte=ref))
             )
             | Q(state=ScheduledMessage.State.IN_FLIGHT, lease_expires_at__lte=ref)
+            | erased_emission
         )
         if organisation_id is not None:
             qs = qs.filter(organisation_id=organisation_id)
         if exclude_ids:
             qs = qs.exclude(pk__in=exclude_ids)
         row = qs.order_by(
+            Case(When(erased_emission, then=Value(0)), default=Value(1)),
             Coalesce("retry_after", "lease_expires_at", "deliver_at"),
             "deliver_at",
             "id",
@@ -289,16 +339,25 @@ def _claim_next(
             return "empty", None
 
         verdict, reason, _ = _evaluate_delivery_authority(row=row, now=ref)
+        revoked: RevokedEmission | None = None
+        if verdict != "ok" and row.matrix_event_id:
+            revoked = RevokedEmission(
+                room_id=row.room_id,
+                event_id=row.matrix_event_id,
+                matrix_txn_id=row.matrix_txn_id,
+                reason=reason,
+            )
         if verdict == "obsolete":
+            # `retry_after` stays as it is: after an erasure cutoff the database refuses this
+            # transition if any column beyond state, lease, reason and timestamp changes.
             ScheduledMessage.objects.filter(pk=row.pk).update(
                 state=ScheduledMessage.State.OBSOLETE,
                 lease_id=None,
                 lease_expires_at=None,
-                retry_after=None,
                 failure_reason=reason,
                 updated_at=ref,
             )
-            return "obsoleted", None
+            return "obsoleted", revoked
         if verdict == "refused_policy":
             ScheduledMessage.objects.filter(pk=row.pk).update(
                 state=ScheduledMessage.State.REFUSED_POLICY,
@@ -308,13 +367,18 @@ def _claim_next(
                 failure_reason=reason,
                 updated_at=ref,
             )
-            return "refused_policy", None
+            return "refused_policy", revoked
 
         reclaimed_expired_lease = row.state == ScheduledMessage.State.IN_FLIGHT
-        effective_attempts = (
-            row.retry_attempts + 1 if reclaimed_expired_lease else row.retry_attempts
-        )
-        if reclaimed_expired_lease and effective_attempts >= MAX_RETRY_ATTEMPTS:
+        # An event Matrix already accepted must end up delivered or redacted, so a lost lease on it
+        # never counts toward the attempt cap.
+        counts_toward_cap = reclaimed_expired_lease and not row.matrix_event_id
+        effective_attempts = row.retry_attempts
+        if counts_toward_cap:
+            effective_attempts = row.retry_attempts + 1
+        elif reclaimed_expired_lease:
+            effective_attempts = _uncapped_attempts(row.retry_attempts)
+        if counts_toward_cap and effective_attempts >= MAX_RETRY_ATTEMPTS:
             ScheduledMessage.objects.filter(pk=row.pk).update(
                 state=ScheduledMessage.State.REFUSED_POLICY,
                 lease_id=None,
@@ -358,8 +422,35 @@ def _claim_next(
                 matrix_txn_id=row.matrix_txn_id,
                 lease_id=lease,
                 retry_attempts=effective_attempts,
+                matrix_event_id=row.matrix_event_id,
             ),
         )
+
+
+def _finish_lease(
+    job: ClaimedScheduledJob,
+    *,
+    state: str,
+    reason: str,
+    now: datetime,
+    retry_after: datetime | None = None,
+    **fields: Any,
+) -> bool:
+    """Move `job` out of `IN_FLIGHT` and clear its lease; `False` when the lease is not ours."""
+    updated = ScheduledMessage.objects.filter(
+        pk=job.id,
+        state=ScheduledMessage.State.IN_FLIGHT,
+        lease_id=job.lease_id,
+    ).update(
+        state=state,
+        lease_id=None,
+        lease_expires_at=None,
+        retry_after=retry_after,
+        failure_reason=reason[:128],
+        updated_at=now,
+        **fields,
+    )
+    return bool(updated)
 
 
 def _release_scheduled_lease(
@@ -368,25 +459,21 @@ def _release_scheduled_lease(
     reason: str,
     now: datetime | None = None,
     count_toward_cap: bool = True,
+    **fields: Any,
 ) -> str:
+    """Return `job` to `PENDING` with backoff, or refuse it once its counted attempts run out."""
     ref = timezone.now() if now is None else now
     next_attempts = job.retry_attempts + 1
     exhausted = count_toward_cap and next_attempts >= MAX_RETRY_ATTEMPTS
     with transaction.atomic():
         if exhausted:
-            detail = f"max_retries_exceeded:{reason}"[:128]
-            updated = ScheduledMessage.objects.filter(
-                pk=job.id,
-                state=ScheduledMessage.State.IN_FLIGHT,
-                lease_id=job.lease_id,
-            ).update(
+            updated = _finish_lease(
+                job,
                 state=ScheduledMessage.State.REFUSED_POLICY,
-                lease_id=None,
-                lease_expires_at=None,
-                retry_after=None,
+                reason=f"max_retries_exceeded:{reason}",
+                now=ref,
                 retry_attempts=next_attempts,
-                failure_reason=detail,
-                updated_at=ref,
+                **fields,
             )
             if updated:
                 logging.getLogger(__name__).warning(
@@ -394,25 +481,150 @@ def _release_scheduled_lease(
                 )
             return "refused_policy" if updated else "none"
         persisted_attempts = (
-            next_attempts
-            if count_toward_cap
-            else max(job.retry_attempts, min(next_attempts, INFRA_BACKOFF_CAP_ATTEMPTS))
+            next_attempts if count_toward_cap else _uncapped_attempts(job.retry_attempts)
         )
         retry_after = ref + timedelta(seconds=_retry_delay_seconds(persisted_attempts))
-        updated = ScheduledMessage.objects.filter(
-            pk=job.id,
-            state=ScheduledMessage.State.IN_FLIGHT,
-            lease_id=job.lease_id,
-        ).update(
+        updated = _finish_lease(
+            job,
             state=ScheduledMessage.State.PENDING,
-            lease_id=None,
-            lease_expires_at=None,
+            reason=reason,
+            now=ref,
             retry_after=retry_after,
             retry_attempts=persisted_attempts,
-            failure_reason=reason[:128],
-            updated_at=ref,
+            **fields,
         )
     return "retryable" if updated else "none"
+
+
+def _compensate(
+    matrix_client: Any,
+    *,
+    room_id: str,
+    event_id: str,
+    matrix_txn_id: str,
+    reason: str,
+    counts: dict[str, int],
+) -> None:
+    if try_compensating_redact(
+        matrix_client,
+        room_id=room_id,
+        event_id=event_id,
+        txn_id=f"{matrix_txn_id}-redact",
+        reason=reason,
+    ):
+        counts["redacted_compensating"] += 1
+
+
+def _refuse_after_failed_commit(
+    job: ClaimedScheduledJob, *, state: str, reason: str, counts: dict[str, int]
+) -> str | None:
+    """Fail closed after a post-send error; return the redaction reason if the lease was ours.
+
+    The lease is settled BEFORE any redaction so an event that a replacement worker (or an
+    already-committed transaction) legitimately marked `DELIVERED` is never redacted.
+    """
+    try:
+        connection.close_if_unusable_or_obsolete()
+        with transaction.atomic():
+            updated = _finish_lease(job, state=state, reason=reason, now=timezone.now())
+    except Exception:  # noqa: BLE001 - DB unreachable; cannot confirm lease ownership safely
+        logging.getLogger(__name__).error(
+            "dispatch_scheduled_messages post_send_refusal job=%s failed",
+            job.id,
+        )
+        return None
+    if not updated:
+        return None
+    counts["obsoleted" if state == ScheduledMessage.State.OBSOLETE else "refused_policy"] += 1
+    return reason
+
+
+def _requeue_after_transient_error(
+    job: ClaimedScheduledJob,
+    *,
+    reason: str,
+    event_id: str,
+    room_id: str,
+    counts: dict[str, int],
+    skipped_ids: set[UUID],
+) -> str | None:
+    """Keep an accepted Matrix event and retry only its commit; return a reason to redact, if any.
+
+    The database being unavailable says nothing about the author's authority. The event and its
+    room are stored so that the retry does not send again, and so that a refusal found by a later
+    claim can still redact it. If the database is still unavailable, the lease expires and a
+    replacement worker repeats the send with the same Matrix transaction ID.
+
+    An erasure cutoff that already exists is settled here instead of being parked in backoff.
+    """
+    purged = False
+    cutoff: str | None = None
+    outcome = "none"
+    try:
+        # A failover during the Matrix call leaves a dead connection behind: reconnect first.
+        connection.close_if_unusable_or_obsolete()
+        with transaction.atomic():
+            row = ScheduledMessage.objects.select_for_update().filter(pk=job.id).first()
+            if row is None:
+                purged = True
+            elif row.state == ScheduledMessage.State.IN_FLIGHT and row.lease_id == job.lease_id:
+                member = membership_delivery_state(
+                    membership_id=row.author_id, organisation_id=row.organisation_id
+                )
+                cutoff = privacy_cutoff_reason(
+                    organisation_id=row.organisation_id,
+                    user_id=member[0] if member is not None else None,
+                )
+                if cutoff is None:
+                    outcome = _release_scheduled_lease(
+                        job,
+                        reason=reason,
+                        count_toward_cap=False,
+                        matrix_event_id=event_id,
+                        room_id=room_id,
+                    )
+    except IntegrityError:
+        # The erasure-cutoff and confidential-channel triggers refuse a deliverable row. That is a
+        # definite refusal, and `OBSOLETE` is the terminal state both triggers accept.
+        return _refuse_after_failed_commit(
+            job,
+            state=ScheduledMessage.State.OBSOLETE,
+            reason="delivery_guard_refused",
+            counts=counts,
+        )
+    except TRANSIENT_DB_ERRORS:
+        logging.getLogger(__name__).error(
+            "dispatch_scheduled_messages post_send_release job=%s failed",
+            job.id,
+        )
+        # `None` lets the lease expire for a replay; a cutoff already read still redacts now.
+        return cutoff
+    except Exception as exc:  # noqa: BLE001 - deterministic: a retry would fail the same way
+        logging.getLogger(__name__).error(
+            "dispatch_scheduled_messages post_send_release job=%s refused=%s",
+            job.id,
+            type(exc).__name__,
+        )
+        return _refuse_after_failed_commit(
+            job,
+            state=ScheduledMessage.State.REFUSED_POLICY,
+            reason=f"requeue_{type(exc).__name__}",
+            counts=counts,
+        )
+    if purged:
+        counts["obsoleted"] += 1
+        return "erasure_purged"
+    if cutoff is not None:
+        # The cutoff trigger only accepts `OBSOLETE` with the event and room columns unchanged.
+        # The cutoff is durable, so redact even if this write is lost.
+        _refuse_after_failed_commit(
+            job, state=ScheduledMessage.State.OBSOLETE, reason=cutoff, counts=counts
+        )
+        return cutoff
+    if outcome == "retryable":
+        counts["retryable"] += 1
+        skipped_ids.add(job.id)
+    return None
 
 
 def _process_claimed_scheduled_job(
@@ -425,20 +637,23 @@ def _process_claimed_scheduled_job(
 ) -> None:
     if job.channel_id is None:
         with transaction.atomic():
-            updated = ScheduledMessage.objects.filter(
-                pk=job.id,
-                state=ScheduledMessage.State.IN_FLIGHT,
-                lease_id=job.lease_id,
-            ).update(
+            updated = _finish_lease(
+                job,
                 state=ScheduledMessage.State.REFUSED_POLICY,
-                lease_id=None,
-                lease_expires_at=None,
-                retry_after=None,
-                failure_reason="channel_binding_required",
-                updated_at=timezone.now(),
+                reason="channel_binding_required",
+                now=timezone.now(),
             )
         if updated:
             counts["refused_policy"] += 1
+            if job.matrix_event_id:
+                _compensate(
+                    matrix_client,
+                    room_id=job.room_id,
+                    event_id=job.matrix_event_id,
+                    matrix_txn_id=job.matrix_txn_id,
+                    reason="channel_binding_required",
+                    counts=counts,
+                )
         return
 
     # Always resolve the authoritative Matrix room ID for `job.channel_id` (partner agreement
@@ -468,25 +683,28 @@ def _process_claimed_scheduled_job(
 
     if target_room_id and job.room_id and job.room_id != target_room_id:
         with transaction.atomic():
-            updated = ScheduledMessage.objects.filter(
-                pk=job.id,
-                state=ScheduledMessage.State.IN_FLIGHT,
-                lease_id=job.lease_id,
-            ).update(
+            updated = _finish_lease(
+                job,
                 state=ScheduledMessage.State.REFUSED_POLICY,
-                lease_id=None,
-                lease_expires_at=None,
-                retry_after=None,
-                failure_reason="channel_room_mismatch",
-                updated_at=timezone.now(),
+                reason="channel_room_mismatch",
+                now=timezone.now(),
             )
         if updated:
             counts["refused_policy"] += 1
+            if job.matrix_event_id:
+                _compensate(
+                    matrix_client,
+                    room_id=job.room_id,
+                    event_id=job.matrix_event_id,
+                    matrix_txn_id=job.matrix_txn_id,
+                    reason="channel_room_mismatch",
+                    counts=counts,
+                )
         return
 
     if not target_room_id:
         now_unready = timezone.now()
-        next_attempts = job.retry_attempts + 1
+        revoked_reason: str | None = None
         with transaction.atomic():
             row = ScheduledMessage.objects.select_for_update().filter(pk=job.id).first()
             if (
@@ -496,109 +714,80 @@ def _process_claimed_scheduled_job(
             ):
                 verdict, reason, _ = _evaluate_delivery_authority(row=row, now=now_unready)
                 if verdict == "obsolete":
-                    ScheduledMessage.objects.filter(
-                        pk=job.id,
-                        state=ScheduledMessage.State.IN_FLIGHT,
-                        lease_id=job.lease_id,
-                    ).update(
+                    _finish_lease(
+                        job,
                         state=ScheduledMessage.State.OBSOLETE,
-                        lease_id=None,
-                        lease_expires_at=None,
-                        retry_after=None,
-                        failure_reason=reason,
-                        updated_at=now_unready,
+                        reason=reason,
+                        now=now_unready,
                     )
                     counts["obsoleted"] += 1
+                    revoked_reason = reason
                 else:
-                    infra_attempts = max(
-                        job.retry_attempts, min(next_attempts, INFRA_BACKOFF_CAP_ATTEMPTS)
-                    )
-                    ScheduledMessage.objects.filter(
-                        pk=job.id,
-                        state=ScheduledMessage.State.IN_FLIGHT,
-                        lease_id=job.lease_id,
-                    ).update(
-                        state=ScheduledMessage.State.PENDING,
-                        lease_id=None,
-                        lease_expires_at=None,
-                        retry_after=now_unready
-                        + timedelta(seconds=_retry_delay_seconds(infra_attempts)),
-                        retry_attempts=infra_attempts,
-                        failure_reason="room_unready",
-                        updated_at=now_unready,
+                    _release_scheduled_lease(
+                        job, reason="room_unready", now=now_unready, count_toward_cap=False
                     )
                     counts["retryable"] += 1
                     skipped_ids.add(job.id)
+        if revoked_reason is not None and job.matrix_event_id:
+            _compensate(
+                matrix_client,
+                room_id=job.room_id,
+                event_id=job.matrix_event_id,
+                matrix_txn_id=job.matrix_txn_id,
+                reason=revoked_reason,
+                counts=counts,
+            )
         return
 
-    try:
-        event_id = matrix_client.send_message(
-            room_id=target_room_id,
-            txn_id=job.matrix_txn_id,
-            content=_build_matrix_content(job),
-        )
-    except MatrixTransportError as exc:
-        now_err = timezone.now()
-        next_attempts = job.retry_attempts + 1
-        with transaction.atomic():
-            row = ScheduledMessage.objects.select_for_update().filter(pk=job.id).first()
-            if (
-                row is not None
-                and row.state == ScheduledMessage.State.IN_FLIGHT
-                and row.lease_id == job.lease_id
-            ):
-                verdict, reason, _ = _evaluate_delivery_authority(row=row, now=now_err)
-                if verdict == "obsolete":
-                    ScheduledMessage.objects.filter(
-                        pk=job.id,
-                        state=ScheduledMessage.State.IN_FLIGHT,
-                        lease_id=job.lease_id,
-                    ).update(
-                        state=ScheduledMessage.State.OBSOLETE,
-                        lease_id=None,
-                        lease_expires_at=None,
-                        retry_after=None,
-                        failure_reason=reason,
-                        updated_at=now_err,
-                    )
-                    counts["obsoleted"] += 1
-                elif exc.retryable:
-                    infra_attempts = max(
-                        job.retry_attempts, min(next_attempts, INFRA_BACKOFF_CAP_ATTEMPTS)
-                    )
-                    ScheduledMessage.objects.filter(
-                        pk=job.id,
-                        state=ScheduledMessage.State.IN_FLIGHT,
-                        lease_id=job.lease_id,
-                    ).update(
-                        state=ScheduledMessage.State.PENDING,
-                        lease_id=None,
-                        lease_expires_at=None,
-                        retry_after=now_err
-                        + timedelta(seconds=_retry_delay_seconds(infra_attempts)),
-                        retry_attempts=infra_attempts,
-                        failure_reason=exc.code,
-                        updated_at=now_err,
-                    )
-                    counts["retryable"] += 1
-                    skipped_ids.add(job.id)
-                else:
-                    ScheduledMessage.objects.filter(
-                        pk=job.id,
-                        state=ScheduledMessage.State.IN_FLIGHT,
-                        lease_id=job.lease_id,
-                    ).update(
-                        state=ScheduledMessage.State.REFUSED_POLICY,
-                        lease_id=None,
-                        lease_expires_at=None,
-                        retry_after=None,
-                        failure_reason=exc.code,
-                        updated_at=now_err,
-                    )
-                    counts["refused_policy"] += 1
-        return
+    if job.matrix_event_id:
+        # Matrix accepted this message on an earlier attempt and only the database commit is
+        # outstanding. Sending again would post a duplicate once the homeserver has forgotten the
+        # transaction ID, so go straight to the post-send authority check.
+        event_id = job.matrix_event_id
+    else:
+        try:
+            event_id = matrix_client.send_message(
+                room_id=target_room_id,
+                txn_id=job.matrix_txn_id,
+                content=_build_matrix_content(job),
+            )
+        except MatrixTransportError as exc:
+            now_err = timezone.now()
+            with transaction.atomic():
+                row = ScheduledMessage.objects.select_for_update().filter(pk=job.id).first()
+                if (
+                    row is not None
+                    and row.state == ScheduledMessage.State.IN_FLIGHT
+                    and row.lease_id == job.lease_id
+                ):
+                    verdict, reason, _ = _evaluate_delivery_authority(row=row, now=now_err)
+                    if verdict == "obsolete":
+                        _finish_lease(
+                            job,
+                            state=ScheduledMessage.State.OBSOLETE,
+                            reason=reason,
+                            now=now_err,
+                        )
+                        counts["obsoleted"] += 1
+                    elif exc.retryable:
+                        _release_scheduled_lease(
+                            job, reason=exc.code, now=now_err, count_toward_cap=False
+                        )
+                        counts["retryable"] += 1
+                        skipped_ids.add(job.id)
+                    else:
+                        _finish_lease(
+                            job,
+                            state=ScheduledMessage.State.REFUSED_POLICY,
+                            reason=exc.code,
+                            now=now_err,
+                        )
+                        counts["refused_policy"] += 1
+            return
 
     redact_reason: str | None = None
+    final_state: str | None = None
+    committed: str | None = None
     try:
         if mid_flight_hook is not None:
             mid_flight_hook(job, event_id)
@@ -607,7 +796,7 @@ def _process_claimed_scheduled_job(
             row = ScheduledMessage.objects.select_for_update().filter(pk=job.id).first()
             if row is None:
                 redact_reason = "erasure_purged"
-                counts["obsoleted"] += 1
+                committed = "obsoleted"
             elif row.state == ScheduledMessage.State.DELIVERED:
                 # Replacement worker already delivered the idempotent Matrix txn_id: never redact
                 # the legitimately delivered event! Only compensate if a distinct event_id exists.
@@ -627,148 +816,89 @@ def _process_claimed_scheduled_job(
                     check_synapse_binding=True,
                     expected_room_id=target_room_id,
                 )
-                if verdict == "obsolete":
-                    ScheduledMessage.objects.filter(
-                        pk=job.id,
-                        state=ScheduledMessage.State.IN_FLIGHT,
-                        lease_id=job.lease_id,
-                    ).update(
-                        state=ScheduledMessage.State.OBSOLETE,
-                        lease_id=None,
-                        lease_expires_at=None,
-                        retry_after=None,
-                        failure_reason=reason,
-                        updated_at=now_post,
-                    )
+                if verdict != "ok":
+                    # Record the refusal before any further query: a later read, write or commit
+                    # that fails must not turn a proven refusal back into a retry.
                     redact_reason = reason
-                    counts["obsoleted"] += 1
-                elif verdict == "refused_policy":
-                    # Re-check erasure cutoff in case it arrived simultaneously
+                    final_state = (
+                        ScheduledMessage.State.OBSOLETE
+                        if verdict == "obsolete"
+                        else ScheduledMessage.State.REFUSED_POLICY
+                    )
+                elif author_uid is not None:
+                    lock_erasure_cutoff_fences(
+                        organisation_id=row.organisation_id, user_id=author_uid
+                    )
+                if verdict != "obsolete":
+                    # Re-check the erasure cutoff in case it arrived during the evaluation.
                     cutoff = privacy_cutoff_reason(
                         organisation_id=row.organisation_id, user_id=author_uid
                     )
                     if cutoff is not None:
-                        ScheduledMessage.objects.filter(
-                            pk=job.id,
-                            state=ScheduledMessage.State.IN_FLIGHT,
-                            lease_id=job.lease_id,
-                        ).update(
-                            state=ScheduledMessage.State.OBSOLETE,
-                            lease_id=None,
-                            lease_expires_at=None,
-                            retry_after=None,
-                            failure_reason=cutoff,
-                            updated_at=now_post,
-                        )
+                        verdict, reason = "obsolete", cutoff
                         redact_reason = cutoff
-                        counts["obsoleted"] += 1
-                    else:
-                        ScheduledMessage.objects.filter(
-                            pk=job.id,
-                            state=ScheduledMessage.State.IN_FLIGHT,
-                            lease_id=job.lease_id,
-                        ).update(
-                            state=ScheduledMessage.State.REFUSED_POLICY,
-                            lease_id=None,
-                            lease_expires_at=None,
-                            retry_after=None,
-                            failure_reason=reason,
-                            updated_at=now_post,
-                        )
-                        redact_reason = reason
-                        counts["refused_policy"] += 1
-                else:
-                    if author_uid is not None:
-                        lock_erasure_cutoff_fences(
-                            organisation_id=row.organisation_id, user_id=author_uid
-                        )
-                    cutoff_after_fence = privacy_cutoff_reason(
-                        organisation_id=row.organisation_id, user_id=author_uid
+                        final_state = ScheduledMessage.State.OBSOLETE
+
+                if final_state is None:
+                    _finish_lease(
+                        job,
+                        state=ScheduledMessage.State.DELIVERED,
+                        reason="",
+                        now=now_post,
+                        matrix_event_id=event_id,
+                        room_id=target_room_id,
                     )
-                    if cutoff_after_fence is not None:
-                        ScheduledMessage.objects.filter(
-                            pk=job.id,
-                            state=ScheduledMessage.State.IN_FLIGHT,
-                            lease_id=job.lease_id,
-                        ).update(
-                            state=ScheduledMessage.State.OBSOLETE,
-                            lease_id=None,
-                            lease_expires_at=None,
-                            retry_after=None,
-                            failure_reason=cutoff_after_fence,
-                            updated_at=now_post,
-                        )
-                        redact_reason = cutoff_after_fence
-                        counts["obsoleted"] += 1
-                    else:
-                        ScheduledMessage.objects.filter(
-                            pk=job.id,
-                            state=ScheduledMessage.State.IN_FLIGHT,
-                            lease_id=job.lease_id,
-                        ).update(
-                            state=ScheduledMessage.State.DELIVERED,
-                            matrix_event_id=event_id,
-                            room_id=target_room_id,
-                            lease_id=None,
-                            lease_expires_at=None,
-                            retry_after=None,
-                            failure_reason="",
-                            updated_at=now_post,
-                        )
-                        counts["delivered"] += 1
+                    committed = "delivered"
+                else:
+                    committed = "obsoleted" if verdict == "obsolete" else "refused_policy"
+                    _finish_lease(job, state=final_state, reason=reason, now=now_post)
             else:
                 redact_reason = f"state_{row.state}"
     except Exception as exc:  # noqa: BLE001 - Matrix already emitted event_id; reconcile lease before compensating
-        err_code = f"commit_{type(exc).__name__}"[:128]
         logging.getLogger(__name__).error(
             "dispatch_scheduled_messages post_send job=%s failed=%s",
             job.id,
             type(exc).__name__,
         )
-        # Reconcile durable lease ownership BEFORE redacting so we never redact an event that a
-        # replacement worker (or an already-committed transaction) legitimately marked DELIVERED.
-        updated = 0
-        try:
-            with transaction.atomic():
-                updated = ScheduledMessage.objects.filter(
-                    pk=job.id,
-                    state=ScheduledMessage.State.IN_FLIGHT,
-                    lease_id=job.lease_id,
-                ).update(
-                    state=ScheduledMessage.State.REFUSED_POLICY,
-                    lease_id=None,
-                    lease_expires_at=None,
-                    retry_after=None,
-                    failure_reason=err_code,
-                    updated_at=timezone.now(),
-                )
-        except Exception:  # noqa: BLE001 - DB unreachable; cannot confirm lease ownership safely
-            logging.getLogger(__name__).error(
-                "dispatch_scheduled_messages post_send_refusal job=%s failed",
-                job.id,
+        if redact_reason is not None:
+            # Revocation was proven under the row lock, so redact even if the refusal cannot be
+            # stored now; the expired lease is then re-evaluated by the next claim.
+            _refuse_after_failed_commit(
+                job,
+                state=final_state or ScheduledMessage.State.REFUSED_POLICY,
+                reason=redact_reason,
+                counts=counts,
             )
-            return
-        if updated:
-            counts["refused_policy"] += 1
-            try_compensating_redact(
-                matrix_client,
-                room_id=target_room_id,
+        elif isinstance(exc, TRANSIENT_DB_ERRORS):
+            redact_reason = _requeue_after_transient_error(
+                job,
+                reason=f"commit_{type(exc).__name__}",
                 event_id=event_id,
-                txn_id=f"{job.matrix_txn_id}-redact",
-                reason=err_code,
+                room_id=target_room_id,
+                counts=counts,
+                skipped_ids=skipped_ids,
             )
-            counts["redacted_compensating"] += 1
-        return
+        else:
+            redact_reason = _refuse_after_failed_commit(
+                job,
+                state=ScheduledMessage.State.REFUSED_POLICY,
+                reason=f"commit_{type(exc).__name__}",
+                counts=counts,
+            )
+    else:
+        # Count only what actually committed.
+        if committed is not None:
+            counts[committed] += 1
 
     if redact_reason is not None:
-        try_compensating_redact(
+        _compensate(
             matrix_client,
             room_id=target_room_id,
             event_id=event_id,
-            txn_id=f"{job.matrix_txn_id}-redact",
+            matrix_txn_id=job.matrix_txn_id,
             reason=redact_reason,
+            counts=counts,
         )
-        counts["redacted_compensating"] += 1
 
 
 def dispatch_scheduled_messages(
@@ -812,8 +942,17 @@ def dispatch_scheduled_messages(
             break
         if status in ("obsoleted", "refused_policy"):
             counts[status] += 1
+            if isinstance(job, RevokedEmission):
+                _compensate(
+                    matrix_client,
+                    room_id=job.room_id,
+                    event_id=job.event_id,
+                    matrix_txn_id=job.matrix_txn_id,
+                    reason=job.reason,
+                    counts=counts,
+                )
             continue
-        if job is None or connection.in_atomic_block:
+        if not isinstance(job, ClaimedScheduledJob) or connection.in_atomic_block:
             raise RuntimeError("claimed scheduled job invariant violated")
 
         try:
@@ -828,8 +967,12 @@ def dispatch_scheduled_messages(
             logging.getLogger(__name__).error(
                 f"dispatch_scheduled_messages_failed error={type(exc).__name__}",
             )
+            # A job that already carries an accepted event is never dead-lettered: that would leave
+            # the event in the room, neither delivered nor redacted.
             outcome = _release_scheduled_lease(
-                job, reason=f"unexpected_{type(exc).__name__}", count_toward_cap=True
+                job,
+                reason=f"unexpected_{type(exc).__name__}",
+                count_toward_cap=not job.matrix_event_id,
             )
             if outcome == "retryable":
                 counts["retryable"] += 1

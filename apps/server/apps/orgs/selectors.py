@@ -5,12 +5,12 @@ from datetime import datetime
 from uuid import UUID
 
 from django.db import connection
-from django.db.models import Q, QuerySet
+from django.db.models import Exists, OuterRef, Q, QuerySet
 
 from apps.identity.selectors import lock_user_fence, person_identities
 from services.identity.access_tokens import AUDIENCE
 
-from .models import Membership, Organisation, PrivacyErasure
+from .models import AccountErasure, Membership, Organisation, PrivacyErasure
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -498,6 +498,22 @@ def privacy_cutoff_reason(*, organisation_id: UUID, user_id: UUID | None = None)
     if user_id is not None and account_erased:
         return "account_erasure_cutoff"
     return None
+
+
+def privacy_cutoff_condition(*, organisation_ref: str, membership_ref: str) -> Q:
+    """`privacy_cutoff_reason` as a filter on another application's rows, given their field names.
+
+    The member is resolved inside the subquery, so a caller's `select_for_update` never joins, and
+    therefore never locks, a membership row.
+    """
+    erased_organisation = PrivacyErasure.objects.filter(
+        organisation_reference=OuterRef(organisation_ref)
+    )
+    erased_member = Membership.objects.filter(
+        id=OuterRef(membership_ref),
+        user_id__in=AccountErasure.objects.values("user_reference"),
+    )
+    return Q(Exists(erased_organisation)) | Q(Exists(erased_member))
 
 
 def membership_delivery_state(
