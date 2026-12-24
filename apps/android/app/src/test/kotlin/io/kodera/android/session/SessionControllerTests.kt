@@ -663,7 +663,7 @@ class SessionControllerTests {
         val signedIn = session.phase
 
         // A sign-in the controller did not start replaces the session; it waits on the browser.
-        val replacing = workers.submit<Unit> { service.signIn(issuer); Unit }
+        val replacing = workers.submit<Unit> { service.signIn(issuer) }
         backend.awaitOpened()
         assertFalse("the replaced session is still held", service.isSignedIn)
         runQueuedMainTasks()
@@ -1844,7 +1844,7 @@ class SessionControllerTests {
                 "sign-out" -> f.controller.signOut()
                 "ended" -> { workers.submit { f.service.signOut() }.get(5, TimeUnit.SECONDS); runQueuedMainTasks() }
                 else -> {
-                    val replacing = workers.submit<Unit> { f.service.signIn(issuer); Unit }
+                    val replacing = workers.submit<Unit> { f.service.signIn(issuer) }
                     f.browser.awaitOpened()
                     runQueuedMainTasks()
                     assertTrue("replacement must not fabricate sign-out", f.controller.phase is SessionPhase.SignedIn)
