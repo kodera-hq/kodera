@@ -18,7 +18,7 @@ import {
 } from 'y-protocols/awareness'
 import * as syncProtocol from 'y-protocols/sync'
 import * as Y from 'yjs'
-import { ApiProblem } from '@/api/client'
+import { ApiProblem, NetworkError } from '@/api/client'
 import {
   DOCS_COLLAB_DATABASE_PREFIX,
   DOCS_COLLAB_REGISTRY_KEY,
@@ -37,6 +37,17 @@ const MAX_REGISTERED_DATABASES = 64
 const BASE_BACKOFF_MS = 500
 const MAX_BACKOFF_MS = 8_000
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 6
+/** Tries made at the fast pace (`computeReconnectDelayMs`) before slowing down. */
+const FAST_RECONNECT_ATTEMPTS = 6
+const SLOW_BACKOFF_CEILING_MS = 30_000
+
+/**
+ * Close codes that judge what this client sent, so the same frames are refused again: 1008 (the
+ * relay's policy refusal), 1009 (a frame over the relay's payload limit) and the protocol and
+ * payload errors 1002, 1003 and 1007. Only these are bounded by `maxReconnectAttempts`. 4401 and
+ * 4403 are handled apart; every other code (1013, 1012, 1001, 1006...) is an outage that ends.
+ */
+const REFUSAL_CLOSE_CODES: ReadonlySet<number> = new Set([1002, 1003, 1007, 1008, 1009])
 
 export type CursorPaletteSlot = 1 | 2 | 3 | 4 | 5 | 6
 
@@ -98,6 +109,7 @@ export interface CollabSessionOptions {
   readonly fetchSession?: (() => Promise<CollabTicketGrant>) | undefined
   readonly webSocketFactory?: ((url: string) => WebSocketLike) | undefined
   readonly enableOfflineBuffer?: boolean | undefined
+  /** Retries after a refusal (policy close or refused ticket). Outages are retried without limit. */
   readonly maxReconnectAttempts?: number | undefined
   readonly baseBackoffMs?: number | undefined
 }
@@ -357,6 +369,38 @@ export function computeReconnectDelayMs(attempt: number, baseMs = BASE_BACKOFF_M
   return Math.min(baseMs * 2 ** exp, MAX_BACKOFF_MS)
 }
 
+/**
+ * The wait once the fast tries are spent: at most 30 seconds, jittered between half and all of it
+ * so that every tab a deploy disconnected does not come back at the same instant.
+ */
+export function computeSlowReconnectDelayMs(
+  attempt: number,
+  baseMs = BASE_BACKOFF_MS,
+  random: () => number = Math.random
+): number {
+  const exp = Math.min(Math.max(0, attempt), 8)
+  const ceiling = Math.min(baseMs * 2 ** exp, SLOW_BACKOFF_CEILING_MS)
+  return Math.round(ceiling * (0.5 + random() / 2))
+}
+
+/** Core is unreachable or restarting, as opposed to having answered with a refusal. */
+function isOutage(error: unknown): boolean {
+  return (
+    error instanceof NetworkError ||
+    (error instanceof ApiProblem && [502, 503, 504].includes(error.status))
+  )
+}
+
+/** Core answered and refused the ticket: asking again is unlikely to change its answer. */
+function isTicketRefusal(error: unknown): boolean {
+  return (
+    error instanceof ApiProblem &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    ![408, 425, 429].includes(error.status)
+  )
+}
+
 function encodeSyncFrame(writePayload: (encoder: encoding.Encoder) => void): Uint8Array {
   const encoder = encoding.createEncoder()
   encoding.writeVarUint(encoder, MSG_SYNC)
@@ -435,6 +479,8 @@ export class CollabSessionController {
   private role: DocumentAccessRole
   private offlineSynced = false
   private reconnectAttempt = 0
+  /** Refusals retried since the last healthy admission; outages in between are not counted. */
+  private refusedAttempts = 0
   private recoveringFromPolicyClose = false
   private refreshedAfter4401 = false
   private destroyed = false
@@ -1005,7 +1051,7 @@ export class CollabSessionController {
       grant = await this.fetchSession()
     } catch (error) {
       if (this.destroyed || generation !== this.connectionGeneration) return
-      if (this.confidential || this.isPlaintextBoundaryBlocked()) {
+      if (this.isPlaintextBoundaryBlocked() || (this.confidential && !isOutage(error))) {
         this.quarantine()
         return
       }
@@ -1019,7 +1065,7 @@ export class CollabSessionController {
         this.transitionStatus('local')
         return
       }
-      this.scheduleReconnect()
+      this.scheduleReconnect(isTicketRefusal(error))
       return
     }
     if (this.destroyed || generation !== this.connectionGeneration) return
@@ -1133,7 +1179,8 @@ export class CollabSessionController {
       if (this.destroyed || this.ws !== socket) return
       this.ws = null
 
-      if (event.code === 1008) this.recoveringFromPolicyClose = true
+      const refused = REFUSAL_CLOSE_CODES.has(event.code)
+      if (refused) this.recoveringFromPolicyClose = true
       if (event.code === 4403) {
         this.transitionStatus('forbidden')
         return
@@ -1149,7 +1196,7 @@ export class CollabSessionController {
         return
       }
 
-      this.scheduleReconnect()
+      this.scheduleReconnect(refused)
     }
   }
 
@@ -1220,39 +1267,64 @@ export class CollabSessionController {
   private confirmAdmission(): void {
     this.refreshedAfter4401 = false
     // A snapshot admits the socket before the relay has checked our buffered diff.
-    if (!this.recoveringFromPolicyClose && this.reconnectAttempt > 0) {
-      this.reconnectAttempt = 0
-      if (this.status === 'synced') this.emit()
+    if (!this.recoveringFromPolicyClose) {
+      this.refusedAttempts = 0
+      if (this.reconnectAttempt > 0) {
+        this.reconnectAttempt = 0
+        if (this.status === 'synced') this.emit()
+      }
     }
     this.transitionStatus('synced')
   }
 
-  private scheduleReconnect(): void {
+  /**
+   * Retries an outage for as long as the document stays open: quickly at first, then slowly, or at
+   * once when the browser is back online. A refusal is retried `maxReconnectAttempts` times, then
+   * the session stops for good and leaves neither a timer nor an `online` listener behind.
+   */
+  private scheduleReconnect(refused = false): void {
     if (this.destroyed || !this.fetchSession || this.status === 'forbidden') return
     if (!this.hasCipherAuthority()) {
       this.quarantine()
       return
     }
-    if (this.reconnectAttempt >= this.maxReconnectAttempts) {
-      this.transitionStatus('offline-buffered')
-      return
-    }
-    const delayMs = computeReconnectDelayMs(this.reconnectAttempt, this.baseBackoffMs)
-    this.reconnectAttempt += 1
-    this.transitionStatus('offline-buffered')
     this.clearReconnectTimer()
+    if (refused) {
+      if (this.refusedAttempts >= this.maxReconnectAttempts) {
+        this.transitionStatus('offline-buffered')
+        return
+      }
+      this.refusedAttempts += 1
+    }
+    const delayMs =
+      this.reconnectAttempt < FAST_RECONNECT_ATTEMPTS
+        ? computeReconnectDelayMs(this.reconnectAttempt, this.baseBackoffMs)
+        : computeSlowReconnectDelayMs(this.reconnectAttempt, this.baseBackoffMs)
+    this.reconnectAttempt += 1
     this.reconnectTimer = setTimeout(() => {
       if (!this.destroyed) {
         void this.connect()
       }
     }, delayMs)
+    if (typeof window !== 'undefined') window.addEventListener('online', this.handleOnline)
+    // Last, so that a subscriber destroying the session here also cancels the retry above.
+    this.transitionStatus('offline-buffered')
   }
 
+  /** Listens only while a retry is waiting, so a refused or forbidden session is never revived. */
+  private readonly handleOnline = (): void => {
+    if (this.destroyed || this.reconnectTimer === null) return
+    // The network may need another moment: a failure right after this one is retried quickly.
+    this.reconnectAttempt = Math.min(this.reconnectAttempt, 1)
+    void this.connect()
+  }
+
+  /** Cancels the waiting retry, both its timer and its `online` listener. */
   private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer)
-      this.reconnectTimer = null
-    }
+    if (this.reconnectTimer === null) return
+    clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = null
+    if (typeof window !== 'undefined') window.removeEventListener('online', this.handleOnline)
   }
 
   destroy(): void {

@@ -160,28 +160,56 @@ export async function updateWorkspaceDocument(
   })
 }
 
+export type WorkspaceDocumentMetadataPatch = Omit<CoreWorkspaceDocumentPatch, 'markdown'>
+
+/** Every field of a refused metadata write was replaced meanwhile, so it was not sent again. */
+export class SupersededMetadataWriteError extends Error {
+  constructor() {
+    super('A newer metadata write replaced this one.')
+    this.name = 'SupersededMetadataWriteError'
+  }
+}
+
 /**
  * A title or parent change, re-read once on 412. Every realtime commit bumps the document's
  * revision and so its tag, so the tag a tab read on open is stale after the first keystroke
  * anyone makes; without the re-read every rename during a live session failed. Markdown is never
  * retried blind: overwriting a body edited since the read would discard someone's text.
+ *
+ * The re-read tag matches whatever is on the server, so `If-Match` no longer protects a newer
+ * title from an older retry. `stillWanted` does: it returns the part of the write that nothing has
+ * replaced, or `null`. It is asked before the re-read and again right before the retry leaves.
+ *
+ * Aborting `signal` gives up the retry, re-read included, and rejects with the original 412. It
+ * never recalls a write already sent: that one may have been saved.
  */
 export async function updateWorkspaceDocumentMetadata(
   organisationId: string,
   documentId: string,
   etag: string,
-  body: Omit<CoreWorkspaceDocumentPatch, 'markdown'>,
-  io: { update?: typeof updateWorkspaceDocument; get?: typeof getWorkspaceDocument } = {}
+  body: WorkspaceDocumentMetadataPatch,
+  io: {
+    update?: typeof updateWorkspaceDocument
+    get?: typeof getWorkspaceDocument
+    stillWanted?: (body: WorkspaceDocumentMetadataPatch) => WorkspaceDocumentMetadataPatch | null
+    signal?: AbortSignal
+  } = {}
 ): Promise<WorkspaceDocumentWithEtag> {
   const update = io.update ?? updateWorkspaceDocument
   const get = io.get ?? getWorkspaceDocument
+  const stillWanted = io.stillWanted ?? ((patch) => patch)
   try {
     return await update(organisationId, documentId, etag, body)
   } catch (error) {
-    if (!(error instanceof ApiProblem) || error.status !== 412) throw error
-    const fresh = await get(organisationId, documentId)
-    if (!fresh.etag) throw error
-    return update(organisationId, documentId, fresh.etag, body)
+    if (!(error instanceof ApiProblem) || error.status !== 412 || io.signal?.aborted) throw error
+    if (stillWanted(body) === null) throw new SupersededMetadataWriteError()
+    const fresh = await get(organisationId, documentId, io.signal).catch((readError: unknown) => {
+      throw io.signal?.aborted ? error : readError
+    })
+    if (!fresh.etag || io.signal?.aborted) throw error
+    const retried = stillWanted(body)
+    if (retried === null) throw new SupersededMetadataWriteError()
+    return update(organisationId, documentId, fresh.etag, retried)
   }
 }
 

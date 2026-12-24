@@ -297,9 +297,13 @@ it('reports a refused title save as a version conflict, with the typed title lef
 
   const banner = await screen.findByTestId('page-conflict-banner')
   expect(banner).toHaveAttribute('data-conflict-kind', 'version-conflict')
-  expect(metadata).toHaveBeenCalledWith('org-1', PAGE.id, '"v1"', {
-    title: 'Architecture revisited',
-  })
+  expect(metadata).toHaveBeenCalledWith(
+    'org-1',
+    PAGE.id,
+    '"v1"',
+    { title: 'Architecture revisited' },
+    expect.anything()
+  )
   expect(title).toHaveValue('Architecture revisited')
 })
 
@@ -498,7 +502,13 @@ it.each(['success', 'failure'] as const)(
     fireEvent.change(screen.getByTestId('docs-parent-select'), {
       target: { value: OTHER_PAGE.id },
     })
-    expect(save).toHaveBeenCalledWith('org-1', PAGE.id, '"v1"', { parentId: OTHER_PAGE.id })
+    expect(save).toHaveBeenCalledWith(
+      'org-1',
+      PAGE.id,
+      '"v1"',
+      { parentId: OTHER_PAGE.id },
+      expect.anything()
+    )
     expect(screen.getByTestId('docs-save-state')).toHaveTextContent(
       getDocsDriveCopy('fr').saveStateSaving
     )
@@ -577,9 +587,13 @@ it.each([
         target: { value: 'Renamed after move' },
       })
       await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
-      expect(save).toHaveBeenLastCalledWith('org-1', PAGE.id, '"v2"', {
-        title: 'Renamed after move',
-      })
+      expect(save).toHaveBeenLastCalledWith(
+        'org-1',
+        PAGE.id,
+        '"v2"',
+        { title: 'Renamed after move' },
+        expect.anything()
+      )
     }
   }
 )
@@ -602,10 +616,13 @@ it('saves a failed parent move together with a subsequent rename before showing 
     target: { value: 'Renamed after failure' },
   })
   await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
-  expect(save).toHaveBeenLastCalledWith('org-1', PAGE.id, '"v1"', {
-    title: 'Renamed after failure',
-    parentId: OTHER_PAGE.id,
-  })
+  expect(save).toHaveBeenLastCalledWith(
+    'org-1',
+    PAGE.id,
+    '"v1"',
+    { title: 'Renamed after failure', parentId: OTHER_PAGE.id },
+    expect.anything()
+  )
   await waitFor(() =>
     expect(screen.getByTestId('docs-save-state')).toHaveTextContent(
       getDocsDriveCopy('fr').saveStateSaved
@@ -659,7 +676,13 @@ it.each(['before', 'after'] as const)(
       target: { value: 'Next title' },
     })
     await waitFor(() => expect(save).toHaveBeenCalledTimes(3))
-    expect(save).toHaveBeenLastCalledWith('org-1', PAGE.id, '"v2"', { title: 'Next title' })
+    expect(save).toHaveBeenLastCalledWith(
+      'org-1',
+      PAGE.id,
+      '"v2"',
+      { title: 'Next title' },
+      expect.anything()
+    )
   }
 )
 
@@ -680,7 +703,13 @@ it('dispatches a queued rename without the failed parent after a newer move succ
     fireEvent.change(screen.getByTestId('docs-parent-select'), { target: { value: '' } })
   )
   await waitFor(() => expect(save).toHaveBeenCalledTimes(3))
-  expect(save).toHaveBeenLastCalledWith('org-1', PAGE.id, '"v2"', { title: 'Queued rename' })
+  expect(save).toHaveBeenLastCalledWith(
+    'org-1',
+    PAGE.id,
+    '"v2"',
+    { title: 'Queued rename' },
+    expect.anything()
+  )
 })
 
 it('restores the refused draft and its banner when the page is left and opened again', async () => {
