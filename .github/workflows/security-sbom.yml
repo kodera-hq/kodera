@@ -35,7 +35,7 @@ jobs:
           echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
       - name: Prove RSA-key detection before scanning full history
         run: bash scripts/ci/check-secrets.sh
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
       - name: Verify OpenAPI contract parity
@@ -72,7 +72,7 @@ jobs:
             printf '%s' "$PR_BODY" | python3 .github/scripts/check-vendor-attribution.py --text "pull request body" --allow-empty
           fi
       - name: Refuse committed .env files, unpinned GitHub Actions, disallowed licences or Cargo advisories
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
       - name: Verify workflow pins, zero-secret PR CI, licences and Cargo advisories
